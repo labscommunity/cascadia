@@ -20,6 +20,7 @@ pub mod kv_coordination;
 pub mod packed;
 mod packed_exec;
 mod pass_timing;
+pub mod pixtral_vision;
 pub mod prefix_cache;
 pub mod qwen35_vision;
 pub mod qwen36;
