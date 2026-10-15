@@ -4328,6 +4328,7 @@ impl Qwen36Engine {
                         info!(
                             caps = cap,
                             capture_v2 = self.chain_capture_v2,
+                            mrope = self.chain_mrope,
                             "qwen36 pipeline handshake ok"
                         );
                     }
