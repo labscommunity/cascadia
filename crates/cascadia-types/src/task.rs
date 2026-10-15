@@ -151,6 +151,17 @@ pub struct GenerationTask {
     /// `decision_unsupported:`-prefixed error.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision: Option<crate::DecisionReadout>,
+    /// Decoded media, in the order their placeholders appear in `prompt`.
+    /// Empty for text-only requests. An engine that cannot consume media must
+    /// fail a task that carries any rather than generate from the text alone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub media: Vec<crate::MediaInput>,
+    /// The API already applied the model's chat template to `prompt`. An
+    /// engine that templates natively (ov-genai) must not apply it again.
+    /// Set for media requests, which are always rendered API-side so each
+    /// placeholder lands inside the right message.
+    #[serde(default)]
+    pub prompt_rendered: bool,
 }
 
 /// See `resume_token_ids`: `Some([])` on the wire normalizes to `None`.
@@ -228,6 +239,8 @@ impl GenerationTask {
             tenant: String::new(), // LOCAL_NS — see the field doc
             resume_token_ids: None,
             decision: None,
+            media: Vec::new(),
+            prompt_rendered: false,
         }
     }
 
@@ -275,6 +288,8 @@ mod tests {
             tenant: String::new(),
             resume_token_ids: None,
             decision: None,
+            media: Vec::new(),
+            prompt_rendered: false,
         };
         let json = serde_json::to_string(&t).unwrap();
         let back: GenerationTask = serde_json::from_str(&json).unwrap();
