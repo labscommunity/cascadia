@@ -47,6 +47,9 @@ async-trait = { workspace = true }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 base64 = "0.22"
 sha2 = "0.10"
+# Opt-in remote image fetch (`--api-allow-image-urls`).
+reqwest = { workspace = true }
+url = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

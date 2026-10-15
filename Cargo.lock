@@ -280,6 +280,7 @@ dependencies = [
  "minijinja",
  "minijinja-contrib",
  "parking_lot",
+ "reqwest",
  "ryu",
  "serde",
  "serde_json",
@@ -290,6 +291,7 @@ dependencies = [
  "tower",
  "tower-http 0.5.2",
  "tracing",
+ "url",
  "uuid",
 ]
 
