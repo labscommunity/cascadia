@@ -19,6 +19,7 @@ pub mod genai;
 pub mod image_cache;
 #[cfg(feature = "kv_coord")]
 pub mod kv_coordination;
+pub mod llava_next_vision;
 pub mod packed;
 mod packed_exec;
 mod pass_timing;
