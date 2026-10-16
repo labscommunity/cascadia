@@ -16,11 +16,13 @@ pub mod gemma4;
 pub mod gemma4_vision;
 pub mod genai;
 pub mod image_cache;
+pub mod internvl_vision;
 #[cfg(feature = "kv_coord")]
 pub mod kv_coordination;
 pub mod packed;
 mod packed_exec;
 mod pass_timing;
+pub mod phi3v_vision;
 pub mod pixtral_vision;
 pub mod prefix_cache;
 pub mod qwen35_vision;
