@@ -12,6 +12,7 @@
 
 mod decision;
 pub mod dist_spec;
+pub mod gemma3_vision;
 pub mod gemma4;
 pub mod gemma4_vision;
 pub mod genai;
@@ -19,6 +20,7 @@ pub mod image_cache;
 pub mod internvl_vision;
 #[cfg(feature = "kv_coord")]
 pub mod kv_coordination;
+pub mod llava_next_vision;
 pub mod packed;
 mod packed_exec;
 mod pass_timing;
