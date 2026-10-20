@@ -6430,8 +6430,9 @@ impl Engine for OvRuntimeEngine {
         // A non-packed static tree's window check below counts the prompt's
         // text tokens only; an image cannot slide out of the ring either, so
         // refuse an image/video prompt whose expanded length is past the window
-        // here, for the same 400-before-any-stream reason as the packed check. Counted on the prompt as step_first serves it
-        // (resume ids appended, images expanded from their sizes), unencoded.
+        // here, for the same 400-before-any-stream reason as the packed check.
+        // Counted on the prompt as step_first serves it (resume ids appended,
+        // images expanded from their sizes), unencoded.
         if self.packed.is_none() && !task.media.is_empty() {
             let past_len = self.static_kv.as_ref().map(|sk| sk.past_len);
             let first = self.vision.as_ref().and_then(|v| v.first.as_ref());
