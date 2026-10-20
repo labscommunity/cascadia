@@ -792,36 +792,63 @@ fn static_prompt_too_long(prompt_tokens: usize, past_len: usize) -> Option<Strin
     })
 }
 
-/// Refuse an image/video prompt past a non-packed static tree's KV window.
-///
-/// A static tree holds `past_len` (static_context - 1) entries; a longer
-/// text-only prompt slides its earliest tokens out, but image rows cannot be
-/// split across that slide, so the prefill would fail inside the chunk loop
-/// after the request was accepted. `past_len` is None off that path.
-/// `expand` gives the prompt as it will be prefilled, from image sizes alone;
-/// if it fails, the turn is left for the step path to refuse as before.
-fn static_media_too_long(
+/// The bound a non-packed tree holds a prompt to at submit.
+#[derive(Clone, Copy, Debug)]
+enum PromptWindow {
+    /// A static tree's KV ring of `past_len` (static_context - 1) entries. A
+    /// longer prompt would slide its earliest tokens (the system prompt first)
+    /// out of the ring while it prefills, one token per inference past the
+    /// window: the answer comes back 200 from a silently truncated prompt,
+    /// slowly, holding the tree's only slot; image rows cannot slide at all.
+    /// Generation past the window still slides.
+    StaticRing(usize),
+    /// A stateful tree's model context (`max_position_embeddings`, widened by
+    /// a stated RoPE scaling). A prompt at or past it would run positions the
+    /// model was never trained on while the KV cache grows; at-or-past leaves
+    /// the first generated token a position, as the other engines do.
+    ModelContext(usize),
+}
+
+/// Refuse a prompt past `window` with `PromptTooLong` (400
+/// `context_length_exceeded`), as OpenAI does. `None` (a packed tree, a relay,
+/// a tree without a readable context) checks nothing. `expand` gives the
+/// prompt as it will be prefilled (images expanded from their sizes alone); if
+/// it fails, the turn is left for the step path to refuse as before.
+fn prompt_past_window(
     ids: &[i64],
     has_media: bool,
-    past_len: Option<usize>,
+    window: Option<PromptWindow>,
     expand: impl FnOnce(&[i64]) -> Result<Vec<i64>, String>,
 ) -> EngineResult<()> {
-    let Some(past_len) = past_len.filter(|_| has_media) else {
+    let Some(window) = window else {
         return Ok(());
     };
-    let Ok(planned) = expand(ids) else {
-        return Ok(());
+    let planned = if has_media {
+        match expand(ids) {
+            Ok(p) => p.len(),
+            Err(_) => return Ok(()),
+        }
+    } else {
+        ids.len()
     };
-    if planned.len() > past_len {
-        return Err(EngineError::PromptTooLong(format!(
-            "prompt is {} tokens with its images expanded but this static tree's KV window \
-             holds {past_len} (static_context - 1); image tokens cannot slide out of the \
-             window, so send fewer or smaller images (lower detail) or a shorter prompt, or \
-             convert the tree with a larger tools/vlm_surgery/static_variant.py --context",
-            planned.len()
-        )));
-    }
-    Ok(())
+    let with = if has_media {
+        " with its images expanded"
+    } else {
+        ""
+    };
+    let msg = match window {
+        PromptWindow::StaticRing(past_len) if planned > past_len => format!(
+            "prompt is {planned} tokens{with} but this static tree's KV window holds \
+             {past_len} (static_context - 1); send a shorter prompt (or fewer or smaller \
+             images), or convert the tree with a larger context"
+        ),
+        PromptWindow::ModelContext(max) if planned >= max => format!(
+            "prompt is {planned} tokens{with} but the model's context is {max}; send a \
+             shorter prompt (or fewer or smaller images)"
+        ),
+        _ => return Ok(()),
+    };
+    Err(EngineError::PromptTooLong(msg))
 }
 
 /// Row tag of a packed plan frame, one per column: the frame layout's version
@@ -3071,6 +3098,9 @@ pub struct OvRuntimeEngine {
     tokenizer: Option<Arc<Tokenizer>>,
     /// The model's window, which `submit` refuses a longer prompt against on a stateful export.
     prompt_window: Option<u32>,
+    /// Rank 0's model context (`config.json`'s `max_position_embeddings`, widened by a
+    /// stated RoPE scaling); a stateful tree refuses a prompt at or past it at submit.
+    max_ctx: Option<usize>,
     /// All EOS token ids configured for the model. Generation stops on
     /// the first token that matches ANY of these. See `lookup_eos`.
     eos_token_ids: Vec<u32>,
@@ -6427,24 +6457,32 @@ impl Engine for OvRuntimeEngine {
                 cap: crate::dist_spec::MAX_PENDING_TASKS,
             });
         }
-        // A non-packed static tree's window check below counts the prompt's
-        // text tokens only; an image cannot slide out of the ring either, so
-        // refuse an image/video prompt whose expanded length is past the window
-        // here, for the same 400-before-any-stream reason as the packed check.
-        // Counted on the prompt as step_first serves it (resume ids appended,
-        // images expanded from their sizes), unencoded.
-        if self.packed.is_none() && !task.media.is_empty() {
-            let past_len = self.static_kv.as_ref().map(|sk| sk.past_len);
+        // An image or video prompt is held to the tree's window here, counted
+        // as step_first serves it (resume ids appended, images expanded from
+        // their sizes), unencoded, for the same 400-before-any-stream reason as
+        // the packed check below: on a static tree's KV ring an image cannot
+        // slide out at all, and on a stateful tree its soft tokens count against
+        // the model's context. Text prompts are held by the window checks below
+        // (the static ring, or `prompt_window` on a stateful tree). Packed trees
+        // check their slot region below.
+        let media_window = match (&self.packed, &self.static_kv) {
+            (Some(_), _) => None,
+            (None, Some(sk)) => Some(PromptWindow::StaticRing(sk.past_len)),
+            (None, None) => self.max_ctx.map(PromptWindow::ModelContext),
+        };
+        if !task.media.is_empty() {
             let first = self.vision.as_ref().and_then(|v| v.first.as_ref());
-            if let (Some(_), Some(tok), Some(first)) = (past_len, self.tokenizer.as_ref(), first) {
+            if let (Some(window), Some(tok), Some(first)) =
+                (media_window, self.tokenizer.as_ref(), first)
+            {
                 let mut ids = encode_prompt_ids(tok, self.vision.as_ref(), &task)
                     .map_err(EngineError::Backend)?;
                 cascadia_types::append_resume_ids(&mut ids, task.resume_ids());
-                static_media_too_long(&ids, true, past_len, |ids| {
+                prompt_past_window(&ids, true, Some(window), |ids| {
                     first.frontend.expand_ids(&task.media, ids)
                 })
                 .inspect_err(
-                    |e| warn!(task = %task.task_id, error = %e, "refusing static image prompt at submit"),
+                    |e| warn!(task = %task.task_id, error = %e, "refusing image prompt at submit"),
                 )?;
             }
         }
@@ -7317,6 +7355,7 @@ pub struct OvRuntimeBuilder {
     rotary: Option<Rotary>,
     hidden_size: usize,
     tokenizer: Option<Arc<Tokenizer>>,
+    max_ctx: Option<usize>,
     eos_token_ids: Vec<u32>,
     input_names: Vec<String>,
     upstream: Option<Arc<tokio::sync::Mutex<ActivationServer>>>,
@@ -7940,6 +7979,12 @@ impl Builder for OvRuntimeBuilder {
                 let tok = Tokenizer::from_file(&tok_path)
                     .map_err(|e| EngineError::Backend(format!("tokenizer load: {e}")))?;
                 self.tokenizer = Some(Arc::new(tok));
+                let ctx_dir = if tokenizer_dir.join("config.json").exists() {
+                    &tokenizer_dir
+                } else {
+                    &self.pipeline_dir
+                };
+                self.max_ctx = crate::read_max_ctx(ctx_dir, "ov-runtime");
                 let eos_in_tok = lookup_eos(&tokenizer_dir);
                 self.eos_token_ids = if eos_in_tok.is_empty() {
                     lookup_eos(&self.pipeline_dir)
@@ -8618,6 +8663,7 @@ impl Builder for OvRuntimeBuilder {
             rotary,
             hidden_size: self.hidden_size,
             tokenizer: self.tokenizer,
+            max_ctx: self.max_ctx,
             eos_token_ids: self.eos_token_ids.clone(),
             upstream: self.upstream,
             downstream: self.downstream,
@@ -9241,23 +9287,86 @@ mod tests {
         let ids = [1i64, 9, 2];
         // 3 ids before expansion, 802 after: past a 767-row window only once
         // the image's soft tokens are counted.
-        let r = static_media_too_long(&ids, true, Some(767), expand(800));
+        let r = prompt_past_window(&ids, true, Some(PromptWindow::StaticRing(767)), expand(800));
         assert!(
             matches!(r, Err(EngineError::PromptTooLong(ref m)) if m.contains("767")),
             "{r:?}"
         );
-        assert!(static_media_too_long(&ids, true, Some(767), expand(256)).is_ok());
+        assert!(
+            prompt_past_window(&ids, true, Some(PromptWindow::StaticRing(767)), expand(256))
+                .is_ok()
+        );
         // Exactly the window fits (the eviction warn fires only past it).
-        assert!(static_media_too_long(&ids, true, Some(767), expand(765)).is_ok());
-        assert!(static_media_too_long(&ids, true, Some(767), expand(766)).is_err());
-        // Text-only: the sliding window is unchanged, whatever the length.
+        assert!(
+            prompt_past_window(&ids, true, Some(PromptWindow::StaticRing(767)), expand(765))
+                .is_ok()
+        );
+        assert!(
+            prompt_past_window(&ids, true, Some(PromptWindow::StaticRing(767)), expand(766))
+                .is_err()
+        );
+        // Text-only: refused past the window (it would slide its start out),
+        // let through up to it; `expand` is not consulted.
         let long: Vec<i64> = (0..2000).collect();
-        assert!(static_media_too_long(&long, false, Some(767), expand(1)).is_ok());
+        let r = prompt_past_window(&long, false, Some(PromptWindow::StaticRing(767)), expand(1));
+        assert!(
+            matches!(r, Err(EngineError::PromptTooLong(ref m)) if m.contains("2000 tokens but")),
+            "{r:?}"
+        );
+        let fits: Vec<i64> = (0..767).collect();
+        let no_expand =
+            |_: &[i64]| -> Result<Vec<i64>, String> { panic!("text needs no expansion") };
+        assert!(
+            prompt_past_window(&fits, false, Some(PromptWindow::StaticRing(767)), no_expand)
+                .is_ok()
+        );
+        assert!(prompt_past_window(
+            &long[..768],
+            false,
+            Some(PromptWindow::StaticRing(767)),
+            expand(1)
+        )
+        .is_err());
         // Not a static tree: no window to check against.
-        assert!(static_media_too_long(&ids, true, None, expand(800)).is_ok());
+        assert!(prompt_past_window(&ids, true, None, expand(800)).is_ok());
         // An expansion error leaves the turn to the step path's refusal.
         let fail = |_: &[i64]| -> Result<Vec<i64>, String> { Err("bad".into()) };
-        assert!(static_media_too_long(&ids, true, Some(767), fail).is_ok());
+        assert!(prompt_past_window(&ids, true, Some(PromptWindow::StaticRing(767)), fail).is_ok());
+    }
+
+    /// A stateful tree refuses a prompt at or past the model's context
+    /// (leaving the first generated token a position), counted after image
+    /// expansion; one token under it is let through.
+    #[test]
+    fn stateful_submit_refuses_a_prompt_at_the_model_context() {
+        let ctx = Some(PromptWindow::ModelContext(4096));
+        let text = |n: usize| -> Vec<i64> { (0..n as i64).collect() };
+        let no_expand =
+            |_: &[i64]| -> Result<Vec<i64>, String> { panic!("text needs no expansion") };
+        assert!(prompt_past_window(&text(4095), false, ctx, no_expand).is_ok());
+        let r = prompt_past_window(&text(4096), false, ctx, no_expand);
+        assert!(
+            matches!(r, Err(EngineError::PromptTooLong(ref m)) if m.contains("context is 4096")),
+            "{r:?}"
+        );
+        // An image prompt is counted as it will be prefilled.
+        let grow = |ids: &[i64]| -> Result<Vec<i64>, String> {
+            Ok(ids
+                .iter()
+                .flat_map(|&t| if t == 9 { vec![9; 4000] } else { vec![t] })
+                .collect())
+        };
+        // 4000 soft tokens + 96 others = 4096: at the context once expanded.
+        let mut image_prompt = vec![1i64, 9];
+        image_prompt.extend(100..195);
+        let r = prompt_past_window(&image_prompt, true, ctx, grow);
+        assert!(
+            matches!(r, Err(EngineError::PromptTooLong(ref m)) if m.contains("images expanded")),
+            "{r:?}"
+        );
+        assert!(prompt_past_window(&[1, 9, 2], true, ctx, grow).is_ok());
+        // No readable context (or a packed tree / relay): nothing to check.
+        assert!(prompt_past_window(&text(100_000), false, None, no_expand).is_ok());
     }
 
     /// LLaVA-NeXT on packed slots follows Pixtral's rules (causal: no image
@@ -11014,6 +11123,7 @@ mod tests {
             rotary: Rotary::from_config_json(r#"{"head_dim":2}"#).unwrap(),
             hidden_size: 2,
             tokenizer: tokenizer.map(Arc::new),
+            max_ctx: None,
             eos_token_ids: Vec::new(),
             upstream: None,
             downstream: None,
