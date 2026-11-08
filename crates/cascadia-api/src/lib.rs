@@ -6,6 +6,8 @@
 //! Ollama dialect deferred — see Phase 5 follow-up.
 
 pub mod decisions;
+#[cfg(test)]
+mod spec_schema;
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
