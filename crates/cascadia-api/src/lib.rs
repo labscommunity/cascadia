@@ -6,8 +6,10 @@
 //! Ollama dialect deferred — see Phase 5 follow-up.
 
 pub mod decisions;
+mod generation_info;
 #[cfg(test)]
 mod spec_schema;
+pub use generation_info::{read_model_generation_info, ModelGenerationInfo};
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
