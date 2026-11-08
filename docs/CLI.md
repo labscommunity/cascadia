@@ -77,6 +77,8 @@ cascadia run [OPTIONS] <MODEL>
 | `--decision-dump <FILE>` | — | Append every decision pass (`/v1/decisions` and `/v1/systemone`; codec token ids + head layout) as JSONL to FILE, mode 0600; FILE must be absent or a regular file with one link, owned by the server user. Parity checks only: the file holds request-derived data. See [DECISIONS.md](DECISIONS.md). |
 | `--decision-dump-max-bytes <BYTES>` | unlimited | Close `--decision-dump` for good once a request's lines would take the file past BYTES: neither that request nor any later one is written, so the file stays a prefix of the run, in whole lines. A failed write closes it too. |
 | `--max-decision-requests <N>` | `16` | Decision requests (`/v1/decisions` and `/v1/systemone`) admitted at once, in a pool separate from chat's: they never take each other's permits, so up to 16 chat + N decision requests are admitted in all. One more decision is a 503 `engine at capacity`. Sets queue depth, not parallelism: the engine still runs one pass at a time. More admitted Kev requests, and chat, evict more prefix-cache snapshots. 1 to 240, so that chat's 16 plus N fits the engine's 256-task pending queue; other values are refused at startup. See [DECISIONS.md](DECISIONS.md#limits). |
+| `--default-max-tokens <N>` | one context window | Output-token limit for a request that sets none. `256` restores the old cap. See [Request defaults](#request-defaults). |
+| `--default-temperature <T>` | `generation_config.json`, else `1` | Temperature (0–2) for a request that sets none. `0` restores the old greedy default. See [Request defaults](#request-defaults). |
 
 Note the defaults differ from `worker` (`GPU`/`ov-genai` here, `CPU`/`mock`
 there): `run` assumes you want real inference on the accelerator.
@@ -204,12 +206,49 @@ a few each. MiniMax-M2 `sparse-moe` only.
 | `--decision-dump <FILE>` | — | Append every decision pass (`/v1/decisions` and `/v1/systemone`; codec token ids + head layout) as JSONL to FILE, mode 0600; FILE must be absent or a regular file with one link, owned by the server user. Parity checks only: the file holds request-derived data. See [DECISIONS.md](DECISIONS.md). |
 | `--decision-dump-max-bytes <BYTES>` | unlimited | Close `--decision-dump` for good once a request's lines would take the file past BYTES: neither that request nor any later one is written, so the file stays a prefix of the run, in whole lines. A failed write closes it too. |
 | `--max-decision-requests <N>` | `16` | Decision requests (`/v1/decisions` and `/v1/systemone`) admitted at once, in a pool separate from chat's: they never take each other's permits, so up to 16 chat + N decision requests are admitted in all. One more decision is a 503 `engine at capacity`. Sets queue depth, not parallelism: the engine still runs one pass at a time. More admitted Kev requests, and chat, evict more prefix-cache snapshots. 1 to 240, so that chat's 16 plus N fits the engine's 256-task pending queue; other values are refused at startup. See [DECISIONS.md](DECISIONS.md#limits). |
+| `--default-max-tokens <N>` | one context window | Output-token limit for a `/v1/chat/completions` or `/v1/completions` request that sets none (`max_tokens` / `max_completion_tokens` absent or `null`). `256` restores the old cap. See [Request defaults](#request-defaults). `0` is rejected. |
+| `--default-temperature <T>` | `generation_config.json`, else `1` | Temperature for a request that sets none. `0` restores the old greedy default. Must be in 0–2. See [Request defaults](#request-defaults). |
 | `--ep-workers <host:port,...>` | — | `sparse-moe` (Inkling) expert-parallel **driver**: dispatch each MoE layer's selected experts to these running workers (each entry may also be a [unix socket](#unix-domain-sockets) `unix:/path.sock`); this rank runs every layer's attention/router locally and holds no expert weights. Implies `--total 1`. Start the workers first. |
 | `--ep-worker-index <N>` / `--ep-worker-count <W>` | — | `sparse-moe` (Inkling) expert-parallel **worker**: serve expert shard N of W (experts with `id % W == N`, shared experts included) for every MoE layer on `--listen`; no API, no attention, no sequence state. |
 | `--ov-config <KEY=VALUE>` | — | Raw OV plugin property passthrough, repeatable. See below. |
 | `--elastic` | off | Elastic memory posture (Linux; file-backed big allocations). On `--engine sycl-llama` it instead enables `GGML_STREAM_WEIGHTS=1` on the spawned `llama-server` (device-side weight streaming; with the default `--elastic-vram auto` a model that fits runs at stock speed) — see below and [engines/sycl-llama.md](engines/sycl-llama.md). |
 | `--elastic-min-mb <MB>` | 1 | Elastic threshold; 16 = weights-only, zero speed cost. |
 | `--elastic-pool-mb <MB>` | 8192 | Elastic retained-mapping pool cap (0 = off). |
+
+<a id="request-defaults"></a>
+**Request defaults.** A request that leaves a sampling field unset (absent or
+`null`) gets the server's value, on `/v1/chat/completions` and `/v1/completions`
+alike. The worker logs the three values and where each came from at startup.
+
+- **Output limit** (`max_tokens` / `max_completion_tokens`): runs until the model
+  stops, capped at one context window, taken from the first of these that
+  applies: `--default-max-tokens`; sycl-llama `--llama-ctx`; ov-genai on NPU
+  `--npu-max-prompt-len` + `--npu-min-response-len` (when either is set; the
+  unset one counts as ov-genai's default, 1024 / 128); an ov-runtime NPU
+  export's `static_context` (`stage_<r>/stage_config.json`); the model's
+  `config.json` window (`max_position_embeddings` and similar, also under
+  `text_config`; model root, then `tokenizer/`); else 4096. Before this change
+  an unset limit silently stopped at 256 tokens.
+- **`temperature` / `top_p`**: the model's `generation_config.json` (root, then
+  `tokenizer/`; `do_sample` is not applied), else `1`. `--default-temperature`
+  overrides the file's temperature. Before this change an unset temperature was
+  `0` (greedy).
+- ov-runtime, dist-spec, `gemma4` and `qwen35` decode greedily whatever the
+  temperature (until sampling lands, M4), so only their limit changes.
+  sycl-llama now always sends a temperature to `llama-server` (the default
+  above, or the flag), overriding the server's own default; it still never
+  sends `top_p`.
+- sparse-moe speculative decoding (`--prompt-lookup`) runs only at temperature
+  0: with a default above 0 it is off for requests that omit `temperature`, and
+  the worker warns at startup. Pass `--default-temperature 0` to keep it on.
+- On the default (non-`--cb`) ov-genai path a generation runs as one
+  uncancellable call: an answer that never reaches end-of-sequence now holds
+  the engine for up to one context window instead of 256 tokens, and a client
+  disconnect does not stop it. ov-runtime (CPU/GPU and NPU), dist-spec,
+  `gemma4` and multi-stage `qwen35` have no window stop of their own, so such
+  an answer runs to the full limit there too. `--default-max-tokens` bounds it
+  per server.
+- To restore the old behaviour: `--default-max-tokens 256 --default-temperature 0`.
 
 **`--ov-config KEY=VALUE`** forwards any plugin property to OpenVINO verbatim,
 alongside the typed `--ov-*` flags — the escape hatch for knobs without a
@@ -503,6 +542,8 @@ cascadia run-placement --shard <DIR> --placement <FILE> [OPTIONS]
 | `--relay-base <PORT>` | `9100` | Base relay port. Stage `r` (r≥1) listens on `relay_base + r`. Concurrent runs on one host must not overlap. |
 | `--ov-cache-dir <DIR>` | — | Forwarded to every worker. |
 | `--dry-run` | off | Print the worker command lines and exit without spawning. |
+| `--default-max-tokens <N>` | one context window | Forwarded to the pipeline head (rank 0). See [Request defaults](#request-defaults). |
+| `--default-temperature <T>` | `generation_config.json`, else `1` | Forwarded to the pipeline head (rank 0). See [Request defaults](#request-defaults). |
 
 This launcher spawns all stages as **local** child processes. To span machines,
 run `cascadia worker` per box by hand.
