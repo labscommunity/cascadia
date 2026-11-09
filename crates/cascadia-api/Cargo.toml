@@ -47,3 +47,4 @@ libc = "0.2"
 [dev-dependencies]
 tokio = { workspace = true }
 cascadia-engine-mock = { workspace = true }
+jsonschema = { version = "0.60", default-features = false }

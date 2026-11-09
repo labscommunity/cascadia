@@ -289,6 +289,7 @@ dependencies = [
  "futures",
  "indexmap",
  "jiff",
+ "jsonschema",
  "libc",
  "minijinja",
  "minijinja-contrib",
