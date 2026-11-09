@@ -4642,12 +4642,15 @@ fn usage_tail(
 /// SSE `data:` frame for an engine error. The 200 headers are already on the
 /// wire, so the failure travels as an explicit error event: a prompt over the
 /// engine's window as the caller's fault on `prompt_param` (`messages` or
-/// `prompt`), anything else as a server fault.
-fn error_frame(task_id: &str, reason: &str, prompt_param: &str) -> Bytes {
-    Bytes::from(stream_shape::error_frame(
-        task_id,
-        &stream_shape::classify_chunk_error(reason, prompt_param),
-    ))
+/// `prompt`), anything else as a server fault. A task the backend refused as
+/// invalid (`invalid_request`, see [`failed_task_response`]'s 400) is the
+/// caller's fault too: its `type` is `invalid_request_error`.
+fn error_frame(task_id: &str, reason: &str, prompt_param: &str, invalid_request: bool) -> Bytes {
+    let mut err = stream_shape::classify_chunk_error(reason, prompt_param);
+    if invalid_request {
+        err.kind = "invalid_request_error";
+    }
+    Bytes::from(stream_shape::error_frame(task_id, &err))
 }
 
 /// Which wire shape a [`TextStream`] sends.
@@ -4753,7 +4756,7 @@ impl TextStream {
                     TextStreamKind::Chat => "messages",
                     TextStreamKind::Completion { .. } => "prompt",
                 };
-                return Some(error_frame(&self.meta.id, reason, param));
+                return Some(error_frame(&self.meta.id, reason, param, chunk.invalid_request));
             }
             record_stream_tokens(&chunk, &self.stats, &self.completion);
             // Latest count from any chunk, before the stop check.
@@ -5005,7 +5008,12 @@ impl ToolStream {
                 warn!(task = %self.meta.id, reason = %reason, "engine failed tool task mid-stream; SSE error");
                 self.phase = ToolStreamPhase::Tail;
                 tokio::task::yield_now().await;
-                return Some(error_frame(&self.meta.id, reason, "messages"));
+                return Some(error_frame(
+                    &self.meta.id,
+                    reason,
+                    "messages",
+                    chunk.invalid_request,
+                ));
             }
             record_stream_tokens(&chunk, &self.stats, &self.completion);
             // Latest count from any chunk, before the stop check.
@@ -8367,13 +8375,98 @@ mod tests {
             .unwrap();
         let cfg = Config {
             chat_template: ChatTemplateConfig {
-                template: Some("{% for m in messages %}{{ m.content }}{% endfor %}".into()),
+                template: Some(
+                    "{% if tools %}{{ tools | tojson }}{% endif %}\
+                     {% for m in messages %}{{ m.content }}{% endfor %}"
+                        .into(),
+                ),
                 bos_token: None,
                 eos_token: None,
             },
             ..Config::default()
         };
         make_router_with_config(Arc::new(runner), "mock-model", cfg)
+    }
+
+    /// POST a streaming request and return the SSE body.
+    async fn post_stream(app: Router, uri: &str, payload: serde_json::Value) -> String {
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 65536).await.unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_streamed_refusal_is_an_invalid_request_error_on_every_stream_path() {
+        let tools = serde_json::json!([{"type": "function", "function": {"name": "x"}}]);
+        let cases = [
+            (
+                "/v1/chat/completions",
+                serde_json::json!({"model": "mock-model", "stream": true,
+                    "messages": [{"role": "user", "content": "hi"}]}),
+            ),
+            (
+                "/v1/completions",
+                serde_json::json!({"model": "mock-model", "stream": true, "prompt": "hi"}),
+            ),
+            (
+                "/v1/chat/completions",
+                serde_json::json!({"model": "mock-model", "stream": true,
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "tool_choice": "auto", "tools": tools}),
+            ),
+        ];
+        for (uri, payload) in cases {
+            let body = post_stream(rejecting_app().await, uri, payload.clone()).await;
+            assert!(
+                body.contains(r#""type":"invalid_request_error""#),
+                "{uri} {payload}: {body}"
+            );
+            assert!(!body.contains("server_error"), "{uri} {payload}: {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_streamed_engine_failure_stays_a_server_error_on_every_stream_path() {
+        let tools = serde_json::json!([{"type": "function", "function": {"name": "x"}}]);
+        let msgs = serde_json::json!([{"role": "user", "content": "__engine_error__"}]);
+        let cases = [
+            (
+                "/v1/chat/completions",
+                serde_json::json!({"model": "mock-model", "stream": true, "messages": msgs}),
+            ),
+            (
+                "/v1/completions",
+                serde_json::json!({"model": "mock-model", "stream": true,
+                    "prompt": "__engine_error__"}),
+            ),
+            (
+                "/v1/chat/completions",
+                serde_json::json!({"model": "mock-model", "stream": true, "messages": msgs,
+                    "tool_choice": "auto", "tools": tools}),
+            ),
+        ];
+        for (uri, payload) in cases {
+            let body = post_stream(make_tool_app().await, uri, payload.clone()).await;
+            assert!(
+                body.contains(r#""type":"server_error""#),
+                "{uri} {payload}: {body}"
+            );
+            assert!(
+                !body.contains("invalid_request_error"),
+                "{uri} {payload}: {body}"
+            );
+        }
     }
 
     #[tokio::test]
