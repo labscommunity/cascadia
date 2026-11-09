@@ -3351,6 +3351,21 @@ mod tests {
     }
 
     #[test]
+    fn stateful_finish_reports_length_when_either_count_hits_the_cap() {
+        // A whitespace run re-tokenises into far fewer tokens than were
+        // generated: the generated count still says the cap was reached.
+        let f = |text: u32, generated: u32, max_new: u32| {
+            stateful_finish(CbFinish::Unknown, max_new, generated, Some(text))
+        };
+        assert_eq!(f(100, 4096, 4096), FinishReason::Length);
+        assert_eq!(f(4096, 4096, 4096), FinishReason::Length);
+        assert_eq!(f(50, 50, 4096), FinishReason::Stop);
+        // No generated count (perf metrics unavailable): the tokenizer decides.
+        assert_eq!(f(4096, 0, 4096), FinishReason::Length);
+        assert_eq!(f(50, 0, 4096), FinishReason::Stop);
+    }
+
+    #[test]
     fn ov_properties_reach_plugin_config() {
         // Intercepts the PluginConfig the builder hands to
         // ov::Core::compile_model: every injected (key, value) — the CLI's
