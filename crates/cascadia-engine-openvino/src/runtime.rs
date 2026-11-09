@@ -6660,6 +6660,7 @@ fn single_task_token_chunk(
             prompt_tokens: Some(prompt_tokens),
             completion_tokens: None,
             error: None,
+            invalid_request: false,
             token_ids: Vec::new(),
             decision_logits: None,
             warm_prefix: None,
