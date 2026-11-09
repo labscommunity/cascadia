@@ -2753,9 +2753,13 @@ mod tests {
         );
         let (_go, out) = collect("data: [DONE]", &tid2, &mut st2);
         let text = &out[0].as_ref().unwrap().1.text;
+        let inner = text
+            .strip_prefix("<tool_call>")
+            .and_then(|s| s.strip_suffix("</tool_call>"))
+            .expect("one Hermes block");
         assert_eq!(
-            text,
-            r#"<tool_call>{"arguments":"not-json","name":"f"}</tool_call>"#
+            serde_json::from_str::<serde_json::Value>(inner).unwrap(),
+            serde_json::json!({"name": "f", "arguments": "not-json"})
         );
     }
 
