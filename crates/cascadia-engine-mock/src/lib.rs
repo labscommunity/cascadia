@@ -468,6 +468,7 @@ mod tests {
             decision: None,
             media: Vec::new(),
             prompt_rendered: false,
+            reasoning_as_text: false,
         };
         t.decision = Some(cascadia_types::DecisionReadout {
             prompt_ids: vec![5, 6, 7, 8],
@@ -514,6 +515,7 @@ mod tests {
             }),
             media: Vec::new(),
             prompt_rendered: false,
+            reasoning_as_text: false,
         };
         e.submit(t).unwrap();
         let out = e.step().unwrap();
@@ -555,6 +557,7 @@ mod tests {
             }),
             media: Vec::new(),
             prompt_rendered: false,
+            reasoning_as_text: false,
         };
         e.submit(t).unwrap();
         let out = e.step().unwrap();
