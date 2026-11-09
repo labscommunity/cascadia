@@ -59,6 +59,15 @@ fn engine_name(kind: EngineKind) -> &'static str {
     }
 }
 
+/// Whether `kind` can constrain its output to a JSON Schema
+/// (`response_format`). The API refuses json requests on the others.
+fn structured_output_for(kind: EngineKind) -> bool {
+    matches!(
+        kind,
+        EngineKind::OvGenai | EngineKind::Mock | EngineKind::SyclLlama
+    )
+}
+
 /// Measure round-trip time to a peer via a 1 s-timeout TCP connect.
 /// Returns `None` if the peer is unreachable or the connect timed out.
 /// The connect handshake gives the best low-overhead RTT signal we can
@@ -3530,6 +3539,7 @@ async fn cmd_worker(args: WorkerArgs) -> Result<()> {
                 t.placement == cascadia_engine_llamacpp::ReasoningPlacement::Separated;
             cfg.engine_template = t.engine_template;
         }
+        cfg.structured_output = structured_output_for(args.engine);
         cfg.engine_name = engine_name(args.engine).to_owned();
         // Chat's pool and decision admission, sized and checked before the model load.
         cfg.max_concurrent_requests = max_concurrent_requests;
@@ -5476,6 +5486,22 @@ mod tests {
             load_decisions(&worker("qwen35", unusable.path()), true, 0).is_none(),
             "unusable"
         );
+    }
+
+    #[test]
+    fn structured_output_support_per_engine() {
+        for kind in [EngineKind::OvGenai, EngineKind::Mock, EngineKind::SyclLlama] {
+            assert!(structured_output_for(kind), "{}", engine_name(kind));
+        }
+        for kind in [
+            EngineKind::Qwen36Moe,
+            EngineKind::Gemma4,
+            EngineKind::OvRuntime,
+            EngineKind::OvDistSpec,
+            EngineKind::SparseMoe,
+        ] {
+            assert!(!structured_output_for(kind), "{}", engine_name(kind));
+        }
     }
 
     /// Parse a `cascadia shard …` argv into its `ShardArgs` (panics on a
