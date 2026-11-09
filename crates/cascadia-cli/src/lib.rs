@@ -2242,6 +2242,10 @@ fn build_builder(args: &WorkerArgs, prefix_cache_bytes: usize) -> Result<Box<dyn
                 .as_deref()
                 .is_some_and(cascadia_api::chat_template_is_parseable);
             b = b.with_prompt_pretemplated(api_renders_template);
+            // Without --cb one generate() call makes the whole answer, so the
+            // engine cuts its limit to what the prompt leaves of the window.
+            let info = cascadia_api::read_model_generation_info(std::path::Path::new(&args.model));
+            b = b.with_context_window(resolve_generation_defaults(args, &info).0.context_window);
             Ok(Box::new(b))
         }
         EngineKind::OvRuntime => {
