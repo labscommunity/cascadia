@@ -450,6 +450,8 @@ dependencies = [
  "cascadia-engine",
  "cascadia-types",
  "futures",
+ "jsonschema",
+ "serde_json",
  "tokio",
 ]
 
