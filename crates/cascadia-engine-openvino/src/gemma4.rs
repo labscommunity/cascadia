@@ -982,6 +982,7 @@ fn final_chunk(task_id: TaskId, token: i64, delta: String, prompt_len: usize, st
         token_ids: Vec::new(),
         decision_logits: None,
         warm_prefix: None,
+        grammar_dropped: false,
         finish_reason: Some(if stop {
             FinishReason::Stop
         } else {

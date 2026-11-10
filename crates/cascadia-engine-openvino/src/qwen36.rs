@@ -6712,6 +6712,7 @@ mod tests {
                 needs_snapshot: false,
             }),
             grammar: None,
+            grammar_dropped: Default::default(),
         }
     }
 

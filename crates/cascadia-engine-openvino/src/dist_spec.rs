@@ -2019,6 +2019,7 @@ impl Engine for OvDistSpecEngine {
                         token_ids: Vec::new(),
                         decision_logits: None,
                         warm_prefix: None,
+                        grammar_dropped: false,
                         finish_reason: None,
                     },
                 )]
@@ -2067,6 +2068,7 @@ impl Engine for OvDistSpecEngine {
                                 token_ids,
                                 decision_logits: None,
                                 warm_prefix: None,
+                                grammar_dropped: false,
                                 finish_reason: None,
                             },
                         )]
@@ -2448,6 +2450,7 @@ impl OvDistSpecEngine {
                 token_ids,
                 decision_logits: None,
                 warm_prefix: None,
+                grammar_dropped: false,
                 finish_reason,
             },
         )]

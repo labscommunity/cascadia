@@ -3132,6 +3132,7 @@ async fn cmd_worker(args: WorkerArgs) -> Result<()> {
             resume_token_ids: None,
             decision: None,
             grammar: None,
+            grammar_dropped: Default::default(),
         };
         // `generate_async`, not `generate`: this loop runs on the tokio
         // runtime, and the sync path would block a worker on the engine
