@@ -201,7 +201,7 @@ a few each. MiniMax-M2 `sparse-moe` only.
 | `--ov-allow-auto-batching` | off | Allow GPU-plugin internal auto-batching. |
 | `--ov-execution-mode <MODE>` | — | `ACCURACY` / `PERFORMANCE`. |
 | `--prefix-cache-gb <GB>` | min(16, RAM/4) | `qwen35` only, single-process (`--total 1`): byte budget of the chain-state prefix cache; a Qwen3.8-27B snapshot is ~130 KB per context token as serialised (1.2 GB at 8 K, 4.45 GB at 32 K). `0` disables. See [qwen3.8.md](architectures/qwen3.8.md). |
-| `--api-max-body-mb <MB>` | `1` | Largest request body on every API route, `/v1/responses`, `/v1/decisions` and `/v1/systemone` included (MiB); the rendered prompt is capped alike. Was a fixed 64 KiB / 32 KiB (~8K tokens) before. A prompt that fits this cap but not the model's window is a 400 `context_length_exceeded` (as OpenAI does), not a 413, on every engine that checks the window (`qwen35`, `gemma4`, `ov-genai`, `ov-runtime`, `ov-dist-spec`, the staged sparse-MoE arches); the other `sparse-moe` paths instead drop the prompt's newest tokens past their context budget (with a warning in the log), and `sycl-llama` never refuses one. See [API errors](#api-errors). A chat request is measured across **every** turn of `messages` plus the tool fields, for every engine (not just the last turn), so a long history can 413 where a last-turn-only check would have passed. |
+| `--api-max-body-mb <MB>` | `1` | Largest request body on every API route, `/v1/responses`, `/v1/decisions` and `/v1/systemone` included (MiB); the rendered prompt is capped alike. Was a fixed 64 KiB / 32 KiB (~8K tokens) before. A prompt that fits this cap but not the model's window is a 400 `context_length_exceeded` (as OpenAI does), not a 413, on every engine that checks the window (`qwen35`, `gemma4`, `ov-genai`, `ov-runtime`, `ov-dist-spec`, the staged sparse-MoE arches); the other `sparse-moe` paths instead drop the prompt's newest tokens past their context budget (with a warning in the log), and `sycl-llama` answers `llama-server`'s own over-window refusal as the same 400 `context_length_exceeded`. See [API errors](#api-errors). A chat request is measured across **every** turn of `messages` plus the tool fields, for every engine (not just the last turn), so a long history can 413 where a last-turn-only check would have passed. |
 | `--decision-dump <FILE>` | — | Append every decision pass (`/v1/decisions` and `/v1/systemone`; codec token ids + head layout) as JSONL to FILE, mode 0600; FILE must be absent or a regular file with one link, owned by the server user. Parity checks only: the file holds request-derived data. See [DECISIONS.md](DECISIONS.md). |
 | `--decision-dump-max-bytes <BYTES>` | unlimited | Close `--decision-dump` for good once a request's lines would take the file past BYTES: neither that request nor any later one is written, so the file stays a prefix of the run, in whole lines. A failed write closes it too. |
 | `--max-decision-requests <N>` | `16` | Decision requests (`/v1/decisions` and `/v1/systemone`) admitted at once, in a pool separate from chat's: they never take each other's permits, so up to 16 chat + N decision requests are admitted in all. One more decision is a 503 `engine at capacity`. Sets queue depth, not parallelism: the engine still runs one pass at a time. More admitted Kev requests, and chat, evict more prefix-cache snapshots. 1 to 240, so that chat's 16 plus N fits the engine's 256-task pending queue; other values are refused at startup. See [DECISIONS.md](DECISIONS.md#limits). |
@@ -567,7 +567,10 @@ Its forms, by what the engine reported (`messages` is the route's prompt field):
 | neither | `This model's maximum context length is exceeded: your messages exceeds the available context size. Please reduce the length of the messages.` |
 
 `sparse-moe` outside the staged sparse-MoE arches truncates an over-window
-prompt instead, and `sycl-llama` never sends this code.
+prompt instead. `sycl-llama` sends this
+code when `llama-server` refuses the prompt as over its window (with the counts
+when `llama-server` reports them, the "neither" form otherwise); any other
+request `llama-server` refuses is a plain 400 with its message.
 
 **Validated fields.** Ranges are inclusive; a value outside them, or a refused
 field in any form but its no-op one, is a 400 naming the field in `param`.
@@ -615,14 +618,21 @@ the message above), `invalid_prompt` for another refusal of the input, and
 completion fails with a 5xx that points at the pipeline (a peer link dropped,
 the engine not loaded), and 200 again after the next successful completion.
 Errors that are the client's fault never mark it unready. Neither do capacity
-503s, unless requests are in flight and the engine has been stuck inside one
-call (a step, or a request's submit) for 60 s (a peer that stopped answering holds every slot, so every new
-request is a capacity 503); the server is then ready again as soon as the
-engine produces output. Clients that open streams and leave them unread do
-not count as a stall: the engine only steps while a stream is read. On engines
-that run a whole answer as one call (`ov-genai` without `--cb`, single-stage
-`sparse-moe`), an answer that takes longer than 60 s while further requests are
-refused for capacity also marks the server unready until that answer ends.
+503s, unless requests are in flight and the pipeline is stalled: the engine has
+been inside one call (a step, or a request's submit) for more than 60 s, or it
+keeps stepping but has produced no real output (a token or a final answer; a
+progress marker or a failed step does not count) for more than 60 s. A peer
+that stops answering does either: the step waiting on it hangs, or times out
+and fails, while its requests hold every slot, so every new request is a
+capacity 503. The server is then ready again as soon as the engine produces
+real output, with no new request needed. Clients that open streams and leave
+them unread never count as a stall: the engine only steps while a stream is
+read, and time it spent idle before a burst of requests is not counted. Any
+engine call longer than 60 s counts while every slot is full, whatever the
+engine: an engine that runs a whole answer as one call (`ov-genai` without
+`--cb`, single-stage `sparse-moe`), or a long prompt's prefill that runs as a
+single step or as steps that only report progress, marks the server unready if
+further requests are refused for capacity meanwhile, until it produces output.
 
 ---
 
