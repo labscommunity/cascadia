@@ -11,6 +11,7 @@
 //! distributed spec-decode protocol; tracked separately.
 
 mod decision;
+pub mod decode_keep;
 pub mod dist_spec;
 pub mod gemma4;
 pub mod genai;
