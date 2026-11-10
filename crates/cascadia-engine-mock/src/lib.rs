@@ -490,6 +490,7 @@ mod tests {
             resume_token_ids: None,
             decision: None,
             grammar: None,
+            grammar_dropped: Default::default(),
         };
         t.decision = Some(cascadia_types::DecisionReadout {
             prompt_ids: vec![5, 6, 7, 8],
@@ -535,6 +536,7 @@ mod tests {
                 needs_snapshot: false,
             }),
             grammar: None,
+            grammar_dropped: Default::default(),
         };
         e.submit(t).unwrap();
         let out = e.step().unwrap();
@@ -575,6 +577,7 @@ mod tests {
                 needs_snapshot: false,
             }),
             grammar: None,
+            grammar_dropped: Default::default(),
         };
         e.submit(t).unwrap();
         let out = e.step().unwrap();

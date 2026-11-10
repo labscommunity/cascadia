@@ -1772,6 +1772,7 @@ fn first_token_chunk(token: i64, text: String, active: &ActiveSpec) -> Chunk {
         completion_tokens: None,
         error: None,
         invalid_request: false,
+        grammar_dropped: false,
         token_ids: Vec::new(),
         decision_logits: None,
         warm_prefix: None,
@@ -2068,6 +2069,7 @@ impl Engine for OvDistSpecEngine {
                                 token_ids,
                                 decision_logits: None,
                                 warm_prefix: None,
+                                grammar_dropped: false,
                                 finish_reason: None,
                             },
                         )]
@@ -2603,6 +2605,7 @@ impl OvDistSpecEngine {
                 token_ids,
                 decision_logits: None,
                 warm_prefix: None,
+                grammar_dropped: false,
                 // A grammar task says why it ended; any other task decides
                 // from its last token and the limit.
                 finish_reason: Some(finish_reason.unwrap_or_else(|| {
