@@ -333,6 +333,12 @@ pub trait StagedRunner: Send + 'static {
     /// the whole batch. A stop during prefill returns no tokens and skips
     /// `after_prefill`, so no prompt-end prefix state is taken from a partial
     /// prefill. A stop during decode leaves `decode_steps` exact.
+    ///
+    /// The single-stage engine calls this method, not
+    /// [`Self::generate_reason_timed`]. A runner outside this crate that
+    /// overrides `generate_reason_timed` with its own loop should override
+    /// this method instead (and poll `should_stop` in it): otherwise the
+    /// engine runs this provided loop and bypasses its override.
     fn generate_reason_timed_polled_from(
         &mut self,
         prompt: &[u32],
