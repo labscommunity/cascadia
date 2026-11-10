@@ -505,6 +505,7 @@ dependencies = [
  "cascadia-grammar",
  "cascadia-int4-gemm",
  "cascadia-kv-wire",
+ "cascadia-metrics",
  "cascadia-ov-genai-shim",
  "cascadia-runner",
  "cascadia-transport",
