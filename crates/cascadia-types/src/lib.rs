@@ -23,5 +23,5 @@ pub use shard::{ShardPlan, ShardSpec};
 pub use stats::ApiStats;
 pub use task::{
     append_resume_ids, resume_generated_seed, validate_resume_ids, ChatTurn, GenerationTask,
-    GrammarKind, GrammarSpec, SamplingParams, TaskId, JSON_OBJECT_SCHEMA,
+    GrammarKind, GrammarSpec, SamplingParams, TaskId,
 };
