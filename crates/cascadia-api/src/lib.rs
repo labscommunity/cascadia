@@ -1569,16 +1569,12 @@ impl ChatCompletionRequest {
             .ok_or_else(|| {
                 "function_call must be \"none\", \"auto\" or {\"name\":...}".to_string()
             })?;
-        let declared = self
-            .tools
-            .iter()
-            .flatten()
-            .any(|t| match t {
-                RequestTool::Function { function, .. } => {
-                    function.get("name").and_then(|n| n.as_str()) == Some(name)
-                }
-                RequestTool::Custom { .. } => false,
-            });
+        let declared = self.tools.iter().flatten().any(|t| match t {
+            RequestTool::Function { function, .. } => {
+                function.get("name").and_then(|n| n.as_str()) == Some(name)
+            }
+            RequestTool::Custom { .. } => false,
+        });
         if !declared {
             let list = if self.legacy_functions {
                 "functions"
@@ -2765,7 +2761,7 @@ fn build_choice(
     union_sent: bool,
 ) -> (ChatChoiceMessage, Option<&'static str>) {
     if policy.callable() {
-        if let Some(calls) = resolve_calls(
+        if let Some((calls, finish_reason)) = answer_calls(
             tool_call_scan_text(&buf, enable_thinking),
             policy,
             grammar_sent,
@@ -2775,13 +2771,10 @@ fn build_choice(
                 ChatChoiceMessage {
                     role: "assistant",
                     content: None,
-                    tool_calls: Some(output_calls(calls, policy)),
+                    tool_calls: Some(calls),
                     function_call: None,
                 },
-                Some(match policy.mode {
-                    ToolMode::Named(_) => "stop",
-                    _ => "tool_calls",
-                }),
+                Some(finish_reason),
             );
         }
     }
@@ -2794,6 +2787,25 @@ fn build_choice(
         },
         None,
     )
+}
+
+/// The tool calls in an answer's scan text (see [`resolve_calls`]) in their
+/// output shape, and the `finish_reason` they report: `"stop"` for the call
+/// a named `tool_choice` forced (as OpenAI reports it), else
+/// `"tool_calls"`. `None` when no call is left: the answer is content.
+/// Streamed and non-streamed answers are decided here alike.
+fn answer_calls(
+    scan_text: &str,
+    policy: &ToolPolicy,
+    grammar_sent: bool,
+    union_sent: bool,
+) -> Option<(Vec<OutputToolCall>, &'static str)> {
+    let calls = resolve_calls(scan_text, policy, grammar_sent, union_sent)?;
+    let finish_reason = match policy.mode {
+        ToolMode::Named(_) => "stop",
+        _ => "tool_calls",
+    };
+    Some((output_calls(calls, policy), finish_reason))
 }
 
 /// Closing delimiter every hybrid-reasoning template this stack serves uses
@@ -2881,17 +2893,15 @@ struct ToolStreamSplitter {
     work: std::cell::Cell<usize>,
 }
 
-/// The decision at the end of a tools-active stream.
-enum ToolStreamEnd<'a> {
+/// The decision at the end of a tools-active stream; `T` is what the
+/// caller's reader made of the calls.
+enum ToolStreamEnd<'a, T> {
     /// No call: the text not yet released, so the content deltas add up to
     /// the whole reply.
     Content(&'a str),
     /// Calls parsed: `content` is the text still releasable before the hold
     /// point; everything from the hold point on is dropped.
-    ToolCalls {
-        content: &'a str,
-        calls: Vec<ToolCall>,
-    },
+    ToolCalls { content: &'a str, calls: T },
 }
 
 impl ToolStreamSplitter {
@@ -2923,11 +2933,16 @@ impl ToolStreamSplitter {
         &self.buf[start..self.emitted]
     }
 
-    /// Append the final `text` and decide: calls, or the rest as content.
-    fn finish(&mut self, text: &str) -> ToolStreamEnd<'_> {
+    /// Append the final `text` and decide: the calls `read` finds in the
+    /// scan text (see `tool_call_scan_text`), or the rest as content.
+    fn finish<T>(
+        &mut self,
+        text: &str,
+        read: impl FnOnce(&str) -> Option<T>,
+    ) -> ToolStreamEnd<'_, T> {
         self.push(text);
         let start = self.emitted;
-        let calls = parse_tool_calls(tool_call_scan_text(&self.buf, self.enable_thinking));
+        let calls = read(tool_call_scan_text(&self.buf, self.enable_thinking));
         let end = if calls.is_some() {
             self.hold_point().max(start)
         } else {
@@ -3644,10 +3659,8 @@ async fn chat_completions(
     // can't be built or applied the turn runs unconstrained and the answer
     // is read as the model wrote it. Engines that apply their own chat
     // template get it too: their server's own tool_choice handling doesn't
-    // force a call. Streamed answers are not read this way yet, so a
-    // streamed request is constrained as before.
-    let tool_constrained =
-        !req.stream && state.structured_output && (policy.forced() || (json && tools_callable));
+    // force a call. Streamed and non-streamed answers are read alike.
+    let tool_constrained = state.structured_output && (policy.forced() || (json && tools_callable));
     let grammar = if tool_constrained {
         let format = json
             .then(|| grammar_for(&response_format))
@@ -3679,8 +3692,11 @@ async fn chat_completions(
     // constrained leaves thinking as requested (the model may reason before
     // a call), except where the engine refuses thinking with tools when it
     // renders the template itself (ov-genai: `defer_template_on_thinking`).
-    let thinking_off =
-        tool_grammar_sent || (structured && (!tools_callable || state.defer_template_on_thinking));
+    // There a forced choice turns thinking off even without a grammar: the
+    // turn must answer with a call, and the engine would refuse it.
+    let thinking_off = tool_grammar_sent
+        || (policy.forced() && state.defer_template_on_thinking)
+        || (structured && (!tools_callable || state.defer_template_on_thinking));
     let enable_thinking = if thinking_off {
         false
     } else {
@@ -3889,8 +3905,6 @@ async fn chat_completions(
 
     if req.stream {
         let usage = StreamOptions::usage_mode(req.stream_options.as_ref());
-        let tool_choice = req.tool_choice.clone();
-        let tools_present = req.tools.as_ref().is_some_and(|t| !t.is_empty());
         let logprobs = stream_shape::LogprobQueue::new(req.top_logprobs_sent());
         return stream_completion(
             state,
@@ -3899,8 +3913,11 @@ async fn chat_completions(
             permit,
             inflight,
             usage,
-            tool_choice,
-            tools_present,
+            ToolReading {
+                policy,
+                grammar_sent: tool_grammar_sent,
+                union_sent,
+            },
             req.legacy_functions,
             logprobs,
         )
@@ -4297,8 +4314,37 @@ async fn stream_text_completion(
     }))
 }
 
+/// How a chat answer's tool calls are read: the request's tool policy and
+/// which tool grammar was sent (see [`resolve_calls`]).
+struct ToolReading {
+    policy: ToolPolicy,
+    grammar_sent: bool,
+    union_sent: bool,
+}
+
+impl ToolReading {
+    /// Whether a streamed reply's calls can go out as they are generated
+    /// ([`tool_stream::ToolCallEmitter`]): the end decision
+    /// ([`answer_calls`]) could not drop or reshape any of them. That is
+    /// plain `auto` over every declared tool (no `allowed_tools`), parallel
+    /// calls allowed, no custom tool, and no tool grammar sent; there
+    /// [`resolve_calls`] keeps every call the model wrote, a call to an
+    /// undeclared name too, so the emitter needs no filter of its own.
+    /// Otherwise a header sent early could not be taken back, and the calls
+    /// are decided at the end of the reply.
+    fn incremental(&self) -> bool {
+        let p = &self.policy;
+        matches!(p.mode, ToolMode::Auto)
+            && !p.narrowed
+            && !p.single_call
+            && p.custom_names.is_empty()
+            && !self.grammar_sent
+            && !self.union_sent
+    }
+}
+
 // Streaming carries the usage handles (inflight/include_usage) and the tool
-// gate (tool_choice/tools_present) alongside the task plumbing.
+// reading alongside the task plumbing.
 #[allow(clippy::too_many_arguments)]
 async fn stream_completion(
     state: AppState,
@@ -4307,8 +4353,7 @@ async fn stream_completion(
     permit: tokio::sync::OwnedSemaphorePermit,
     inflight: InFlightGuard,
     usage: stream_shape::UsageMode,
-    tool_choice: Option<serde_json::Value>,
-    tools_present: bool,
+    tools: ToolReading,
     legacy_functions: bool,
     logprobs: stream_shape::LogprobQueue,
 ) -> axum::response::Response {
@@ -4337,13 +4382,13 @@ async fn stream_completion(
             _inflight: inflight,
         },
     ));
-    // Tools present and not disabled: content streams as the splitter
-    // releases it, and each tool call streams as it is generated (header,
-    // then its arguments). A reply with no call streamed by its end is
-    // decided there, on the same text and parse as the non-streaming path.
-    let tools_active =
-        tools_present && tool_choice.as_ref().and_then(|v| v.as_str()) != Some("none");
-    if tools_active {
+    // Callable tools: content streams as the splitter releases it. When the
+    // end decision could not drop or reshape a call (see
+    // `ToolReading::incremental`), each tool call streams as it is generated
+    // (header, then its arguments); otherwise, and for a reply with no call
+    // streamed by its end, the calls are decided at the final chunk, on the
+    // same text and reading as the non-streaming path.
+    if tools.policy.callable() {
         let tool_stream = ToolStream {
             chunks,
             keepalive: KeepAlive::new(state.sse_keepalive),
@@ -4360,6 +4405,8 @@ async fn stream_completion(
             phase: ToolStreamPhase::Streaming,
             live: state.live_streams.register(&task_id),
             meta: stream_meta(&state, task_id, model, usage),
+            incremental: tools.incremental(),
+            tools,
             legacy_functions,
         };
         return sse_response(stream::unfold(tool_stream, |mut s| async move {
@@ -5170,6 +5217,11 @@ struct ToolStream {
     engine_final: bool,
     phase: ToolStreamPhase,
     meta: stream_shape::StreamMeta,
+    /// How the reply's calls are read at its end.
+    tools: ToolReading,
+    /// Calls stream as they are generated (see [`ToolReading::incremental`]);
+    /// otherwise they are decided at the end of the reply.
+    incremental: bool,
     /// Answer a `functions` request: `delta.function_call`.
     legacy_functions: bool,
     /// This stream's entry in [`AppState::live_streams`].
@@ -5222,7 +5274,11 @@ impl ToolStream {
                     let content = if self.calls.started() {
                         self.splitter.feed(&rest).to_owned()
                     } else {
-                        match self.splitter.finish(&rest) {
+                        let tools = &self.tools;
+                        let read = |scan: &str| {
+                            answer_calls(scan, &tools.policy, tools.grammar_sent, tools.union_sent)
+                        };
+                        match self.splitter.finish(&rest, read) {
                             ToolStreamEnd::Content(content)
                             | ToolStreamEnd::ToolCalls { content, .. } => content.to_owned(),
                         }
@@ -5318,10 +5374,12 @@ impl ToolStream {
                         counts,
                     ));
                 }
-                let events = self
-                    .calls
-                    .advance(self.splitter.text(), self.splitter.scan_from());
-                self.push_call_events(&mut out, events, counts);
+                if self.incremental {
+                    let events = self
+                        .calls
+                        .advance(self.splitter.text(), self.splitter.scan_from());
+                    self.push_call_events(&mut out, events, counts);
+                }
                 if self.calls.started() {
                     // The items still held belong to the call's markup.
                     self.logprobs.discard();
@@ -5340,9 +5398,12 @@ impl ToolStream {
     /// Close the choice on the reply's last `text`.
     ///
     /// No call streamed yet: the rest as content with the engine's
-    /// finish_reason, or the still-releasable content, each call parsed at
-    /// the end (header, then its arguments) and a `tool_calls` finish
-    /// (`function_call` and the first call only for a `functions` request).
+    /// finish_reason, or the still-releasable content, the calls the end
+    /// decision ([`answer_calls`]) leaves (each a header, then its
+    /// arguments; a custom call one `{index, id, type: "custom", custom:
+    /// {name, input}}` delta; numbered from 0 after filtering) and their
+    /// finish (`tool_calls`, or `stop` for a named choice; `function_call`
+    /// and the first call only for a `functions` request).
     /// Calls already streamed: the rest of the reply's calls, never its
     /// markup as content. A `length` finish stays `length`; a reply with a
     /// streamed call cut short (its arguments still open, or ended by a
@@ -5355,10 +5416,13 @@ impl ToolStream {
         // chunk would, so what the reply sends does not depend on how the
         // engine cut it into chunks.
         self.splitter.push(text);
-        let mut early = self
-            .calls
-            .advance(self.splitter.text(), self.splitter.scan_from());
-        let events = if self.calls.started() {
+        let mut early = if self.incremental {
+            self.calls
+                .advance(self.splitter.text(), self.splitter.scan_from())
+        } else {
+            Vec::new()
+        };
+        let (events, call_finish) = if self.calls.started() {
             let content = self.splitter.feed("").to_owned();
             if !content.is_empty() {
                 let logprobs = self.logprobs.release(content.len());
@@ -5375,9 +5439,13 @@ impl ToolStream {
                 self.calls
                     .finish(self.splitter.text(), self.splitter.scan_from()),
             );
-            early
+            (early, "tool_calls")
         } else {
-            match self.splitter.finish("") {
+            let tools = &self.tools;
+            let read = |scan: &str| {
+                answer_calls(scan, &tools.policy, tools.grammar_sent, tools.union_sent)
+            };
+            match self.splitter.finish("", read) {
                 ToolStreamEnd::Content(content) => {
                     out.push_str(&self.meta.chat_chunk(
                         stream_shape::content_delta(content),
@@ -5388,7 +5456,10 @@ impl ToolStream {
                     return Bytes::from(out);
                 }
                 // Items of the call markup never go out: `finish` drops them.
-                ToolStreamEnd::ToolCalls { content, calls } => {
+                ToolStreamEnd::ToolCalls {
+                    content,
+                    calls: (calls, call_finish),
+                } => {
                     let logprobs = self.logprobs.finish(content.len());
                     if !content.is_empty() {
                         out.push_str(&self.meta.chat_chunk(
@@ -5398,7 +5469,10 @@ impl ToolStream {
                             counts,
                         ));
                     }
-                    tool_stream::whole_calls(calls, self.legacy_functions)
+                    (
+                        tool_stream::whole_calls(calls, self.legacy_functions),
+                        call_finish,
+                    )
                 }
             }
         };
@@ -5410,10 +5484,10 @@ impl ToolStream {
             // client it is complete, so the reply keeps its own reason
             // (`stop` for a natural end or a cut).
             finish_reason
-        } else if self.legacy_functions {
+        } else if self.legacy_functions && call_finish == "tool_calls" {
             "function_call"
         } else {
-            "tool_calls"
+            call_finish
         };
         out.push_str(&self.meta.chat_chunk(
             serde_json::Map::new(),
@@ -12938,7 +13012,7 @@ level={{ effort_map[eff] }}";
         let mut s = ToolStreamSplitter::new(thinking);
         let (last, body) = pieces.split_last().unwrap();
         let mut out: Vec<String> = body.iter().map(|p| s.feed(p).to_owned()).collect();
-        match s.finish(last) {
+        match s.finish(last, parse_tool_calls) {
             ToolStreamEnd::Content(c) => {
                 out.push(c.to_owned());
                 (out, None)
@@ -18270,6 +18344,12 @@ level={{ effort_map[eff] }}";
             engine_final: false,
             phase: ToolStreamPhase::Streaming,
             meta: unit_meta(id),
+            tools: ToolReading {
+                policy: ToolPolicy::from_request(None, None, None).unwrap(),
+                grammar_sent: false,
+                union_sent: false,
+            },
+            incremental: true,
             legacy_functions: false,
             live: live.register(id),
         }
@@ -21671,5 +21751,337 @@ level={{ effort_map[eff] }}";
             assert!(task.enable_thinking, "{}", reason.as_str());
             assert!(unenforced(reason) > before, "{}", reason.as_str());
         }
+    }
+
+    /// SSE events of a streamed chat body with the per-response values
+    /// (`id`, `created`, call ids) replaced by fixed ones.
+    fn normalised_events(body: &str) -> Vec<Value> {
+        let mut events = sse_events(body);
+        for e in &mut events {
+            if e.get("id").is_some() {
+                e["id"] = Value::from("ID");
+            }
+            if e.get("created").is_some() {
+                e["created"] = Value::from(0);
+            }
+            let calls = e["choices"]
+                .as_array_mut()
+                .and_then(|cs| cs.first_mut())
+                .and_then(|c| c["delta"]["tool_calls"].as_array_mut());
+            for c in calls.into_iter().flatten() {
+                if c.get("id").is_some() {
+                    c["id"] = Value::from("CALL");
+                }
+            }
+        }
+        events
+    }
+
+    /// Streamed plain tool requests (no forcing, no JSON format, parallel
+    /// calls allowed) and their normalised SSE events.
+    async fn plain_tool_stream_frames() -> Value {
+        let call = r#"<tool_call>{"name":"get_weather","arguments":{"city":"Paris"}}</tool_call>"#;
+        let second = r#"<tool_call>{"name":"get_time","arguments":{"tz":"CET"}}</tool_call>"#;
+        let tools = serde_json::json!([
+            {"type": "function", "function": {"name": "get_weather"}},
+            {"type": "function", "function": {"name": "get_time"}}
+        ]);
+        let cases = [
+            serde_json::json!({"messages": [{"role": "user", "content": call}], "tools": tools}),
+            serde_json::json!({"messages": [{"role": "user", "content": "hello there"}],
+                "tools": tools, "tool_choice": "auto",
+                "stream_options": {"include_usage": true}}),
+            serde_json::json!({"messages": [{"role": "user", "content": call}],
+                "tools": tools, "tool_choice": "none"}),
+            serde_json::json!({"messages": [{"role": "user", "content": format!("{call} {second}")}],
+                "tools": tools, "tool_choice": "auto", "parallel_tool_calls": true,
+                "stream_options": {"include_usage": true}}),
+            serde_json::json!({"messages": [{"role": "user", "content": call}], "tools": []}),
+        ];
+        let mut out = Vec::new();
+        for mut case in cases {
+            case["model"] = Value::from("mock-model");
+            case["stream"] = Value::from(true);
+            let body = post_stream(make_tool_app().await, "/v1/chat/completions", case).await;
+            out.push(Value::from(normalised_events(&body)));
+        }
+        Value::from(out)
+    }
+
+    /// SSE events of a streamed chat request.
+    async fn stream_events(app: Router, mut body: Value) -> Vec<Value> {
+        body["stream"] = Value::from(true);
+        sse_events(&post_stream(app, "/v1/chat/completions", body).await)
+    }
+
+    /// Every streamed `tool_calls` entry, in order.
+    fn streamed_calls(events: &[Value]) -> Vec<Value> {
+        events
+            .iter()
+            .filter_map(|e| e["choices"][0]["delta"]["tool_calls"].as_array())
+            .flatten()
+            .cloned()
+            .collect()
+    }
+
+    fn streamed_finishes(events: &[Value]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|e| e["choices"][0]["finish_reason"].as_str())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn streamed_required_sends_the_call_grammar_and_streams_the_call() {
+        let (app, seen) = mock_capture_app(Config::default(), TOOLS_TEMPLATE).await;
+        let body = tool_body(
+            serde_json::json!([city_tool("get_weather"), city_tool("get_time")]),
+            serde_json::json!({"tool_choice": "required", "enable_thinking": true}),
+        );
+        let events = stream_events(app, body.clone()).await;
+        let task = last_task(&seen);
+        let grammar = task.grammar.expect("the call grammar is sent");
+        assert!(grammar.best_effort);
+        assert_eq!(
+            Some(grammar),
+            tool_grammar(&policy_of(&body), None),
+            "the same grammar as a non-streamed request"
+        );
+        assert!(!task.enable_thinking);
+        let calls = streamed_calls(&events);
+        assert_eq!(calls.len(), 1, "{events:?}");
+        assert_eq!(calls[0]["index"], 0);
+        assert_eq!(calls[0]["type"], "function");
+        assert!(calls[0]["id"].as_str().unwrap().starts_with("call_"));
+        assert_eq!(calls[0]["function"]["name"], "get_weather");
+        assert_eq!(streamed_finishes(&events), ["tool_calls"]);
+        assert_eq!(streamed_content(&events), "", "{events:?}");
+    }
+
+    #[tokio::test]
+    async fn streamed_named_function_finishes_with_stop() {
+        let (app, _seen) = mock_capture_app(Config::default(), TOOLS_TEMPLATE).await;
+        let body = tool_body(
+            serde_json::json!([city_tool("get_weather"), city_tool("get_time")]),
+            serde_json::json!({"tool_choice": named("get_time")}),
+        );
+        let events = stream_events(app, body).await;
+        let calls = streamed_calls(&events);
+        assert_eq!(calls.len(), 1, "{events:?}");
+        assert_eq!(calls[0]["function"]["name"], "get_time");
+        assert_eq!(streamed_finishes(&events), ["stop"]);
+    }
+
+    #[tokio::test]
+    async fn streamed_named_custom_is_one_custom_delta() {
+        let (app, _seen) = mock_capture_app(Config::default(), TOOLS_TEMPLATE).await;
+        let body = tool_body(
+            serde_json::json!([city_tool("get_weather"), custom_tool("apply_patch")]),
+            serde_json::json!({"tool_choice": {"type": "custom", "custom": {"name": "apply_patch"}}}),
+        );
+        let events = stream_events(app, body).await;
+        let calls = streamed_calls(&events);
+        assert_eq!(calls.len(), 1, "{events:?}");
+        let id = calls[0]["id"].as_str().expect("an id");
+        assert!(id.starts_with("call_"), "{events:?}");
+        assert_eq!(
+            calls[0],
+            serde_json::json!({"index": 0, "id": id, "type": "custom",
+                "custom": {"name": "apply_patch", "input": ""}})
+        );
+        assert_eq!(streamed_finishes(&events), ["stop"]);
+    }
+
+    #[tokio::test]
+    async fn streamed_parallel_false_keeps_the_first_call() {
+        let text = format!(
+            "{WEATHER_CALL}\n{}",
+            r#"<tool_call>{"name":"get_time","arguments":{"tz":"CET"}}</tool_call>"#
+        );
+        let tools = serde_json::json!([city_tool("get_weather"), city_tool("get_time")]);
+        for (parallel, names) in [
+            (false, vec!["get_weather"]),
+            (true, vec!["get_weather", "get_time"]),
+        ] {
+            let app = scripted_app(&text, cascadia_types::FinishReason::Stop).await;
+            let body = tool_body(
+                tools.clone(),
+                serde_json::json!({"parallel_tool_calls": parallel}),
+            );
+            let events = stream_events(app, body).await;
+            let calls = streamed_calls(&events);
+            let got: Vec<_> = calls
+                .iter()
+                .map(|c| {
+                    (
+                        c["index"].as_u64().unwrap(),
+                        c["function"]["name"].as_str().unwrap(),
+                    )
+                })
+                .collect();
+            let want: Vec<_> = names
+                .iter()
+                .enumerate()
+                .map(|(i, n)| (i as u64, *n))
+                .collect();
+            assert_eq!(got, want, "parallel={parallel}: {events:?}");
+            assert_eq!(streamed_finishes(&events), ["tool_calls"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn streamed_json_format_with_tools_sends_the_union_and_streams_a_call() {
+        let (app, seen) = mock_capture_app(Config::default(), TOOLS_TEMPLATE).await;
+        let body = tool_body(
+            serde_json::json!([city_tool("get_weather")]),
+            serde_json::json!({"response_format": {"type": "json_object"}}),
+        );
+        let events = stream_events(app, body).await;
+        let task = last_task(&seen);
+        assert!(task.grammar.is_some_and(|g| g.best_effort));
+        assert!(!task.enable_thinking);
+        let calls = streamed_calls(&events);
+        assert_eq!(calls.len(), 1, "{events:?}");
+        assert_eq!(calls[0]["function"]["name"], "get_weather");
+        assert_eq!(streamed_finishes(&events), ["tool_calls"]);
+    }
+
+    #[tokio::test]
+    async fn streamed_dropped_grammar_still_reads_the_dialect_call() {
+        // The scripted engine ignores the grammar, as an engine that
+        // dropped it would: the model's own call markup is still a call.
+        for extra in [
+            serde_json::json!({"tool_choice": "required"}),
+            serde_json::json!({"response_format": {"type": "json_object"}}),
+        ] {
+            let app = scripted_app(WEATHER_CALL, cascadia_types::FinishReason::Stop).await;
+            let body = tool_body(serde_json::json!([city_tool("get_weather")]), extra.clone());
+            let events = stream_events(app, body).await;
+            let calls = streamed_calls(&events);
+            assert_eq!(calls.len(), 1, "{extra}: {events:?}");
+            assert_eq!(calls[0]["function"]["name"], "get_weather");
+            assert_eq!(streamed_finishes(&events), ["tool_calls"], "{extra}");
+            assert_eq!(streamed_content(&events), "", "{extra}");
+        }
+    }
+
+    #[tokio::test]
+    async fn streamed_all_filtered_calls_release_the_text_as_content() {
+        let text = r#"<tool_call>{"name":"get_time","arguments":{"tz":"CET"}}</tool_call>"#;
+        for (finish, want) in [
+            (cascadia_types::FinishReason::Stop, "stop"),
+            (cascadia_types::FinishReason::Length, "length"),
+        ] {
+            let app = scripted_app(text, finish).await;
+            let body = tool_body(
+                serde_json::json!([city_tool("get_weather"), city_tool("get_time")]),
+                serde_json::json!({"tool_choice": named("get_weather")}),
+            );
+            let events = stream_events(app, body).await;
+            assert!(streamed_calls(&events).is_empty(), "{events:?}");
+            assert_eq!(streamed_content(&events), text);
+            assert_eq!(streamed_finishes(&events), [want]);
+        }
+    }
+
+    #[tokio::test]
+    async fn streamed_forced_call_reports_usage_last() {
+        let (app, _seen) = mock_capture_app(Config::default(), TOOLS_TEMPLATE).await;
+        let body = tool_body(
+            serde_json::json!([city_tool("get_weather")]),
+            serde_json::json!({"tool_choice": "required",
+                "stream_options": {"include_usage": true}}),
+        );
+        let events = stream_events(app, body).await;
+        assert_eq!(streamed_calls(&events).len(), 1, "{events:?}");
+        let usage = events.last().unwrap();
+        assert_eq!(usage["choices"], serde_json::json!([]), "{events:?}");
+        let u = &usage["usage"];
+        assert!(u["completion_tokens"].as_u64().unwrap() > 0, "{usage}");
+        assert_eq!(
+            u["total_tokens"].as_u64(),
+            Some(u["prompt_tokens"].as_u64().unwrap() + u["completion_tokens"].as_u64().unwrap())
+        );
+    }
+
+    #[tokio::test]
+    async fn streamed_forced_engine_error_is_an_error_event() {
+        let (app, seen) = mock_capture_app(Config::default(), TOOLS_TEMPLATE).await;
+        let mut body = tool_body(
+            serde_json::json!([city_tool("get_weather")]),
+            serde_json::json!({"tool_choice": "required"}),
+        );
+        body["messages"] = serde_json::json!([{"role": "user", "content": "__engine_error__"}]);
+        body["stream"] = Value::from(true);
+        let raw = post_stream(app, "/v1/chat/completions", body).await;
+        assert!(last_task(&seen).grammar.is_some());
+        assert!(raw.trim_end().ends_with("data: [DONE]"), "{raw}");
+        let events = sse_events(&raw);
+        assert_eq!(events.last().unwrap()["object"], "error", "{raw}");
+        assert!(!raw.contains("tool_calls"), "{raw}");
+    }
+
+    #[tokio::test]
+    async fn forced_choice_on_ov_genai_turns_thinking_off_without_a_grammar() {
+        // No compile slot frees up, so no tool grammar is sent; ov-genai
+        // refuses tools with thinking on, so a forced choice still turns
+        // thinking off rather than failing the request.
+        for stream in [false, true] {
+            let cfg = Config {
+                defer_template_on_thinking: true,
+                schema_check: SchemaCompileCheck::new(
+                    0,
+                    std::time::Duration::from_millis(10),
+                    std::time::Duration::from_secs(2),
+                ),
+                schema_build_check: true,
+                ..Config::default()
+            };
+            let (app, seen) = mock_capture_app(cfg, TOOLS_TEMPLATE).await;
+            let body = tool_body(
+                serde_json::json!([city_tool("get_weather")]),
+                serde_json::json!({"tool_choice": "required", "enable_thinking": true,
+                    "stream": stream}),
+            );
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/chat/completions")
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "stream={stream}");
+            let task = last_task(&seen);
+            assert_eq!(task.grammar, None, "stream={stream}");
+            assert!(!task.enable_thinking, "stream={stream}");
+        }
+    }
+
+    #[tokio::test]
+    async fn streamed_plain_tool_request_is_unchanged() {
+        let want: Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/plain_tool_stream_frames.json"
+        ))
+        .unwrap();
+        assert_eq!(plain_tool_stream_frames().await, want);
+    }
+
+    #[tokio::test]
+    async fn streamed_fenced_json_without_a_grammar_stays_content() {
+        let text = "```json\n[{\"name\":\"get_weather\",\"parameters\":{\"city\":\"Paris\"}}]\n```";
+        let app = scripted_app(text, cascadia_types::FinishReason::Stop).await;
+        let body = tool_body(
+            serde_json::json!([city_tool("get_weather")]),
+            serde_json::json!({}),
+        );
+        let events = stream_events(app, body).await;
+        assert!(streamed_calls(&events).is_empty(), "{events:?}");
+        assert_eq!(streamed_content(&events), text);
+        assert_eq!(streamed_finishes(&events), ["stop"]);
     }
 }

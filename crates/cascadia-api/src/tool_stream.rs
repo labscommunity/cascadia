@@ -8,9 +8,12 @@
 //! arrives. A call is committed once its header is out: later text never
 //! takes it back.
 
-use crate::{parse_tool_call_block, CloseTags, ToolCall, TOOL_CALL_CLOSE, TOOL_CALL_OPEN};
+use crate::{
+    parse_tool_call_block, CloseTags, OutputToolCall, ToolCall, TOOL_CALL_CLOSE, TOOL_CALL_OPEN,
+};
 
-/// One tool-call delta: a call's header, or the next piece of its arguments.
+/// One tool-call delta: a call's header, or the next piece of its
+/// arguments; or a custom tool's whole call, decided at the end of a reply.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum CallEvent {
     Header {
@@ -21,6 +24,12 @@ pub(crate) enum CallEvent {
     Arguments {
         index: usize,
         fragment: String,
+    },
+    Custom {
+        index: usize,
+        id: String,
+        name: String,
+        input: String,
     },
 }
 
@@ -46,22 +55,49 @@ impl CallEvent {
                 "tool_calls",
                 serde_json::json!([{"index": index, "function": {"arguments": fragment}}]),
             ),
+            // A `functions` request declares function tools only, so it
+            // never gets here; its one call would be this.
+            (Self::Custom { name, input, .. }, true) => (
+                "function_call",
+                serde_json::json!({"name": name, "arguments": input}),
+            ),
+            (
+                Self::Custom {
+                    index,
+                    id,
+                    name,
+                    input,
+                },
+                false,
+            ) => (
+                "tool_calls",
+                serde_json::json!([{"index": index, "id": id, "type": "custom",
+                    "custom": {"name": name, "input": input}}]),
+            ),
         };
         delta.insert(key.into(), value);
         delta
     }
 }
 
-/// The events for calls parsed whole at the end of a reply, numbered from
+/// The events for calls decided whole at the end of a reply, numbered from
 /// 0 (nothing was streamed before them); a `functions` request takes only
-/// the first.
-pub(crate) fn whole_calls(calls: Vec<ToolCall>, legacy: bool) -> Vec<CallEvent> {
+/// the first. A custom call is one event.
+pub(crate) fn whole_calls(calls: Vec<OutputToolCall>, legacy: bool) -> Vec<CallEvent> {
     let take = if legacy { 1 } else { calls.len() };
     calls
         .into_iter()
         .take(take)
         .enumerate()
-        .flat_map(|(index, call)| call_events(index, call))
+        .flat_map(|(index, call)| match call {
+            OutputToolCall::Function(call) => call_events(index, call),
+            OutputToolCall::Custom { id, custom, .. } => vec![CallEvent::Custom {
+                index,
+                id,
+                name: custom.name,
+                input: custom.input,
+            }],
+        })
         .collect()
 }
 
@@ -772,6 +808,7 @@ mod tests {
                     assert!(!fragment.is_empty(), "empty fragment: {events:?}");
                     calls[*index].2.push_str(fragment);
                 }
+                CallEvent::Custom { .. } => panic!("the emitter sends no custom call: {events:?}"),
             }
         }
         calls
