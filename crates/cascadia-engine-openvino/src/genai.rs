@@ -66,6 +66,8 @@ pub struct OvGenaiBuilder {
     pub context_window: Option<u32>,
     pipe: Option<Box<dyn StatefulPipe>>,
     cb_pipe: Option<CbPipeline>,
+    /// How `load` built the pipeline, kept so the engine can build it again.
+    recipe: Option<PipelineRecipe>,
 }
 
 impl OvGenaiBuilder {
@@ -87,6 +89,7 @@ impl OvGenaiBuilder {
             context_window: None,
             pipe: None,
             cb_pipe: None,
+            recipe: None,
         }
     }
 
@@ -180,6 +183,75 @@ impl OvGenaiBuilder {
             cfg = cfg.with(key, val);
         }
         cfg
+    }
+}
+
+/// Which GenAI pipeline [`PipelineRecipe`] builds.
+#[derive(Clone)]
+enum PipelineKind {
+    /// `ContinuousBatchingPipeline` with these scheduler knobs (`--cb`).
+    Cb(CbSchedulerConfig),
+    /// `VLMPipeline` for a VLM-layout export, served text-only.
+    Vlm { prompt_lookup: bool },
+    /// `LLMPipeline` with a draft model (speculative decoding).
+    Draft { path: String, device: String },
+    /// `LLMPipeline` with prompt lookup decoding.
+    PromptLookup,
+    /// Plain `LLMPipeline`.
+    Plain,
+}
+
+/// Everything needed to build the engine's pipeline: `load` builds it from
+/// this, and the engine keeps it to build the pipeline again (see
+/// [`MAX_DISTINCT_SCHEMAS`]), since `build` consumes the builder.
+#[derive(Clone)]
+struct PipelineRecipe {
+    model_path: String,
+    device: String,
+    plugin: PluginConfig,
+    kind: PipelineKind,
+    /// Draft-model and prompt-lookup pipelines get a `scheduler_config` with
+    /// prefix caching off (see [`OvGenaiBuilder::disable_prefix_caching`]).
+    disable_prefix_caching: bool,
+}
+
+impl PipelineRecipe {
+    /// The stateful pipeline. Not for [`PipelineKind::Cb`].
+    fn build_stateful(&self) -> Result<LlmPipeline, OvError> {
+        let (model, device, plugin) = (&self.model_path, &self.device, &self.plugin);
+        let no_prefix_cache = self.disable_prefix_caching;
+        match &self.kind {
+            PipelineKind::Vlm { prompt_lookup } => LlmPipeline::vlm(
+                model,
+                device,
+                *prompt_lookup,
+                *prompt_lookup && no_prefix_cache,
+                plugin,
+            ),
+            PipelineKind::Draft {
+                path,
+                device: draft_device,
+            } => LlmPipeline::with_draft(model, device, path, draft_device, no_prefix_cache, plugin),
+            PipelineKind::PromptLookup => {
+                LlmPipeline::with_prompt_lookup(model, device, no_prefix_cache, plugin)
+            }
+            PipelineKind::Plain => LlmPipeline::new(model, device, plugin),
+            PipelineKind::Cb(_) => Err(OvError::Native(
+                "a continuous-batching recipe builds no stateful pipeline".into(),
+            )),
+        }
+    }
+
+    /// The continuous-batching pipeline. Only for [`PipelineKind::Cb`].
+    fn build_cb(&self) -> Result<CbPipeline, OvError> {
+        match &self.kind {
+            PipelineKind::Cb(sched) => {
+                CbPipeline::new(&self.model_path, &self.device, sched, &self.plugin)
+            }
+            _ => Err(OvError::Native(
+                "a stateful recipe builds no continuous-batching pipeline".into(),
+            )),
+        }
     }
 }
 
@@ -300,7 +372,7 @@ impl Builder for OvGenaiBuilder {
         let model_dir = PathBuf::from(&self.model_path);
         let is_vlm_layout = model_dir.join("openvino_language_model.xml").exists()
             && !model_dir.join("openvino_model.xml").exists();
-        if let Some(sched) = &self.continuous_batching {
+        let kind = if let Some(sched) = &self.continuous_batching {
             if is_vlm_layout {
                 return Err(EngineError::InvalidConfig(
                     "--cb is not supported on VLM-layout exports; \
@@ -313,13 +385,8 @@ impl Builder for OvGenaiBuilder {
                  max_batched_tokens {})",
                 self.device, sched.cache_size_gb, sched.max_num_seqs, sched.max_num_batched_tokens,
             )));
-            let pipe = CbPipeline::new(&self.model_path, &self.device, sched, &plugin)
-                .map_err(map_ov_err)?;
-            progress.push(LoadProgress::ready());
-            self.cb_pipe = Some(pipe);
-            return Ok(Box::pin(stream::iter(progress)));
-        }
-        let pipe = if is_vlm_layout {
+            PipelineKind::Cb(sched.clone())
+        } else if is_vlm_layout {
             if self.draft_model_path.is_some() {
                 return Err(EngineError::InvalidConfig(
                     "--draft-model is not supported on VLM-layout exports; \
@@ -337,14 +404,7 @@ impl Builder for OvGenaiBuilder {
                 },
                 self.device
             )));
-            LlmPipeline::vlm(
-                &self.model_path,
-                &self.device,
-                prompt_lookup,
-                prompt_lookup && self.disable_prefix_caching(),
-                &plugin,
-            )
-            .map_err(map_ov_err)?
+            PipelineKind::Vlm { prompt_lookup }
         } else if let Some(dpath) = &self.draft_model_path {
             progress.push(LoadProgress::message(format!(
                 "loading draft model {dpath}"
@@ -353,37 +413,40 @@ impl Builder for OvGenaiBuilder {
                 "compiling LLMPipeline + draft on {}",
                 self.device
             )));
-            LlmPipeline::with_draft(
-                &self.model_path,
-                &self.device,
-                dpath,
-                self.draft_device.as_deref().unwrap_or(&self.device),
-                self.disable_prefix_caching(),
-                &plugin,
-            )
-            .map_err(map_ov_err)?
+            PipelineKind::Draft {
+                path: dpath.clone(),
+                device: self
+                    .draft_device
+                    .clone()
+                    .unwrap_or_else(|| self.device.clone()),
+            }
         } else if self.prompt_lookup_ngram > 0 {
             progress.push(LoadProgress::message(format!(
                 "compiling LLMPipeline + prompt_lookup (n={}) on {}",
                 self.prompt_lookup_ngram, self.device
             )));
-            LlmPipeline::with_prompt_lookup(
-                &self.model_path,
-                &self.device,
-                self.disable_prefix_caching(),
-                &plugin,
-            )
-            .map_err(map_ov_err)?
+            PipelineKind::PromptLookup
         } else {
             progress.push(LoadProgress::message(format!(
                 "compiling LLMPipeline on {}",
                 self.device
             )));
-            LlmPipeline::new(&self.model_path, &self.device, &plugin).map_err(map_ov_err)?
+            PipelineKind::Plain
         };
+        let recipe = PipelineRecipe {
+            model_path: self.model_path.clone(),
+            device: self.device.clone(),
+            plugin,
+            kind,
+            disable_prefix_caching: self.disable_prefix_caching(),
+        };
+        if matches!(recipe.kind, PipelineKind::Cb(_)) {
+            self.cb_pipe = Some(recipe.build_cb().map_err(map_ov_err)?);
+        } else {
+            self.pipe = Some(Box::new(recipe.build_stateful().map_err(map_ov_err)?));
+        }
         progress.push(LoadProgress::ready());
-
-        self.pipe = Some(Box::new(pipe));
+        self.recipe = Some(recipe);
         Ok(Box::pin(stream::iter(progress)))
     }
 
@@ -635,10 +698,12 @@ fn stateful_finish(
 }
 
 /// The slice of [`LlmPipeline`] the stateful engine actually uses. As
-/// [`CbPipe`], it exists so the engine is testable without OpenVINO.
+/// [`CbPipe`], it exists so the engine (the schema budget's rebuild in
+/// particular) is testable without OpenVINO.
 trait StatefulPipe: Send {
     fn generate(&self, prompt: &str, cfg: &GenConfig) -> Result<GenResult, OvError>;
     fn count_tokens(&self, text: &str) -> Option<u32>;
+    fn validate_json_schema(&self, schema: &str) -> Result<(), OvError>;
 }
 
 impl StatefulPipe for LlmPipeline {
@@ -647,6 +712,9 @@ impl StatefulPipe for LlmPipeline {
     }
     fn count_tokens(&self, text: &str) -> Option<u32> {
         LlmPipeline::count_tokens(self, text)
+    }
+    fn validate_json_schema(&self, schema: &str) -> Result<(), OvError> {
+        LlmPipeline::validate_json_schema(self, schema)
     }
 }
 
