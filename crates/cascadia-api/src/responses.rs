@@ -976,6 +976,13 @@ impl ResponseStream {
             // No final chunk: the runner ends a cancelled task's stream so.
             return self.finish(End::Cancelled);
         };
+        // The latest count any chunk carries, before the failure check:
+        // token-streaming engines report it on their first chunk too, so a
+        // stream that fails before its final chunk still has it (as the chat
+        // path counts it).
+        if let Some(n) = chunk.prompt_tokens {
+            self.prompt_tokens = n;
+        }
         // The 200 is on the wire already, so a failed task is reported the
         // Responses way: a `response.failed` event, as the chat endpoint's
         // SSE error event does for its stream. No closing events precede
@@ -1013,7 +1020,6 @@ impl ResponseStream {
         let events = self.builder.feed(&text, n);
         let mut out = self.events.push(events);
         if chunk.is_final {
-            self.prompt_tokens = chunk.prompt_tokens.unwrap_or(0);
             let reason = chunk
                 .finish_reason
                 .unwrap_or(cascadia_types::FinishReason::Stop);
@@ -1714,6 +1720,9 @@ mod tests {
         /// `completion_tokens` on a [`Text::Script`]'s `Stop` final chunk,
         /// the engine's authoritative total (as llama.cpp reports it).
         final_tokens: Option<u32>,
+        /// `prompt_tokens` on the first token chunk, as token-streaming
+        /// engines report it before the final one.
+        first_prompt_tokens: Option<u32>,
     }
 
     impl RecordingEngine {
@@ -1729,6 +1738,7 @@ mod tests {
                 max_tokens: usize::MAX,
                 chunk_tokens: None,
                 final_tokens: None,
+                first_prompt_tokens: None,
             }
         }
 
@@ -1794,6 +1804,9 @@ mod tests {
             let mut chunk = Chunk::token(&id, n as i64, text);
             if let Some(k) = self.chunk_tokens {
                 chunk = chunk.with_n_tokens(k);
+            }
+            if let (0, Some(p)) = (n, self.first_prompt_tokens) {
+                chunk = chunk.with_prompt_tokens(p);
             }
             self.emitted.fetch_add(1, SeqCst);
             Ok(vec![(id, chunk)])
@@ -2074,6 +2087,30 @@ mod tests {
         assert_eq!(output[0]["status"], "incomplete");
         assert_eq!(output[0]["id"], ev[2].1["item"]["id"]);
         assert_eq!(output[0]["content"][0]["text"], "tok tok ");
+    }
+
+    /// A stream that fails before its final chunk still reports the prompt
+    /// tokens an earlier chunk carried (token-streaming engines send them on
+    /// the first chunk), as the chat path counts them from any chunk.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_failed_stream_reports_the_prompt_tokens_an_earlier_chunk_carried() {
+        let engine = RecordingEngine {
+            fail_after: Some(2),
+            first_prompt_tokens: Some(7),
+            ..RecordingEngine::tok()
+        };
+        let (app, _, _) = app_with(engine, Config::default()).await;
+        let (status, body) = post(
+            app,
+            json!({"model": "script-model", "input": "hello", "stream": true}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let ev = events(&body);
+        let (kind, data) = ev.last().unwrap();
+        assert_eq!(kind, "response.failed", "{body}");
+        assert_eq!(data["response"]["usage"]["input_tokens"], 7, "{body}");
+        assert_eq!(data["response"]["usage"]["output_tokens"], 2, "{body}");
     }
 
     /// The cap in force is echoed even when the caller left it to the
