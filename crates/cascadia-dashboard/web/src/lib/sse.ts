@@ -12,6 +12,8 @@ export type ChatRole = "user" | "assistant" | "system";
 export type ChatMessage = {
   role: ChatRole;
   content: string;
+  /** A thinking model's reasoning, shown in the chat only; never sent back. */
+  reasoning?: string;
 };
 
 export type ChatUsage = {
@@ -33,8 +35,8 @@ export type ChatCompletionChunk = {
   /** Empty on the final usage-only chunk. */
   choices: {
     index: number;
-    /** `role` is only on the first delta. */
-    delta: { role?: string; content?: string | null };
+    /** `role` is only on the first delta. `reasoning_content`: a thinking model's reasoning, apart from the answer. */
+    delta: { role?: string; content?: string | null; reasoning_content?: string | null };
     logprobs?: unknown;
     finish_reason: string | null;
   }[];
@@ -70,7 +72,8 @@ export const initialTokenCount: TokenCount = { total: 0, unknownTokenBoundaries:
 /** Fold one streamed chunk into the running completion-token count. */
 export function countTokens(prev: TokenCount, chunk: ChatCompletionChunk): TokenCount {
   const choice = chunk.choices[0];
-  const hasContent = Boolean(choice?.delta.content);
+  // Reasoning and answer text are both generated tokens.
+  const hasContent = Boolean(choice?.delta.content || choice?.delta.reasoning_content);
   const usage = chunk.usage;
   if (usage == null || !Number.isFinite(usage.completion_tokens)) {
     // No count from the server: one per content chunk is all we can say.
@@ -109,7 +112,7 @@ export async function* chatStream(
     headers: { "content-type": "application/json" },
     body: JSON.stringify({
       model: args.model,
-      messages: args.messages,
+      messages: args.messages.map(({ role, content }) => ({ role, content })),
       max_tokens: args.max_tokens ?? 256,
       temperature: args.temperature ?? 0,
       stream: true,
