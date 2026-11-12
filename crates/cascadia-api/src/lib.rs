@@ -5065,6 +5065,16 @@ impl TextStream {
             let _ = self
                 .logprobs
                 .release(consumed.saturating_sub(released.len()));
+            if finish.is_none()
+                && self.split.as_ref().is_some_and(|s| s.out)
+                && reasoning.is_empty()
+                && released.is_empty()
+            {
+                // While the split holds text back (a partial tag), a chunk
+                // that releases nothing sends no frame: an empty `content`
+                // frame would sit in the middle of the reasoning.
+                continue;
+            }
             let logprobs = if finish.is_some() {
                 self.logprobs.finish(released.len())
             } else {
@@ -19622,6 +19632,36 @@ level={{ effort_map[eff] }}";
                 "{body}"
             );
         }
+    }
+
+    /// A chunk that releases nothing while reasoning (the split holds a
+    /// partial `</think>`) sends no empty frame; its tokens ride the next one.
+    #[tokio::test]
+    async fn held_chunk_inside_reasoning_sends_no_empty_frame() {
+        let body = post_stream(
+            gated_app_released(&["<think>a", "<", "/think>b"]).await,
+            plain_stream_body(None, true),
+        )
+        .await;
+        let events = sse_events(&body);
+        let answer = events
+            .iter()
+            .position(|e| e["choices"][0]["delta"]["content"] == "b")
+            .unwrap_or_else(|| panic!("no answer frame: {body}"));
+        for e in &events[..answer] {
+            let delta = &e["choices"][0]["delta"];
+            assert!(
+                delta.get("reasoning_content").is_some(),
+                "frame without reasoning inside the reasoning: {body}"
+            );
+        }
+        assert_eq!(streamed_reasoning(&events), "a", "{body}");
+        assert_eq!(streamed_content(&events), "b", "{body}");
+        assert_eq!(
+            events.last().unwrap()["usage"]["completion_tokens"],
+            3,
+            "{body}"
+        );
     }
 
     #[tokio::test]
