@@ -18,8 +18,16 @@ export type StreamTally = {
   firstTokenAt: number | null;
   /** `tokens` as it stood right after that first chunk. */
   tokensAtFirst: number;
-  /** Chunk boundaries are not token boundaries (see `countTokens`). */
+  /**
+   * Chunk boundaries are not token boundaries (see `countTokens`). The
+   * content frame right after a reasoning-only frame does not count as
+   * evidence: the API sends the pair when one chunk crosses `</think>`, so
+   * the reasoning frame already carries that chunk's tokens and the content
+   * frame repeats the same running count.
+   */
   unknownTokenBoundaries: boolean;
+  /** The last frame carried reasoning and no content. */
+  lastReasoningOnly: boolean;
 };
 
 export function emptyTally(): StreamTally {
@@ -30,6 +38,7 @@ export function emptyTally(): StreamTally {
     firstTokenAt: null,
     tokensAtFirst: 0,
     unknownTokenBoundaries: false,
+    lastReasoningOnly: false,
   };
 }
 
@@ -50,7 +59,11 @@ export function applyChunk(t: StreamTally, chunk: ChatCompletionChunk, now: numb
     tokens,
     firstTokenAt: first ? now : t.firstTokenAt,
     tokensAtFirst: first ? tokens : t.tokensAtFirst,
-    unknownTokenBoundaries: count.unknownTokenBoundaries,
+    unknownTokenBoundaries:
+      t.lastReasoningOnly && Boolean(content) && tokens === t.tokens
+        ? t.unknownTokenBoundaries
+        : count.unknownTokenBoundaries,
+    lastReasoningOnly: Boolean(reasoning) && !content,
   };
 }
 
