@@ -61,3 +61,4 @@ libc = "0.2"
 tokio = { workspace = true }
 tracing-subscriber = { workspace = true }
 cascadia-engine-mock = { workspace = true }
+cascadia-transport = { workspace = true }
