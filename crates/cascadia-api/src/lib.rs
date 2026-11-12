@@ -4863,6 +4863,12 @@ impl StreamSplit {
 /// their reasoning block only on a frame with content and no reasoning.
 /// With both, a reasoning-only frame (no logprobs, no finish) goes first and
 /// the content frame carries the logprobs and the finish.
+///
+/// A reasoning frame never carries `finish_reason` either: AnythingLLM
+/// skips every reasoning frame before its finish check, so a stream that
+/// finished on one would never complete. Reasoning with a finish and no
+/// content goes out as a reasoning-only frame, then an empty-content
+/// closing frame with the finish.
 fn chat_frames(
     meta: &mut stream_shape::StreamMeta,
     reasoning: &str,
@@ -4871,7 +4877,7 @@ fn chat_frames(
     logprobs: serde_json::Value,
     counts: stream_shape::Counts,
 ) -> String {
-    if reasoning.is_empty() || content.is_empty() {
+    if reasoning.is_empty() || (content.is_empty() && finish.is_none()) {
         return meta.chat_chunk(
             stream_shape::reasoning_delta(reasoning, content),
             finish,
@@ -19535,6 +19541,87 @@ level={{ effort_map[eff] }}";
             }
         }
         assert!(body.ends_with("data: [DONE]\n\n"), "{body}");
+    }
+
+    /// No frame carries both `reasoning_content` and `finish_reason`
+    /// (AnythingLLM skips any reasoning frame before its finish check, so it
+    /// would never finish); the last choice frame carries `finish`.
+    fn assert_finish_not_on_reasoning(body: &str, finish: &str) {
+        let events = sse_events(body);
+        for e in &events {
+            let choice = &e["choices"][0];
+            assert!(
+                choice["delta"].get("reasoning_content").is_none()
+                    || choice["finish_reason"].is_null(),
+                "reasoning frame with a finish: {body}"
+            );
+        }
+        let last = events
+            .iter()
+            .rev()
+            .find(|e| !e["choices"].as_array().unwrap().is_empty())
+            .unwrap();
+        assert_eq!(last["choices"][0]["finish_reason"], finish, "{body}");
+        assert_eq!(finish_reasons(&events), [finish], "{body}");
+    }
+
+    /// A stream cut by `max_tokens` inside the reasoning ends on a closing
+    /// frame, and `n_tokens` still sums to the reply's tokens.
+    #[tokio::test]
+    async fn length_cut_inside_reasoning_never_finishes_on_a_reasoning_frame() {
+        let mut payload = plain_stream_body(None, true);
+        payload["messages"] =
+            serde_json::json!([{"role":"user","content":"<think> a b c d </think> answer"}]);
+        payload["max_tokens"] = 3.into();
+        let body = post_stream(make_app().await, payload).await;
+        assert_finish_not_on_reasoning(&body, "length");
+        let events = sse_events(&body);
+        assert_eq!(streamed_reasoning(&events), " a b ", "{body}");
+        // Frames carry no per-frame count on main's stream shape; the usage
+        // chunk carries the reply's tokens.
+        assert_eq!(
+            events.last().unwrap()["usage"]["completion_tokens"],
+            3,
+            "{body}"
+        );
+    }
+
+    /// A stream whose final chunk carries reasoning text closes the same
+    /// way, plain and with tools.
+    #[tokio::test]
+    async fn final_chunk_inside_reasoning_never_finishes_on_a_reasoning_frame() {
+        for tools in [false, true] {
+            let (app, release, _) = start_gated(
+                &["<think>a ", "b"],
+                false,
+                true,
+                Config {
+                    chat_template: ChatTemplateConfig {
+                        template: Some("{% for m in messages %}{{ m.content }}{% endfor %}".into()),
+                        bos_token: None,
+                        eos_token: None,
+                    },
+                    ..Config::default()
+                },
+            )
+            .await;
+            release.store(true, Ordering::SeqCst);
+            let payload = if tools {
+                tool_stream_body(None, true)
+            } else {
+                plain_stream_body(None, true)
+            };
+            let body = post_stream(app, payload).await;
+            assert_finish_not_on_reasoning(&body, "stop");
+            let events = sse_events(&body);
+            assert_eq!(streamed_reasoning(&events), "a b", "{body}");
+            // one per part, the last on the final chunk
+            assert_eq!(
+                events.last().unwrap()["usage"]["completion_tokens"],
+                2,
+                "{body}"
+            );
+        }
     }
 
     #[tokio::test]
