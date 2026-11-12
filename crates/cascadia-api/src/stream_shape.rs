@@ -156,7 +156,7 @@ impl StreamMeta {
         let mut delta = delta;
         if !self.role_sent {
             self.role_sent = true;
-            let says_something = ["content", "tool_calls", "function_call"]
+            let says_something = ["content", "reasoning_content", "tool_calls", "function_call"]
                 .iter()
                 .any(|k| delta.contains_key(*k));
             if !says_something {
@@ -194,13 +194,20 @@ impl StreamMeta {
         self.frame("text_completion", vec![choice], self.chunk_usage(counts))
     }
 
-    /// The `include_usage` chunk: no choices, the final usage.
-    pub(crate) fn usage_chunk(&self, object: &str, counts: Counts) -> String {
-        self.frame(
-            object,
-            Vec::new(),
-            Some(usage_json(counts.prompt, counts.completion)),
-        )
+    /// The `include_usage` chunk: no choices, the final usage, with
+    /// `completion_tokens_details.reasoning_tokens` when the reply's
+    /// reasoning was counted.
+    pub(crate) fn usage_chunk(
+        &self,
+        object: &str,
+        counts: Counts,
+        reasoning_tokens: Option<u32>,
+    ) -> String {
+        let mut usage = usage_json(counts.prompt, counts.completion);
+        if let Some(n) = reasoning_tokens {
+            usage["completion_tokens_details"]["reasoning_tokens"] = n.into();
+        }
+        self.frame(object, Vec::new(), Some(usage))
     }
 
     /// The `usage` value of a chunk with choices: absent without
@@ -240,6 +247,23 @@ impl StreamMeta {
 pub(crate) fn content_delta(content: &str) -> serde_json::Map<String, serde_json::Value> {
     let mut delta = serde_json::Map::new();
     delta.insert("content".into(), content.into());
+    delta
+}
+
+/// A chat delta with `reasoning_content` only when there is some, and
+/// `content` when there is some or no reasoning, so a frame without
+/// reasoning keeps the [`content_delta`] shape, empty `content` included.
+pub(crate) fn reasoning_delta(
+    reasoning: &str,
+    content: &str,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut delta = serde_json::Map::new();
+    if !reasoning.is_empty() {
+        delta.insert("reasoning_content".into(), reasoning.into());
+    }
+    if !content.is_empty() || reasoning.is_empty() {
+        delta.insert("content".into(), content.into());
+    }
     delta
 }
 
@@ -648,7 +672,7 @@ mod chunk_tests {
         let running =
             parse(&meta(true, true).completion_chunk("x", None, serde_json::Value::Null, counts));
         assert_eq!(running["usage"], usage_json(2, 3));
-        let tail = parse(&meta(true, false).usage_chunk("text_completion", counts));
+        let tail = parse(&meta(true, false).usage_chunk("text_completion", counts, None));
         assert_eq!(tail["choices"], serde_json::json!([]));
         assert_eq!(tail["usage"], usage_json(2, 3));
     }

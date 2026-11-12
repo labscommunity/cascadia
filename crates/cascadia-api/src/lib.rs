@@ -4177,6 +4177,7 @@ async fn stream_text_completion(
         // The raw-prompt endpoint streams the engine's text as is.
         marker: None,
         stop: StopMatcher::new(&stop),
+        split: None,
         stats: state.stats.clone(),
         completion: std::sync::atomic::AtomicU32::new(0),
         prompt_tokens: None,
@@ -4213,6 +4214,20 @@ async fn stream_completion(
     // scan the same way the non-streaming path does (see `tool_call_scan_text`).
     let enable_thinking = state.thinking_applies(task.enable_thinking);
     let stop = StopMatcher::new(&task.sampling.stop);
+    // Reasoning split, as on the non-streaming path: counted whenever thinking
+    // is on, sent as `reasoning_content` unless `--reasoning-format none`.
+    let opened = opens_think(
+        state.engine_applies_template,
+        state.defer_template_on_thinking,
+        task.enable_thinking,
+        state.template_opens_think,
+        &task,
+    );
+    let split = StreamSplit::new(
+        task.enable_thinking,
+        opened,
+        task.enable_thinking && state.reasoning_format == ReasoningFormat::ReasoningContent,
+    );
 
     let chunk_stream = match generate_in_window(&state, task).await {
         Ok(s) => s,
@@ -4245,7 +4260,11 @@ async fn stream_completion(
             keepalive: KeepAlive::new(state.sse_keepalive),
             marker: state.marker_dialect.clone().map(MarkerFilter::new),
             stop,
-            splitter: ToolStreamSplitter::new(enable_thinking),
+            // With the split out, built at the first answer text (see
+            // `ToolStream::splitter`).
+            splitter: (!split.out).then(|| ToolStreamSplitter::new(enable_thinking)),
+            thinking: enable_thinking,
+            split,
             calls: tool_stream::ToolCallEmitter::new(legacy_functions),
             logprobs,
             stats: state.stats.clone(),
@@ -4296,6 +4315,7 @@ async fn stream_completion(
         logprobs,
         marker: state.marker_dialect.clone().map(MarkerFilter::new),
         stop,
+        split: Some(split),
         stats: state.stats.clone(),
         completion: std::sync::atomic::AtomicU32::new(0),
         prompt_tokens: None,
@@ -4768,10 +4788,11 @@ fn usage_tail(
     meta: &stream_shape::StreamMeta,
     object: &str,
     usage: Option<stream_shape::Counts>,
+    reasoning_tokens: Option<u32>,
 ) -> Bytes {
     let mut out = String::new();
     if let Some(counts) = usage {
-        out.push_str(&meta.usage_chunk(object, counts));
+        out.push_str(&meta.usage_chunk(object, counts, reasoning_tokens));
     }
     out.push_str("data: [DONE]\n\n");
     Bytes::from(out)
@@ -4786,6 +4807,53 @@ fn error_frame(task_id: &str, reason: &str, prompt_param: &str) -> Bytes {
         task_id,
         &stream_shape::classify_chunk_error(reason, prompt_param),
     ))
+}
+
+/// The reasoning split of a chat stream: counts the reasoning tokens
+/// whenever thinking is on, and with `out` routes the reasoning to
+/// `reasoning_content` and only the answer to `content`.
+struct StreamSplit {
+    counter: ReasoningCounter,
+    /// Reasoning goes out as `reasoning_content` (thinking on, format not
+    /// `none`); otherwise the counter only counts.
+    out: bool,
+}
+
+impl StreamSplit {
+    fn new(thinking: bool, opened: bool, out: bool) -> Self {
+        Self {
+            counter: ReasoningCounter::new(thinking, opened),
+            out,
+        }
+    }
+
+    /// Route text the stop matcher released: `(reasoning, answer, consumed)`,
+    /// where `consumed` is the bytes of the stream's text the split used up
+    /// (tags and held text included), for the logprob queue. With no split
+    /// out: no reasoning and the whole text (still counted). `last` settles
+    /// the split.
+    fn route(&mut self, text: &str, tokens: u32, last: bool) -> (String, String, usize) {
+        let held = self.counter.held_len();
+        let (mut reasoning, mut answer) = self.counter.feed(text, tokens);
+        if last {
+            let (r, a) = self.counter.finish();
+            reasoning.push_str(&r);
+            answer.push_str(&a);
+        }
+        if !self.out {
+            return (String::new(), text.to_owned(), text.len());
+        }
+        let consumed = held + text.len() - self.counter.held_len();
+        (reasoning, answer, consumed)
+    }
+
+    /// `completion_tokens_details.reasoning_tokens` for the usage chunk:
+    /// set whenever the split is armed (thinking on).
+    fn reasoning_tokens(&self, completion: u32) -> Option<u32> {
+        self.counter
+            .armed()
+            .then(|| self.counter.reasoning_tokens(completion))
+    }
 }
 
 /// Which wire shape a [`TextStream`] sends.
@@ -4810,6 +4878,8 @@ struct TextStream {
     logprobs: stream_shape::LogprobQueue,
     marker: Option<MarkerFilter>,
     stop: StopMatcher,
+    /// The reasoning split of a chat stream; `None` for `/v1/completions`.
+    split: Option<StreamSplit>,
     stats: Arc<ApiStats>,
     completion: std::sync::atomic::AtomicU32,
     /// The latest prompt count an engine chunk carried; `None` until one
@@ -4853,16 +4923,18 @@ impl TextStream {
                 StreamNext::Chunk(None) => {
                     self.phase = ToolStreamPhase::Done;
                     let rest = self.stop.finish();
+                    let (reasoning, rest, consumed) = self.route(&rest, 0, true);
+                    let _ = self.logprobs.release(consumed.saturating_sub(rest.len()));
                     let logprobs = self.logprobs.finish(rest.len());
                     let mut out = String::new();
                     if self.live.cancelled() {
                         // The choice closes, so the usage so far is due.
                         self.finished = true;
-                        out.push_str(&self.frame(rest, Some("stop"), logprobs));
+                        out.push_str(&self.frame(&reasoning, rest, Some("stop"), logprobs));
                     } else {
                         warn!(task = %self.meta.id, "engine stream ended without a final chunk; emitting SSE error");
-                        if !rest.is_empty() {
-                            out.push_str(&self.frame(rest, None, logprobs));
+                        if !rest.is_empty() || !reasoning.is_empty() {
+                            out.push_str(&self.frame(&reasoning, rest, None, logprobs));
                         }
                         out.push_str(&stream_shape::error_frame(
                             &self.meta.id,
@@ -4937,17 +5009,22 @@ impl TextStream {
             } else {
                 None
             };
-            if finish.is_none() && self.stop.is_active() && released.is_empty() {
+            let held_by_stop = self.stop.is_active() && released.is_empty();
+            let (reasoning, released, consumed) =
+                self.route(&released, chunk.token_count(), finish.is_some());
+            if finish.is_none() && held_by_stop {
                 // All of it may begin a stop sequence: hold it for the next
                 // frame.
                 continue;
             }
+            // Items of the reasoning (and of the tags) never go out.
+            let _ = self.logprobs.release(consumed.saturating_sub(released.len()));
             let logprobs = if finish.is_some() {
                 self.logprobs.finish(released.len())
             } else {
                 self.logprobs.release(released.len())
             };
-            let frame = self.frame(released, finish, logprobs);
+            let frame = self.frame(&reasoning, released, finish, logprobs);
             // Yield between chunks so the body-sink task can drain this
             // frame to TCP (see the note in `stream_completion`).
             tokio::task::yield_now().await;
@@ -4955,8 +5032,18 @@ impl TextStream {
         }
     }
 
+    /// Route released text through the chat split, if any (see
+    /// [`StreamSplit::route`]).
+    fn route(&mut self, text: &str, tokens: u32, last: bool) -> (String, String, usize) {
+        match self.split.as_mut() {
+            Some(split) => split.route(text, tokens, last),
+            None => (String::new(), text.to_owned(), text.len()),
+        }
+    }
+
     fn frame(
         &mut self,
+        reasoning: &str,
         mut text: String,
         finish_reason: Option<&str>,
         logprobs: serde_json::Value,
@@ -4964,7 +5051,7 @@ impl TextStream {
         let counts = self.counts();
         match &mut self.kind {
             TextStreamKind::Chat => self.meta.chat_chunk(
-                stream_shape::content_delta(&text),
+                stream_shape::reasoning_delta(reasoning, &text),
                 finish_reason,
                 logprobs,
                 counts,
@@ -5005,7 +5092,11 @@ impl TextStream {
             TextStreamKind::Completion { .. } => "text_completion",
         };
         let usage = self.usage_due().then(|| self.counts());
-        usage_tail(&self.meta, object, usage)
+        let reasoning = self
+            .split
+            .as_ref()
+            .and_then(|s| s.reasoning_tokens(self.completion.load(Ordering::Relaxed)));
+        usage_tail(&self.meta, object, usage, reasoning)
     }
 }
 
@@ -5038,7 +5129,13 @@ struct ToolStream {
     /// Applied before the splitter, as the non-streaming path trims before
     /// parsing.
     stop: StopMatcher,
-    splitter: ToolStreamSplitter,
+    /// Fed the answer text only. With the reasoning split out it is built
+    /// at the first answer text, once the split knows whether it consumed a
+    /// `</think>` (see [`Self::splitter`]).
+    splitter: Option<ToolStreamSplitter>,
+    /// Whether thinking applies ([`AppState::thinking_applies`]).
+    thinking: bool,
+    split: StreamSplit,
     /// Sends each tool call from the splitter's held text as it arrives.
     calls: tool_stream::ToolCallEmitter,
     /// Items wait here until the stop matcher and the splitter release
@@ -5103,23 +5200,25 @@ impl ToolStream {
                     if self.live.cancelled() {
                         // The choice closes, so the usage so far is due.
                         self.finished = true;
-                        return Some(self.close_choice(&rest, "stop"));
+                        return Some(self.close_choice(&rest, 0, "stop"));
                     }
                     warn!(task = %self.meta.id, "engine stream ended without a final chunk; emitting SSE error");
                     let counts = self.counts();
+                    let (reasoning, rest, consumed) = self.split.route(&rest, 0, true);
+                    let _ = self.logprobs.release(consumed.saturating_sub(rest.len()));
                     let content = if self.calls.started() {
-                        self.splitter.feed(&rest).to_owned()
+                        self.splitter().feed(&rest).to_owned()
                     } else {
-                        match self.splitter.finish(&rest) {
+                        match self.splitter().finish(&rest) {
                             ToolStreamEnd::Content(content)
                             | ToolStreamEnd::ToolCalls { content, .. } => content.to_owned(),
                         }
                     };
                     let logprobs = self.logprobs.finish(content.len());
                     let mut out = String::new();
-                    if !content.is_empty() {
+                    if !content.is_empty() || !reasoning.is_empty() {
                         out.push_str(&self.meta.chat_chunk(
-                            stream_shape::content_delta(&content),
+                            stream_shape::reasoning_delta(&reasoning, &content),
                             None,
                             logprobs,
                             counts,
@@ -5169,6 +5268,7 @@ impl ToolStream {
                 .flatten();
             self.logprobs.push(produced.len(), item);
             let mut text = self.stop.push(produced);
+            let tokens = chunk.token_count();
             let frame = if self.stop.stopped() {
                 // Cut at the match: close the choice on what came before it
                 // and finish the engine stream with `stop`, which cancels
@@ -5178,7 +5278,7 @@ impl ToolStream {
                     chunks.finish_early(cascadia_types::FinishReason::Stop);
                 }
                 self.phase = ToolStreamPhase::Tail;
-                Some(self.close_choice(&text, "stop"))
+                Some(self.close_choice(&text, tokens, "stop"))
             } else if chunk.is_final {
                 text.push_str(&self.stop.finish());
                 self.finished = true;
@@ -5187,23 +5287,31 @@ impl ToolStream {
                     .finish_reason
                     .map(|f| f.as_openai_str())
                     .unwrap_or("stop");
-                Some(self.close_choice(&text, reason))
+                Some(self.close_choice(&text, tokens, reason))
             } else {
                 let counts = self.counts();
-                let content = self.splitter.feed(&text).to_owned();
+                let (reasoning, answer, consumed) = self.split.route(&text, tokens, false);
+                // Items of the reasoning (and of the tags) never go out.
+                let _ = self.logprobs.release(consumed.saturating_sub(answer.len()));
+                let content = if answer.is_empty() {
+                    String::new()
+                } else {
+                    self.splitter().feed(&answer).to_owned()
+                };
                 let mut out = String::new();
-                if !content.is_empty() {
+                if !content.is_empty() || !reasoning.is_empty() {
                     let logprobs = self.logprobs.release(content.len());
                     out.push_str(&self.meta.chat_chunk(
-                        stream_shape::content_delta(&content),
+                        stream_shape::reasoning_delta(&reasoning, &content),
                         None,
                         logprobs,
                         counts,
                     ));
                 }
-                let events = self
-                    .calls
-                    .advance(self.splitter.text(), self.splitter.scan_from());
+                let events = match self.splitter.as_ref() {
+                    Some(splitter) => self.calls.advance(splitter.text(), splitter.scan_from()),
+                    None => Vec::new(),
+                };
                 self.push_call_events(&mut out, events, counts);
                 if self.calls.started() {
                     // The items still held belong to the call's markup.
@@ -5231,18 +5339,31 @@ impl ToolStream {
     /// streamed call cut short (its arguments still open, or ended by a
     /// closing tag before they closed) keeps its own reason (`stop`), never
     /// a call finish.
-    fn close_choice(&mut self, text: &str, finish_reason: &str) -> Bytes {
+    ///
+    /// The split's last reasoning (`tokens` is the last chunk's count) goes
+    /// out first, on a frame of its own.
+    fn close_choice(&mut self, text: &str, tokens: u32, finish_reason: &str) -> Bytes {
         let counts = self.counts();
         let mut out = String::new();
+        let (reasoning, text, consumed) = self.split.route(text, tokens, true);
+        let _ = self.logprobs.release(consumed.saturating_sub(text.len()));
+        if !reasoning.is_empty() {
+            out.push_str(&self.meta.chat_chunk(
+                stream_shape::reasoning_delta(&reasoning, ""),
+                None,
+                serde_json::Value::Null,
+                counts,
+            ));
+        }
         // The last text goes past the emitter first, as text in any earlier
         // chunk would, so what the reply sends does not depend on how the
         // engine cut it into chunks.
-        self.splitter.push(text);
-        let mut early = self
-            .calls
-            .advance(self.splitter.text(), self.splitter.scan_from());
+        self.splitter().push(&text);
+        let splitter = self.splitter();
+        let (scan, from) = (splitter.text().to_owned(), splitter.scan_from());
+        let mut early = self.calls.advance(&scan, from);
         let events = if self.calls.started() {
-            let content = self.splitter.feed("").to_owned();
+            let content = self.splitter().feed("").to_owned();
             if !content.is_empty() {
                 let logprobs = self.logprobs.release(content.len());
                 out.push_str(&self.meta.chat_chunk(
@@ -5254,13 +5375,15 @@ impl ToolStream {
             }
             // Markup items never go out.
             self.logprobs.finish(0);
-            early.extend(
-                self.calls
-                    .finish(self.splitter.text(), self.splitter.scan_from()),
-            );
+            let splitter = self.splitter();
+            let (scan, from) = (splitter.text().to_owned(), splitter.scan_from());
+            early.extend(self.calls.finish(&scan, from));
             early
         } else {
-            match self.splitter.finish("") {
+            let legacy = self.legacy_functions;
+            let thinking = self.splitter_thinking();
+            let splitter = self.splitter.get_or_insert_with(|| ToolStreamSplitter::new(thinking));
+            match splitter.finish("") {
                 ToolStreamEnd::Content(content) => {
                     out.push_str(&self.meta.chat_chunk(
                         stream_shape::content_delta(content),
@@ -5281,7 +5404,7 @@ impl ToolStream {
                             counts,
                         ));
                     }
-                    tool_stream::whole_calls(calls, self.legacy_functions)
+                    tool_stream::whole_calls(calls, legacy)
                 }
             }
         };
@@ -5305,6 +5428,23 @@ impl ToolStream {
             counts,
         ));
         Bytes::from(out)
+    }
+
+    /// Whether the splitter reads calls only past a `</think>`: thinking
+    /// applies, and the answer it is fed may still hold one. With the
+    /// reasoning split out, a consumed `</think>` already left it out of the
+    /// answer; when none was consumed (no `<think>` opened, e.g. a bare
+    /// `</think>` from a template that opened the block unseen), the
+    /// scan-past-the-first-`</think>` rule stays.
+    fn splitter_thinking(&self) -> bool {
+        self.thinking && !(self.split.out && self.split.counter.consumed_close())
+    }
+
+    /// The tool-call splitter, built on first use (see `splitter`).
+    fn splitter(&mut self) -> &mut ToolStreamSplitter {
+        let thinking = self.splitter_thinking();
+        self.splitter
+            .get_or_insert_with(|| ToolStreamSplitter::new(thinking))
     }
 
     /// One chunk per tool-call delta, appended to `out`.
@@ -5347,7 +5487,10 @@ impl ToolStream {
     /// OpenAI `include_usage` frame (successful completions only) + `[DONE]`.
     fn tail(&self) -> Bytes {
         let usage = self.usage_due().then(|| self.counts());
-        usage_tail(&self.meta, "chat.completion.chunk", usage)
+        let reasoning = self
+            .split
+            .reasoning_tokens(self.completion.load(Ordering::Relaxed));
+        usage_tail(&self.meta, "chat.completion.chunk", usage, reasoning)
     }
 }
 
@@ -12791,7 +12934,10 @@ level={{ effort_map[eff] }}";
         assert_eq!(finishes, ["tool_calls"], "{rest}");
         let usage = events.last().unwrap();
         assert!(usage["choices"].as_array().unwrap().is_empty(), "{rest}");
-        assert_eq!(usage["usage"], crate::stream_shape::usage_json(5, 3));
+        // Thinking is on by default: the split counts, and there is none.
+        let mut want = crate::stream_shape::usage_json(5, 3);
+        want["completion_tokens_details"]["reasoning_tokens"] = 0.into();
+        assert_eq!(usage["usage"], want);
     }
 
     /// The running `usage.completion_tokens` of each chunk of a stream sent
@@ -17386,6 +17532,7 @@ level={{ effort_map[eff] }}";
             logprobs: stream_shape::LogprobQueue::new(None),
             marker: None,
             stop: StopMatcher::new(&["STOP".to_owned()]),
+            split: None,
             stats: Arc::new(ApiStats::default()),
             completion: std::sync::atomic::AtomicU32::new(0),
             prompt_tokens: None,
@@ -17407,7 +17554,9 @@ level={{ effort_map[eff] }}";
             keepalive: KeepAlive::new(SSE_KEEPALIVE_INTERVAL),
             marker: None,
             stop: StopMatcher::new(&["STOP".to_owned()]),
-            splitter: ToolStreamSplitter::new(false),
+            splitter: Some(ToolStreamSplitter::new(false)),
+            thinking: false,
+            split: StreamSplit::new(false, false, false),
             calls: tool_stream::ToolCallEmitter::new(false),
             logprobs: stream_shape::LogprobQueue::new(None),
             stats: Arc::new(ApiStats::default()),
@@ -19224,5 +19373,193 @@ level={{ effort_map[eff] }}";
             "##,
         );
         assert_eq!(pinned_events(&body), expected, "{body}");
+    }
+
+    fn streamed_reasoning(events: &[Value]) -> String {
+        events
+            .iter()
+            .filter_map(|e| e["choices"][0]["delta"]["reasoning_content"].as_str())
+            .collect()
+    }
+
+    /// The `tool_calls` deltas of a stream.
+    fn streamed_tool_calls(events: &[Value]) -> Vec<Value> {
+        events
+            .iter()
+            .filter_map(|e| e.pointer("/choices/0/delta/tool_calls"))
+            .cloned()
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn stream_splits_tags_across_chunks_into_reasoning_content() {
+        let body = post_stream(
+            gated_app_released(&SPLIT_TAG_PARTS).await,
+            plain_stream_body(None, false),
+        )
+        .await;
+        let events = sse_events(&body);
+        assert_eq!(streamed_reasoning(&events), "plan", "{body}");
+        // The answer's leading whitespace after `</think>` is dropped.
+        assert_eq!(streamed_content(&events), "answer", "{body}");
+        let last_reasoning = events
+            .iter()
+            .rposition(|e| e["choices"][0]["delta"].get("reasoning_content").is_some())
+            .expect("a reasoning frame");
+        for e in &events[..=last_reasoning] {
+            let content = e["choices"][0]["delta"]["content"].as_str().unwrap_or("");
+            assert!(content.is_empty(), "content inside reasoning: {body}");
+        }
+        // A frame carries `reasoning_content` only when it has some.
+        for e in &events {
+            if let Some(r) = e["choices"][0]["delta"].get("reasoning_content") {
+                assert!(!r.as_str().unwrap().is_empty(), "{body}");
+            }
+        }
+        assert!(body.ends_with("data: [DONE]\n\n"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn stream_usage_chunk_counts_reasoning_tokens_before_done() {
+        let body = post_stream(
+            gated_app_released(&SPLIT_TAG_PARTS).await,
+            plain_stream_body(None, true),
+        )
+        .await;
+        let events = sse_events(&body);
+        let usage = &events.last().unwrap()["usage"];
+        let completion = usage["completion_tokens"].as_u64().unwrap();
+        let reasoning = usage["completion_tokens_details"]["reasoning_tokens"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("no reasoning_tokens: {body}"));
+        assert!(reasoning > 0 && reasoning <= completion, "{body}");
+        let usage_line = body
+            .lines()
+            .filter(|l| l.starts_with("data: "))
+            .rev()
+            .nth(1)
+            .unwrap();
+        assert!(usage_line.contains("\"usage\""), "{body}");
+        assert!(body.ends_with("data: [DONE]\n\n"), "{body}");
+    }
+
+    /// `--reasoning-format none` leaves the frames alone but still counts
+    /// the reasoning tokens in the usage chunk.
+    #[tokio::test]
+    async fn reasoning_format_none_stream_usage_counts_reasoning_tokens() {
+        let body = post_stream(
+            gated_app_reasoning_none(&SPLIT_TAG_PARTS).await,
+            plain_stream_body(None, true),
+        )
+        .await;
+        let events = sse_events(&body);
+        assert_eq!(
+            streamed_content(&events),
+            SPLIT_TAG_PARTS.concat(),
+            "{body}"
+        );
+        assert_eq!(streamed_reasoning(&events), "", "{body}");
+        let usage = &events.last().unwrap()["usage"];
+        let reasoning = usage["completion_tokens_details"]["reasoning_tokens"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("no reasoning_tokens: {body}"));
+        assert!(reasoning > 0, "{body}");
+    }
+
+    #[tokio::test]
+    async fn tool_stream_sends_reasoning_and_only_the_answers_call() {
+        let body = post_stream(
+            gated_app_released(&draft_then_call_parts()).await,
+            tool_stream_body(None, true),
+        )
+        .await;
+        let events = sse_events(&body);
+        assert_eq!(
+            streamed_reasoning(&events),
+            format!("plan {DRAFT_CALL}"),
+            "{body}"
+        );
+        assert_eq!(streamed_content(&events), "", "{body}");
+        let calls = streamed_tool_calls(&events);
+        assert_eq!(calls.len(), 1, "{body}");
+        let calls = calls[0].as_array().unwrap();
+        assert_eq!(calls.len(), 1, "{body}");
+        assert_eq!(calls[0]["function"]["name"], "get_weather", "{body}");
+        assert_eq!(finish_reasons(&events), ["tool_calls"], "{body}");
+        let usage = &events.last().unwrap()["usage"];
+        assert!(
+            usage["completion_tokens_details"]["reasoning_tokens"].as_u64() > Some(0),
+            "{body}"
+        );
+
+        // The same chunks, not streamed, return the same call.
+        let (status, reply) = post_chat(
+            gated_app_released(&draft_then_call_parts()).await,
+            serde_json::json!({"model":"mock-model","messages":[{"role":"user","content":"hi"}],
+                   "tools":[{"type":"function","function":{"name":"get_weather"}}]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        let replied = reply["choices"][0]["message"]["tool_calls"]
+            .as_array()
+            .unwrap();
+        assert_eq!(replied.len(), 1, "{reply}");
+        assert_eq!(replied[0]["function"], calls[0]["function"], "{reply}");
+        assert_eq!(
+            reply["choices"][0]["message"]["reasoning_content"],
+            streamed_reasoning(&events)
+        );
+    }
+
+    /// Mirror of the non-streamed bare `</think>` case: a call drafted before
+    /// a close the API never saw opened is not returned.
+    #[tokio::test]
+    async fn tool_stream_bare_close_tag_keeps_a_drafted_call_out() {
+        let parts = ["plan ", DRAFT_CALL, "</think>", WEATHER_CALL];
+        let body = post_stream(
+            gated_app_released(&parts).await,
+            tool_stream_body(None, false),
+        )
+        .await;
+        let events = sse_events(&body);
+        let calls = streamed_tool_calls(&events);
+        assert_eq!(calls.len(), 1, "{body}");
+        let calls = calls[0].as_array().unwrap();
+        assert_eq!(calls.len(), 1, "{body}");
+        assert_eq!(calls[0]["function"]["name"], "get_weather", "{body}");
+        assert_eq!(finish_reasons(&events), ["tool_calls"], "{body}");
+    }
+
+    #[tokio::test]
+    async fn stream_length_cut_inside_reasoning_sends_reasoning_only() {
+        let body = post_stream(
+            make_app().await,
+            serde_json::json!({"model":"mock-model","stream":true,"max_tokens":3,
+                   "messages":[{"role":"user","content":"<think> a b c d </think> answer"}]}),
+        )
+        .await;
+        let events = sse_events(&body);
+        assert_eq!(streamed_reasoning(&events), " a b ", "{body}");
+        assert_eq!(streamed_content(&events), "", "{body}");
+        assert_eq!(finish_reasons(&events), ["length"], "{body}");
+    }
+
+    /// The split is per stream: two streams at once keep their own reasoning.
+    #[tokio::test]
+    async fn concurrent_streams_keep_their_own_reasoning() {
+        let app = make_app().await;
+        let req = |text: &str| {
+            serde_json::json!({"model":"mock-model","stream":true,
+                "messages":[{"role":"user","content":text}]})
+        };
+        let (a, b) = tokio::join!(
+            post_stream(app.clone(), req("<think> alpha </think> one")),
+            post_stream(app.clone(), req("<think> beta gamma </think> two"))
+        );
+        let (a, b) = (sse_events(&a), sse_events(&b));
+        assert_eq!(streamed_reasoning(&a), " alpha ");
+        assert_eq!(streamed_content(&a), "one ");
+        assert_eq!(streamed_reasoning(&b), " beta gamma ");
+        assert_eq!(streamed_content(&b), "two ");
     }
 }

@@ -254,6 +254,11 @@ impl ReasoningCounter {
         self.split.consumed_close()
     }
 
+    /// Bytes fed but not yet released or consumed.
+    pub fn held_len(&self) -> usize {
+        self.split.held_len()
+    }
+
     /// `completion_tokens_details.reasoning_tokens` of a `completion_tokens`
     /// total, clamped to it. A total other than the per-chunk counts' sum
     /// (an engine's authoritative final count) scales the counted reasoning
