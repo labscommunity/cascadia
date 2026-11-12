@@ -4856,6 +4856,44 @@ impl StreamSplit {
     }
 }
 
+/// One chunk's `chat.completion.chunk` frames.
+///
+/// Reasoning and content never share a delta: some clients (AnythingLLM)
+/// drop a frame's content once they see `reasoning_content`, and close
+/// their reasoning block only on a frame with content and no reasoning.
+/// With both, a reasoning-only frame (no logprobs, no finish) goes first and
+/// the content frame carries the logprobs and the finish.
+fn chat_frames(
+    meta: &mut stream_shape::StreamMeta,
+    reasoning: &str,
+    content: &str,
+    finish: Option<&str>,
+    logprobs: serde_json::Value,
+    counts: stream_shape::Counts,
+) -> String {
+    if reasoning.is_empty() || content.is_empty() {
+        return meta.chat_chunk(
+            stream_shape::reasoning_delta(reasoning, content),
+            finish,
+            logprobs,
+            counts,
+        );
+    }
+    let mut out = meta.chat_chunk(
+        stream_shape::reasoning_delta(reasoning, ""),
+        None,
+        serde_json::Value::Null,
+        counts,
+    );
+    out.push_str(&meta.chat_chunk(
+        stream_shape::content_delta(content),
+        finish,
+        logprobs,
+        counts,
+    ));
+    out
+}
+
 /// Which wire shape a [`TextStream`] sends.
 enum TextStreamKind {
     /// `chat.completion.chunk` deltas (`/v1/chat/completions` without tools).
@@ -5050,8 +5088,10 @@ impl TextStream {
     ) -> String {
         let counts = self.counts();
         match &mut self.kind {
-            TextStreamKind::Chat => self.meta.chat_chunk(
-                stream_shape::reasoning_delta(reasoning, &text),
+            TextStreamKind::Chat => chat_frames(
+                &mut self.meta,
+                reasoning,
+                &text,
                 finish_reason,
                 logprobs,
                 counts,
@@ -5217,8 +5257,10 @@ impl ToolStream {
                     let logprobs = self.logprobs.finish(content.len());
                     let mut out = String::new();
                     if !content.is_empty() || !reasoning.is_empty() {
-                        out.push_str(&self.meta.chat_chunk(
-                            stream_shape::reasoning_delta(&reasoning, &content),
+                        out.push_str(&chat_frames(
+                            &mut self.meta,
+                            &reasoning,
+                            &content,
                             None,
                             logprobs,
                             counts,
@@ -5301,8 +5343,10 @@ impl ToolStream {
                 let mut out = String::new();
                 if !content.is_empty() || !reasoning.is_empty() {
                     let logprobs = self.logprobs.release(content.len());
-                    out.push_str(&self.meta.chat_chunk(
-                        stream_shape::reasoning_delta(&reasoning, &content),
+                    out.push_str(&chat_frames(
+                        &mut self.meta,
+                        &reasoning,
+                        &content,
                         None,
                         logprobs,
                         counts,
@@ -12610,6 +12654,8 @@ level={{ effort_map[eff] }}";
         parts: Vec<String>,
         release: Arc<std::sync::atomic::AtomicBool>,
         fail: bool,
+        /// The last part rides on the final chunk instead of its own token.
+        last_on_final: bool,
         pending: Option<(cascadia_types::TaskId, usize)>,
         /// Every task submitted, as the engine received it.
         seen: Arc<std::sync::Mutex<Vec<GenerationTask>>>,
@@ -12632,7 +12678,8 @@ level={{ effort_map[eff] }}";
                 self.pending = Some((id, i));
                 return Ok(Vec::new());
             }
-            if let Some(part) = self.parts.get(i) {
+            let held_back = usize::from(self.last_on_final && !self.fail);
+            if let Some(part) = self.parts[..self.parts.len() - held_back].get(i) {
                 let chunk = Chunk::token(&id, i as i64, part.clone());
                 self.pending = Some((id.clone(), i + 1));
                 return Ok(vec![(id, chunk)]);
@@ -12640,7 +12687,12 @@ level={{ effort_map[eff] }}";
             let last = if self.fail {
                 Chunk::error(&id, "gated engine failure")
             } else {
-                Chunk::final_marker(&id, "")
+                let text = if held_back == 1 {
+                    self.parts.last().cloned().unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                Chunk::final_marker(&id, text)
                     .with_finish_reason(self.finish)
                     .with_prompt_tokens(5)
                     .with_completion_tokens(self.parts.len() as u32)
@@ -12737,16 +12789,52 @@ level={{ effort_map[eff] }}";
         finish: cascadia_types::FinishReason,
         cfg: Config,
     ) -> (Router, Arc<std::sync::atomic::AtomicBool>, SeenTasks) {
+        let (app, release, seen, _) = gated_core(parts, fail, false, finish, cfg).await;
+        (app, release, seen)
+    }
+
+    /// Router, gate and runner over a [`GatedEngine`].
+    async fn start_gated(
+        parts: &[&str],
+        fail: bool,
+        last_on_final: bool,
+        cfg: Config,
+    ) -> (Router, Arc<std::sync::atomic::AtomicBool>, Arc<Runner>) {
+        let (app, release, _, runner) = gated_core(
+            parts,
+            fail,
+            last_on_final,
+            cascadia_types::FinishReason::Stop,
+            cfg,
+        )
+        .await;
+        (app, release, runner)
+    }
+
+    /// Router, gate, received tasks and runner over a [`GatedEngine`].
+    async fn gated_core(
+        parts: &[&str],
+        fail: bool,
+        last_on_final: bool,
+        finish: cascadia_types::FinishReason,
+        cfg: Config,
+    ) -> (
+        Router,
+        Arc<std::sync::atomic::AtomicBool>,
+        SeenTasks,
+        Arc<Runner>,
+    ) {
         let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let seen = SeenTasks::default();
-        let runner = Runner::new(Box::new(GatedBuilder(GatedEngine {
+        let runner = Arc::new(Runner::new(Box::new(GatedBuilder(GatedEngine {
             parts: parts.iter().map(|p| (*p).to_owned()).collect(),
             release: release.clone(),
             fail,
+            last_on_final,
             pending: None,
             seen: seen.clone(),
             finish,
-        })));
+        }))));
         runner
             .start(
                 PeerLayout::single_stage(),
@@ -12755,9 +12843,10 @@ level={{ effort_map[eff] }}";
             .await
             .unwrap();
         (
-            make_router_with_config(Arc::new(runner), "mock-model", cfg),
+            make_router_with_config(runner.clone(), "mock-model", cfg),
             release,
             seen,
+            runner,
         )
     }
 
@@ -19561,5 +19650,194 @@ level={{ effort_map[eff] }}";
         assert_eq!(streamed_content(&a), "one ");
         assert_eq!(streamed_reasoning(&b), " beta gamma ");
         assert_eq!(streamed_content(&b), "two ");
+    }
+
+    /// A released gated router (default reasoning format) whose last part
+    /// arrives on the final chunk when `last_on_final`.
+    async fn gated_app_final_text(parts: &[&str], last_on_final: bool) -> Router {
+        let (app, release, _) = start_gated(
+            parts,
+            false,
+            last_on_final,
+            Config {
+                chat_template: ChatTemplateConfig {
+                    template: Some("{% for m in messages %}{{ m.content }}{% endfor %}".into()),
+                    bos_token: None,
+                    eos_token: None,
+                },
+                ..Config::default()
+            },
+        )
+        .await;
+        release.store(true, Ordering::SeqCst);
+        app
+    }
+
+    /// No delta carries both `reasoning_content` and `content`: a client
+    /// that drops a frame's content once it sees reasoning (or keeps one
+    /// open reasoning block until a content-only frame) loses nothing.
+    fn assert_kinds_apart(events: &[Value], body: &str) {
+        for e in events {
+            let delta = &e["choices"][0]["delta"];
+            assert!(
+                delta.get("reasoning_content").is_none() || delta.get("content").is_none(),
+                "reasoning and content in one delta: {body}"
+            );
+        }
+    }
+
+    /// The choice frame whose content holds `text`.
+    fn content_frame_with<'a>(events: &'a [Value], text: &str) -> &'a Value {
+        events
+            .iter()
+            .find(|e| {
+                e["choices"][0]["delta"]["content"]
+                    .as_str()
+                    .is_some_and(|c| c.contains(text))
+            })
+            .unwrap_or_else(|| panic!("no content frame with {text:?}"))
+    }
+
+    #[tokio::test]
+    async fn stream_sends_reasoning_and_answer_of_one_chunk_in_separate_frames() {
+        let cases: [(&[&str], bool, &str, &str, &str); 3] = [
+            (
+                &["<think>pl", "an</think>Hello", " world"],
+                false,
+                "plan",
+                "Hello world",
+                "Hello",
+            ),
+            (&["<think>x</think>Hi"], false, "x", "Hi", "Hi"),
+            (&["<think>x</think>Hi"], true, "x", "Hi", "Hi"),
+        ];
+        for (parts, last_on_final, reasoning, content, marker) in cases {
+            for tools in [false, true] {
+                let payload = if tools {
+                    tool_stream_body(None, true)
+                } else {
+                    plain_stream_body(None, true)
+                };
+                let body =
+                    post_stream(gated_app_final_text(parts, last_on_final).await, payload).await;
+                let events = sse_events(&body);
+                // One token per part. Frames carry no per-frame count on
+                // main's stream shape; the usage chunk carries the total.
+                assert_eq!(
+                    events.last().unwrap()["usage"]["completion_tokens"],
+                    parts.len() as u64,
+                    "{body}"
+                );
+                assert_kinds_apart(&events, &body);
+                assert_eq!(streamed_reasoning(&events), reasoning, "{body}");
+                assert_eq!(streamed_content(&events), content, "{body}");
+                let frame = content_frame_with(&events, marker);
+                assert!(
+                    frame["choices"][0]["delta"]
+                        .get("reasoning_content")
+                        .is_none(),
+                    "{body}"
+                );
+                assert_eq!(finish_reasons(&events), ["stop"], "{body}");
+                let choices: Vec<&Value> = events
+                    .iter()
+                    .filter(|e| !e["choices"].as_array().unwrap().is_empty())
+                    .collect();
+                assert_eq!(
+                    choices.last().unwrap()["choices"][0]["finish_reason"],
+                    "stop",
+                    "{body}"
+                );
+            }
+        }
+    }
+
+    /// Reasoning, answer text and a call on one final chunk: the reasoning
+    /// and the text go out in separate frames ahead of the call.
+    #[tokio::test]
+    async fn tool_stream_sends_final_reasoning_and_text_apart_before_the_call() {
+        let last = format!("<think>plan</think>Checking. {WEATHER_CALL}");
+        let parts = [last.as_str()];
+        let body = post_stream(
+            gated_app_final_text(&parts, true).await,
+            tool_stream_body(None, true),
+        )
+        .await;
+        let events = sse_events(&body);
+        assert_eq!(
+            events.last().unwrap()["usage"]["completion_tokens"],
+            1,
+            "{body}"
+        );
+        assert_kinds_apart(&events, &body);
+        assert_eq!(streamed_reasoning(&events), "plan", "{body}");
+        assert_eq!(streamed_content(&events), "Checking. ", "{body}");
+        let frame = content_frame_with(&events, "Checking.");
+        assert!(
+            frame["choices"][0]["delta"]
+                .get("reasoning_content")
+                .is_none(),
+            "{body}"
+        );
+        let calls = streamed_tool_calls(&events);
+        assert_eq!(calls.len(), 1, "{body}");
+        assert_eq!(calls[0][0]["function"]["name"], "get_weather", "{body}");
+        assert_eq!(finish_reasons(&events), ["tool_calls"], "{body}");
+    }
+
+    /// A plain stream that ends without a final chunk (cancelled) sends the
+    /// text the split still held, as the tool stream does.
+    #[tokio::test]
+    async fn stream_ending_without_a_final_chunk_sends_the_held_text() {
+        let (app, _release, runner) = start_gated(
+            &["<think>a</thi", "nk>never"],
+            false,
+            false,
+            Config {
+                chat_template: ChatTemplateConfig {
+                    template: Some("{% for m in messages %}{{ m.content }}{% endfor %}".into()),
+                    bos_token: None,
+                    eos_token: None,
+                },
+                ..Config::default()
+            },
+        )
+        .await;
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(plain_stream_body(None, true).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mut stream = resp.into_body().into_data_stream();
+        let first = loop {
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(10), stream.next())
+                .await
+                .expect("first frame while generation is gated")
+                .expect("body still open")
+                .unwrap();
+            if !frame.is_empty() {
+                break String::from_utf8(frame.to_vec()).unwrap();
+            }
+        };
+        let events = sse_events_partial(&first);
+        assert_eq!(streamed_reasoning(&events), "a", "{first}");
+        let task_id = events[0]["id"].as_str().unwrap().to_owned();
+        runner.cancel(&task_id);
+        let mut rest = String::new();
+        while let Some(frame) = stream.next().await {
+            rest.push_str(std::str::from_utf8(&frame.unwrap()).unwrap());
+        }
+        assert!(rest.ends_with("data: [DONE]\n\n"), "{rest}");
+        let all = format!("{first}{rest}");
+        let events = sse_events(&all);
+        assert_eq!(streamed_reasoning(&events), "a</thi", "{all}");
+        assert_eq!(streamed_content(&events), "", "{all}");
     }
 }
