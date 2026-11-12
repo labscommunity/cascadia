@@ -1702,6 +1702,12 @@ struct SseState {
     /// The answer (text or a tool call) has started: later reasoning is
     /// only a liveness ping, as a `<think>` block would land in the answer.
     answer_started: bool,
+    /// A trailing prefix of `</think>` from the reasoning sent as text,
+    /// held until the next delta shows whether it completes the tag.
+    held_reasoning: String,
+    /// Whitespace-only content that came while reasoning was open: it goes
+    /// out after `</think>` with the answer, not inside the reasoning.
+    held_blank: String,
 }
 
 /// One tool call assembled from `delta.tool_calls` fragments.
@@ -1722,6 +1728,14 @@ fn streamed_call_prefix(name: &str) -> String {
         "<tool_call>{{\"name\":{},\"arguments\":",
         serde_json::Value::from(name)
     )
+}
+
+/// Length of the longest proper prefix of `tag` that `buf` ends with.
+fn partial_suffix(buf: &str, tag: &str) -> usize {
+    (1..tag.len().min(buf.len() + 1))
+        .rev()
+        .find(|&k| buf.is_char_boundary(buf.len() - k) && tag.starts_with(&buf[buf.len() - k..]))
+        .unwrap_or(0)
 }
 
 /// What opens and closes reasoning sent as text (`reasoning_as_text`): the
@@ -1835,10 +1849,53 @@ impl SseState {
     }
 
     /// Close reasoning sent as text, if it is open: before the answer or a
-    /// tool call.
+    /// tool call. A held partial tag is reasoning; held blank content goes
+    /// out after the close.
     fn close_reasoning(&mut self, tid: &TaskId, send: &dyn Fn(EngineResult<(TaskId, Chunk)>)) {
         if std::mem::take(&mut self.in_reasoning) {
+            self.flush_reasoning(tid, send);
             self.emit(tid, THINK_CLOSE.to_owned(), false, send);
+        }
+        let blank = std::mem::take(&mut self.held_blank);
+        if !blank.is_empty() {
+            self.emit(tid, blank, false, send);
+        }
+    }
+
+    /// Send a reasoning delta as text, with any literal `</think>` in it
+    /// broken up (a zero-width space after the `<` keeps it readable but no
+    /// longer a tag, which would end the reasoning early in the API's
+    /// split). A trailing prefix of the tag is held for the next delta.
+    fn send_reasoning(
+        &mut self,
+        tid: &TaskId,
+        r: &str,
+        send: &dyn Fn(EngineResult<(TaskId, Chunk)>),
+    ) {
+        let mut buf = std::mem::take(&mut self.held_reasoning) + r;
+        buf = buf.replace(THINK_CLOSE, "<\u{200B}/think>");
+        let keep = partial_suffix(&buf, THINK_CLOSE);
+        self.held_reasoning = buf.split_off(buf.len() - keep);
+        if !buf.is_empty() {
+            self.emit(tid, buf, true, send);
+        }
+    }
+
+    /// The stream's end while reasoning may be open: the held partial tag
+    /// is reasoning text; blank content held for an answer that never came
+    /// is dropped. Reasoning still open stays open (no `</think>` is made
+    /// up), so a stream cut short mid-reasoning reads as unfinished
+    /// reasoning.
+    fn end_reasoning(&mut self, tid: &TaskId, send: &dyn Fn(EngineResult<(TaskId, Chunk)>)) {
+        self.flush_reasoning(tid, send);
+        self.held_blank.clear();
+    }
+
+    /// Send the held partial tag as reasoning: it did not become a tag.
+    fn flush_reasoning(&mut self, tid: &TaskId, send: &dyn Fn(EngineResult<(TaskId, Chunk)>)) {
+        let held = std::mem::take(&mut self.held_reasoning);
+        if !held.is_empty() {
+            self.emit(tid, held, true, send);
         }
     }
 
@@ -1900,6 +1957,7 @@ fn finish_sse_stream(
     st: &mut SseState,
     send: &dyn Fn(EngineResult<(TaskId, Chunk)>),
 ) {
+    st.end_reasoning(tid, send);
     if !st.sent_final && st.finish_reason.is_some() {
         let c = st.final_chunk(tid);
         send(Ok((tid.clone(), c)));
@@ -1928,6 +1986,7 @@ fn handle_sse_line(
         return true;
     };
     if data.trim() == "[DONE]" {
+        st.end_reasoning(tid, send);
         let c = st.final_chunk(tid);
         st.sent_final = true;
         send(Ok((tid.clone(), c)));
@@ -1989,36 +2048,7 @@ fn handle_sse_line(
         .as_str()
         .or(v["choices"][0]["text"].as_str())
         .unwrap_or("");
-    // Content first: it ends a streamed call (it is not part of the block).
-    // Each text says whether it takes the tokens counted so far: content
-    // does; call text does not, so a call's tokens ride the final chunk,
-    // which the API's window cut does not end (see `SseState::final_chunk`).
-    let mut texts: Vec<(String, bool)> = Vec::new();
-    if !text.is_empty() {
-        texts.extend(st.close_open_call().map(|t| (t, false)));
-        texts.push((text.to_string(), true));
-    }
-    // Structured tool calls arrive as OpenAI delta.tool_calls fragments
-    // (index + id + function.name + function.arguments pieces, usually
-    // without delta.content); a call's arguments go out as they arrive (see
-    // SseState::tool_call_piece), after any content in the same event.
     let mut active = false;
-    if let Some(calls) = v["choices"][0]["delta"]["tool_calls"].as_array() {
-        active = true;
-        for call in calls {
-            let idx = call["index"].as_u64().unwrap_or(0);
-            let f = call.get("function");
-            texts.extend(
-                st.tool_call_piece(
-                    idx,
-                    f.and_then(|f| f["name"].as_str()),
-                    f.and_then(|f| f["arguments"].as_str()),
-                )
-                .into_iter()
-                .map(|t| (t, false)),
-            );
-        }
-    }
     // reasoning_content deltas carry no visible text but prove the child is
     // alive; the stall clock must hear them or a long reasoning-only stream
     // gets killed at the limit while still generating. With
@@ -2036,19 +2066,57 @@ fn handle_sse_line(
                 st.in_reasoning = true;
                 st.emit(tid, THINK_OPEN.to_owned(), false, send);
             }
-            // A literal `</think>` in the reasoning would end it early in
-            // the API's split; a zero-width space after the `<` keeps it
-            // readable but no longer a tag.
-            st.emit(tid, r.replace(THINK_CLOSE, "<\u{200B}/think>"), true, send);
+            st.send_reasoning(tid, r, send);
         } else {
             active = true;
         }
     }
     // The answer or a tool call ends reasoning sent as text; whitespace
     // alone (a newline before the reasoning) does not start the answer.
-    if !text.trim().is_empty() || v["choices"][0]["delta"]["tool_calls"].is_array() {
+    // An empty `tool_calls` array is not a call.
+    let tool_call = v["choices"][0]["delta"]["tool_calls"]
+        .as_array()
+        .is_some_and(|calls| !calls.is_empty());
+    let mut text = text;
+    if !text.trim().is_empty() || tool_call {
         st.close_reasoning(tid, send);
         st.answer_started = true;
+    } else if st.in_reasoning && !text.is_empty() {
+        // Blank content while reasoning is open would land inside the
+        // reasoning: hold it for the answer (it still pings the stall
+        // clock).
+        st.held_blank.push_str(text);
+        text = "";
+        active = true;
+    }
+    // Content first: it ends a streamed call (it is not part of the block).
+    // Each text says whether it takes the tokens counted so far: content
+    // does; call text does not, so a call's tokens ride the final chunk,
+    // which the API's window cut does not end (see `SseState::final_chunk`).
+    let mut texts: Vec<(String, bool)> = Vec::new();
+    if !text.is_empty() {
+        texts.extend(st.close_open_call().map(|t| (t, false)));
+        texts.push((text.to_string(), true));
+    }
+    // Structured tool calls arrive as OpenAI delta.tool_calls fragments
+    // (index + id + function.name + function.arguments pieces, usually
+    // without delta.content); a call's arguments go out as they arrive (see
+    // SseState::tool_call_piece), after any content in the same event.
+    if let Some(calls) = v["choices"][0]["delta"]["tool_calls"].as_array() {
+        active = true;
+        for call in calls {
+            let idx = call["index"].as_u64().unwrap_or(0);
+            let f = call.get("function");
+            texts.extend(
+                st.tool_call_piece(
+                    idx,
+                    f.and_then(|f| f["name"].as_str()),
+                    f.and_then(|f| f["arguments"].as_str()),
+                )
+                .into_iter()
+                .map(|t| (t, false)),
+            );
+        }
     }
     let stop_str = v["choices"][0]["finish_reason"].as_str();
     if let Some(r) = stop_str {
@@ -2948,6 +3016,11 @@ mod tests {
         out.into_inner()
     }
 
+    /// [`texts`] without the progress pings.
+    fn texts_of(chunks: &[Chunk]) -> Vec<String> {
+        texts(chunks).into_iter().filter(|t| t != ".").collect()
+    }
+
     /// The text of every token chunk, in order, with each progress ping as
     /// `.` and the final as `|`.
     fn texts(chunks: &[Chunk]) -> Vec<String> {
@@ -3064,6 +3137,71 @@ mod tests {
         assert_eq!(
             texts(&chunks),
             ["<think>", "a <\u{200B}/think> b", "</think>", "51", "|"]
+        );
+    }
+
+    /// A `</think>` split across reasoning deltas is neutralised too: its
+    /// start is held until the next delta shows whether it is the tag.
+    #[test]
+    fn sse_reasoning_as_text_neutralises_a_split_closing_tag() {
+        let a = r#"data: {"choices":[{"delta":{"reasoning_content":"a </"}}]}"#;
+        let b = r#"data: {"choices":[{"delta":{"reasoning_content":"think> b"}}]}"#;
+        let chunks = stream(&mut as_text(), &[a, b, ANSWER, STOP], true);
+        let texts = texts(&chunks);
+        let close = texts.iter().position(|t| t == "</think>").unwrap();
+        assert_eq!(texts[0], "<think>");
+        assert_eq!(texts[1..close].concat(), "a <\u{200B}/think> b");
+        assert_eq!(texts[close + 1..], ["51", "|"]);
+        // A held partial tag that turns out not to be one is still sent,
+        // when the reasoning closes or the stream ends inside it.
+        let tail = r#"data: {"choices":[{"delta":{"reasoning_content":"x <"}}]}"#;
+        let chunks = stream(&mut as_text(), &[tail, ANSWER, STOP], true);
+        assert_eq!(texts_of(&chunks).concat(), "<think>x <</think>51|");
+        let chunks = stream(&mut as_text(), &[tail, STOP], true);
+        assert_eq!(texts_of(&chunks).concat(), "<think>x <|");
+    }
+
+    /// Blank content while reasoning is open does not land in the
+    /// reasoning: it is held and sent after `</think>` with the answer,
+    /// or dropped when the stream ends inside the reasoning.
+    #[test]
+    fn sse_reasoning_as_text_holds_blank_content_for_the_answer() {
+        let x = r#"data: {"choices":[{"delta":{"reasoning_content":"x"}}]}"#;
+        let blank = r#"data: {"choices":[{"delta":{"content":"\n\n"}}]}"#;
+        let chunks = stream(&mut as_text(), &[x, blank, ANSWER, STOP], true);
+        let joined = texts_of(&chunks).concat();
+        assert_eq!(joined, "<think>x</think>\n\n51|");
+        // before a tool call, the blank goes out after the close
+        let chunks = stream(&mut as_text(), &[x, blank, CALL, STOP], true);
+        let joined = texts_of(&chunks).concat();
+        assert!(joined.starts_with("<think>x</think>\n\n"), "{joined:?}");
+        // ending inside the reasoning drops it, and a finish riding the
+        // blank delta is kept
+        let chunks = stream(&mut as_text(), &[x, blank, STOP], true);
+        assert_eq!(texts_of(&chunks).concat(), "<think>x|");
+        let blank_stop =
+            r#"data: {"choices":[{"delta":{"content":"\n"},"finish_reason":"length"}]}"#;
+        let chunks = stream(&mut as_text(), &[x, blank_stop], true);
+        assert_eq!(texts_of(&chunks).concat(), "<think>x|");
+        assert_eq!(
+            chunks.last().unwrap().finish_reason,
+            Some(FinishReason::Length)
+        );
+    }
+
+    /// An empty `tool_calls` array is not a tool call: it does not close
+    /// the reasoning.
+    #[test]
+    fn sse_reasoning_as_text_ignores_an_empty_tool_calls_array() {
+        let empty = r#"data: {"choices":[{"delta":{"tool_calls":[]}}]}"#;
+        let chunks = stream(
+            &mut as_text(),
+            &[THINK_1, empty, THINK_2, ANSWER, STOP],
+            true,
+        );
+        assert_eq!(
+            texts_of(&chunks).concat(),
+            "<think>17 times 3 is 51</think>51|"
         );
     }
 
