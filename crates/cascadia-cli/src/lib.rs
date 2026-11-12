@@ -1047,6 +1047,7 @@ impl WorkerArgs {
         api: String,
         prefix_cache_gb: Option<f64>,
         api_max_body_mb: f64,
+        reasoning_format: ReasoningFormat,
         ep_workers: Vec<String>,
         ep_placement: Option<PathBuf>,
         decision_dump: Option<PathBuf>,
@@ -1074,7 +1075,7 @@ impl WorkerArgs {
             default_max_tokens: None,
             default_temperature: None,
             default_top_p: None,
-            reasoning_format: ReasoningFormat::default(),
+            reasoning_format,
             ep_workers,
             ep_worker_index: None,
             ep_worker_count: None,
@@ -1393,6 +1394,7 @@ fn worker_from_run(args: RunArgs) -> WorkerArgs {
         args.api,
         args.prefix_cache_gb,
         args.api_max_body_mb,
+        args.reasoning_format,
         args.ep_workers,
         args.ep_placement,
         args.decision_dump,
@@ -1418,7 +1420,6 @@ fn worker_from_run(args: RunArgs) -> WorkerArgs {
     worker.default_max_tokens = args.default_max_tokens;
     worker.default_temperature = args.default_temperature;
     worker.default_top_p = args.default_top_p;
-    worker.reasoning_format = args.reasoning_format;
     worker
 }
 
@@ -4350,6 +4351,7 @@ mod python_tests {
             ":8000".into(),
             None,
             1.0,
+            ReasoningFormat::default(),
             Vec::new(),
             None,
             None,
@@ -4811,6 +4813,7 @@ mod ov_property_tests {
             "127.0.0.1:8080".into(),
             None,
             1.0,
+            ReasoningFormat::default(),
             Vec::new(),
             None,
             None,
@@ -5338,6 +5341,7 @@ mod engine_failure_tests {
                 ":8000".into(),
                 None,
                 1.0,
+                ReasoningFormat::default(),
                 Vec::new(),
                 None,
                 None,
@@ -5421,6 +5425,7 @@ mod engine_failure_tests {
             ":8000".into(),
             None,
             1.0,
+            ReasoningFormat::default(),
             Vec::new(),
             None,
             None,
@@ -5833,6 +5838,7 @@ mod tests {
             args.api,
             args.prefix_cache_gb,
             args.api_max_body_mb,
+            args.reasoning_format,
             Vec::new(),
             args.ep_placement,
             None,
@@ -5877,6 +5883,7 @@ mod tests {
             args.api,
             args.prefix_cache_gb,
             args.api_max_body_mb,
+            args.reasoning_format,
             Vec::new(),
             args.ep_placement,
             args.decision_dump,
@@ -5930,6 +5937,7 @@ mod tests {
             args.api,
             args.prefix_cache_gb,
             args.api_max_body_mb,
+            args.reasoning_format,
             Vec::new(),
             args.ep_placement,
             args.decision_dump,
@@ -6045,6 +6053,7 @@ mod tests {
             args.api,
             args.prefix_cache_gb,
             args.api_max_body_mb,
+            args.reasoning_format,
             args.ep_workers,
             args.ep_placement,
             None,
@@ -6260,6 +6269,22 @@ mod sycl_llama_flag_tests {
         assert!(build_builder(&a, 0).is_ok());
         let bad = Cli::try_parse_from(base.iter().copied().chain(["--gpu-keepalive-ms", "fast"]));
         assert!(bad.is_err(), "the period is an integer number of ms");
+    }
+
+    /// `run --reasoning-format` reaches the worker args `cmd_worker` reads.
+    #[test]
+    fn run_passes_reasoning_format_to_the_worker() {
+        use cascadia_api::reasoning::ReasoningFormat;
+        let w = worker_from_run(run_args(&[
+            "cascadia",
+            "run",
+            "m",
+            "--reasoning-format",
+            "none",
+        ]));
+        assert_eq!(w.reasoning_format, ReasoningFormat::None);
+        let w = worker_from_run(run_args(&["cascadia", "run", "m"]));
+        assert_eq!(w.reasoning_format, ReasoningFormat::ReasoningContent);
     }
 
     #[test]
@@ -6481,6 +6506,7 @@ mod generation_defaults_tests {
             ":8000".into(),
             None,
             1.0,
+            ReasoningFormat::default(),
             Vec::new(),
             None,
             None,
