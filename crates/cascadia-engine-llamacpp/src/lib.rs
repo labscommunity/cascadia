@@ -1306,6 +1306,9 @@ impl LlamaCppEngine {
                     if let Some(n) = &m.name {
                         v["name"] = serde_json::json!(n);
                     }
+                    if let Some(r) = &m.reasoning_content {
+                        v["reasoning_content"] = serde_json::json!(r);
+                    }
                     v
                 })
                 .collect();
@@ -1355,6 +1358,7 @@ impl LlamaCppEngine {
         };
         let _ = s.set_read_timeout(Some(Duration::from_secs(300)));
         self.socket = s.try_clone().ok();
+        let reasoning_as_text = task.reasoning_as_text;
 
         std::thread::spawn(move || {
             let send = |r: EngineResult<(TaskId, Chunk)>| {
@@ -1411,7 +1415,10 @@ impl LlamaCppEngine {
             }
             // Body is one byte stream of SSE `data: ...` lines, possibly
             // chunk-framed. Read chunk sizes as hex when chunked.
-            let mut st = SseState::default();
+            let mut st = SseState {
+                reasoning_as_text,
+                ..SseState::default()
+            };
             // byte buffer, decoded per complete line: a chunk boundary can
             // split a UTF-8 multibyte character, so never convert per chunk
             let mut leftover = Vec::<u8>::new();
@@ -1458,21 +1465,7 @@ impl LlamaCppEngine {
                     return;
                 }
             }
-            // Clean EOF without a [DONE] line: deliver a pending final so
-            // finish_reason/usage still reach the caller.
-            if !st.sent_final && st.finish_reason.is_some() {
-                let c = st.final_chunk(&tid);
-                send(Ok((tid.clone(), c)));
-            }
-            // Cut off before its finish_reason: there is no final chunk, so
-            // any assembled calls go out alone, ahead of the stream error.
-            for block in st.tool_call_blocks() {
-                let n = st.take_uncounted();
-                send(Ok((
-                    tid.clone(),
-                    Chunk::token(tid.clone(), st.token_id, block).with_n_tokens(n),
-                )));
-            }
+            finish_sse_stream(&tid, &mut st, &send);
         });
     }
 }
@@ -1701,6 +1694,14 @@ struct SseState {
     /// Indexes of the calls streamed, open or closed. A later piece for a
     /// closed one is collected on its own, never written into another call.
     streamed: std::collections::BTreeSet<u64>,
+    /// The task's `reasoning_as_text`: stream reasoning deltas as text
+    /// inside `<think>` / `</think>` rather than only as liveness pings.
+    reasoning_as_text: bool,
+    /// A `<think>` was sent and its `</think>` not yet.
+    in_reasoning: bool,
+    /// The answer (text or a tool call) has started: later reasoning is
+    /// only a liveness ping, as a `<think>` block would land in the answer.
+    answer_started: bool,
 }
 
 /// One tool call assembled from `delta.tool_calls` fragments.
@@ -1722,6 +1723,11 @@ fn streamed_call_prefix(name: &str) -> String {
         serde_json::Value::from(name)
     )
 }
+
+/// What opens and closes reasoning sent as text (`reasoning_as_text`): the
+/// markers the API's reasoning split reads.
+const THINK_OPEN: &str = "<think>";
+const THINK_CLOSE: &str = "</think>";
 
 impl SseState {
     /// The tokens the next emitted token chunk carries (see `uncounted`).
@@ -1807,6 +1813,35 @@ impl SseState {
             .then(|| "}</tool_call>".to_string())
     }
 
+    /// Send `text` as one token chunk. With `counts` it carries the tokens
+    /// counted since the last chunk (content, reasoning sent as text); call
+    /// text and the `<think>` markers carry none. The first chunk of the
+    /// stream carries the prompt count, as the token-streaming engines send
+    /// it, so the API's window cut counts the prompt too.
+    fn emit(
+        &mut self,
+        tid: &TaskId,
+        text: String,
+        counts: bool,
+        send: &dyn Fn(EngineResult<(TaskId, Chunk)>),
+    ) {
+        let n = if counts { self.take_uncounted() } else { 0 };
+        let mut c = Chunk::token(tid.clone(), self.token_id, text).with_n_tokens(n);
+        if let Some(p) = self.prompt_tokens.or(self.timings_prompt_tokens) {
+            c = c.with_first_prompt_tokens(&mut self.prompt_reported, p);
+        }
+        self.token_id += 1;
+        send(Ok((tid.clone(), c)));
+    }
+
+    /// Close reasoning sent as text, if it is open: before the answer or a
+    /// tool call.
+    fn close_reasoning(&mut self, tid: &TaskId, send: &dyn Fn(EngineResult<(TaskId, Chunk)>)) {
+        if std::mem::take(&mut self.in_reasoning) {
+            self.emit(tid, THINK_CLOSE.to_owned(), false, send);
+        }
+    }
+
     /// The streamed call's close, then the collected calls re-encoded as
     /// `<tool_call>` text — the Hermes form the API's parse_tool_calls
     /// already understands — in call order. Drains both: the stream-end
@@ -1853,6 +1888,30 @@ impl SseState {
         c.prompt_tokens = self.prompt_tokens.or(self.timings_prompt_tokens);
         c.completion_tokens = self.completion_tokens.or(self.predicted_tokens);
         c
+    }
+}
+
+/// A clean EOF without a `[DONE]` line: deliver a pending final so
+/// finish_reason/usage still reach the caller. Reasoning sent as text that
+/// is still open stays open (no `</think>` is made up), so a stream cut
+/// short mid-reasoning reads as unfinished reasoning.
+fn finish_sse_stream(
+    tid: &TaskId,
+    st: &mut SseState,
+    send: &dyn Fn(EngineResult<(TaskId, Chunk)>),
+) {
+    if !st.sent_final && st.finish_reason.is_some() {
+        let c = st.final_chunk(tid);
+        send(Ok((tid.clone(), c)));
+    }
+    // Cut off before its finish_reason: there is no final chunk, so
+    // any assembled calls go out alone, ahead of the stream error.
+    for block in st.tool_call_blocks() {
+        let n = st.take_uncounted();
+        send(Ok((
+            tid.clone(),
+            Chunk::token(tid.clone(), st.token_id, block).with_n_tokens(n),
+        )));
     }
 }
 
@@ -1962,15 +2021,34 @@ fn handle_sse_line(
     }
     // reasoning_content deltas carry no visible text but prove the child is
     // alive; the stall clock must hear them or a long reasoning-only stream
-    // gets killed at the limit while still generating
-    if v["choices"][0]["delta"]["reasoning_content"]
-        .as_str()
-        .is_some_and(|s| !s.is_empty())
-        || v["choices"][0]["delta"]["reasoning"]
-            .as_str()
-            .is_some_and(|s| !s.is_empty())
-    {
-        active = true;
+    // gets killed at the limit while still generating. With
+    // `reasoning_as_text` they are sent as text inside <think>…</think>
+    // instead, which the stall clock hears as well.
+    let reasoning = [
+        &v["choices"][0]["delta"]["reasoning_content"],
+        &v["choices"][0]["delta"]["reasoning"],
+    ]
+    .into_iter()
+    .find_map(|r| r.as_str().filter(|s| !s.is_empty()));
+    if let Some(r) = reasoning {
+        if st.reasoning_as_text && !st.answer_started {
+            if !st.in_reasoning {
+                st.in_reasoning = true;
+                st.emit(tid, THINK_OPEN.to_owned(), false, send);
+            }
+            // A literal `</think>` in the reasoning would end it early in
+            // the API's split; a zero-width space after the `<` keeps it
+            // readable but no longer a tag.
+            st.emit(tid, r.replace(THINK_CLOSE, "<\u{200B}/think>"), true, send);
+        } else {
+            active = true;
+        }
+    }
+    // The answer or a tool call ends reasoning sent as text; whitespace
+    // alone (a newline before the reasoning) does not start the answer.
+    if !text.trim().is_empty() || v["choices"][0]["delta"]["tool_calls"].is_array() {
+        st.close_reasoning(tid, send);
+        st.answer_started = true;
     }
     let stop_str = v["choices"][0]["finish_reason"].as_str();
     if let Some(r) = stop_str {
@@ -1991,18 +2069,9 @@ fn handle_sse_line(
     }
     // One event can send several chunks (a streamed call's close, content,
     // call pieces): content carries the tokens counted since the last chunk
-    // and call text none; the first chunk of the stream carries the prompt
-    // count.
+    // and call text none (see `SseState::emit`).
     for (t, counts) in texts {
-        let n = if counts { st.take_uncounted() } else { 0 };
-        let mut c = Chunk::token(tid.clone(), st.token_id, t).with_n_tokens(n);
-        // the prompt count on the first token, as the token-streaming engines
-        // send it, so the API's window cut counts the prompt too
-        if let Some(p) = st.prompt_tokens.or(st.timings_prompt_tokens) {
-            c = c.with_first_prompt_tokens(&mut st.prompt_reported, p);
-        }
-        st.token_id += 1;
-        send(Ok((tid.clone(), c)));
+        st.emit(tid, t, counts, send);
     }
     true
 }
@@ -2862,6 +2931,165 @@ mod tests {
         assert_eq!(total, 38);
     }
 
+    /// Every chunk `lines` produce through one stream state, then `[DONE]`
+    /// (unless `done` is false: the stream just ends, as on a clean EOF).
+    fn stream(st: &mut SseState, lines: &[&str], done: bool) -> Vec<Chunk> {
+        let tid = "t".to_owned();
+        let out = std::cell::RefCell::new(Vec::new());
+        let send = |r: EngineResult<(TaskId, Chunk)>| out.borrow_mut().push(r.unwrap().1);
+        for line in lines {
+            handle_sse_line(line, &tid, st, &send);
+        }
+        if done {
+            handle_sse_line("data: [DONE]", &tid, st, &send);
+        } else {
+            finish_sse_stream(&tid, st, &send);
+        }
+        out.into_inner()
+    }
+
+    /// The text of every token chunk, in order, with each progress ping as
+    /// `.` and the final as `|`.
+    fn texts(chunks: &[Chunk]) -> Vec<String> {
+        chunks
+            .iter()
+            .map(|c| {
+                if c.is_final {
+                    "|".to_owned()
+                } else if c.text.is_empty() {
+                    ".".to_owned()
+                } else {
+                    c.text.clone()
+                }
+            })
+            .collect()
+    }
+
+    const THINK_1: &str = r#"data: {"choices":[{"delta":{"reasoning_content":"17 times 3"}}]}"#;
+    const THINK_2: &str = r#"data: {"choices":[{"delta":{"reasoning":" is 51"}}]}"#;
+    const ANSWER: &str = r#"data: {"choices":[{"delta":{"content":"51"}}]}"#;
+    const CALL: &str = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"calc","arguments":"{}"}}]}}]}"#;
+    const STOP: &str = r#"data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"completion_tokens":9}}"#;
+
+    fn as_text() -> SseState {
+        SseState {
+            reasoning_as_text: true,
+            ..SseState::default()
+        }
+    }
+
+    /// With `reasoning_as_text`, reasoning deltas stream as text inside
+    /// `<think>`…`</think>`, closed before the answer; the markers, like
+    /// every fragment, count no tokens.
+    #[test]
+    fn sse_reasoning_as_text_frames_reasoning_before_the_answer() {
+        let chunks = stream(&mut as_text(), &[THINK_1, THINK_2, ANSWER, STOP], true);
+        assert_eq!(
+            texts(&chunks),
+            ["<think>", "17 times 3", " is 51", "</think>", "51", "|"]
+        );
+        let mut total = 0;
+        for c in &chunks {
+            c.accumulate_tokens(&mut total);
+        }
+        assert_eq!(total, 9, "only the usage counts");
+    }
+
+    /// Reasoning then a tool call: `</think>` comes as the call starts,
+    /// before its streamed text; the final chunk closes the call.
+    #[test]
+    fn sse_reasoning_as_text_closes_before_a_tool_call() {
+        let chunks = stream(&mut as_text(), &[THINK_1, CALL, STOP], true);
+        assert_eq!(
+            texts(&chunks),
+            [
+                "<think>",
+                "17 times 3",
+                "</think>",
+                r#"<tool_call>{"name":"calc","arguments":{}"#,
+                "|"
+            ]
+        );
+        assert_eq!(chunks.last().unwrap().text, "}</tool_call>");
+    }
+
+    /// A stream that ends while still reasoning is left open, at `[DONE]`
+    /// or at a clean EOF: a length stop mid-reasoning is then an incomplete
+    /// reasoning item, as on other engines.
+    #[test]
+    fn sse_reasoning_as_text_stays_open_at_the_end() {
+        for done in [true, false] {
+            let chunks = stream(&mut as_text(), &[THINK_1, STOP], done);
+            assert_eq!(
+                texts(&chunks),
+                ["<think>", "17 times 3", "|"],
+                "done: {done}"
+            );
+        }
+    }
+
+    /// Reasoning after the answer has started is only a liveness ping: a
+    /// second `<think>` would land in the answer.
+    #[test]
+    fn sse_reasoning_as_text_frames_one_block() {
+        let more = r#"data: {"choices":[{"delta":{"content":" exactly"}}]}"#;
+        let chunks = stream(
+            &mut as_text(),
+            &[THINK_1, ANSWER, THINK_2, more, STOP],
+            true,
+        );
+        assert_eq!(
+            texts(&chunks),
+            [
+                "<think>",
+                "17 times 3",
+                "</think>",
+                "51",
+                ".",
+                " exactly",
+                "|"
+            ]
+        );
+        // Nor does reasoning after an answer that started without any.
+        let chunks = stream(&mut as_text(), &[ANSWER, THINK_1, STOP], true);
+        assert_eq!(texts(&chunks), ["51", ".", "|"]);
+    }
+
+    /// A literal `</think>` inside the reasoning is broken up, so it cannot
+    /// end the reasoning early in the API's split.
+    #[test]
+    fn sse_reasoning_as_text_neutralises_a_closing_tag() {
+        let think = r#"data: {"choices":[{"delta":{"reasoning_content":"a </think> b"}}]}"#;
+        let chunks = stream(&mut as_text(), &[think, ANSWER, STOP], true);
+        assert_eq!(
+            texts(&chunks),
+            ["<think>", "a <\u{200B}/think> b", "</think>", "51", "|"]
+        );
+    }
+
+    /// Whitespace before the reasoning does not start the answer: it is
+    /// passed through and the reasoning is still framed.
+    #[test]
+    fn sse_reasoning_as_text_ignores_leading_whitespace() {
+        let blank = r#"data: {"choices":[{"delta":{"content":"\n"}}]}"#;
+        let chunks = stream(&mut as_text(), &[blank, THINK_1, ANSWER, STOP], true);
+        assert_eq!(
+            texts(&chunks),
+            ["\n", "<think>", "17 times 3", "</think>", "51", "|"]
+        );
+    }
+
+    /// Without the flag, reasoning is only a liveness ping, as before.
+    #[test]
+    fn sse_reasoning_without_the_flag_is_a_ping() {
+        let chunks = stream(
+            &mut SseState::default(),
+            &[THINK_1, THINK_2, ANSWER, STOP],
+            true,
+        );
+        assert_eq!(texts(&chunks), [".", ".", "51", "|"]);
+    }
+
     #[test]
     fn sse_without_authoritative_usage_does_not_fabricate_total() {
         let tid = "t".to_owned();
@@ -3678,6 +3906,52 @@ mod unix_tests {
             assert_eq!(chunks[0].1.text, "ok", "unset={unset}");
             server.join().unwrap();
         }
+    }
+
+    /// An assistant turn's replayed reasoning is forwarded as its
+    /// `reasoning_content`, for the GGUF template to place.
+    #[test]
+    fn engine_forwards_an_assistant_turns_reasoning_content() {
+        let (port, server) = mock_server(|req, s| {
+            let req = String::from_utf8_lossy(req);
+            let body: serde_json::Value =
+                serde_json::from_str(req.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+            assert_eq!(body["messages"][1]["role"], "assistant", "{body}");
+            assert_eq!(body["messages"][1]["content"], "51", "{body}");
+            assert_eq!(
+                body["messages"][1]["reasoning_content"], "17 times 3",
+                "{body}"
+            );
+            assert!(
+                body["messages"][0].get("reasoning_content").is_none(),
+                "{body}"
+            );
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+            s.write_all(head.as_bytes()).unwrap();
+            for p in [
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n",
+                "data: [DONE]\n",
+            ] {
+                s.write_all(chunked(p).as_bytes()).unwrap();
+            }
+            s.write_all(b"0\r\n\r\n").unwrap();
+        });
+        let mut task = chat_task();
+        task.messages.push(ChatTurn {
+            role: "assistant".into(),
+            content: "51".into(),
+            reasoning_content: Some("17 times 3".into()),
+            ..Default::default()
+        });
+        task.messages.push(ChatTurn {
+            role: "user".into(),
+            content: "and 18?".into(),
+            ..Default::default()
+        });
+        let mut engine = test_engine(port);
+        engine.submit(task).unwrap();
+        assert!(drain(&mut engine).last().unwrap().1.is_final);
+        server.join().unwrap();
     }
 
     #[test]
