@@ -3888,7 +3888,7 @@ async fn chat_completions(
         };
     let mut usage = Usage::new(prompt_tokens, completion_tokens);
     usage.completion_tokens_details.reasoning_tokens = counter
-        .armed()
+        .saw_reasoning()
         .then(|| counter.reasoning_tokens(completion_tokens));
     // A parsed tool call overrides `stop`. A generation cut at its limit
     // keeps `length` and still carries the calls that came out whole, as
@@ -4848,10 +4848,10 @@ impl StreamSplit {
     }
 
     /// `completion_tokens_details.reasoning_tokens` for the usage chunk:
-    /// set whenever the split is armed (thinking on).
+    /// set only when the reply had a reasoning block.
     fn reasoning_tokens(&self, completion: u32) -> Option<u32> {
         self.counter
-            .armed()
+            .saw_reasoning()
             .then(|| self.counter.reasoning_tokens(completion))
     }
 }
@@ -5056,7 +5056,9 @@ impl TextStream {
                 continue;
             }
             // Items of the reasoning (and of the tags) never go out.
-            let _ = self.logprobs.release(consumed.saturating_sub(released.len()));
+            let _ = self
+                .logprobs
+                .release(consumed.saturating_sub(released.len()));
             let logprobs = if finish.is_some() {
                 self.logprobs.finish(released.len())
             } else {
@@ -5426,7 +5428,9 @@ impl ToolStream {
         } else {
             let legacy = self.legacy_functions;
             let thinking = self.splitter_thinking();
-            let splitter = self.splitter.get_or_insert_with(|| ToolStreamSplitter::new(thinking));
+            let splitter = self
+                .splitter
+                .get_or_insert_with(|| ToolStreamSplitter::new(thinking));
             match splitter.finish("") {
                 ToolStreamEnd::Content(content) => {
                     out.push_str(&self.meta.chat_chunk(
@@ -8657,7 +8661,7 @@ mod tests {
                 request["prompt"] = serde_json::json!("hi");
             } else {
                 request["messages"] = serde_json::json!([{"role":"user","content":"hi"}]);
-                // Thinking on adds `completion_tokens_details`; this test is
+                // A reply that reasons adds `completion_tokens_details`; this test is
                 // about the totals.
                 request["enable_thinking"] = serde_json::json!(false);
             }
@@ -13023,10 +13027,8 @@ level={{ effort_map[eff] }}";
         assert_eq!(finishes, ["tool_calls"], "{rest}");
         let usage = events.last().unwrap();
         assert!(usage["choices"].as_array().unwrap().is_empty(), "{rest}");
-        // Thinking is on by default: the split counts, and there is none.
-        let mut want = crate::stream_shape::usage_json(5, 3);
-        want["completion_tokens_details"]["reasoning_tokens"] = 0.into();
-        assert_eq!(usage["usage"], want);
+        // Thinking is on by default, but the reply never reasoned: no count.
+        assert_eq!(usage["usage"], crate::stream_shape::usage_json(5, 3));
     }
 
     /// The running `usage.completion_tokens` of each chunk of a stream sent
@@ -19070,7 +19072,9 @@ level={{ effort_map[eff] }}";
         assert_eq!(m["content"], "<think> plan </think> answer ");
         assert!(m.get("reasoning_content").is_none(), "{body}");
         assert!(
-            body["usage"].get("completion_tokens_details").is_none(),
+            body["usage"]["completion_tokens_details"]
+                .get("reasoning_tokens")
+                .is_none(),
             "{body}"
         );
     }
@@ -19212,20 +19216,45 @@ level={{ effort_map[eff] }}";
     }
 
     #[tokio::test]
-    async fn thinking_on_reply_without_think_counts_zero_reasoning_tokens() {
-        let (status, body) = post_chat(
-            make_app().await,
-            serde_json::json!({"model":"mock-model","messages":[{"role":"user","content":"hello world"}]}),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        let m = &body["choices"][0]["message"];
-        assert_eq!(m["content"], "hello world ");
-        assert!(m.get("reasoning_content").is_none(), "{body}");
-        assert_eq!(
-            body["usage"]["completion_tokens_details"]["reasoning_tokens"],
-            0
-        );
+    async fn thinking_on_reply_without_think_has_no_details() {
+        for app in [make_app().await, make_app_reasoning_none().await] {
+            let (status, body) = post_chat(
+                app,
+                serde_json::json!({"model":"mock-model","messages":[{"role":"user","content":"hello world"}]}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let m = &body["choices"][0]["message"];
+            assert_eq!(m["content"], "hello world ");
+            assert!(m.get("reasoning_content").is_none(), "{body}");
+            assert!(
+                body["usage"]["completion_tokens_details"]
+                    .get("reasoning_tokens")
+                    .is_none(),
+                "{body}"
+            );
+        }
+    }
+
+    /// A streamed reply that never reasoned carries no details either, in
+    /// both formats.
+    #[tokio::test]
+    async fn thinking_on_stream_without_think_has_no_details() {
+        for app in [
+            gated_app_released(&["hello ", "world"]).await,
+            gated_app_reasoning_none(&["hello ", "world"]).await,
+        ] {
+            let body = post_stream(app, plain_stream_body(None, true)).await;
+            let events = sse_events(&body);
+            let usage = &events.last().unwrap()["usage"];
+            assert!(usage["completion_tokens"].as_u64().is_some(), "{body}");
+            assert!(
+                usage["completion_tokens_details"]
+                    .get("reasoning_tokens")
+                    .is_none(),
+                "{body}"
+            );
+        }
     }
 
     /// Inkling's special-token thinking framing reaches the split as

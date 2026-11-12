@@ -156,9 +156,14 @@ impl StreamMeta {
         let mut delta = delta;
         if !self.role_sent {
             self.role_sent = true;
-            let says_something = ["content", "reasoning_content", "tool_calls", "function_call"]
-                .iter()
-                .any(|k| delta.contains_key(*k));
+            let says_something = [
+                "content",
+                "reasoning_content",
+                "tool_calls",
+                "function_call",
+            ]
+            .iter()
+            .any(|k| delta.contains_key(*k));
             if !says_something {
                 delta.insert("content".into(), "".into());
             }
