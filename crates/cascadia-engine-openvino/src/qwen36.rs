@@ -47,6 +47,7 @@ use tokenizers::Tokenizer;
 use tracing::{error, info, warn};
 
 use crate::pass_timing::{ms, PassTiming};
+use crate::qwen36_profile::{self as profile, ProfileState};
 
 /// Hidden width of shard trees exported before `manifest.hidden_size`
 /// existed (the Qwen3.6-35B-A3B surgery, hidden 2048). Newer manifests
@@ -886,11 +887,20 @@ impl Builder for Qwen36Builder {
             );
             0
         };
+        // `--ov-config PERF_COUNT=YES` compiled the stages with per-op counters, which is what the
+        // profile's one-off per-stage OpenVINO dump reads (`Runtime::profiling()`).
+        let perf_count = self
+            .ov_properties
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("PERF_COUNT") && v.eq_ignore_ascii_case("YES"));
+        let profiling = profile::profile_enabled();
         info!(
             budget_gib = prefix_cache_bytes >> 30,
             im_start = ?self.im_start_id,
             max_ctx = ?self.max_ctx,
-            "qwen35 prefix cache"
+            profile = profiling,
+            perf_count,
+            "qwen35 prefix cache / profile"
         );
         let stages: Vec<OvStage> = self
             .stages
@@ -973,6 +983,8 @@ impl Builder for Qwen36Builder {
             timing: PassTiming::default(),
             last_timing: None,
             pass_started: None,
+            prof: profiling.then(ProfileState::default),
+            perf_count,
         }))
     }
 }
@@ -1030,6 +1042,9 @@ impl OvStage {
     }
     fn request_state(&self) -> cascadia_ov_genai_shim::Result<RequestState> {
         ov_stage_call!(self, request_state())
+    }
+    fn profiling(&self) -> cascadia_ov_genai_shim::Result<String> {
+        ov_stage_call!(self, profiling())
     }
     fn cancel(&mut self) -> cascadia_ov_genai_shim::Result<()> {
         ov_stage_call!(self, cancel())
@@ -1959,6 +1974,12 @@ pub struct Qwen36Engine {
     last_timing: Option<PassTiming>,
     /// Single box: when the pass being served was popped from `pending` (`PassTiming::total`).
     pass_started: Option<Instant>,
+    /// `CASCADIA_QWEN36_PROFILE=1` accumulators (`qwen36_profile`); `None` ⇒ no timing on the
+    /// hot path.
+    prof: Option<ProfileState>,
+    /// Stages compiled with `PERF_COUNT=YES` (`--ov-config PERF_COUNT=YES`), so the profile's
+    /// one-off dump after the 8th decode step can read `Runtime::profiling()`.
+    perf_count: bool,
 }
 
 /// In-flight task state. `step()` advances one token per call so the
@@ -2230,6 +2251,7 @@ enum InFrame {
 impl Qwen36Engine {
     /// Embed a token span: [1, n] ids -> flattened [1, n, hidden] f32.
     fn embed_seq(&mut self, toks: &[u32]) -> EngineResult<Vec<f32>> {
+        let t_emb = self.prof.is_some().then(Instant::now);
         let emb = self
             .emb
             .as_mut()
@@ -2271,6 +2293,9 @@ impl Qwen36Engine {
                 self.hidden
             )));
         }
+        if let (Some(p), Some(t)) = (self.prof.as_mut(), t_emb) {
+            p.embed_last_us = t.elapsed().as_micros() as u64;
+        }
         Ok(f32_from_le(&bytes))
     }
 
@@ -2295,6 +2320,8 @@ impl Qwen36Engine {
         let width = self.hidden;
         let zeros_embeds = vec![0f32; n * width];
         let first_global = self.rank == 0;
+        let profiling = self.prof.is_some();
+        let mut stage_times: Vec<(u64, u64, u64)> = Vec::new();
         let mut hidden: Vec<f32> = embeds.to_vec();
         let n_stages = self.stages.len();
         let want_fh = self.want_final_hidden && self.final_hidden_output && self.owns_head();
@@ -2369,7 +2396,18 @@ impl Qwen36Engine {
                 final_hidden = Some(f32_from_le(&fh));
             }
             hidden = f32_from_le(&bytes);
-            self.timing.host_copy += t_out.elapsed();
+            let out_elapsed = t_out.elapsed();
+            self.timing.host_copy += out_elapsed;
+            if profiling {
+                stage_times.push((
+                    (t_inf - t_in).as_micros() as u64,
+                    (t_out - t_inf).as_micros() as u64,
+                    out_elapsed.as_micros() as u64,
+                ));
+            }
+        }
+        if let Some(p) = self.prof.as_mut() {
+            p.stage_last = stage_times;
         }
         self.last_final_hidden = final_hidden;
         Ok(hidden)
@@ -2698,6 +2736,7 @@ impl Qwen36Engine {
         } else {
             0.0
         };
+        self.prof_task_end(&t.task_id);
         // Which branch `reset_all` will take, sampled before the call clears
         // `state_restored`. With the prefix cache always on, every warm turn
         // pays `recreate_request()` per stage — `reset_s` is what that costs.
@@ -2907,6 +2946,7 @@ impl Qwen36Engine {
             reason = %reason,
             "qwen36 task failed"
         );
+        self.prof_task_end(&t.task_id);
         self.scrub_pending = true;
         let chunk = Chunk::error(t.task_id.clone(), reason).with_warm_prefix(t.warm_prefix);
         vec![(t.task_id, chunk)]
@@ -3171,22 +3211,27 @@ impl Qwen36Engine {
         );
         let phase = ExchangePhase::new();
         let ph = &phase;
-        self.run_exchange(&h, "TOKEN", Late::Skip, ph, async move {
-            let mut g = downstream.lock().await;
-            g.send_raw(&frame_header(FRAME_FORWARD, epoch, t0 as u32))
-                .await?;
-            g.send_prefill_hidden(&tensor).await?;
-            let (kind, e, _) = recv_reply_header(&mut *g, ph, drain, FRAME_TOKEN, epoch).await?;
-            if kind != FRAME_TOKEN || e != epoch {
-                return Err(TransportError::SocketClosed);
-            }
-            let tb = g.recv_raw(8).await?;
-            Ok((
-                i32::from_be_bytes([tb[0], tb[1], tb[2], tb[3]]),
-                u32::from_be_bytes([tb[4], tb[5], tb[6], tb[7]]),
-            ))
-        })
-        .map_err(map_wire)
+        let t_rtt = self.prof.is_some().then(Instant::now);
+        let r = self
+            .run_exchange(&h, "TOKEN", Late::Skip, ph, async move {
+                let mut g = downstream.lock().await;
+                g.send_raw(&frame_header(FRAME_FORWARD, epoch, t0 as u32))
+                    .await?;
+                g.send_prefill_hidden(&tensor).await?;
+                let (kind, e, _) =
+                    recv_reply_header(&mut *g, ph, drain, FRAME_TOKEN, epoch).await?;
+                if kind != FRAME_TOKEN || e != epoch {
+                    return Err(TransportError::SocketClosed);
+                }
+                let tb = g.recv_raw(8).await?;
+                Ok((
+                    i32::from_be_bytes([tb[0], tb[1], tb[2], tb[3]]),
+                    u32::from_be_bytes([tb[4], tb[5], tb[6], tb[7]]),
+                ))
+            })
+            .map_err(map_wire);
+        self.prof_record_rtt(t_rtt, r.as_ref().ok().map(|(_, us)| *us));
+        r
     }
 
     /// Rank 0 wrapper: token + the round-trip's wire share in ms (RTT
@@ -3857,6 +3902,7 @@ impl Qwen36Engine {
                     if reanchored {
                         warn!(task = %task_id, "decode diverged from the emitted prefix; re-anchored (delta dropped)");
                     }
+                    self.prof_decode_step(&[("wire.net", wire_ms * 1000.0)]);
                     vec![(
                         task_id.clone(),
                         Chunk::token(task_id, next as i64, delta).with_token_ids(vec![next as i64]),
@@ -3881,6 +3927,7 @@ impl Qwen36Engine {
             .clone()
             .ok_or_else(|| EngineError::Backend("last rank has no upstream".into()))?;
         let h = self.handle()?;
+        let t_wait = self.prof.is_some().then(Instant::now);
         let frame = run_async(&h, async move {
             let mut g = upstream.lock().await;
             let hb = g.recv_raw(12).await?;
@@ -3978,6 +4025,7 @@ impl Qwen36Engine {
             }
         })
         .map_err(map_wire)?;
+        let up_wait_us = t_wait.map(|t| t.elapsed().as_micros() as f64);
 
         let is_last = self.rank == self.total - 1;
         match frame {
@@ -4038,6 +4086,9 @@ impl Qwen36Engine {
                 // "everything downstream of you is at position 0". A
                 // failed downstream reset = no ack = task fails loud at
                 // rank 0 (reset protocol).
+                // A relay has no task boundary of its own: the span since the previous RESET is
+                // its "task" for the profile summary.
+                self.prof_task_end(&TaskId::from(format!("epoch-{epoch}")));
                 self.reset_all();
                 // A stage abandoned by this reset's recovery. No RESET_ACK: the stage
                 // exits (connection-fatal) and its closed socket fails the head's exchange now.
@@ -4266,19 +4317,19 @@ impl Qwen36Engine {
                 // infer; they report their own share, so rank 0's
                 // RTT-minus-infer stays the chain's true wire share.
                 let own_us = infer_started.elapsed().as_micros().min(u32::MAX as u128) as u32;
+                let mut sample_us = 0f64;
                 let (next, downstream_us) = if is_last {
+                    let t_sample = self.prof.is_some().then(Instant::now);
                     let logits = if self.last_logits_only {
                         out
                     } else {
                         let row = out.len() / n;
                         out[(n - 1) * row..].to_vec()
                     };
-                    let next = logits
-                        .iter()
-                        .enumerate()
-                        .max_by(|a, b| a.1.total_cmp(b.1))
-                        .map(|(i, _)| i as i32)
-                        .unwrap_or(0);
+                    let next = argmax(&logits) as i32;
+                    if let Some(t) = t_sample {
+                        sample_us = t.elapsed().as_micros() as f64;
+                    }
                     // Decision pass: gather this span's hidden rows and keep the logits row
                     // the head reads. Gated on a pending decision, so chat pays nothing.
                     if self.pending_decision.is_some() {
@@ -4309,7 +4360,13 @@ impl Qwen36Engine {
                     g.send_raw(&next.to_be_bytes()).await?;
                     g.send_raw(&infer_us.to_be_bytes()).await
                 })
-                .map_err(map_wire)
+                .map_err(map_wire)?;
+                // Decode frames only (T=1): a prefill chunk's timings would skew the per-token
+                // summary (its pass is overwritten by the next, never recorded).
+                if n == 1 {
+                    self.prof_relay_step(up_wait_us, sample_us);
+                }
+                Ok(())
             }
         }
     }
@@ -4738,13 +4795,11 @@ impl Qwen36Engine {
             if t.gen_ids.len() >= t.max_tokens {
                 return self.finalize(FinishReason::Length);
             }
-            let next = t
-                .logits
-                .iter()
-                .enumerate()
-                .max_by(|a, b| a.1.total_cmp(b.1))
-                .map(|(i, _)| i as u32)
-                .unwrap_or(0);
+            let t_sample = self.prof.is_some().then(Instant::now);
+            let next = argmax(&t.logits);
+            if let (Some(p), Some(ts)) = (self.prof.as_mut(), t_sample) {
+                p.acc.record("sample", ts.elapsed().as_micros() as f64);
+            }
             if self.eos.contains(&next) {
                 return self.finalize(FinishReason::Stop);
             }
@@ -4774,6 +4829,7 @@ impl Qwen36Engine {
                     if reanchored {
                         warn!(task = %task_id, "decode diverged from the emitted prefix; re-anchored (delta dropped)");
                     }
+                    self.prof_decode_step(&[]);
                     vec![(
                         task_id.clone(),
                         Chunk::token(task_id, next as i64, delta).with_token_ids(vec![next as i64]),
@@ -4783,6 +4839,100 @@ impl Qwen36Engine {
                     warn!(task = %task_id, error = %e, "decode failed");
                     self.fail_local(format!("decode failed: {e}"))
                 }
+            }
+        }
+    }
+}
+
+/// Index of the largest value (first on ties; 0 for an empty row).
+fn argmax(row: &[f32]) -> u32 {
+    row.iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .map(|(i, _)| i as u32)
+        .unwrap_or(0)
+}
+
+// -------- per-token profiling (`CASCADIA_QWEN36_PROFILE=1`, see `qwen36_profile`) --------
+//
+// Every hook is a no-op when `prof` is `None`; the callers only take an `Instant` when it is
+// `Some`, so the unprofiled hot path runs no clock reads.
+impl Qwen36Engine {
+    /// A downstream FORWARD→TOKEN exchange returned: its round trip (`down.rtt`) and the wire
+    /// share, RTT minus the peer-reported infer time (`down.wire`).
+    fn prof_record_rtt(&mut self, started: Option<Instant>, infer_us: Option<u32>) {
+        if let (Some(p), Some(t)) = (self.prof.as_mut(), started) {
+            let rtt_us = t.elapsed().as_micros() as f64;
+            p.acc.record("down.rtt", rtt_us);
+            if let Some(us) = infer_us {
+                p.acc.record("down.wire", (rtt_us - us as f64).max(0.0));
+            }
+        }
+    }
+
+    /// One decode step finished on this rank: fold the pass's embed / per-stage timings plus
+    /// `extra` samples in, log the periodic summary, and fire the one-off `PERF_COUNT` dump.
+    fn prof_decode_step(&mut self, extra: &[(&str, f64)]) {
+        let rank = self.rank;
+        let perf_count = self.perf_count;
+        let Some(p) = self.prof.as_mut() else {
+            return;
+        };
+        let (summary_due, dump_due) = p.end_step(extra, perf_count);
+        if summary_due {
+            info!(rank, steps = p.task_steps, summary = %p.acc.summary(), "qwen36 profile (p50/p95 per decode step)");
+        }
+        if dump_due {
+            self.dump_stage_profiles();
+        }
+    }
+
+    /// Relay-rank step hook for one decode frame: the wait for the upstream frame (`up.wait`)
+    /// and, on the last rank, the argmax time (`sample`), plus the pass's stage timings.
+    fn prof_relay_step(&mut self, up_wait_us: Option<f64>, sample_us: f64) {
+        if self.prof.is_none() {
+            return;
+        }
+        let mut extra: Vec<(&str, f64)> = Vec::with_capacity(2);
+        if let Some(w) = up_wait_us {
+            extra.push(("up.wait", w));
+        }
+        if sample_us > 0.0 {
+            extra.push(("sample", sample_us));
+        }
+        self.prof_decode_step(&extra);
+    }
+
+    /// Final summary for the task (rank 0 / single-box) or for the span since the last RESET
+    /// (relays), then clear the accumulators.
+    fn prof_task_end(&mut self, task_id: &TaskId) {
+        let rank = self.rank;
+        if let Some(p) = self.prof.as_mut() {
+            if !p.acc.is_empty() {
+                info!(task = %task_id, rank, steps = p.task_steps, summary = %p.acc.summary(), "qwen36 profile (task)");
+            }
+            p.reset();
+        }
+    }
+
+    /// Per-stage OpenVINO per-op profile of the LAST inference (`PERF_COUNT=YES`): total real
+    /// vs cpu time, executed node count, and the top node types by real time — the same
+    /// aggregation as `runtime.rs`'s `dump_decode_profile`, one block per local stage.
+    fn dump_stage_profiles(&mut self) {
+        let rank = self.rank;
+        for (j, st) in self.stages.iter().enumerate() {
+            match st.profiling() {
+                Ok(tsv) => {
+                    for line in profile::summarize_ov_profile(&tsv, profile::OV_PROFILE_TOP_TYPES) {
+                        info!(rank, stage = j, "qwen36 ov profile: {line}");
+                    }
+                }
+                Err(e) => warn!(
+                    rank,
+                    stage = j,
+                    error = %e,
+                    "qwen36 ov profile unavailable (stages need --ov-config PERF_COUNT=YES)"
+                ),
             }
         }
     }
@@ -4913,6 +5063,7 @@ impl Engine for Qwen36Engine {
             self.active = None;
             self.want_final_hidden = false;
             self.last_final_hidden = None;
+            self.prof_task_end(task_id);
             // A prefix-cache hit restores over the live requests without its own reset, so the
             // only certified restore sequence is reset → prime → set_state: reset here rather
             // than leaving the cancelled task's state in place.
@@ -5661,6 +5812,8 @@ mod tests {
             timing: PassTiming::default(),
             last_timing: None,
             pass_started: None,
+            prof: None,
+            perf_count: false,
         }
     }
 
@@ -7330,6 +7483,9 @@ mod tests {
             } else {
                 RequestState::Busy
             })
+        }
+        pub(super) fn profiling(&self) -> cascadia_ov_genai_shim::Result<String> {
+            Ok(String::new())
         }
         pub(super) fn cancel(&mut self) -> cascadia_ov_genai_shim::Result<()> {
             self.events.lock().unwrap().push("cancel");
