@@ -2843,6 +2843,136 @@ mod tests {
         }
     }
 
+    /// Scripted `LLMPipeline`: answers every generate with `result` and every
+    /// count with `count`, recording what it was asked.
+    #[derive(Default)]
+    struct MockLlmState {
+        templated: Vec<bool>,
+        counted_with_special: Vec<bool>,
+    }
+
+    struct MockLlm {
+        st: Arc<Mutex<MockLlmState>>,
+        generated_tokens: u32,
+        count: u32,
+    }
+
+    impl StatefulPipe for MockLlm {
+        fn generate(&self, _prompt: &str, cfg: &GenConfig) -> Result<GenResult, OvError> {
+            self.st.lock().unwrap().templated.push(cfg.prompt_templated);
+            Ok(GenResult {
+                text: "an answer".into(),
+                generated_tokens: self.generated_tokens,
+                // No reason reported: the counts decide (see stateful_finish).
+                finish: CbFinish::Unknown,
+                prompt_tokens: None,
+            })
+        }
+        fn count_tokens(&self, _text: &str, add_special_tokens: bool) -> Option<u32> {
+            self.st
+                .lock()
+                .unwrap()
+                .counted_with_special
+                .push(add_special_tokens);
+            Some(self.count)
+        }
+    }
+
+    fn mock_llm_engine(
+        st: &Arc<Mutex<MockLlmState>>,
+        generated_tokens: u32,
+        count: u32,
+    ) -> OvGenaiEngine {
+        OvGenaiEngine {
+            pipe: Box::new(MockLlm {
+                st: st.clone(),
+                generated_tokens,
+                count,
+            }),
+            speculative_k: 0,
+            prompt_lookup_ngram: 0,
+            prompt_pretemplated: true,
+            prompt_token_limit: 0,
+            pending: Vec::new(),
+            max_tokens_default: 256,
+            context_window: None,
+        }
+    }
+
+    fn final_chunk(e: &mut OvGenaiEngine, t: GenerationTask) -> Chunk {
+        e.submit(t).unwrap();
+        let mut out = e.step().unwrap();
+        assert_eq!(out.len(), 1);
+        out.remove(0).1
+    }
+
+    /// Whether the reply hit the token cap comes from the tokens ov-genai
+    /// generated, not from re-tokenizing the decoded text (which can merge
+    /// differently); the re-tokenized count stays the usage figure.
+    #[test]
+    fn llm_finish_at_the_cap_follows_the_generated_tokens() {
+        let st = Arc::new(Mutex::new(MockLlmState::default()));
+        let mut e = mock_llm_engine(&st, 8, 7);
+        let chunk = final_chunk(&mut e, task("t1", 8));
+        assert_eq!(chunk.finish_reason, Some(FinishReason::Length));
+        assert_eq!(chunk.n_tokens, Some(7));
+
+        // Short of the cap is a stop, whatever the re-tokenized count says.
+        let mut e = mock_llm_engine(&st, 5, 8);
+        let chunk = final_chunk(&mut e, task("t2", 8));
+        assert_eq!(chunk.finish_reason, Some(FinishReason::Stop));
+
+        // No generated count from the pipeline: the re-tokenized one decides.
+        let mut e = mock_llm_engine(&st, 0, 8);
+        let chunk = final_chunk(&mut e, task("t3", 8));
+        assert_eq!(chunk.finish_reason, Some(FinishReason::Length));
+    }
+
+    /// The LLM engine asks for a templated prompt to be encoded without
+    /// special tokens only when the task says the API templated it, and
+    /// counts the prompt the same way; generated text never gets them.
+    #[test]
+    fn llm_a_templated_prompt_is_encoded_and_counted_without_special_tokens() {
+        let st = Arc::new(Mutex::new(MockLlmState::default()));
+        let mut e = mock_llm_engine(&st, 3, 3);
+        for (i, flag) in [None, Some(false), Some(true)].into_iter().enumerate() {
+            let t = GenerationTask {
+                prompt_pretemplated: flag,
+                ..task(&format!("t{i}"), 8)
+            };
+            assert_eq!(final_chunk(&mut e, t).prompt_tokens, Some(3));
+        }
+        let st = st.lock().unwrap();
+        assert_eq!(st.templated, vec![false, false, true]);
+        // Per step: the prompt (counted before generate, for the window
+        // cap), then the generated text.
+        assert_eq!(
+            st.counted_with_special,
+            vec![true, false, true, false, false, false]
+        );
+    }
+
+    /// Skipping ov-genai's template and encoding without special tokens are
+    /// separate: a raw prompt the engine does not template (`/v1/completions`)
+    /// still gets its BOS, and a templated flag alone never skips the
+    /// template.
+    #[test]
+    fn prompt_templated_needs_the_template_skipped() {
+        for (skip, templated, want_skip, want_templated) in [
+            (false, false, false, false),
+            (false, true, false, false),
+            (true, false, true, false),
+            (true, true, true, true),
+        ] {
+            let cfg = build_gen_config(0, 0, skip, templated, 16, 0.0, &SamplingParams::default());
+            assert_eq!(
+                (cfg.skip_chat_template, cfg.prompt_templated),
+                (want_skip, want_templated),
+                "skip: {skip}, templated: {templated}"
+            );
+        }
+    }
+
     /// A prompt the API's template rendered already carries the template's
     /// BOS: it is encoded, and counted, without adding special tokens again.
     /// Any other prompt keeps the pipeline's own encoding.
