@@ -134,6 +134,10 @@ mod sys {
             cfg: *mut cascadia_genconfig_t,
             enabled: i32,
         );
+        pub fn cascadia_genconfig_set_prompt_templated(
+            cfg: *mut cascadia_genconfig_t,
+            enabled: i32,
+        );
         pub fn cascadia_genconfig_set_top_p(cfg: *mut cascadia_genconfig_t, v: f32);
         pub fn cascadia_genconfig_set_top_k(cfg: *mut cascadia_genconfig_t, v: u32);
         pub fn cascadia_genconfig_set_frequency_penalty(cfg: *mut cascadia_genconfig_t, v: f32);
@@ -147,6 +151,7 @@ mod sys {
             out_text: *mut *mut c_char,
             out_token_count: *mut u32,
             out_finish_reason: *mut i32,
+            out_prompt_tokens: *mut u32,
         ) -> c_int;
 
         pub fn cascadia_free_string(s: *mut c_char);
@@ -186,12 +191,14 @@ mod sys {
         pub fn cascadia_cb_count_tokens(
             handle: *mut cascadia_cb_pipeline_t,
             text: *const c_char,
+            add_special_tokens: i32,
             out_count: *mut u32,
         ) -> c_int;
         pub fn cascadia_cb_count_request_tokens(
             handle: *mut cascadia_cb_pipeline_t,
             text: *const c_char,
             apply_chat_template: i32,
+            prompt_templated: i32,
             out_count: *mut u32,
         ) -> c_int;
 
@@ -204,6 +211,7 @@ mod sys {
         pub fn cascadia_tokenizer_count_tokens(
             tok: *mut cascadia_tokenizer_t,
             text: *const c_char,
+            add_special_tokens: i32,
             out_count: *mut u32,
         ) -> c_int;
 
@@ -409,6 +417,7 @@ unsafe fn native_genconfig(cfg: &GenConfig) -> Result<*mut sys::cascadia_genconf
         raw_cfg,
         if cfg.skip_chat_template { 0 } else { 1 },
     );
+    sys::cascadia_genconfig_set_prompt_templated(raw_cfg, i32::from(cfg.prompt_templated));
     // OpenAI-compatible sampling knobs (#14). top_p / penalties take
     // their OV defaults (1.0 / 0.0) when unset; top_k=0 and seed=None
     // keep the GenerationConfig defaults (forward only when explicitly
@@ -681,6 +690,7 @@ impl LlmPipeline {
             let mut text_p: *mut c_char = ptr::null_mut();
             let mut tok_count: u32 = 0;
             let mut finish: i32 = 0;
+            let mut prompt_tokens: u32 = 0;
             let rc = sys::cascadia_pipeline_generate(
                 self.handle,
                 prompt_c.as_ptr(),
@@ -688,6 +698,7 @@ impl LlmPipeline {
                 &mut text_p,
                 &mut tok_count,
                 &mut finish,
+                &mut prompt_tokens,
             );
             sys::cascadia_genconfig_destroy(raw_cfg);
             if rc != 0 || text_p.is_null() {
@@ -699,7 +710,7 @@ impl LlmPipeline {
                 text,
                 generated_tokens: tok_count,
                 finish: CbFinish::from_code(finish),
-                prompt_tokens: None,
+                prompt_tokens: (prompt_tokens > 0).then_some(prompt_tokens),
             })
         }
     }
@@ -744,7 +755,6 @@ impl LlmPipeline {
 
     #[cfg(feature = "openvino")]
     pub fn count_tokens(&self, text: &str, add_special_tokens: bool) -> Option<u32> {
-        let _ = add_special_tokens;
         let text_c = cstr(text).ok()?;
         unsafe {
             let tok = sys::cascadia_pipeline_get_tokenizer(self.handle);
@@ -754,7 +764,12 @@ impl LlmPipeline {
             // Always destroy the borrowed tokenizer handle, even on
             // count failure — otherwise we leak heap on every call.
             let mut out: u32 = 0;
-            let rc = sys::cascadia_tokenizer_count_tokens(tok, text_c.as_ptr(), &mut out);
+            let rc = sys::cascadia_tokenizer_count_tokens(
+                tok,
+                text_c.as_ptr(),
+                i32::from(add_special_tokens),
+                &mut out,
+            );
             sys::cascadia_tokenizer_destroy(tok);
             if rc != 0 {
                 return None;
@@ -1091,11 +1106,16 @@ impl CbPipeline {
     /// [`LlmPipeline::count_tokens`] for `add_special_tokens`.
     #[cfg(feature = "openvino")]
     pub fn count_tokens(&self, text: &str, add_special_tokens: bool) -> Option<u32> {
-        let _ = add_special_tokens;
         let text_c = cstr(text).ok()?;
         let mut out: u32 = 0;
-        let rc =
-            unsafe { sys::cascadia_cb_count_tokens(self.inner.ptr, text_c.as_ptr(), &mut out) };
+        let rc = unsafe {
+            sys::cascadia_cb_count_tokens(
+                self.inner.ptr,
+                text_c.as_ptr(),
+                i32::from(add_special_tokens),
+                &mut out,
+            )
+        };
         if rc != 0 {
             None
         } else {
@@ -1104,7 +1124,12 @@ impl CbPipeline {
     }
 
     #[cfg(not(feature = "openvino"))]
-    pub fn count_request_tokens(&self, _text: &str, _apply_chat_template: bool) -> Option<u32> {
+    pub fn count_request_tokens(
+        &self,
+        _text: &str,
+        _apply_chat_template: bool,
+        _prompt_templated: bool,
+    ) -> Option<u32> {
         None
     }
 
@@ -1112,9 +1137,15 @@ impl CbPipeline {
     /// under a config with `apply_chat_template` (`!GenConfig::skip_chat_template`):
     /// the rendered chat template when it applies one. The scheduler's
     /// per-iteration token budget is checked against this length, not the raw
-    /// prompt's. None when the tokenizer fails.
+    /// prompt's. `prompt_templated` is [`GenConfig::prompt_templated`]: the
+    /// prompt is encoded without special tokens. None when the tokenizer fails.
     #[cfg(feature = "openvino")]
-    pub fn count_request_tokens(&self, text: &str, apply_chat_template: bool) -> Option<u32> {
+    pub fn count_request_tokens(
+        &self,
+        text: &str,
+        apply_chat_template: bool,
+        prompt_templated: bool,
+    ) -> Option<u32> {
         let text_c = cstr(text).ok()?;
         let mut out: u32 = 0;
         let rc = unsafe {
@@ -1122,6 +1153,7 @@ impl CbPipeline {
                 self.inner.ptr,
                 text_c.as_ptr(),
                 i32::from(apply_chat_template),
+                i32::from(prompt_templated),
                 &mut out,
             )
         };

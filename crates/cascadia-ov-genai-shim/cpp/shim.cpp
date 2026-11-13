@@ -217,6 +217,9 @@ struct cascadia_pipeline_t {
 };
 struct cascadia_genconfig_t {
     ov::genai::GenerationConfig cfg;
+    // The prompt is the model's chat template already rendered, carrying the
+    // template's own special tokens: encode it without adding them again.
+    bool prompt_templated = false;
 };
 
 namespace {
@@ -284,8 +287,17 @@ bool engine_templates(const ov::genai::GenerationConfig& cfg, const ov::genai::T
 }
 
 // The prompt-token count the generate paths feed: see encode_bos_rendered.
-uint32_t prompt_token_count(ov::genai::Tokenizer& tok, const std::string& text) {
-    auto enc = encode_bos_rendered(tok, text);
+// `add_special_tokens` false counts text that already carries them (a prompt
+// the API templated, see cascadia_genconfig_set_prompt_templated) or
+// generated text: encoded without special tokens.
+uint32_t prompt_token_count(
+    ov::genai::Tokenizer& tok, const std::string& text, bool add_special_tokens) {
+    std::optional<ov::genai::TokenizedInputs> enc;
+    if (!add_special_tokens) {
+        enc = tok.encode(text, ov::AnyMap{{"add_special_tokens", false}});
+    } else {
+        enc = encode_bos_rendered(tok, text);
+    }
     const auto& ids = enc ? enc->input_ids : tok.encode(text).input_ids;
     const auto& shape = ids.get_shape();
     return shape.empty() ? 0 : static_cast<uint32_t>(shape.back());
@@ -302,8 +314,16 @@ uint32_t prompt_token_count(ov::genai::Tokenizer& tok, const std::string& text) 
 // changes the output and here it changed nothing. So when the caller asked for
 // templating it is rendered here; otherwise the untouched string overload keeps
 // its exact behaviour.
+//
+// `prompt_templated`: the task says the API rendered the template, so the
+// prompt is encoded as GenAI encodes its own rendered template (no special
+// tokens).
 std::optional<ov::genai::TokenizedInputs> cb_request_inputs(
-    ov::genai::Tokenizer& tok, const std::string& prompt, bool apply_chat_template) {
+    ov::genai::Tokenizer& tok, const std::string& prompt, bool apply_chat_template,
+    bool prompt_templated) {
+    if (prompt_templated) {
+        return tok.encode(prompt, ov::AnyMap{{"add_special_tokens", false}});
+    }
     if (apply_chat_template && !tok.get_chat_template().empty()) {
         ov::genai::ChatHistory history(std::vector<ov::AnyMap>{
             {{"role", std::string("user")}, {"content", prompt}}});
@@ -401,6 +421,45 @@ static bool abandon_request(std::shared_ptr<ov::InferRequest>& req) noexcept {
     g_leaked_requests.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
+
+namespace {
+
+// A rendered chat template already starts with the model's BOS. GenAI's string
+// entry points encode their prompt with special tokens added, which prepends a
+// second one: a silently degraded prompt. Encode it the way GenAI encodes its
+// own rendered template instead.
+ov::genai::TokenizedInputs encode_templated(ov::genai::Tokenizer& tok, const std::string& prompt) {
+    return tok.encode(prompt, ov::AnyMap{{"add_special_tokens", false}});
+}
+
+// VLMPipeline (2026.4) takes only text, which it encodes with special tokens
+// added when apply_chat_template is off. So for a templated prompt drop the
+// leading BOS text, but only when that encoding demonstrably doubles it (two
+// BOS ids up front): a tokenizer that adds no BOS, or a template without one,
+// keeps the prompt untouched.
+std::string without_bos_the_tokenizer_adds(ov::genai::Tokenizer& tok, const std::string& prompt) {
+    const std::string bos = tok.get_bos_token();
+    const int64_t bos_id = tok.get_bos_token_id();
+    if (bos.empty() || bos_id < 0 || prompt.compare(0, bos.size(), bos) != 0) {
+        return prompt;
+    }
+    const ov::Tensor ids = tok.encode(prompt).input_ids;
+    if (ids.get_size() >= 2 && ids.get_element_type() == ov::element::i64) {
+        const int64_t* p = ids.data<const int64_t>();
+        if (p[0] == bos_id && p[1] == bos_id) return prompt.substr(bos.size());
+    }
+    return prompt;
+}
+
+uint32_t input_tokens(ov::genai::PerfMetrics& m) {
+    try {
+        return static_cast<uint32_t>(m.get_num_input_tokens());
+    } catch (...) {
+        return 0;
+    }
+}
+
+}  // namespace
 
 extern "C" {
 
@@ -581,6 +640,9 @@ void cascadia_genconfig_set_max_ngram_size(cascadia_genconfig_t* cfg, uint32_t v
 void cascadia_genconfig_set_apply_chat_template(cascadia_genconfig_t* cfg, int32_t enabled) {
     if (cfg) cfg->cfg.apply_chat_template = enabled != 0;
 }
+void cascadia_genconfig_set_prompt_templated(cascadia_genconfig_t* cfg, int32_t enabled) {
+    if (cfg) cfg->prompt_templated = enabled != 0;
+}
 // OpenAI-compatible sampling knobs (#14). All map to standard public fields
 // of ov::genai::GenerationConfig; trivial assignments that cannot throw.
 void cascadia_genconfig_set_top_p(cascadia_genconfig_t* cfg, float v) {
@@ -601,7 +663,8 @@ void cascadia_genconfig_set_rng_seed(cascadia_genconfig_t* cfg, uint64_t v) {
 
 int32_t cascadia_pipeline_generate(
     cascadia_pipeline_t* handle, const char* prompt, const cascadia_genconfig_t* cfg,
-    char** out_text, uint32_t* out_token_count, int32_t* out_finish_reason) {
+    char** out_text, uint32_t* out_token_count, int32_t* out_finish_reason,
+    uint32_t* out_prompt_tokens) {
     if (!handle || (!handle->pipe && !handle->vlm) || !prompt || !out_text) {
         set_last_error("null arg in pipeline_generate"); return 1;
     }
@@ -609,16 +672,23 @@ int32_t cascadia_pipeline_generate(
         std::string text;
         uint32_t generated = 0;
         int32_t finish = CASCADIA_CB_FINISH_NONE;
+        uint32_t prompt_tokens = 0;
+        const bool templated = cfg && cfg->prompt_templated;
         if (handle->vlm) {
             // Text-only generate on a VLM-layout export; no image tensors.
             // Keep the model's multi-EOS stop tokens (see merge_genconfig).
             ov::genai::GenerationConfig gen_cfg =
                 merge_genconfig(handle->vlm->get_generation_config(), cfg);
+            std::string vlm_prompt(prompt);
+            if (templated) {
+                ov::genai::Tokenizer tok = handle->vlm->get_tokenizer();
+                vlm_prompt = without_bos_the_tokenizer_adds(tok, vlm_prompt);
+            }
             // StreamerVariant{} default-constructs its FIRST alternative —
             // an empty std::function — which fast-fails (0xc0000409) when
             // invoked. Pass monostate explicitly: "no streamer".
             ov::genai::VLMDecodedResults results = handle->vlm->generate(
-                std::string(prompt), std::vector<ov::Tensor>{}, gen_cfg,
+                vlm_prompt, std::vector<ov::Tensor>{}, gen_cfg,
                 ov::genai::StreamerVariant{std::monostate{}});
             text = results.texts.empty() ? std::string{} : results.texts[0];
             finish = first_finish_code(results.finish_reasons);
@@ -626,13 +696,21 @@ int32_t cascadia_pipeline_generate(
                 generated = static_cast<uint32_t>(
                     results.perf_metrics.get_num_generated_tokens());
             } catch (...) { generated = 0; }
+            prompt_tokens = input_tokens(results.perf_metrics);
         } else {
             ov::genai::GenerationConfig gen_cfg =
                 merge_genconfig(handle->pipe->get_generation_config(), cfg);
             ov::genai::Tokenizer tok = handle->pipe->get_tokenizer();
             const std::string p(prompt);
             std::optional<ov::genai::TokenizedInputs> enc;
-            if (!engine_templates(gen_cfg, tok)) enc = encode_bos_rendered(tok, p);
+            if (templated) {
+                // The task says the API rendered the chat template: encode it
+                // as GenAI encodes its own rendered template (no special
+                // tokens), so its BOS is the template's only one.
+                enc = encode_templated(tok, p);
+            } else if (!engine_templates(gen_cfg, tok)) {
+                enc = encode_bos_rendered(tok, p);
+            }
             if (enc) {
                 // Already-rendered prompt: generate from its ids so BOS is not
                 // added twice, and decode the way the string overload does.
@@ -643,6 +721,7 @@ int32_t cascadia_pipeline_generate(
                     generated = static_cast<uint32_t>(
                         results.perf_metrics.get_num_generated_tokens());
                 } catch (...) { generated = 0; }
+                prompt_tokens = input_tokens(results.perf_metrics);
             } else {
                 ov::genai::DecodedResults results = handle->pipe->generate(p, gen_cfg);
                 text = results;
@@ -651,6 +730,7 @@ int32_t cascadia_pipeline_generate(
                     generated = static_cast<uint32_t>(
                         results.perf_metrics.get_num_generated_tokens());
                 } catch (...) { generated = 0; }
+                prompt_tokens = input_tokens(results.perf_metrics);
             }
         }
         if (text.size() > MAX_GENERATED_TEXT_BYTES) {
@@ -669,6 +749,9 @@ int32_t cascadia_pipeline_generate(
         }
         if (out_finish_reason) {
             *out_finish_reason = finish;
+        }
+        if (out_prompt_tokens) {
+            *out_prompt_tokens = prompt_tokens;
         }
         return 0;
     } catch (const std::exception& e) {
@@ -754,7 +837,8 @@ int32_t cascadia_cb_add_request(
         // The request's config plus the model's stop tokens (see merge_genconfig).
         const auto eff_cfg = merge_genconfig(handle->pipe->get_config(), cfg);
         if (auto enc = cb_request_inputs(
-                *handle->tok, std::string(prompt), eff_cfg.apply_chat_template)) {
+                *handle->tok, std::string(prompt), eff_cfg.apply_chat_template,
+                cfg->prompt_templated)) {
             h->handle = handle->pipe->add_request(request_id, enc->input_ids, eff_cfg);
         } else {
             h->handle =
@@ -912,13 +996,15 @@ int32_t cascadia_cb_handle_cancel(cascadia_cb_handle_t* handle) {
 void cascadia_cb_handle_destroy(cascadia_cb_handle_t* handle) { delete handle; }
 
 int32_t cascadia_cb_count_tokens(
-    cascadia_cb_pipeline_t* handle, const char* text, uint32_t* out_count) {
+    cascadia_cb_pipeline_t* handle, const char* text, int32_t add_special_tokens,
+    uint32_t* out_count) {
     if (!handle || !handle->tok || !text || !out_count) {
         set_last_error("null arg in cb_count_tokens");
         return 1;
     }
     try {
-        *out_count = prompt_token_count(*handle->tok, std::string(text));
+        *out_count =
+            prompt_token_count(*handle->tok, std::string(text), add_special_tokens != 0);
         return 0;
     } catch (const std::exception& e) {
         set_last_error(e);
@@ -931,14 +1017,15 @@ int32_t cascadia_cb_count_tokens(
 
 int32_t cascadia_cb_count_request_tokens(
     cascadia_cb_pipeline_t* handle, const char* text, int32_t apply_chat_template,
-    uint32_t* out_count) {
+    int32_t prompt_templated, uint32_t* out_count) {
     if (!handle || !handle->tok || !text || !out_count) {
         set_last_error("null arg in cb_count_request_tokens");
         return 1;
     }
     try {
         const std::string prompt(text);
-        auto enc = cb_request_inputs(*handle->tok, prompt, apply_chat_template != 0);
+        auto enc = cb_request_inputs(
+            *handle->tok, prompt, apply_chat_template != 0, prompt_templated != 0);
         // nullopt: add_request takes the string overload, which encodes like this.
         const auto& ids = enc ? enc->input_ids : handle->tok->encode(prompt).input_ids;
         const auto& shape = ids.get_shape();
@@ -974,16 +1061,22 @@ cascadia_tokenizer_t* cascadia_pipeline_get_tokenizer(cascadia_pipeline_t* handl
 void cascadia_tokenizer_destroy(cascadia_tokenizer_t* tok) { delete tok; }
 
 int32_t cascadia_tokenizer_count_tokens(
-    cascadia_tokenizer_t* tok, const char* text, uint32_t* out_count) {
+    cascadia_tokenizer_t* tok, const char* text, int32_t add_special_tokens,
+    uint32_t* out_count) {
     if (!tok || !text || !out_count) {
         set_last_error("null arg in tokenizer_count_tokens"); return 1;
     }
     try {
         if (tok->vlm) {
-            const auto& shape = tok->tok.encode(std::string(text)).input_ids.get_shape();
+            const auto& shape =
+                tok->tok
+                    .encode(
+                        std::string(text),
+                        ov::AnyMap{{"add_special_tokens", add_special_tokens != 0}})
+                    .input_ids.get_shape();
             *out_count = shape.empty() ? 0 : static_cast<uint32_t>(shape.back());
         } else {
-            *out_count = prompt_token_count(tok->tok, std::string(text));
+            *out_count = prompt_token_count(tok->tok, std::string(text), add_special_tokens != 0);
         }
         return 0;
     } catch (const std::exception& e) {
