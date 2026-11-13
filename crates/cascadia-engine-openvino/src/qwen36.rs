@@ -6184,6 +6184,7 @@ mod tests {
                 require_warm: false,
                 needs_snapshot: false,
             }),
+            client_streams: false,
         }
     }
 

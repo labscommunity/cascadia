@@ -496,6 +496,8 @@ async fn run_passes(
             tenant: String::new(),
             resume_token_ids: None,
             decision: Some(pass.readout.clone()),
+            // One final chunk carrying the readout; nothing is streamed.
+            client_streams: false,
         };
         let started = std::time::Instant::now();
         let mut stream = match runner.run_pass(task).await {

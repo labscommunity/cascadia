@@ -158,6 +158,14 @@ pub struct GenerationTask {
     /// `decision_unsupported:`-prefixed error.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision: Option<crate::DecisionReadout>,
+    /// Whether the client reads this answer as a stream (`"stream": true`).
+    /// An engine that can stream its writes uses it to pick the route: a
+    /// client that does not stream gets the engine's exact final text in one
+    /// chunk, never text assembled from streamed pieces. Defaults to `false`
+    /// (not streaming) for callers that don't set it; an engine that does not
+    /// stream its writes ignores it.
+    #[serde(default)]
+    pub client_streams: bool,
 }
 
 /// See `resume_token_ids`: `Some([])` on the wire normalizes to `None`.
@@ -235,6 +243,7 @@ impl GenerationTask {
             tenant: String::new(), // LOCAL_NS — see the field doc
             resume_token_ids: None,
             decision: None,
+            client_streams: false,
         }
     }
 
@@ -257,6 +266,13 @@ impl GenerationTask {
 
     pub fn with_sampling(mut self, sampling: SamplingParams) -> Self {
         self.sampling = sampling;
+        self
+    }
+
+    /// Set whether the client reads the answer as a stream.
+    #[must_use]
+    pub fn with_client_streams(mut self, client_streams: bool) -> Self {
+        self.client_streams = client_streams;
         self
     }
 }
@@ -282,6 +298,7 @@ mod tests {
             tenant: String::new(),
             resume_token_ids: None,
             decision: None,
+            client_streams: false,
         };
         let json = serde_json::to_string(&t).unwrap();
         let back: GenerationTask = serde_json::from_str(&json).unwrap();
