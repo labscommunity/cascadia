@@ -3568,6 +3568,9 @@ async fn cmd_worker(args: WorkerArgs) -> Result<()> {
             cfg.engine_template = t.engine_template;
         }
         cfg.engine_name = engine_name(args.engine).to_owned();
+        // ov-genai wraps a prompt the API did not template (no template, or
+        // the legacy text after a render error) in the model's own template.
+        cfg.engine_templates_raw_prompts = matches!(args.engine, EngineKind::OvGenai);
         cfg.reasoning_format = args.reasoning_format;
         // Chat's pool and decision admission, sized and checked before the model load.
         cfg.max_concurrent_requests = max_concurrent_requests;
