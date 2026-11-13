@@ -2116,12 +2116,12 @@ fn ovgenai_chat_template(model: &str) -> cascadia_api::ChatTemplateConfig {
 }
 
 /// Whether the API will render ov-genai's prompts through the model's chat
-/// template, so the engine should skip ov-genai's own apply by default.
+/// template, so the engine should skip ov-genai's own apply by default: a
+/// template file is present and builds, by the same build the API runs. Chat
+/// requests also carry their own flag (a render error at request time falls
+/// back to untemplated text); this default covers the rest.
 fn ovgenai_prompt_pretemplated(model: &str) -> bool {
-    ovgenai_chat_template(model)
-        .template
-        .as_deref()
-        .is_some_and(cascadia_api::chat_template_is_parseable)
+    cascadia_api::chat_template_builds(&ovgenai_chat_template(model))
 }
 
 /// ov-genai renders with the template inside its tokenizer IR, but the API
