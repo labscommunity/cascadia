@@ -3411,9 +3411,10 @@ async fn cmd_worker(args: WorkerArgs) -> Result<()> {
         // to the legacy "role: content" join if the file or fields are
         // missing.
         let chat_template = match args.engine {
-            // ov-genai: render the template API-side so enable_thinking is
-            // honored; the engine sets apply_chat_template=false so ov-genai
-            // doesn't double-wrap (build_builder mirrors via with_prompt_pretemplated).
+            // ov-genai: render the template API-side for every request so the
+            // system prompt, history, tools and enable_thinking all reach it;
+            // the engine sets apply_chat_template=false so ov-genai doesn't
+            // double-wrap (build_builder mirrors via with_prompt_pretemplated).
             EngineKind::OvGenai => {
                 let template = ovgenai_chat_template(&args.model);
                 if ovgenai_template_unprobed(&template) {
@@ -3508,13 +3509,10 @@ async fn cmd_worker(args: WorkerArgs) -> Result<()> {
             warn!(temperature = defaults.temperature, "{w}");
         }
         cfg.generation_defaults = defaults;
-        // ov-genai: always render the full chat template API-side (system prompt,
-        // multi-turn history, tools, enable_thinking, reasoning_effort) when a
-        // template loaded; build_builder mirrors this via with_prompt_pretemplated
-        // so ov-genai skips its own single-turn template apply.
-        cfg.defer_template_on_thinking = false;
-        // ...and when that template refuses a tool-less request, serve the
-        // last user turn alone, as ov-genai did before (see the field).
+        // ov-genai: the API renders the model's template for every request
+        // (build_builder mirrors this with with_prompt_pretemplated). When that
+        // template refuses a tool-less request, serve the last user turn alone,
+        // as ov-genai did before (see the field).
         cfg.single_turn_on_template_reject = matches!(args.engine, EngineKind::OvGenai);
         // sycl-llama's child renders the GGUF template itself (the engine
         // forwards the structured turns + tools); the API-side render is

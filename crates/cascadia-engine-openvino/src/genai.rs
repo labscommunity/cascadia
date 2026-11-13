@@ -49,8 +49,8 @@ pub struct OvGenaiBuilder {
     pub draft_device: Option<String>,
     pub speculative_k: u32,
     pub prompt_lookup_ngram: u32,
-    /// True when the API pre-renders the model's chat template (so the engine
-    /// tells ov-genai to skip its internal apply — lets `enable_thinking` work).
+    /// True when the API pre-renders the model's chat template, so the engine
+    /// tells ov-genai to skip its internal apply (thinking on or off).
     pub prompt_pretemplated: bool,
     /// Continuous batching (#20): serve concurrent requests through one
     /// `ContinuousBatchingPipeline` instead of one-generation-per-`step()`.
@@ -651,7 +651,6 @@ impl Engine for OvGenaiEngine {
         let cfg = self.gen_config(
             /*max_tokens*/ 4,
             /*temperature*/ 0.0,
-            /*enable_thinking*/ false,
             &SamplingParams::default(),
         );
         match self.pipe.generate("Hi", &cfg) {
@@ -720,12 +719,7 @@ impl Engine for OvGenaiEngine {
         // The pipeline does not stop at the window itself; capped here,
         // `stateful_finish` below reports `length` there.
         let max_new = stateful_max_new(max_new, prompt_tokens, self.context_window);
-        let cfg = self.gen_config(
-            max_new,
-            task.temperature,
-            task.enable_thinking,
-            &task.sampling,
-        );
+        let cfg = self.gen_config(max_new, task.temperature, &task.sampling);
 
         let started = Instant::now();
         let result = match self.pipe.generate(&task.prompt, &cfg) {
@@ -975,7 +969,6 @@ impl Engine for OvGenaiCbEngine {
             self.prompt_pretemplated,
             /*max_tokens*/ 4,
             /*temperature*/ 0.0,
-            /*enable_thinking*/ false,
             &SamplingParams::default(),
         );
         let CbPipeSlot::Ready(pipe) = &self.pipe else {
@@ -1093,7 +1086,6 @@ impl Engine for OvGenaiCbEngine {
             self.prompt_pretemplated,
             max_tokens,
             task.temperature,
-            task.enable_thinking,
             &task.sampling,
         );
         let request_id = self.next_request_id;
@@ -1365,7 +1357,6 @@ fn build_gen_config(
     prompt_pretemplated: bool,
     max_tokens: u32,
     temperature: f32,
-    _enable_thinking: bool,
     sampling: &SamplingParams,
 ) -> GenConfig {
     let do_sample = temperature > 0.0;
@@ -1427,7 +1418,6 @@ impl OvGenaiEngine {
         &self,
         max_tokens: u32,
         temperature: f32,
-        enable_thinking: bool,
         sampling: &SamplingParams,
     ) -> GenConfig {
         build_gen_config(
@@ -1436,7 +1426,6 @@ impl OvGenaiEngine {
             self.prompt_pretemplated,
             max_tokens,
             temperature,
-            enable_thinking,
             sampling,
         )
     }
@@ -2756,6 +2745,20 @@ mod tests {
         assert!(matches!(res, Err(EngineError::NotLoaded)));
     }
 
+    /// ov-genai skips its own template exactly when the API rendered the
+    /// prompt (the config no longer depends on the request's thinking
+    /// switch); otherwise it wraps the raw text itself.
+    #[test]
+    fn skip_chat_template_follows_a_pretemplated_prompt() {
+        for pretemplated in [true, false] {
+            let cfg = build_gen_config(0, 0, pretemplated, 16, 0.0, &SamplingParams::default());
+            assert_eq!(
+                cfg.skip_chat_template, pretemplated,
+                "pretemplated: {pretemplated}"
+            );
+        }
+    }
+
     #[test]
     fn tokenizer_irs_are_required() {
         let dir = tempfile::tempdir().unwrap();
@@ -2813,12 +2816,12 @@ mod tests {
 
     #[test]
     fn build_gen_config_skips_chat_template_when_pretemplated_even_with_thinking() {
+        // The config no longer takes the thinking switch: a pretemplated
+        // prompt skips ov-genai's apply whatever the request's thinking.
         let sampling = SamplingParams::default();
-        let cfg_think = build_gen_config(0, 0, true, 128, 0.0, true, &sampling);
-        assert!(cfg_think.skip_chat_template);
-        let cfg_nothink = build_gen_config(0, 0, true, 128, 0.0, false, &sampling);
-        assert!(cfg_nothink.skip_chat_template);
-        let cfg_raw = build_gen_config(0, 0, false, 128, 0.0, true, &sampling);
+        let cfg = build_gen_config(0, 0, true, 128, 0.0, &sampling);
+        assert!(cfg.skip_chat_template);
+        let cfg_raw = build_gen_config(0, 0, false, 128, 0.0, &sampling);
         assert!(!cfg_raw.skip_chat_template);
     }
 }
