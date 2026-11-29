@@ -82,7 +82,12 @@ in `cascadia-transport`: connected, cancel-safe reads, prompt failure on every
 operation, in order, fresh on every attach. The transport applies no nodelay,
 tuning or keepalive to them (call `set_nodelay(true)` on a `TcpStream`
 yourself); a peer that dies silently is caught only by the frame-start idle
-ceiling (900 s by default) unless the embedder notices first.
+ceiling (900 s by default) unless the embedder notices first. The runner
+warms the engine up inside `start_with_streams`, and a dist_spec driver's
+warmup runs one spec-decode round over its downstream: start the next stage
+and run its relay loop before starting the driver (separate `cascadia worker`
+processes do this on their own), or the driver's start waits on a reply no
+one sends, until that idle ceiling.
 
 **Link death.** There is no link-death event: the embedder watches its own
 ends, and treats a link as dead when its end sees EOF or a write error (the
@@ -98,7 +103,14 @@ TCP/UDS they re-link in place, see **Worker links in TCP mode**). Heads
 neither probe nor re-dial an injected downstream before a task's RESET: a
 dropped one fails the task with `NotConnected` until re-attached, and a
 gemma4 head whose injected downstream closed does not fail the engine for
-good (it does over TCP, where nothing would re-link it). A sparse-moe, OvMoe or pipeline worker that latches on a
+good (it does over TCP, where nothing would re-link it). qwen36 does the same
+on every rank: an injected downstream that dies or loses frame alignment
+(EOF, broken pipe, a reply cut mid-frame, a stale-reply flood) is closed
+together with an injected upstream and leaves `engine_failure()` unset. The
+task that hit it fails with that exchange's own error (e.g. "qwen36 pipeline
+RESET not acked: <transport error>"); every later task fails at once with a
+"not connected ... waiting for re-attach" error, and a relay parks, until
+re-attached. Over TCP/UDS that desync still fails the engine. A sparse-moe, OvMoe or pipeline worker that latches on a
 **protocol** failure while its upstream is still live (a failed prefill
 frame, a prefix-restore miss, a bad hidden width, a downstream failure
 mid-frame) also closes every injected link it holds (`warn` "worker latched
