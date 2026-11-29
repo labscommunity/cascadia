@@ -2261,6 +2261,11 @@ enum DownLink {
     /// Alignment lost: every later exchange fails fast with this message until restart, and the
     /// engine is failed with it so the rank exits for that restart.
     Desynced(String),
+    /// An injected link (#76) that died or lost alignment: this rank closed its end (so the
+    /// embedder sees EOF), every later exchange fails fast with this connection-fatal
+    /// ("not connected") message, and the engine is NOT failed. `reattach_streams` replaces the
+    /// stream and sets the link back to [`Self::Clean`].
+    Dead(String),
 }
 
 /// What a reply that times out before its first byte leaves behind (see `run_exchange`).
@@ -3263,7 +3268,7 @@ impl Qwen36Engine {
             DownLink::HelloOwed => Err(EngineError::Backend(
                 "qwen36 pipeline handshake reply still owed; retry the handshake first".into(),
             )),
-            DownLink::Desynced(why) => Err(EngineError::Backend(why.clone())),
+            DownLink::Desynced(why) | DownLink::Dead(why) => Err(EngineError::Backend(why.clone())),
         }
     }
 
@@ -3271,14 +3276,69 @@ impl Qwen36Engine {
     /// the engine with the same reason: nothing in-process can realign the stream, so
     /// rank 0 exits for its supervisor and a relay rank exits through
     /// [`Self::relay_engine_failed`]. With the other ranks restarting too, the pipeline reconnects.
+    ///
+    /// An injected downstream (#76) is the exception, whether it died (EOF, broken pipe) or lost
+    /// alignment while still open: the embedder replaces it with `reattach_streams`, which resets
+    /// this rank, so the engine is not failed. This rank closes its injected links instead (so
+    /// the embedder and the neighbours see EOF at once, not at a reply bound) and marks the link
+    /// [`DownLink::Dead`]: every later exchange fails fast, connection-fatal, until re-attached.
     fn desync(&mut self, cause: String) {
-        if matches!(self.down_link, DownLink::Desynced(_)) {
+        if matches!(self.down_link, DownLink::Desynced(_) | DownLink::Dead(_)) {
+            return;
+        }
+        if self.close_injected_links() {
+            let msg = format!(
+                "qwen36 pipeline injected downstream link is not connected after {cause}; \
+                 waiting for re-attach"
+            );
+            warn!(rank = self.rank, "{msg}");
+            self.down_link = DownLink::Dead(msg);
+            // The next admission re-handshakes, which fails fast on the dead link before any
+            // local work; a re-attach clears this too.
+            self.handshake_done = false;
             return;
         }
         let msg = format!("qwen36 pipeline link desynced after {cause}; restart the pipeline");
         error!(rank = self.rank, "{msg}");
         self.down_link = DownLink::Desynced(msg.clone());
         self.fail_engine(msg);
+    }
+
+    /// Issue #76: if the downstream is an injected stream, close it and, on a relay rank, an
+    /// injected upstream too, and return true. False (nothing closed) for a TCP/UDS downstream,
+    /// or with no downstream or runtime handle. Called after an exchange ended, so no lock is held.
+    fn close_injected_links(&mut self) -> bool {
+        let (Some(down), Ok(h)) = (self.downstream.clone(), self.handle()) else {
+            return false;
+        };
+        let up = self.upstream.clone();
+        run_async(&h, async move {
+            let mut d = down.lock().await;
+            if !d.is_injected() {
+                return false;
+            }
+            d.close().await;
+            drop(d);
+            if let Some(up) = up {
+                let mut u = up.lock().await;
+                if u.is_injected() {
+                    u.close().await;
+                }
+            }
+            true
+        })
+    }
+
+    /// A relay rank whose injected downstream is [`DownLink::Dead`]: the connection-fatal error
+    /// that parks `run_relay_loop` until a re-attach. The engine is not failed.
+    fn relay_link_dead(&self) -> Option<EngineError> {
+        match &self.down_link {
+            DownLink::Dead(why) => Some(EngineError::Io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                why.clone(),
+            ))),
+            _ => None,
+        }
     }
 
     /// Run one downstream request → reply exchange and settle the link's framing state from how
@@ -3420,7 +3480,7 @@ impl Qwen36Engine {
             .downstream
             .clone()
             .ok_or_else(|| EngineError::Backend("no downstream peer".into()))?;
-        if let DownLink::Desynced(why) = &self.down_link {
+        if let DownLink::Desynced(why) | DownLink::Dead(why) = &self.down_link {
             return Err(EngineError::Backend(why.clone()));
         }
         // A HELLO that timed out is still answered (the peer was loading): read that reply.
@@ -5240,13 +5300,22 @@ impl Engine for Qwen36Engine {
         // bound on every task. It returns a connection-fatal error instead, before and after
         // any frame, so `run_relay_loop` exits for a supervisor rebuild and the head sees the
         // socket close at once. No new frame: any peer build handles a closed socket.
-        if let Some(e) = self.relay_engine_failed() {
+        //
+        // A dead injected downstream (#76, `DownLink::Dead`) parks the relay the same way, without
+        // failing the engine: this rank closed its injected links, and a re-attach recovers it.
+        if let Some(e) = self
+            .relay_engine_failed()
+            .or_else(|| self.relay_link_dead())
+        {
             return Err(e);
         }
         // A frame that failed the engine (a desynced downstream link) may also fail the
         // step with its own, non-fatal error; the connection-fatal one wins so the stage exits now.
         let result = self.step_pipe_relay().map(|_| Vec::new());
-        let result = match self.relay_engine_failed() {
+        let result = match self
+            .relay_engine_failed()
+            .or_else(|| self.relay_link_dead())
+        {
             Some(e) => Err(e),
             None => result,
         };
@@ -5335,6 +5404,7 @@ impl Engine for Qwen36Engine {
         if let Some((server, s)) = up {
             run_async(&h, cascadia_transport::attach_server(&server, s));
         }
+        let down_replaced = down.is_some();
         if let Some((client, s)) = down {
             run_async(&h, cascadia_transport::attach_client(&client, s));
         }
@@ -5347,6 +5417,13 @@ impl Engine for Qwen36Engine {
         self.reset_all();
         // Head re-sends HELLO, re-negotiating chain_capture_v2.
         self.handshake_done = false;
+        // A fresh downstream is frame-aligned with nothing owed: a `Dead` link (or one owing a
+        // late reply of the dead session) must not outlive it. A KEPT downstream keeps its state:
+        // it is live (checked above), so it is not `Dead`, and a reply it still owes (`Owed`,
+        // `HelloOwed`) is still on its way and must be skipped or awaited as before.
+        if down_replaced {
+            self.down_link = DownLink::Clean;
+        }
         // Poison cleared so the config-mismatch verdict is re-evaluated.
         self.poisoned = None;
         // epoch / peer_epoch left untouched: RESET/RESTORE resync them at admission.
@@ -10917,5 +10994,307 @@ mod tests {
             !e.kv_handoff.discard_any(),
             "re-attach already discarded the parked slice; nothing left to take"
         );
+    }
+
+    // ---- a dead injected link is re-attachable, never an engine failure (#76) ----
+
+    /// An injected client/server pair over an in-process duplex: the engine's end and the stub
+    /// peer's end.
+    fn injected_down_pair() -> (ActivationClient, ActivationServer) {
+        let (near, far) = tokio::io::duplex(1 << 16);
+        (
+            ActivationClient::from_stream(Box::new(near)),
+            ActivationServer::from_stream(Box::new(far)),
+        )
+    }
+
+    /// Stub next rank: answer one HELLO with an ACK (no capability bits).
+    async fn fake_hello_ack(s: &mut ActivationServer) {
+        let (k, _, _) = parse_header(&s.recv_raw(12).await.unwrap());
+        assert_eq!(k, FRAME_HELLO, "stub peer expected a HELLO");
+        let lb = s.recv_raw(4).await.unwrap();
+        s.recv_raw(u32::from_be_bytes([lb[0], lb[1], lb[2], lb[3]]) as usize)
+            .await
+            .unwrap();
+        s.send_raw(&frame_header(FRAME_HELLO_ACK, 0, 0))
+            .await
+            .unwrap();
+    }
+
+    /// A head on an injected downstream whose peer closed it: the task fails with a
+    /// connection-fatal (not connected) error and the engine is NOT failed, so the embedder can
+    /// re-attach instead of rebuilding the model. After the re-attach the head re-handshakes and
+    /// serves again on the fresh stream.
+    #[test]
+    fn a_dead_injected_downstream_fails_the_task_not_the_head_and_reattach_recovers() {
+        let _knob = crate::timeout_knob_lock();
+        cascadia_transport::set_activation_timeout_secs(30);
+        let rt = pipe_rt();
+        let (client, peer) = rt.block_on(async { injected_down_pair() });
+        let mut e = bare_engine(2, "{}");
+        e.rank = 0;
+        e.handshake_done = true;
+        e.downstream = Some(Arc::new(tokio::sync::Mutex::new(client)));
+        e.runtime_handle = Some(rt.handle().clone());
+        drop(peer); // the link dies
+
+        e.epoch = 1;
+        let err = e.reset_exchange().expect_err("RESET on a dead link");
+        assert!(err.is_connection_fatal(), "{err}");
+        assert!(e.engine_failed.is_none(), "{:?}", e.engine_failed);
+        assert_eq!(e.failure().reason(), None);
+        assert!(
+            matches!(e.down_link, DownLink::Dead(_)),
+            "{:?}",
+            e.down_link
+        );
+        // Later exchanges fail fast, connection-fatal, without reading the link.
+        e.epoch = 2;
+        let err = e.reset_exchange().expect_err("still dead").to_string();
+        assert!(
+            err.contains("not connected") && err.contains("re-attach"),
+            "{err}"
+        );
+        assert!(e.handshake_a().is_err(), "no HELLO on a dead link");
+        assert!(e.engine_failed.is_none() && e.failure().reason().is_none());
+
+        // Re-attach a fresh downstream; the stub peer answers HELLO, RESET and one FORWARD.
+        let (near, far) = tokio::io::duplex(1 << 16);
+        e.reattach_streams(cascadia_engine::StreamLinks::pipeline(
+            None,
+            Some(Box::new(near)),
+        ))
+        .expect("re-attach a dead head");
+        assert_eq!(e.down_link, DownLink::Clean);
+        assert!(!e.handshake_done);
+        let fake = rt.spawn(async move {
+            let mut s = ActivationServer::from_stream(Box::new(far));
+            fake_hello_ack(&mut s).await;
+            fake_expect(&mut s, FRAME_RESET, 3).await;
+            fake_ack(&mut s, FRAME_RESET_ACK, 3).await;
+            fake_expect(&mut s, FRAME_FORWARD, 3).await;
+            fake_token(&mut s, 3, 42).await;
+        });
+        e.handshake_a().expect("HELLO on the fresh link");
+        e.epoch = 3;
+        e.reset_exchange().expect("RESET on the fresh link");
+        let (tok, _) = e
+            .send_forward_recv_token(one_row(&e), 1, 0)
+            .expect("FORWARD on the fresh link");
+        assert_eq!(tok, 42);
+        assert!(e.engine_failed.is_none() && e.failure().reason().is_none());
+        cascadia_transport::set_activation_timeout_secs(0);
+        rt.block_on(fake).unwrap();
+    }
+
+    /// An injected downstream that desyncs while the stream stays open (an unexpected reply
+    /// kind): the head closes its end so the embedder sees EOF and re-attaches, and the engine is
+    /// not failed.
+    #[test]
+    fn a_desynced_live_injected_downstream_is_closed_for_reattach() {
+        let _knob = crate::timeout_knob_lock();
+        cascadia_transport::set_activation_timeout_secs(30);
+        let rt = pipe_rt();
+        let (client, mut peer) = rt.block_on(async { injected_down_pair() });
+        let mut e = bare_engine(2, "{}");
+        e.rank = 0;
+        e.handshake_done = true;
+        e.downstream = Some(Arc::new(tokio::sync::Mutex::new(client)));
+        e.runtime_handle = Some(rt.handle().clone());
+        let fake = rt.spawn(async move {
+            fake_expect(&mut peer, FRAME_RESET, 1).await;
+            // A TOKEN where the RESET_ACK belongs.
+            fake_token(&mut peer, 1, 7).await;
+            // The head closed its end: EOF, never another request.
+            assert!(
+                peer.recv_raw(1).await.is_err(),
+                "the head kept the link open"
+            );
+        });
+        e.epoch = 1;
+        assert!(e.reset_exchange().is_err());
+        assert!(
+            matches!(e.down_link, DownLink::Dead(_)),
+            "{:?}",
+            e.down_link
+        );
+        assert!(e.engine_failed.is_none() && e.failure().reason().is_none());
+        rt.block_on(fake).unwrap();
+        cascadia_transport::set_activation_timeout_secs(0);
+    }
+
+    /// The same peer close on a TCP downstream still fails the engine: nothing re-links it.
+    #[test]
+    fn a_dead_tcp_downstream_still_fails_the_head() {
+        let _knob = crate::timeout_knob_lock();
+        cascadia_transport::set_activation_timeout_secs(30);
+        let rt = pipe_rt();
+        let (mut e, server) = pipe_rank0(&rt);
+        drop(server);
+        e.epoch = 1;
+        assert!(e.reset_exchange().is_err());
+        let reason = e
+            .engine_failed
+            .clone()
+            .expect("a TCP desync fails the engine");
+        assert!(
+            reason.contains("desynced") && reason.contains("restart"),
+            "{reason}"
+        );
+        assert_eq!(e.failure().reason(), Some(reason));
+        assert!(matches!(e.down_link, DownLink::Desynced(_)));
+        cascadia_transport::set_activation_timeout_secs(0);
+    }
+
+    /// Rank 1 of 3 on injected links, with a mock last stage.
+    fn injected_relay(
+        rt: &tokio::runtime::Runtime,
+    ) -> (Qwen36Engine, ActivationClient, ActivationServer) {
+        let (head, up, down, last) = rt.block_on(async {
+            let (h, u) = tokio::io::duplex(1 << 16);
+            let (d, l) = tokio::io::duplex(1 << 16);
+            (
+                ActivationClient::from_stream(Box::new(h)),
+                ActivationServer::from_stream(Box::new(u)),
+                ActivationClient::from_stream(Box::new(d)),
+                ActivationServer::from_stream(Box::new(l)),
+            )
+        });
+        let mut e = bare_engine(3, "{}");
+        e.rank = 1;
+        e.hidden = MOCK_HIDDEN;
+        e.upstream = Some(Arc::new(tokio::sync::Mutex::new(up)));
+        e.downstream = Some(Arc::new(tokio::sync::Mutex::new(down)));
+        e.runtime_handle = Some(rt.handle().clone());
+        let s1 = MockStage::new(&LAST_STAGE_INPUTS, MOCK_VOCAB, Some(1));
+        e.stages = vec![OvStage::Mock(s1)];
+        (e, head, last)
+    }
+
+    /// One RESET through a relay: the head sends it, the stub last rank acks it, the head reads
+    /// the relay's ack.
+    fn relay_serves_one_reset(
+        rt: &tokio::runtime::Runtime,
+        e: &mut Qwen36Engine,
+        head: &mut ActivationClient,
+        mut last: ActivationServer,
+        epoch: u32,
+    ) {
+        let fake_last = rt.spawn(async move {
+            fake_expect(&mut last, FRAME_RESET, epoch).await;
+            fake_ack(&mut last, FRAME_RESET_ACK, epoch).await;
+            last
+        });
+        rt.block_on(head.send_raw(&frame_header(FRAME_RESET, epoch, 0)))
+            .unwrap();
+        e.step().expect("the relay serves the RESET");
+        let (k, ep, _) = parse_header(&rt.block_on(head.recv_raw(12)).unwrap());
+        assert_eq!((k, ep), (FRAME_RESET_ACK, epoch));
+        drop(rt.block_on(fake_last).unwrap());
+    }
+
+    /// A relay whose injected upstream died: the step is connection-fatal (the relay parks for a
+    /// re-attach), the engine is not failed, and a re-attach of the upstream recovers it.
+    #[test]
+    fn a_relay_with_a_dead_injected_upstream_is_not_failed_and_reattach_recovers() {
+        let _knob = crate::timeout_knob_lock();
+        cascadia_transport::set_activation_timeout_secs(30);
+        let rt = pipe_rt();
+        let (mut e, head, last) = injected_relay(&rt);
+        drop(head);
+        let err = e.step().expect_err("a dead upstream ends the step");
+        assert!(err.is_connection_fatal(), "{err}");
+        assert!(e.engine_failed.is_none() && e.failure().reason().is_none());
+
+        let (h, u) = tokio::io::duplex(1 << 16);
+        e.reattach_streams(cascadia_engine::StreamLinks::pipeline(
+            Some(Box::new(u)),
+            None,
+        ))
+        .expect("re-attach the upstream, keep the live downstream");
+        let mut head = rt.block_on(async { ActivationClient::from_stream(Box::new(h)) });
+        relay_serves_one_reset(&rt, &mut e, &mut head, last, 5);
+        assert!(e.engine_failed.is_none());
+        cascadia_transport::set_activation_timeout_secs(0);
+    }
+
+    /// A relay whose injected downstream died mid-RESET: the step is connection-fatal, the
+    /// engine is not failed, the relay closes its upstream so the head sees EOF at once, and a
+    /// re-attach of both links recovers it.
+    #[test]
+    fn a_relay_with_a_dead_injected_downstream_is_not_failed_and_reattach_recovers() {
+        let _knob = crate::timeout_knob_lock();
+        cascadia_transport::set_activation_timeout_secs(30);
+        let rt = pipe_rt();
+        let (mut e, mut head, last) = injected_relay(&rt);
+        let fake_last = rt.spawn(async move {
+            let mut last = last;
+            fake_expect(&mut last, FRAME_RESET, 1).await;
+            drop(last); // the last rank dies before its RESET_ACK
+        });
+        rt.block_on(head.send_raw(&frame_header(FRAME_RESET, 1, 0)))
+            .unwrap();
+        let err = e.step().expect_err("the dead downstream ends the step");
+        assert!(err.is_connection_fatal(), "{err}");
+        assert!(e.engine_failed.is_none(), "{:?}", e.engine_failed);
+        assert_eq!(e.failure().reason(), None);
+        rt.block_on(fake_last).unwrap();
+        // The head sees EOF now, not at its reply bound.
+        assert!(
+            rt.block_on(head.recv_raw(1)).is_err(),
+            "the relay kept its upstream open"
+        );
+        // And the relay keeps parking without reading either link.
+        assert!(e.step().expect_err("still dead").is_connection_fatal());
+
+        let (h, u) = tokio::io::duplex(1 << 16);
+        let (d, l) = tokio::io::duplex(1 << 16);
+        e.reattach_streams(cascadia_engine::StreamLinks::pipeline(
+            Some(Box::new(u)),
+            Some(Box::new(d)),
+        ))
+        .expect("re-attach both links");
+        assert_eq!(e.down_link, DownLink::Clean);
+        let (mut head, last) = rt.block_on(async {
+            (
+                ActivationClient::from_stream(Box::new(h)),
+                ActivationServer::from_stream(Box::new(l)),
+            )
+        });
+        relay_serves_one_reset(&rt, &mut e, &mut head, last, 2);
+        assert!(e.engine_failed.is_none());
+        cascadia_transport::set_activation_timeout_secs(0);
+    }
+
+    /// A re-attach that keeps a live downstream keeps its framing state: a relay whose
+    /// downstream still owes a late reply (`Owed`) and re-attaches only its upstream must still
+    /// skip that reply, not read it as the next task's.
+    #[test]
+    fn a_reattach_that_keeps_the_downstream_keeps_its_owed_reply_state() {
+        let _knob = crate::timeout_knob_lock();
+        cascadia_transport::set_activation_timeout_secs(30);
+        let rt = pipe_rt();
+        let (mut e, head, mut last) = injected_relay(&rt);
+        // A RESET_ACK of epoch 1 timed out before its first byte and is still on its way.
+        e.down_link = DownLink::Owed;
+        rt.block_on(fake_ack(&mut last, FRAME_RESET_ACK, 1));
+        drop(head); // the head-relay hop dies
+
+        let (h, u) = tokio::io::duplex(1 << 16);
+        e.reattach_streams(cascadia_engine::StreamLinks::pipeline(
+            Some(Box::new(u)),
+            None,
+        ))
+        .expect("re-attach the upstream, keep the live downstream");
+        assert_eq!(
+            e.down_link,
+            DownLink::Owed,
+            "the kept downstream still owes a reply"
+        );
+        let mut head = rt.block_on(async { ActivationClient::from_stream(Box::new(h)) });
+        relay_serves_one_reset(&rt, &mut e, &mut head, last, 2);
+        assert_eq!(e.down_link, DownLink::Clean);
+        assert!(e.engine_failed.is_none());
+        cascadia_transport::set_activation_timeout_secs(0);
     }
 }
