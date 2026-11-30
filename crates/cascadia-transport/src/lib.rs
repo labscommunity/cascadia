@@ -35,6 +35,12 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::net::{UnixListener, UnixStream};
 use tracing::{info, warn};
 
+mod activation_codec;
+pub use activation_codec::{
+    activation_compression, set_activation_compression, ActivationCompression, HAD128_BLOCK,
+    HAD128_BLOCK_BYTES, MIN_PREFILL_SEQ_LEN,
+};
+
 /// Tune an inter-rank pipeline socket: TCP_NODELAY (activations are latency-
 /// sensitive) plus TCP keepalive. These sockets sit idle between requests and,
 /// on a relayed tailnet, are carried over DERP — whose idle timeout drops quiet
@@ -543,24 +549,59 @@ async fn send_raw_bytes<W: AsyncWrite + Unpin>(sock: &mut W, bytes: &[u8]) -> Tr
     Ok(())
 }
 
-/// Send a tensor over a connected stream.
+/// Send a tensor raw over a connected stream (never lossily compressed).
 pub async fn send_tensor<W: AsyncWrite + Unpin>(
     sock: &mut W,
     tensor: &Tensor,
 ) -> TransportResult<TransferStats> {
-    send_tensor_within(sock, tensor, send_idle_timeout()).await
+    send_tensor_within(sock, tensor, send_idle_timeout(), false).await
+}
+
+/// Send an inter-stage hidden-state tensor, applying opt-in prefill-only `int8_rot_had128`
+/// compression when `activation_compression() == Int8RotHad128` and the tensor is an eligible
+/// prefill hidden state (`[1, S >= 64, H % 128 == 0]`, `F16` or `F32`). Decode (`S = 1`) and
+/// ineligible tensors travel raw without touching env/codec state.
+///
+/// Only call this for hidden-state activations — never for KV frames, logits, or control tensors.
+pub async fn send_prefill_hidden<W: AsyncWrite + Unpin>(
+    sock: &mut W,
+    tensor: &Tensor,
+) -> TransportResult<TransferStats> {
+    send_tensor_within(sock, tensor, send_idle_timeout(), true).await
 }
 
 async fn send_tensor_within<W: AsyncWrite + Unpin>(
     sock: &mut W,
     tensor: &Tensor,
     idle: Duration,
+    allow_prefill_compression: bool,
 ) -> TransportResult<TransferStats> {
     let start = Instant::now();
-    let deadline = TransferDeadline::new(HEADER_SIZE + tensor.data.len(), idle);
+    // Check shape/dtype eligibility BEFORE reading compression mode so decode (S=1) and
+    // non-prefill sends skip immediately without touching env/atomics.
+    let encoded: Option<(u32, Vec<u8>)> = if allow_prefill_compression
+        && activation_codec::expected_compressed_lengths(tensor.dtype, tensor.shape).is_some()
+        && activation_compression() == ActivationCompression::Int8RotHad128
+    {
+        let dtype = tensor.dtype;
+        let shape = tensor.shape;
+        let raw = tensor.data.clone();
+        tokio::task::spawn_blocking(move || activation_codec::try_encode(dtype, shape, &raw))
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    let (wire_dtype_code, wire_payload): (u32, &[u8]) = match &encoded {
+        Some((code, bytes)) => (*code, bytes.as_slice()),
+        None => (tensor.dtype as u32, tensor.data.as_slice()),
+    };
+
+    let deadline = TransferDeadline::new(HEADER_SIZE + wire_payload.len(), idle);
     let mut header = [0u8; HEADER_SIZE];
-    header[0..4].copy_from_slice(&(tensor.data.len() as u32).to_be_bytes());
-    header[4..8].copy_from_slice(&(tensor.dtype as u32).to_be_bytes());
+    header[0..4].copy_from_slice(&(wire_payload.len() as u32).to_be_bytes());
+    header[4..8].copy_from_slice(&wire_dtype_code.to_be_bytes());
     header[8..12].copy_from_slice(&tensor.shape[0].to_be_bytes());
     header[12..16].copy_from_slice(&tensor.shape[1].to_be_bytes());
     header[16..20].copy_from_slice(&tensor.shape[2].to_be_bytes());
@@ -573,14 +614,14 @@ async fn send_tensor_within<W: AsyncWrite + Unpin>(
     // with explicit flushes; harmless on healthy paths (same total bytes,
     // one extra flush per 256 KB). Opt out with CASCADIA_SEND_BURST_BYTES=0.
     let burst = send_burst_bytes();
-    if burst == 0 || tensor.data.len() <= burst {
-        write_with_progress(sock, &tensor.data, &deadline).await?;
+    if burst == 0 || wire_payload.len() <= burst {
+        write_with_progress(sock, wire_payload, &deadline).await?;
     } else {
         // No sleep after the FINAL part, and the receiver's minimum-rate
         // limit still applies: total pacing delay must stay far
         // below recv_timeout (burst is clamped >= 64 KiB so a 256 MiB
         // frame adds at most ~8 s of sleeps).
-        let mut parts = tensor.data.chunks(burst).peekable();
+        let mut parts = wire_payload.chunks(burst).peekable();
         while let Some(part) = parts.next() {
             write_with_progress(sock, part, &deadline).await?;
             flush_with_progress(sock, &deadline).await?;
@@ -595,11 +636,11 @@ async fn send_tensor_within<W: AsyncWrite + Unpin>(
     cascadia_metrics::TRANSPORT_SEND_SECONDS.observe(elapsed.as_secs_f64());
     cascadia_metrics::TRANSPORT_SENT_BYTES_TOTAL
         .with_label_values(&["tensor"])
-        .inc_by((HEADER_SIZE + tensor.data.len()) as u64);
+        .inc_by((HEADER_SIZE + wire_payload.len()) as u64);
 
     Ok(TransferStats {
         elapsed_ms: elapsed.as_secs_f64() * 1000.0,
-        bytes: HEADER_SIZE + tensor.data.len(),
+        bytes: HEADER_SIZE + wire_payload.len(),
     })
 }
 
@@ -750,26 +791,40 @@ async fn decode_header_and_recv_body<R: AsyncRead + Unpin>(
         return Err(TransportError::PayloadTooLarge(payload_len as u64));
     }
 
-    // Sanity check shape × dtype.bytes_per_element against payload_len
-    // to catch malformed/forged headers before we allocate. Use
-    // checked_mul to avoid silent u64 wrap on adversarial shapes.
-    let dtype = DType::from_code(dtype_code);
     let malformed = || TransportError::MalformedFrame {
         payload_len,
         shape: [d0, d1, d2],
         dtype_code,
     };
-    let elems = (d0 as u64)
-        .checked_mul(d1 as u64)
-        .and_then(|x| x.checked_mul(d2 as u64));
-    if let Some(e) = elems {
-        let expected = e.checked_mul(dtype.bytes_per_element() as u64);
-        if expected != Some(payload_len as u64) {
+    let compressed_dtype = activation_codec::decoded_dtype_for_wire_code(dtype_code);
+    let dtype = if let Some(target_dtype) = compressed_dtype {
+        let Some((expected_wire_len, _raw_len)) =
+            activation_codec::expected_compressed_lengths(target_dtype, [d0, d1, d2])
+        else {
+            return Err(malformed());
+        };
+        if expected_wire_len != payload_len as usize {
             return Err(malformed());
         }
+        target_dtype
     } else {
-        return Err(malformed());
-    }
+        // Sanity check shape × dtype.bytes_per_element against payload_len
+        // to catch malformed/forged headers before we allocate. Use
+        // checked_mul to avoid silent u64 wrap on adversarial shapes.
+        let dtype = DType::from_code(dtype_code);
+        let elems = (d0 as u64)
+            .checked_mul(d1 as u64)
+            .and_then(|x| x.checked_mul(d2 as u64));
+        if let Some(e) = elems {
+            let expected = e.checked_mul(dtype.bytes_per_element() as u64);
+            if expected != Some(payload_len as u64) {
+                return Err(malformed());
+            }
+        } else {
+            return Err(malformed());
+        }
+        dtype
+    };
 
     let mut data = vec![0u8; payload_len as usize];
     // Time only the payload phase. The header wait happens in the CALLER, and
@@ -788,6 +843,16 @@ async fn decode_header_and_recv_body<R: AsyncRead + Unpin>(
     cascadia_metrics::TRANSPORT_RECV_BYTES_TOTAL
         .with_label_values(&["tensor"])
         .inc_by((HEADER_SIZE + payload_len as usize) as u64);
+
+    let data = if let Some(target_dtype) = compressed_dtype {
+        let shape = [d0, d1, d2];
+        tokio::task::spawn_blocking(move || activation_codec::decode(target_dtype, shape, &data))
+            .await
+            .map_err(|_| malformed())?
+            .ok_or_else(malformed)?
+    } else {
+        data
+    };
 
     let tensor = Tensor::new(dtype, [d0, d1, d2], data);
     let stats = TransferStats {
@@ -1963,6 +2028,18 @@ impl ActivationClient {
     pub async fn send(&mut self, tensor: &Tensor) -> TransportResult<TransferStats> {
         let sock = self.sock.as_mut().ok_or(TransportError::NotConnected)?;
         let res = send_tensor(sock, tensor).await;
+        if res.is_err() {
+            self.poison().await;
+        }
+        res
+    }
+
+    /// Send an inter-stage hidden-state activation, opting into prefill-only `int8_rot_had128`
+    /// compression when enabled (`CASCADIA_ACTIVATION_COMPRESSION=int8_rot_had128`). Never use for
+    /// KV frames, logits, or control tensors.
+    pub async fn send_prefill_hidden(&mut self, tensor: &Tensor) -> TransportResult<TransferStats> {
+        let sock = self.sock.as_mut().ok_or(TransportError::NotConnected)?;
+        let res = send_prefill_hidden(sock, tensor).await;
         if res.is_err() {
             self.poison().await;
         }
@@ -3938,7 +4015,7 @@ mod tests {
         let (mut sock, _peer) = tokio::io::duplex(1024);
         let tensor = Tensor::from_2d(DType::I8, 1, 64 * 1024, vec![0u8; 64 * 1024]);
         let t0 = Instant::now();
-        let got = send_tensor_within(&mut sock, &tensor, Duration::from_millis(300)).await;
+        let got = send_tensor_within(&mut sock, &tensor, Duration::from_millis(300), false).await;
         assert!(
             matches!(&got, Err(TransportError::Io(e)) if e.kind() == io::ErrorKind::TimedOut),
             "got {got:?}"
@@ -3961,7 +4038,7 @@ mod tests {
         let tensor = Tensor::from_2d(DType::I8, 1, 128 * 1024, vec![0u8; 128 * 1024]);
         let idle = Duration::from_millis(300);
         let t0 = Instant::now();
-        send_tensor_within(&mut sock, &tensor, idle)
+        send_tensor_within(&mut sock, &tensor, idle, false)
             .await
             .expect("progress must keep the send alive");
         assert!(
