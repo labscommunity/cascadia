@@ -42,11 +42,13 @@
 //!   `resume_token_ids = R ++ R` (the engine appends resume ids to the
 //!   prompt's ids, so B's sequence is `P ++ R ++ R`, a strict extension of the
 //!   capture key).
-//! * dist_spec's final chunk does not carry the last round's ids, so R's ids
-//!   are not recoverable from the stream. B is the text `P + R.text + " ..."`
-//!   instead, which relies on the tokenizer re-encoding the reply to the
-//!   same ids. If it does not, B does not resume and the test fails at step 3
-//!   saying so (a test limit, not a product bug).
+//! * dist_spec emits several tokens per chunk (and can end with a chunk that
+//!   adds none), so one `token_id` per chunk is not its generated sequence.
+//!   B is the text `P + R.text + " ..."` instead: the shape a chat
+//!   continuation takes in production, where the next turn's rendered prompt
+//!   reaches `take_warm`. It relies on the tokenizer re-encoding the reply to
+//!   the same ids. If it does not, B does not resume and the test fails at
+//!   step 3 saying so (a test limit, not a product bug).
 //!
 //! Needs real OpenVINO with `get_state_blob`/`set_state_blob` and the
 //! `kv_coord` feature; every stage runs on CPU. Reuses the 2-stage exports of
@@ -227,7 +229,8 @@ mod real {
     // A minimal `tracing` subscriber that records INFO and above, so the test
     // can see whether the head warm-resumed a turn. Installed once, globally
     // (the engines log from runtime and blocking-pool threads). WARN and ERROR
-    // events are also echoed to stderr for the box log.
+    // events, and the KV warm-resume / miss events, are also echoed to stderr
+    // for the box log.
     // -----------------------------------------------------------------------
 
     #[derive(Debug, Clone, Default)]
@@ -290,7 +293,11 @@ mod real {
             let mut visitor = Visitor::default();
             event.record(&mut visitor);
             let level = *event.metadata().level();
-            if level <= tracing::Level::WARN {
+            let kv_event = visitor.0.message.contains("warm-resumed")
+                || visitor.0.fields.iter().any(|(n, v)| {
+                    n == "event" && (v.contains("take_warm_miss") || v.contains("warm_mode"))
+                });
+            if level <= tracing::Level::WARN || kv_event {
                 eprintln!("[{level}] {} {:?}", visitor.0.message, visitor.0.fields);
             }
             self.events
