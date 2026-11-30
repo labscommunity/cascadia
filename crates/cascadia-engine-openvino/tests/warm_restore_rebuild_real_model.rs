@@ -417,8 +417,10 @@ mod real {
             Continuation::Text => {
                 "the head did not take the capture. This turn is a text continuation: if the \
                  tokenizer does not re-encode the reply to the ids it generated, the capture key \
-                 is not a prefix of this turn (a limit of this test, not a product bug); check \
-                 the `take_warm_miss` INFO event in the log"
+                 is not a prefix of this turn (a limit of this test, not a product bug): check \
+                 the `take_warm_miss` INFO event in the log. A dist_spec WARN 'restored target \
+                 KV is deeper than the cache key' or 'draft/target KV depth out of range' means \
+                 the capture of the previous turn was not resumable (a product bug)"
             }
         };
         assert!(
