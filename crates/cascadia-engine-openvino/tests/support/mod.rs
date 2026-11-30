@@ -296,6 +296,19 @@ pub async fn run(
     task: GenerationTask,
     timeout: Duration,
 ) -> Result<Reply, String> {
+    run_counting(head, task, timeout)
+        .await
+        .map(|(reply, _)| reply)
+}
+
+/// [`run`], plus the sum of the chunks' `n_tokens` (a chunk without one counts
+/// 0). That is the generated token count for an engine that sets `n_tokens` on
+/// every chunk that adds tokens (dist_spec); for others it is a lower bound.
+pub async fn run_counting(
+    head: &Arc<Runner>,
+    task: GenerationTask,
+    timeout: Duration,
+) -> Result<(Reply, u32), String> {
     let id = task.task_id.clone();
     let go = async {
         let mut stream = head.generate_async(task).await.map_err(|e| e.to_string())?;
@@ -303,14 +316,16 @@ pub async fn run(
             ids: Vec::new(),
             text: String::new(),
         };
+        let mut tokens = 0u32;
         while let Some(chunk) = stream.next().await {
             if let Some(err) = chunk.error {
                 return Err(err);
             }
             reply.ids.push(chunk.token_id);
             reply.text.push_str(&chunk.text);
+            tokens += chunk.n_tokens.unwrap_or(0);
             if chunk.is_final {
-                return Ok(reply);
+                return Ok((reply, tokens));
             }
         }
         Err("stream ended without a final chunk".to_string())
