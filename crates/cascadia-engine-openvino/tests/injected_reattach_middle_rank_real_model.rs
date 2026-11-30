@@ -1,7 +1,8 @@
 //! Issue #76 on a real model, for a MIDDLE rank: a 3-stage ov-runtime chain
 //! over injected byte streams survives the death of both of its middle
-//! rank's links, once while idle and once in the middle of a request, on the
-//! SAME live engines, and its greedy output does not change.
+//! rank's links (once while idle, once in the middle of a request) and of
+//! its downstream link alone, on the SAME live engines, and its greedy output
+//! does not change.
 //!
 //! `injected_reattach_real_model.rs` covers a head and a tail; a middle rank
 //! is the one stage that has both an upstream and a downstream link, and
@@ -26,9 +27,21 @@
 //!    must end with an error (not hang, not report success); relays stay
 //!    alive and nothing records a failure. All three re-attach again, and the
 //!    reference prompt must again return the reference byte for byte.
+//! 5. One hop only: the middle↔tail link (hop 1-2) dies while head↔middle
+//!    (hop 0-1) stays up. A request must fail cleanly: the middle cannot
+//!    reach the tail, and it NACKs its upstream so the head learns at once
+//!    (`relay_middle_body` in `src/runtime.rs`). Relays stay alive and nothing
+//!    records a failure. Then the re-attach. The middle cannot swap only its
+//!    downstream: the relay rule (`check_reattach_streams` in cascadia-engine)
+//!    refuses a re-attach that keeps a relay's upstream, because an idle relay
+//!    sits in a step blocked on that upstream read while holding the engine
+//!    lock, so such a call would never even get the lock. So the embedder
+//!    closes the still-live hop 0-1 too, as the contract requires, and all
+//!    three stages re-attach. The reference must hold again.
 //!
 //! A builder wrapper counts `build()` and successful `reattach_streams`
-//! calls per stage: built once (by construction), re-attached exactly twice.
+//! calls per stage: built once (by construction), re-attached exactly three
+//! times.
 //!
 //! Needs real OpenVINO and a 3-stage ov-runtime export (`pipeline_config.json`,
 //! `stage_0/`, `stage_1/`, `stage_2/`), made the same way as the 2-stage export
@@ -313,17 +326,48 @@ async fn ov_runtime_middle_rank_reattach_keeps_greedy_output() {
     );
     eprintln!("request 3 matches request 1 byte for byte");
 
-    // Same engines throughout: each stage built once and re-attached twice.
+    // 5. One hop only: middle↔tail dies, head↔middle stays up.
+    kill(pump12).await;
+    let half_dead = reference_request(&head, "middle-reattach-half-dead").await;
+    assert!(
+        half_dead.is_err(),
+        "a request with hop 1-2 dead must fail, got {half_dead:?}"
+    );
+    let half_err = half_dead.unwrap_err();
+    assert!(
+        !half_err.contains("engine failed"),
+        "the dead hop 1-2 failed an engine instead of the task: {half_err}"
+    );
+    eprintln!("request with only hop 1-2 dead failed as expected: {half_err}");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    chain.relays_alive(&middle_relay, &tail_relay);
+    chain.not_failed();
+    // Relay rule: the middle must replace its upstream too, so the embedder
+    // closes the live hop 0-1 before re-attaching (see the module doc).
+    kill(pump01).await;
+    let (pump01, pump12) = chain
+        .reattach(&mut teardown, "after hop 1-2 alone died")
+        .await;
+    let fourth = reference_request(&head, "middle-reattach-4")
+        .await
+        .expect("request 4 (after hop 1-2 died and the re-attach)");
+    assert_eq!(
+        fourth, reference,
+        "request 4 after hop 1-2 died and the re-attach differs from request 1"
+    );
+    eprintln!("request 4 matches request 1 byte for byte");
+
+    // Same engines throughout: each stage built once and re-attached three times.
     for (name, counts) in [
         ("head", &head_counts),
         ("middle", &middle_counts),
         ("tail", &tail_counts),
     ] {
         assert_eq!(counts.builds(), 1, "{name} was rebuilt");
-        assert_eq!(counts.reattaches(), 2, "{name} re-attach count");
+        assert_eq!(counts.reattaches(), 3, "{name} re-attach count");
     }
     chain.not_failed();
-    eprintln!("no rebuild: each stage built once and re-attached twice");
+    eprintln!("no rebuild: each stage built once and re-attached three times");
 
     // Shut down: close our ends first, then every runner, lowest first
     // (mandatory in stream mode; it wakes a parked relay).
@@ -340,7 +384,7 @@ async fn ov_runtime_middle_rank_reattach_keeps_greedy_output() {
         assert_eq!(exit, RelayExit::SlotEmpty, "{name} relay exit");
     }
     eprintln!(
-        "PASS: ov-runtime 3-stage injected re-attach of the middle rank (idle + mid-request) \
-         kept greedy output"
+        "PASS: ov-runtime 3-stage injected re-attach of the middle rank (idle, mid-request, \
+         one hop) kept greedy output"
     );
 }
