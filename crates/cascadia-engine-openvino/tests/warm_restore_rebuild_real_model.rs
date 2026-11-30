@@ -35,6 +35,21 @@
 //! 6. The link is killed and both stages re-attach onto a fresh hop (no
 //!    rebuild of the engine). Turn E (cold, P) is the first cold clear after
 //!    D's restore, across a re-attach: it must equal R too.
+//! 7. dist_spec only, two more ways a turn can finish (turns A-E all end at
+//!    `max_tokens`). Each finishing turn runs cold; a continuation of it (its
+//!    prompt + its reply + a next user turn) must warm-resume with neither
+//!    dist_spec "cold reprefill" warning (target deeper than the cache key;
+//!    draft/target depth out of range), and must equal the same continuation
+//!    run cold right after (the warm turn took the capture, so it is cold).
+//!    * EOS finish: a Llama-3.1 Instruct chat turn written out in the prompt
+//!      (dist_spec applies no chat template) asking for a one-word answer,
+//!      with a generous `max_tokens`. It must stop before `max_tokens`:
+//!      dist_spec sets no `finish_reason`, and below the budget its only
+//!      other finish is EOS. Whether EOS came as the round's correction or
+//!      among its accepted drafts cannot be steered, nor told apart from the
+//!      engine's logs; both leave the same depths (target and draft at the
+//!      key's length), so the same check covers both.
+//!    * First-token finish: `max_tokens` 1.
 //!
 //! How turn B extends `P ++ R` exactly:
 //! * ov-runtime and gemma4 emit one token per chunk, so R's ids are exactly
@@ -112,6 +127,7 @@ async fn ov_runtime_cold_turn_after_warm_restore_matches_cold_reference() {
             tail: Box::new(OvRuntimeBuilder::new(&dir, 1, 2, support::DEVICE)),
             continuation: real::Continuation::ResumeIds,
             warm_event: "ov-runtime warm-resumed from KV blob",
+            finish_phases: false,
         })
         .await;
     }
@@ -139,6 +155,7 @@ async fn gemma4_cold_turn_after_warm_restore_matches_cold_reference() {
             tail: Box::new(Gemma4Builder::new(&dir, 1, 2, support::DEVICE)),
             continuation: real::Continuation::ResumeIds,
             warm_event: "gemma4 warm-resumed from KV blob",
+            finish_phases: false,
         })
         .await;
     }
@@ -181,6 +198,7 @@ async fn dist_spec_cold_turn_after_warm_restore_matches_cold_reference() {
             tail: Box::new(OvDistSpecWorkerBuilder::new(&dir, 1, 2, support::DEVICE)),
             continuation: real::Continuation::Text,
             warm_event: "ov-dist-spec pipeline warm-resumed",
+            finish_phases: true,
         })
         .await;
     }
@@ -196,7 +214,7 @@ mod real {
     use cascadia_types::GenerationTask;
 
     use crate::support::{
-        assert_not_failed, counted, hop, kill, run, shard, spawn_relay, start_stage,
+        assert_not_failed, counted, hop, kill, run_counting, shard, spawn_relay, start_stage,
         TeardownOnPanic,
     };
 
@@ -228,6 +246,9 @@ mod real {
         pub continuation: Continuation,
         /// The head's log message when it resumed a turn from restored KV.
         pub warm_event: &'static str,
+        /// Also run the EOS-finish and first-token-finish phases (dist_spec; see
+        /// `prove_finish_paths`).
+        pub finish_phases: bool,
     }
 
     // -----------------------------------------------------------------------
@@ -347,15 +368,46 @@ mod real {
         task: GenerationTask,
         warm_event: &str,
     ) -> (crate::support::Reply, Vec<u64>) {
+        let t = turn_full(engine, head, task, warm_event).await;
+        (t.reply, t.warm)
+    }
+
+    /// The dist_spec WARN messages that send a warm resume cold because the
+    /// previous turn's capture was not resumable.
+    const COLD_RESUME_WARNINGS: [&str; 2] = [
+        "ov-dist-spec: restored target KV is deeper than the cache key; cold reprefill",
+        "ov-dist-spec: draft/target KV depth out of range; cold reprefill",
+    ];
+
+    struct Turn {
+        reply: crate::support::Reply,
+        /// `warm_prefix` of each warm-resume event logged during the turn.
+        warm: Vec<u64>,
+        /// Any of `COLD_RESUME_WARNINGS` logged during the turn.
+        cold_warnings: Vec<String>,
+        /// Generated tokens (sum of `n_tokens`; exact for dist_spec).
+        tokens: u32,
+    }
+
+    async fn turn_full(
+        engine: &str,
+        head: &Arc<Runner>,
+        task: GenerationTask,
+        warm_event: &str,
+    ) -> Turn {
         let log = events();
         log.lock().unwrap_or_else(|e| e.into_inner()).clear();
         let id = task.task_id.clone();
-        let reply = run(head, task, REQUEST_TIMEOUT)
+        let (reply, tokens) = run_counting(head, task, REQUEST_TIMEOUT)
             .await
             .unwrap_or_else(|e| panic!("{engine}: request {id}: {e}"));
+        let log = log.lock().unwrap_or_else(|e| e.into_inner());
+        let cold_warnings = log
+            .iter()
+            .filter(|e| COLD_RESUME_WARNINGS.contains(&e.message.as_str()))
+            .map(|e| format!("{} {:?}", e.message, e.fields))
+            .collect();
         let warm = log
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .iter()
             .filter(|e| e.message == warm_event)
             .map(|e| {
@@ -366,7 +418,12 @@ mod real {
                     })
             })
             .collect();
-        (reply, warm)
+        Turn {
+            reply,
+            warm,
+            cold_warnings,
+            tokens,
+        }
     }
 
     fn cold_task(id: String) -> GenerationTask {
@@ -430,6 +487,145 @@ mod real {
         );
     }
 
+    /// A Llama-3.1 Instruct chat turn written out in full: dist_spec feeds
+    /// `task.prompt` to the tokenizer as is (no chat template), and the
+    /// tokenizer splits the special tokens out of the text. The instruct
+    /// model ends such an answer with `<|eot_id|>`, an EOS id in its
+    /// `generation_config.json`.
+    const EOS_PROMPT: &str = "<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\n\
+        What is the capital of France? Answer with one word.<|eot_id|>\
+        <|start_header_id|>assistant<|end_header_id|>\n\n";
+    /// Appended after the EOS turn's reply: the next user turn.
+    const EOS_CONTINUATION: &str = "<|eot_id|><|start_header_id|>user<|end_header_id|>\n\n\
+        And of Italy? Answer with one word.<|eot_id|>\
+        <|start_header_id|>assistant<|end_header_id|>\n\n";
+    /// Generous: the one-word answer must end on EOS well before it.
+    const EOS_MAX_TOKENS: u32 = 48;
+    /// The first-token-finish turn's prompt (`max_tokens` 1) and continuation.
+    const FIRST_TOKEN_PROMPT: &str = "The capital of Germany is Berlin. The capital of Austria is";
+    const FIRST_TOKEN_CONTINUATION: &str = " Vienna. The capital of Hungary is";
+    /// Budget of the continuation turns of both phases.
+    const CONTINUATION_MAX_TOKENS: u32 = 16;
+
+    /// The capture of a turn that ended on EOS, or on its first token, must be
+    /// warm-resumable (dist_spec). Per phase:
+    /// 1. the finishing turn runs cold (no cached key is a prefix of its prompt)
+    ///    and is checked to have finished the intended way;
+    /// 2. a continuation (its prompt + its reply + more) must warm-resume, with
+    ///    neither of `COLD_RESUME_WARNINGS`;
+    /// 3. the same continuation again is cold (the warm turn took the capture,
+    ///    and its own capture is longer than the prompt) and must equal the warm
+    ///    reply byte for byte.
+    async fn prove_finish_paths(engine: &str, head: &Arc<Runner>, warm_event: &str) {
+        // ---- EOS finish ----
+        let eos = turn_full(
+            engine,
+            head,
+            GenerationTask::new(format!("{engine}-eos-finish"), EOS_PROMPT)
+                .with_max_tokens(EOS_MAX_TOKENS),
+            warm_event,
+        )
+        .await;
+        assert_cold(engine, "the EOS-finish turn", &eos.warm);
+        assert!(
+            eos.tokens > 0 && eos.tokens < EOS_MAX_TOKENS,
+            "{engine}: the EOS-finish turn must end on EOS before max_tokens {EOS_MAX_TOKENS}, \
+             but generated {} tokens ({:?}). It needs an instruct model whose \
+             generation_config.json lists <|eot_id|> as EOS (e.g. Llama-3.1-8B-Instruct)",
+            eos.tokens,
+            eos.reply.text
+        );
+        // dist_spec has no finish_reason; below max_tokens its only other finish is EOS.
+        eprintln!(
+            "{engine}: EOS-finish turn ended on EOS after {} tokens (< max {EOS_MAX_TOKENS}): {:?}",
+            eos.tokens, eos.reply.text
+        );
+        let eos_next = format!("{EOS_PROMPT}{}{EOS_CONTINUATION}", eos.reply.text);
+        prove_continuation(engine, head, warm_event, "EOS finish", &eos_next).await;
+
+        // ---- First-token finish ----
+        let first = turn_full(
+            engine,
+            head,
+            GenerationTask::new(format!("{engine}-first-token-finish"), FIRST_TOKEN_PROMPT)
+                .with_max_tokens(1),
+            warm_event,
+        )
+        .await;
+        assert_cold(engine, "the first-token-finish turn", &first.warm);
+        assert_eq!(
+            first.tokens, 1,
+            "{engine}: the max_tokens=1 turn must generate exactly one token: {:?}",
+            first.reply.text
+        );
+        eprintln!(
+            "{engine}: first-token-finish turn (max_tokens 1): {:?}",
+            first.reply.text
+        );
+        let first_next = format!(
+            "{FIRST_TOKEN_PROMPT}{}{FIRST_TOKEN_CONTINUATION}",
+            first.reply.text
+        );
+        prove_continuation(engine, head, warm_event, "first-token finish", &first_next).await;
+
+        eprintln!(
+            "PASS: {engine} turns that finish on EOS and on their first token leave a \
+             warm-resumable capture"
+        );
+    }
+
+    /// Steps 2 and 3 of `prove_finish_paths` for one phase.
+    async fn prove_continuation(
+        engine: &str,
+        head: &Arc<Runner>,
+        warm_event: &str,
+        phase: &str,
+        prompt: &str,
+    ) {
+        let tag = phase.replace(' ', "-");
+        let warm = turn_full(
+            engine,
+            head,
+            GenerationTask::new(format!("{engine}-{tag}-warm"), prompt)
+                .with_max_tokens(CONTINUATION_MAX_TOKENS),
+            warm_event,
+        )
+        .await;
+        assert!(
+            warm.cold_warnings.is_empty(),
+            "{engine}: after a {phase}, the capture was not resumable: {:?}",
+            warm.cold_warnings
+        );
+        assert_warm(
+            engine,
+            &format!("the turn after a {phase}"),
+            &warm.warm,
+            &Continuation::Text,
+        );
+        eprintln!(
+            "{engine}: turn after a {phase} warm-resumed (warm_prefix {}): {:?}",
+            warm.warm[0], warm.reply.text
+        );
+        let cold = turn_full(
+            engine,
+            head,
+            GenerationTask::new(format!("{engine}-{tag}-cold"), prompt)
+                .with_max_tokens(CONTINUATION_MAX_TOKENS),
+            warm_event,
+        )
+        .await;
+        assert_cold(
+            engine,
+            &format!("the cold re-run of the turn after a {phase}"),
+            &cold.warm,
+        );
+        assert_eq!(
+            warm.reply, cold.reply,
+            "{engine}: the warm turn after a {phase} differs from the same prompt run cold"
+        );
+        eprintln!("{engine}: turn after a {phase}: warm and cold replies match byte for byte");
+    }
+
     pub async fn prove_warm_restore_rebuild(case: Case<'_>) {
         let Case {
             engine,
@@ -438,6 +634,7 @@ mod real {
             tail,
             continuation,
             warm_event,
+            finish_phases,
         } = case;
         // One test at a time: the event log is global, and a parallel test's
         // `clear()` would wipe this one's warm-resume event.
@@ -566,6 +763,10 @@ mod real {
              reference"
         );
         eprintln!("{engine}: turn E (cold after restore + re-attach) matches turn A byte for byte");
+
+        if finish_phases {
+            prove_finish_paths(engine, &head, warm_event).await;
+        }
 
         for (name, counts) in [("head", &head_counts), ("tail", &tail_counts)] {
             assert_eq!(counts.builds(), 1, "{engine}: {name} was rebuilt");
