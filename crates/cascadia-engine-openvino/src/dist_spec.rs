@@ -1887,6 +1887,61 @@ impl Engine for OvDistSpecEngine {
     }
 }
 
+/// Append one round's accepted drafts and its correction to `out`, stopping at EOS (not
+/// appended) or at `max_tokens`. Returns `(hit_eos, hit_max)`. `hit_max` is also set when the
+/// round fills `out` to exactly `max_tokens`: otherwise the task would run one more round that
+/// emits nothing but still feeds the target, leaving its KV deeper than `prompt ++ out` (and a
+/// capture of the turn unusable for warm resume).
+fn push_round_tokens(
+    out: &mut Vec<i64>,
+    accepted_drafts: &[i64],
+    correction: i64,
+    max_tokens: usize,
+    eos_token_ids: &[u32],
+) -> (bool, bool) {
+    let mut hit_eos = false;
+    let mut hit_max = false;
+    for &t in accepted_drafts.iter().chain(std::iter::once(&correction)) {
+        if out.len() >= max_tokens {
+            hit_max = true;
+            break;
+        }
+        if eos_token_ids.contains(&(t as u32)) {
+            hit_eos = true;
+            break;
+        }
+        out.push(t);
+    }
+    if !hit_eos && out.len() >= max_tokens {
+        hit_max = true;
+    }
+    (hit_eos, hit_max)
+}
+
+/// How the draft catches up after a round (see `do_one_round`).
+#[derive(Debug, PartialEq, Eq)]
+struct DraftReconcile {
+    /// Rejected drafts to drop from the draft's KV.
+    rewind: usize,
+    /// Every draft was accepted, so the last one (never fed) must be fed before the correction.
+    feed_last_draft: bool,
+}
+
+/// The draft fed `d_advanced` of the round's drafts (all but the last, which came from the
+/// previous logits); `accepted` of the drafts matched the target, `0..=d_advanced + 1`.
+fn draft_reconcile(d_advanced: usize, accepted: usize) -> DraftReconcile {
+    match d_advanced.checked_sub(accepted) {
+        Some(rewind) => DraftReconcile {
+            rewind,
+            feed_last_draft: false,
+        },
+        None => DraftReconcile {
+            rewind: 0,
+            feed_last_draft: true,
+        },
+    }
+}
+
 struct RoundResult {
     delta: String,
     finished: bool,
@@ -2027,22 +2082,13 @@ impl OvDistSpecEngine {
 
         // Append [drafts[..accepted], correction] to out, but truncate at first EOS.
         let out_len_before = active.out.len();
-        let mut hit_eos = false;
-        let mut hit_max = false;
-        for &t in drafts[..accepted]
-            .iter()
-            .chain(std::iter::once(&correction))
-        {
-            if active.out.len() >= max_tokens {
-                hit_max = true;
-                break;
-            }
-            if self.eos_token_ids.contains(&(t as u32)) {
-                hit_eos = true;
-                break;
-            }
-            active.out.push(t);
-        }
+        let (hit_eos, hit_max) = push_round_tokens(
+            &mut active.out,
+            &drafts[..accepted],
+            correction,
+            max_tokens,
+            &self.eos_token_ids,
+        );
         let n_tokens_added = (active.out.len() - out_len_before) as u32;
         // Slice the ids this round actually appended to `out`, in order — the
         // per-round accepted-ids source for `Chunk::token_ids`.
@@ -2054,12 +2100,24 @@ impl OvDistSpecEngine {
         // Reconcile the draft's KV cache to match what the target accepted,
         // then re-prime with the correction so next round's drafts continue
         // from the right state.
+        let reconcile = draft_reconcile(d_advanced, accepted);
         if !hit_eos && !hit_max {
-            self.draft.rewind(d_advanced - accepted);
-            let (l, sh) = self.draft.feed(&[correction])?;
+            self.draft.rewind(reconcile.rewind);
+            // All drafts accepted: the last one was never fed to the draft (it came from the
+            // previous logits), so feed it ahead of the correction.
+            let mut feed = Vec::with_capacity(2);
+            if reconcile.feed_last_draft {
+                feed.push(*drafts.last().expect("a round has at least one draft"));
+            }
+            feed.push(correction);
+            let (l, sh) = self.draft.feed(&feed)?;
             let dv = sh[2];
             active.d_last_logit = l[l.len() - dv..].to_vec();
             active.prev_correction = correction;
+        } else {
+            // The turn ends here. Still drop the rejected drafts from the draft's mask so a KV
+            // capture of this turn holds the draft level with the target (or one behind it).
+            self.draft.rewind(reconcile.rewind);
         }
 
         let delta = decode_delta(
@@ -3369,34 +3427,49 @@ impl OvDistSpecEngine {
                 self.draft.kv_scrub();
                 return 0;
             };
-            // The target defines the resume point, so it alone clamps to the matched prefix.
-            let t_pos = t_raw.min(len);
-            if d_pos <= t_pos && t_pos - d_pos <= 1 {
-                self.target.kv_set_pos(t_pos);
-                self.draft.kv_set_pos(d_pos);
-                // Catch the draft up to the target (gap is prompt[d_pos..t_pos], the accepted tail).
-                if d_pos < t_pos && self.draft.feed(&prompt_ids[d_pos..t_pos]).is_err() {
+            let t_pos = match warm_depth(d_pos, t_raw, len) {
+                WarmDepth::Resume { t_pos } => t_pos,
+                WarmDepth::TargetDeeperThanKey => {
+                    // The target holds positions the cache key does not name (a round fed past
+                    // the turn's last emitted token). Clamping the cursor to `len` would leave it
+                    // short of the restored KV, and the next feed's attention mask would no
+                    // longer match the KV length (an OpenVINO eltwise shape failure). Cold.
+                    warn!(
+                        t_raw,
+                        len, "ov-dist-spec: restored target KV is deeper than the cache key; cold reprefill"
+                    );
                     self.target.kv_scrub();
                     self.draft.kv_scrub();
                     return 0;
                 }
-                info!(
-                    warm_prefix = t_pos,
-                    d_pos,
-                    matched = len,
-                    plane_pulled,
-                    "ov-dist-spec pipeline warm-resumed"
-                );
-                t_pos
-            } else {
-                warn!(
-                    d_pos,
-                    t_pos, len, "ov-dist-spec: draft/target KV depth out of range; cold reprefill"
-                );
+                WarmDepth::DraftOutOfRange => {
+                    warn!(
+                        d_pos,
+                        t_raw,
+                        len,
+                        "ov-dist-spec: draft/target KV depth out of range; cold reprefill"
+                    );
+                    self.target.kv_scrub();
+                    self.draft.kv_scrub();
+                    return 0;
+                }
+            };
+            self.target.kv_set_pos(t_pos);
+            self.draft.kv_set_pos(d_pos);
+            // Catch the draft up to the target (gap is prompt[d_pos..t_pos], the accepted tail).
+            if d_pos < t_pos && self.draft.feed(&prompt_ids[d_pos..t_pos]).is_err() {
                 self.target.kv_scrub();
                 self.draft.kv_scrub();
-                0
+                return 0;
             }
+            info!(
+                warm_prefix = t_pos,
+                d_pos,
+                matched = len,
+                plane_pulled,
+                "ov-dist-spec pipeline warm-resumed"
+            );
+            t_pos
         } else {
             // Restore failed (possibly partial) or the chain NAK'd after a full apply — either
             // way donor state may be live; reset_state alone cannot clear it.
@@ -3405,6 +3478,34 @@ impl OvDistSpecEngine {
             self.draft.kv_scrub();
             0
         }
+    }
+}
+
+/// The warm-resume decision on restored KV depths (see `kv_try_warm_resume`).
+#[cfg(any(feature = "kv_coord", test))]
+#[derive(Debug, PartialEq, Eq)]
+enum WarmDepth {
+    /// Resume: the target's cursor goes to `t_pos` (its real depth); the draft is caught up to it.
+    Resume { t_pos: usize },
+    /// The restored target KV is deeper than the `len` tokens the cache key names.
+    TargetDeeperThanKey,
+    /// The draft is ahead of the target, or more than one token behind it.
+    DraftOutOfRange,
+}
+
+/// Decide a warm resume from the restored draft depth `d_pos`, target depth `t_raw` and the
+/// matched cache-key length `len`. Neither depth is clamped: a cursor that differs from what the
+/// tensors hold makes the next feed's attention mask disagree with the KV length. The target
+/// normally sits at `len - 1` (the turn's last emitted token was never fed) or `len`; deeper is
+/// cold. The draft must be level with the target or one token behind (fed the gap on resume).
+#[cfg(any(feature = "kv_coord", test))]
+fn warm_depth(d_pos: usize, t_raw: usize, len: usize) -> WarmDepth {
+    if t_raw > len {
+        WarmDepth::TargetDeeperThanKey
+    } else if d_pos <= t_raw && t_raw - d_pos <= 1 {
+        WarmDepth::Resume { t_pos: t_raw }
+    } else {
+        WarmDepth::DraftOutOfRange
     }
 }
 
@@ -4883,5 +4984,114 @@ mod tests {
 
     fn sample_wire_tensor() -> WireTensor {
         WireTensor::new(WireDType::I64, [1, 1, 2], i64_to_bytes(&[1, 2]))
+    }
+
+    // ---- warm resume on restored depths, round finish, draft reconcile ----
+
+    /// A target restored deeper than the cache key goes cold. The old code clamped the target
+    /// cursor to `len` and resumed: with the box's depths (draft 28, target 29, key 28) the cursor
+    /// sat one short of the KV and the next feed's attention mask failed OpenVINO's shape check.
+    #[test]
+    fn a_target_deeper_than_the_cache_key_goes_cold() {
+        assert_eq!(warm_depth(28, 29, 28), WarmDepth::TargetDeeperThanKey);
+        assert_eq!(warm_depth(28, 30, 28), WarmDepth::TargetDeeperThanKey);
+    }
+
+    #[test]
+    fn a_target_within_the_key_resumes_at_its_real_depth() {
+        // Normal turn end: target one short of the key, draft level or one behind.
+        assert_eq!(warm_depth(27, 27, 28), WarmDepth::Resume { t_pos: 27 });
+        assert_eq!(warm_depth(26, 27, 28), WarmDepth::Resume { t_pos: 27 });
+        // A round that ended at max_tokens with every draft accepted: target at the key.
+        assert_eq!(warm_depth(27, 28, 28), WarmDepth::Resume { t_pos: 28 });
+    }
+
+    #[test]
+    fn a_draft_ahead_of_or_far_behind_the_target_goes_cold() {
+        assert_eq!(warm_depth(28, 27, 28), WarmDepth::DraftOutOfRange);
+        assert_eq!(warm_depth(25, 27, 28), WarmDepth::DraftOutOfRange);
+    }
+
+    /// A round that fills `out` to exactly `max_tokens` finishes the task. Before, it reported
+    /// not-finished, so one more round ran: it emitted nothing but fed the target, leaving the
+    /// target's KV one or two positions past `prompt ++ out`.
+    #[test]
+    fn a_round_that_fills_max_tokens_exactly_finishes_the_task() {
+        let mut out = vec![1; 14];
+        let got = push_round_tokens(&mut out, &[7], 8, 16, &[]);
+        assert_eq!(got, (false, true));
+        assert_eq!(out.len(), 16);
+        assert_eq!(&out[14..], &[7, 8]);
+    }
+
+    #[test]
+    fn a_round_stops_at_max_tokens_and_at_eos() {
+        // Budget runs out mid-round.
+        let mut out = vec![1; 15];
+        assert_eq!(
+            push_round_tokens(&mut out, &[7, 9], 8, 16, &[]),
+            (false, true)
+        );
+        assert_eq!(&out[15..], &[7]);
+        // EOS among the accepted drafts: not appended, not max.
+        let mut out = vec![1; 10];
+        assert_eq!(
+            push_round_tokens(&mut out, &[7, 2, 9], 8, 16, &[2]),
+            (true, false)
+        );
+        assert_eq!(&out[10..], &[7]);
+        // A round under the budget keeps going.
+        let mut out = vec![1; 10];
+        assert_eq!(
+            push_round_tokens(&mut out, &[7], 8, 16, &[]),
+            (false, false)
+        );
+        assert_eq!(out.len(), 12);
+    }
+
+    /// Every draft accepted: the draft fed one fewer token than were accepted, so the old
+    /// `d_advanced - accepted` underflowed (a panic in debug builds; in release it wrapped and the
+    /// rewind wiped the draft's whole mask). Nothing is rewound; the last draft is fed instead.
+    #[test]
+    fn all_drafts_accepted_feeds_the_last_draft_instead_of_rewinding() {
+        assert_eq!(
+            draft_reconcile(4, 5),
+            DraftReconcile {
+                rewind: 0,
+                feed_last_draft: true
+            }
+        );
+        assert_eq!(
+            draft_reconcile(0, 1),
+            DraftReconcile {
+                rewind: 0,
+                feed_last_draft: true
+            }
+        );
+    }
+
+    #[test]
+    fn rejected_drafts_are_rewound() {
+        assert_eq!(
+            draft_reconcile(4, 2),
+            DraftReconcile {
+                rewind: 2,
+                feed_last_draft: false
+            }
+        );
+        assert_eq!(
+            draft_reconcile(4, 4),
+            DraftReconcile {
+                rewind: 0,
+                feed_last_draft: false
+            }
+        );
+        assert_eq!(
+            draft_reconcile(0, 0),
+            DraftReconcile {
+                rewind: 0,
+                feed_last_draft: false
+            }
+        );
     }
 }
