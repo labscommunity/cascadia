@@ -549,25 +549,39 @@ async fn send_raw_bytes<W: AsyncWrite + Unpin>(sock: &mut W, bytes: &[u8]) -> Tr
     Ok(())
 }
 
-/// Send a tensor over a connected stream.
+/// Send a tensor raw over a connected stream (never lossily compressed).
 pub async fn send_tensor<W: AsyncWrite + Unpin>(
     sock: &mut W,
     tensor: &Tensor,
 ) -> TransportResult<TransferStats> {
-    send_tensor_within(sock, tensor, send_idle_timeout()).await
+    send_tensor_within(sock, tensor, send_idle_timeout(), false).await
+}
+
+/// Send an inter-stage hidden-state tensor, applying opt-in prefill-only `int8_rot_had128`
+/// compression when `activation_compression() == Int8RotHad128` and the tensor is an eligible
+/// prefill hidden state (`[1, S >= 64, H % 128 == 0]`, `F16` or `F32`). Decode (`S = 1`) and
+/// ineligible tensors travel raw without touching env/codec state.
+///
+/// Only call this for hidden-state activations — never for KV frames, logits, or control tensors.
+pub async fn send_prefill_hidden<W: AsyncWrite + Unpin>(
+    sock: &mut W,
+    tensor: &Tensor,
+) -> TransportResult<TransferStats> {
+    send_tensor_within(sock, tensor, send_idle_timeout(), true).await
 }
 
 async fn send_tensor_within<W: AsyncWrite + Unpin>(
     sock: &mut W,
     tensor: &Tensor,
     idle: Duration,
+    allow_prefill_compression: bool,
 ) -> TransportResult<TransferStats> {
     let start = Instant::now();
-    // Opt-in prefill-only rotated INT8 compression (`int8_rot_had128`, default Raw).
-    // Decode (S=1) and non-eligible shapes/dtypes skip immediately with zero overhead.
-    let encoded: Option<(u32, Vec<u8>)> = if activation_compression()
-        == ActivationCompression::Int8RotHad128
+    // Check shape/dtype eligibility BEFORE reading compression mode so decode (S=1) and
+    // non-prefill sends skip immediately without touching env/atomics.
+    let encoded: Option<(u32, Vec<u8>)> = if allow_prefill_compression
         && activation_codec::expected_compressed_lengths(tensor.dtype, tensor.shape).is_some()
+        && activation_compression() == ActivationCompression::Int8RotHad128
     {
         let dtype = tensor.dtype;
         let shape = tensor.shape;
@@ -2014,6 +2028,18 @@ impl ActivationClient {
     pub async fn send(&mut self, tensor: &Tensor) -> TransportResult<TransferStats> {
         let sock = self.sock.as_mut().ok_or(TransportError::NotConnected)?;
         let res = send_tensor(sock, tensor).await;
+        if res.is_err() {
+            self.poison().await;
+        }
+        res
+    }
+
+    /// Send an inter-stage hidden-state activation, opting into prefill-only `int8_rot_had128`
+    /// compression when enabled (`CASCADIA_ACTIVATION_COMPRESSION=int8_rot_had128`). Never use for
+    /// KV frames, logits, or control tensors.
+    pub async fn send_prefill_hidden(&mut self, tensor: &Tensor) -> TransportResult<TransferStats> {
+        let sock = self.sock.as_mut().ok_or(TransportError::NotConnected)?;
+        let res = send_prefill_hidden(sock, tensor).await;
         if res.is_err() {
             self.poison().await;
         }
@@ -3989,7 +4015,7 @@ mod tests {
         let (mut sock, _peer) = tokio::io::duplex(1024);
         let tensor = Tensor::from_2d(DType::I8, 1, 64 * 1024, vec![0u8; 64 * 1024]);
         let t0 = Instant::now();
-        let got = send_tensor_within(&mut sock, &tensor, Duration::from_millis(300)).await;
+        let got = send_tensor_within(&mut sock, &tensor, Duration::from_millis(300), false).await;
         assert!(
             matches!(&got, Err(TransportError::Io(e)) if e.kind() == io::ErrorKind::TimedOut),
             "got {got:?}"
@@ -4012,7 +4038,7 @@ mod tests {
         let tensor = Tensor::from_2d(DType::I8, 1, 128 * 1024, vec![0u8; 128 * 1024]);
         let idle = Duration::from_millis(300);
         let t0 = Instant::now();
-        send_tensor_within(&mut sock, &tensor, idle)
+        send_tensor_within(&mut sock, &tensor, idle, false)
             .await
             .expect("progress must keep the send alive");
         assert!(

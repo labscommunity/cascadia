@@ -33,8 +33,8 @@ use cascadia_ov_genai_shim::{
     advance_emitted, DType as ShimDType, Error as OvError, PluginConfig, Runtime as OvRuntime,
 };
 use cascadia_transport::{
-    recv_tensor, send_tensor, ActivationClient, ActivationServer, DType as WireDType,
-    Tensor as WireTensor, MAX_RANK, MAX_RAW_BYTES,
+    recv_tensor, send_prefill_hidden, send_tensor, ActivationClient, ActivationServer,
+    DType as WireDType, Tensor as WireTensor, MAX_RANK, MAX_RAW_BYTES,
 };
 use cascadia_types::{Chunk, GenerationTask, LoadProgress, PeerLayout, ShardSpec, TaskId};
 use futures::stream;
@@ -448,7 +448,9 @@ async fn send_forward(
     );
     send_tensor(sock, &attn_tensor).await.map_err(io_err)?;
     let hidden_tensor = WireTensor::new(WireDType::F16, hidden_shape, hidden_data);
-    send_tensor(sock, &hidden_tensor).await.map_err(io_err)?;
+    send_prefill_hidden(sock, &hidden_tensor)
+        .await
+        .map_err(io_err)?;
     Ok(())
 }
 
@@ -1114,7 +1116,7 @@ impl DistributedMaskedReq {
             );
             g.send(&attn_tensor).await?;
             let hidden_tensor = WireTensor::new(WireDType::F16, hidden_shape_wire, hidden_f16);
-            g.send(&hidden_tensor).await?;
+            g.send_prefill_hidden(&hidden_tensor).await?;
             let kind_bytes = g.recv_raw(4).await?;
             let kind =
                 u32::from_be_bytes([kind_bytes[0], kind_bytes[1], kind_bytes[2], kind_bytes[3]]);
@@ -1252,7 +1254,7 @@ impl DistributedMaskedReq {
             );
             g.send(&attn_tensor).await?;
             let hidden_tensor = WireTensor::new(WireDType::F16, hidden_shape_wire, hidden_f16);
-            g.send(&hidden_tensor).await?;
+            g.send_prefill_hidden(&hidden_tensor).await?;
             let send_dur = _ts_send.elapsed();
 
             // Read LOGITS_RESPONSE.
@@ -2873,7 +2875,7 @@ impl OvDistSpecWorkerEngine {
                                 out_shape_wire,
                                 out_f16_bytes.clone(),
                             );
-                            dg.send(&t).await?;
+                            dg.send_prefill_hidden(&t).await?;
                             let kind_bytes = dg.recv_raw(4).await?;
                             let kv = u32::from_be_bytes([
                                 kind_bytes[0],

@@ -9,6 +9,7 @@
 //! format cleanly across all targets.
 
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::OnceLock;
 
 use crate::{DType, MAX_TENSOR_BYTES};
 
@@ -50,8 +51,10 @@ impl ActivationCompression {
     }
 }
 
-/// Process-wide config override (0 = unset -> check env -> default Raw; 1 = Raw; 2 = Int8RotHad128).
+/// Process-wide config override (0 = unset -> check cached env -> default Raw; 1 = Raw; 2 = Int8RotHad128).
 static ACTIVATION_COMPRESSION_OVERRIDE: AtomicU8 = AtomicU8::new(0);
+/// Cached parse of `CASCADIA_ACTIVATION_COMPRESSION` so hot send paths never call `std::env::var`.
+static ACTIVATION_COMPRESSION_ENV: OnceLock<ActivationCompression> = OnceLock::new();
 
 /// Set the inter-stage activation compression mode from node config; takes precedence over
 /// `CASCADIA_ACTIVATION_COMPRESSION`. Pass `None` to clear the override back to env/default.
@@ -65,24 +68,26 @@ pub fn set_activation_compression(mode: Option<ActivationCompression>) {
 }
 
 /// Effective inter-stage activation compression mode: config override >
-/// `CASCADIA_ACTIVATION_COMPRESSION` > `Raw` (default).
+/// cached `CASCADIA_ACTIVATION_COMPRESSION` > `Raw` (default).
 pub fn activation_compression() -> ActivationCompression {
     match ACTIVATION_COMPRESSION_OVERRIDE.load(Ordering::Relaxed) {
         1 => ActivationCompression::Raw,
         2 => ActivationCompression::Int8RotHad128,
-        _ => match std::env::var("CASCADIA_ACTIVATION_COMPRESSION") {
-            Ok(v) => match ActivationCompression::parse(&v) {
-                Some(m) => m,
-                None => {
-                    tracing::warn!(
-                        value = %v,
-                        "unrecognized CASCADIA_ACTIVATION_COMPRESSION; expected `raw` or `int8_rot_had128`"
-                    );
-                    ActivationCompression::Raw
-                }
-            },
-            Err(_) => ActivationCompression::Raw,
-        },
+        _ => *ACTIVATION_COMPRESSION_ENV.get_or_init(|| {
+            match std::env::var("CASCADIA_ACTIVATION_COMPRESSION") {
+                Ok(v) => match ActivationCompression::parse(&v) {
+                    Some(m) => m,
+                    None => {
+                        tracing::warn!(
+                            value = %v,
+                            "unrecognized CASCADIA_ACTIVATION_COMPRESSION; expected `raw` or `int8_rot_had128`"
+                        );
+                        ActivationCompression::Raw
+                    }
+                },
+                Err(_) => ActivationCompression::Raw,
+            }
+        }),
     }
 }
 
@@ -149,7 +154,7 @@ pub(crate) fn try_encode(dtype: DType, shape: [u32; 3], raw: &[u8]) -> Option<(u
     let blocks_per_tok = h / HAD128_BLOCK;
 
     let mut out = Vec::with_capacity(wire_len);
-    // Token 0 (BOS / attention sink) travels verbatim.
+    // Row 0 (BOS / attention sink on chunk 0) travels verbatim.
     out.extend_from_slice(&raw[..tok_bytes]);
 
     let mut block_buf = [0.0f32; HAD128_BLOCK];
@@ -213,7 +218,7 @@ pub(crate) fn decode(dtype: DType, shape: [u32; 3], wire: &[u8]) -> Option<Vec<u
             let scale_bits = u16::from_le_bytes([wire[off], wire[off + 1]]);
             off += 2;
             let scale = f16_bits_to_f32(scale_bits);
-            if !scale.is_finite() {
+            if !scale.is_finite() || scale <= 0.0 {
                 return None;
             }
             let q_slice = &wire[off..off + HAD128_BLOCK];
