@@ -59,6 +59,10 @@
 //!   capture key).
 //! * dist_spec emits several tokens per chunk (and can end with a chunk that
 //!   adds none), so one `token_id` per chunk is not its generated sequence.
+//!   Its replies are compared on the generated ids (`support::Ids::Generated`,
+//!   from each chunk's `token_ids`) and text, never on how the tokens were
+//!   chunked: a warm and a cold turn accept drafts differently and so chunk
+//!   the same tokens differently.
 //!   B is the text `P + R.text + " ..."` instead: the shape a chat
 //!   continuation takes in production, where the next turn's rendered prompt
 //!   reaches `take_warm`. It relies on the tokenizer re-encoding the reply to
@@ -89,13 +93,58 @@
 //! (to keep two models from loading at once) but no longer required.
 #![cfg(feature = "openvino")]
 
-#[cfg(feature = "kv_coord")]
 mod support;
 
 const OV_RUNTIME_ENV: &str = "CASCADIA_TEST_OV_RUNTIME_2STAGE";
 const GEMMA4_ENV: &str = "CASCADIA_TEST_GEMMA4_2STAGE";
 const DISTSPEC_ENV: &str = "CASCADIA_TEST_DISTSPEC_2STAGE";
 const DISTSPEC_DRAFT_ENV: &str = "CASCADIA_TEST_DISTSPEC_DRAFT";
+
+/// dist_spec chunks carry several tokens, and a chunk's `token_id` is only its
+/// last one. The box run that first compared a warm and a cold dist_spec reply
+/// by `token_id` per chunk saw the warm one "missing" ids (` The` after `.`,
+/// twice) with the same text: the warm turn's draft accepted more per round, so
+/// its chunks grouped the same tokens differently. These are the warm reply's
+/// chunk shapes from that run (ids abridged).
+#[test]
+fn dist_spec_reply_ids_are_the_generated_tokens_whatever_the_chunking() {
+    use cascadia_types::Chunk;
+    let token = |id: i64| Chunk::token("t", id, "");
+    // First-token chunk: one token, no `token_ids`.
+    let mut first = token(70695);
+    first.n_tokens = Some(1);
+    // Round chunks: `token_ids` holds the round's tokens, `token_id` the last.
+    let round = |ids: &[i64]| {
+        let mut c = token(*ids.last().unwrap()).with_token_ids(ids.to_vec());
+        c.n_tokens = Some(ids.len() as u32);
+        c
+    };
+    // A final chunk that adds no token repeats the previous one in `token_id`.
+    let mut done = Chunk::final_marker("t", "");
+    done.token_id = 81785;
+    let chunks = [
+        first,
+        round(&[70695, 13]),
+        round(&[578, 34250]),
+        round(&[81785]),
+        done,
+    ];
+    let ids = |mode| -> Vec<i64> {
+        chunks
+            .iter()
+            .flat_map(|c| support::chunk_ids(c, mode))
+            .collect()
+    };
+    assert_eq!(
+        ids(support::Ids::Generated),
+        vec![70695, 70695, 13, 578, 34250, 81785]
+    );
+    // What the per-chunk collection reports for the same tokens.
+    assert_eq!(
+        ids(support::Ids::PerChunk),
+        vec![70695, 13, 34250, 81785, 81785]
+    );
+}
 
 #[cfg(not(feature = "kv_coord"))]
 fn skip_without_kv_coord(env: &str) {
@@ -128,6 +177,7 @@ async fn ov_runtime_cold_turn_after_warm_restore_matches_cold_reference() {
             continuation: real::Continuation::ResumeIds,
             warm_event: "ov-runtime warm-resumed from KV blob",
             finish_phases: false,
+            ids: real::Ids::PerChunk,
         })
         .await;
     }
@@ -156,6 +206,7 @@ async fn gemma4_cold_turn_after_warm_restore_matches_cold_reference() {
             continuation: real::Continuation::ResumeIds,
             warm_event: "gemma4 warm-resumed from KV blob",
             finish_phases: false,
+            ids: real::Ids::PerChunk,
         })
         .await;
     }
@@ -199,6 +250,7 @@ async fn dist_spec_cold_turn_after_warm_restore_matches_cold_reference() {
             continuation: real::Continuation::Text,
             warm_event: "ov-dist-spec pipeline warm-resumed",
             finish_phases: true,
+            ids: real::Ids::Generated,
         })
         .await;
     }
@@ -213,6 +265,7 @@ mod real {
     use cascadia_runner::{RelayExit, Runner};
     use cascadia_types::GenerationTask;
 
+    pub use crate::support::Ids;
     use crate::support::{
         assert_not_failed, counted, hop, kill, run_counting, shard, spawn_relay, start_stage,
         TeardownOnPanic,
@@ -249,6 +302,8 @@ mod real {
         /// Also run the EOS-finish and first-token-finish phases (dist_spec; see
         /// `prove_finish_paths`).
         pub finish_phases: bool,
+        /// How a reply's ids are collected (dist_spec chunks carry several tokens).
+        pub ids: Ids,
     }
 
     // -----------------------------------------------------------------------
@@ -367,8 +422,9 @@ mod real {
         head: &Arc<Runner>,
         task: GenerationTask,
         warm_event: &str,
+        ids: Ids,
     ) -> (crate::support::Reply, Vec<u64>) {
-        let t = turn_full(engine, head, task, warm_event).await;
+        let t = turn_full(engine, head, task, warm_event, ids).await;
         (t.reply, t.warm)
     }
 
@@ -394,11 +450,12 @@ mod real {
         head: &Arc<Runner>,
         task: GenerationTask,
         warm_event: &str,
+        ids: Ids,
     ) -> Turn {
         let log = events();
         log.lock().unwrap_or_else(|e| e.into_inner()).clear();
         let id = task.task_id.clone();
-        let (reply, tokens) = run_counting(head, task, REQUEST_TIMEOUT)
+        let (reply, tokens) = run_counting(head, task, REQUEST_TIMEOUT, ids)
             .await
             .unwrap_or_else(|e| panic!("{engine}: request {id}: {e}"));
         let log = log.lock().unwrap_or_else(|e| e.into_inner());
@@ -516,7 +573,7 @@ mod real {
     /// 3. the same continuation again is cold (the warm turn took the capture,
     ///    and its own capture is longer than the prompt) and must equal the warm
     ///    reply byte for byte.
-    async fn prove_finish_paths(engine: &str, head: &Arc<Runner>, warm_event: &str) {
+    async fn prove_finish_paths(engine: &str, head: &Arc<Runner>, warm_event: &str, ids: Ids) {
         // ---- EOS finish ----
         let eos = turn_full(
             engine,
@@ -524,6 +581,7 @@ mod real {
             GenerationTask::new(format!("{engine}-eos-finish"), EOS_PROMPT)
                 .with_max_tokens(EOS_MAX_TOKENS),
             warm_event,
+            ids,
         )
         .await;
         assert_cold(engine, "the EOS-finish turn", &eos.warm);
@@ -541,7 +599,7 @@ mod real {
             eos.tokens, eos.reply.text
         );
         let eos_next = format!("{EOS_PROMPT}{}{EOS_CONTINUATION}", eos.reply.text);
-        prove_continuation(engine, head, warm_event, "EOS finish", &eos_next).await;
+        prove_continuation(engine, head, warm_event, ids, "EOS finish", &eos_next).await;
 
         // ---- First-token finish ----
         let first = turn_full(
@@ -550,6 +608,7 @@ mod real {
             GenerationTask::new(format!("{engine}-first-token-finish"), FIRST_TOKEN_PROMPT)
                 .with_max_tokens(1),
             warm_event,
+            ids,
         )
         .await;
         assert_cold(engine, "the first-token-finish turn", &first.warm);
@@ -566,7 +625,15 @@ mod real {
             "{FIRST_TOKEN_PROMPT}{}{FIRST_TOKEN_CONTINUATION}",
             first.reply.text
         );
-        prove_continuation(engine, head, warm_event, "first-token finish", &first_next).await;
+        prove_continuation(
+            engine,
+            head,
+            warm_event,
+            ids,
+            "first-token finish",
+            &first_next,
+        )
+        .await;
 
         eprintln!(
             "PASS: {engine} turns that finish on EOS and on their first token leave a \
@@ -579,6 +646,7 @@ mod real {
         engine: &str,
         head: &Arc<Runner>,
         warm_event: &str,
+        ids: Ids,
         phase: &str,
         prompt: &str,
     ) {
@@ -589,6 +657,7 @@ mod real {
             GenerationTask::new(format!("{engine}-{tag}-warm"), prompt)
                 .with_max_tokens(CONTINUATION_MAX_TOKENS),
             warm_event,
+            ids,
         )
         .await;
         assert!(
@@ -612,6 +681,7 @@ mod real {
             GenerationTask::new(format!("{engine}-{tag}-cold"), prompt)
                 .with_max_tokens(CONTINUATION_MAX_TOKENS),
             warm_event,
+            ids,
         )
         .await;
         assert_cold(
@@ -635,6 +705,7 @@ mod real {
             continuation,
             warm_event,
             finish_phases,
+            ids,
         } = case;
         // One test at a time: the event log is global, and a parallel test's
         // `clear()` would wipe this one's warm-resume event.
@@ -676,6 +747,7 @@ mod real {
             &head,
             cold_task(format!("{engine}-warm-a")),
             warm_event,
+            ids,
         )
         .await;
         assert_cold(engine, "turn A (first request)", &warm);
@@ -695,6 +767,7 @@ mod real {
             &head,
             warm_task(format!("{engine}-warm-b"), &continuation, &reference),
             warm_event,
+            ids,
         )
         .await;
         assert_warm(engine, "turn B", &warm, &continuation);
@@ -710,6 +783,7 @@ mod real {
             &head,
             cold_task(format!("{engine}-warm-c")),
             warm_event,
+            ids,
         )
         .await;
         assert_cold(engine, "turn C", &warm);
@@ -726,6 +800,7 @@ mod real {
             &head,
             warm_task(format!("{engine}-warm-d"), &continuation, &reference),
             warm_event,
+            ids,
         )
         .await;
         assert_warm(engine, "turn D", &warm, &continuation);
@@ -754,6 +829,7 @@ mod real {
             &head,
             cold_task(format!("{engine}-warm-e")),
             warm_event,
+            ids,
         )
         .await;
         assert_cold(engine, "turn E", &warm);
@@ -765,7 +841,7 @@ mod real {
         eprintln!("{engine}: turn E (cold after restore + re-attach) matches turn A byte for byte");
 
         if finish_phases {
-            prove_finish_paths(engine, &head, warm_event).await;
+            prove_finish_paths(engine, &head, warm_event, ids).await;
         }
 
         for (name, counts) in [("head", &head_counts), ("tail", &tail_counts)] {
