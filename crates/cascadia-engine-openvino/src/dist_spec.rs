@@ -1816,6 +1816,7 @@ impl Engine for OvDistSpecEngine {
             let new_text =
                 decode_delta(&self.tokenizer, &active.out, &mut active.emitted, !finished);
             if finished {
+                self.draft.rewind(FIRST_TOKEN_FINISH_DRAFT_REWIND);
                 self.finish_task(task_id.clone(), new_text, 1)
             } else {
                 vec![(task_id, first_token_chunk(first_new, new_text, active))]
@@ -1918,29 +1919,79 @@ fn push_round_tokens(
     (hit_eos, hit_max)
 }
 
-/// How the draft catches up after a round (see `do_one_round`).
+/// One round's result: whether it ends the task, and how both models' KV is rewound.
 #[derive(Debug, PartialEq, Eq)]
-struct DraftReconcile {
-    /// Rejected drafts to drop from the draft's KV.
-    rewind: usize,
-    /// Every draft was accepted, so the last one (never fed) must be fed before the correction.
+struct RoundOutcome {
+    hit_eos: bool,
+    hit_max: bool,
+    rewinds: RoundRewinds,
+}
+
+/// Settle a round of `n_drafts` drafts whose first `accepted_drafts.len()` the target accepted:
+/// append them and the correction to `out` (`push_round_tokens`), then size the rewinds on the
+/// accepted drafts that were actually appended. An accepted draft that is EOS stops the append,
+/// so the drafts from it on are dropped from both models too: the target then ends at exactly
+/// the length of `prompt ++ out`, which a capture of the turn is keyed on.
+fn settle_round(
+    out: &mut Vec<i64>,
+    n_drafts: usize,
+    accepted_drafts: &[i64],
+    correction: i64,
+    max_tokens: usize,
+    eos_token_ids: &[u32],
+) -> RoundOutcome {
+    let before = out.len();
+    let (hit_eos, hit_max) =
+        push_round_tokens(out, accepted_drafts, correction, max_tokens, eos_token_ids);
+    let kept = (out.len() - before).min(accepted_drafts.len());
+    RoundOutcome {
+        hit_eos,
+        hit_max,
+        rewinds: round_rewinds(n_drafts, kept),
+    }
+}
+
+/// The KV rewinds after one spec round (see `do_one_round`).
+#[derive(Debug, PartialEq, Eq)]
+struct RoundRewinds {
+    /// Positions to drop from the target: it was fed `[prev_correction, drafts..]` and keeps
+    /// `prev_correction` plus the `kept` drafts.
+    target: usize,
+    /// Positions to drop from the draft, which fed every draft but the last (that one came from
+    /// the previous logits).
+    draft: usize,
+    /// How many drafts the draft model fed this round (`n_drafts - 1`).
+    draft_fed: usize,
+    /// All drafts were kept: the last one was never fed to the draft, so a round that continues
+    /// feeds it before the correction (and nothing is rewound).
     feed_last_draft: bool,
 }
 
-/// The draft fed `d_advanced` of the round's drafts (all but the last, which came from the
-/// previous logits); `accepted` of the drafts matched the target, `0..=d_advanced + 1`.
-fn draft_reconcile(d_advanced: usize, accepted: usize) -> DraftReconcile {
-    match d_advanced.checked_sub(accepted) {
-        Some(rewind) => DraftReconcile {
-            rewind,
-            feed_last_draft: false,
-        },
-        None => DraftReconcile {
-            rewind: 0,
-            feed_last_draft: true,
-        },
+/// Rewinds for a round of `n_drafts` drafts (at least one) of which the first `kept` were
+/// accepted AND appended to `out`. `kept` is below the accepted count when an accepted draft is
+/// EOS (the EOS and the drafts after it are dropped from both models, so the target ends at the
+/// cache key's length). The target ends one short of `prompt ++ out` (the correction is not fed
+/// yet) or level with it when the correction was not appended; the draft ends level with the
+/// target, or one behind it when every draft was kept.
+fn round_rewinds(n_drafts: usize, kept: usize) -> RoundRewinds {
+    debug_assert!(n_drafts >= 1 && kept <= n_drafts);
+    let draft_fed = n_drafts - 1;
+    let (draft, feed_last_draft) = match draft_fed.checked_sub(kept) {
+        Some(rewind) => (rewind, false),
+        None => (0, true),
+    };
+    RoundRewinds {
+        target: n_drafts - kept,
+        draft,
+        draft_fed,
+        feed_last_draft,
     }
 }
+
+/// A task that finishes on its first token (`max_tokens` 1, a resume seed reaching the budget,
+/// or a first token that is EOS): `start_task` fed that token to the draft but not to the target,
+/// so the draft drops it again to sit level with the target for a capture of the turn.
+const FIRST_TOKEN_FINISH_DRAFT_REWIND: usize = 1;
 
 struct RoundResult {
     delta: String,
@@ -2082,8 +2133,13 @@ impl OvDistSpecEngine {
 
         // Append [drafts[..accepted], correction] to out, but truncate at first EOS.
         let out_len_before = active.out.len();
-        let (hit_eos, hit_max) = push_round_tokens(
+        let RoundOutcome {
+            hit_eos,
+            hit_max,
+            rewinds,
+        } = settle_round(
             &mut active.out,
+            drafts.len(),
             &drafts[..accepted],
             correction,
             max_tokens,
@@ -2094,19 +2150,20 @@ impl OvDistSpecEngine {
         // per-round accepted-ids source for `Chunk::token_ids`.
         let token_ids_added: Vec<i64> = active.out[out_len_before..].to_vec();
 
-        // Rewind any rejected drafts from the target's KV cache.
-        self.target.rewind(drafts.len() - accepted);
+        debug_assert_eq!(rewinds.draft_fed, d_advanced);
 
-        // Reconcile the draft's KV cache to match what the target accepted,
-        // then re-prime with the correction so next round's drafts continue
-        // from the right state.
-        let reconcile = draft_reconcile(d_advanced, accepted);
+        // Drop the target's rejected drafts and any accepted ones past an EOS.
+        self.target.rewind(rewinds.target);
+
+        // Reconcile the draft's KV cache to match what the target kept, then
+        // re-prime with the correction so next round's drafts continue from
+        // the right state.
         if !hit_eos && !hit_max {
-            self.draft.rewind(reconcile.rewind);
+            self.draft.rewind(rewinds.draft);
             // All drafts accepted: the last one was never fed to the draft (it came from the
             // previous logits), so feed it ahead of the correction.
             let mut feed = Vec::with_capacity(2);
-            if reconcile.feed_last_draft {
+            if rewinds.feed_last_draft {
                 feed.push(*drafts.last().expect("a round has at least one draft"));
             }
             feed.push(correction);
@@ -2115,9 +2172,9 @@ impl OvDistSpecEngine {
             active.d_last_logit = l[l.len() - dv..].to_vec();
             active.prev_correction = correction;
         } else {
-            // The turn ends here. Still drop the rejected drafts from the draft's mask so a KV
-            // capture of this turn holds the draft level with the target (or one behind it).
-            self.draft.rewind(reconcile.rewind);
+            // The turn ends here. Still drop what the target dropped from the draft's mask so a
+            // KV capture of this turn holds the draft level with the target (or one behind it).
+            self.draft.rewind(rewinds.draft);
         }
 
         let delta = decode_delta(
@@ -5049,49 +5106,138 @@ mod tests {
         assert_eq!(out.len(), 12);
     }
 
-    /// Every draft accepted: the draft fed one fewer token than were accepted, so the old
+    /// Every draft kept: the draft fed one fewer token than were kept, so the old
     /// `d_advanced - accepted` underflowed (a panic in debug builds; in release it wrapped and the
     /// rewind wiped the draft's whole mask). Nothing is rewound; the last draft is fed instead.
     #[test]
-    fn all_drafts_accepted_feeds_the_last_draft_instead_of_rewinding() {
-        assert_eq!(
-            draft_reconcile(4, 5),
-            DraftReconcile {
-                rewind: 0,
-                feed_last_draft: true
-            }
-        );
-        assert_eq!(
-            draft_reconcile(0, 1),
-            DraftReconcile {
-                rewind: 0,
-                feed_last_draft: true
-            }
-        );
+    fn all_drafts_kept_feeds_the_last_draft_instead_of_rewinding() {
+        let r = round_rewinds(5, 5);
+        assert_eq!((r.target, r.draft, r.feed_last_draft), (0, 0, true));
+        let r = round_rewinds(1, 1);
+        assert_eq!((r.target, r.draft, r.feed_last_draft), (0, 0, true));
     }
 
     #[test]
-    fn rejected_drafts_are_rewound() {
-        assert_eq!(
-            draft_reconcile(4, 2),
-            DraftReconcile {
-                rewind: 2,
-                feed_last_draft: false
-            }
+    fn rejected_drafts_are_rewound_from_both_models() {
+        let r = round_rewinds(5, 2);
+        assert_eq!((r.target, r.draft, r.draft_fed), (3, 2, 4));
+        assert!(!r.feed_last_draft);
+        let r = round_rewinds(5, 4);
+        assert_eq!((r.target, r.draft), (1, 0));
+        let r = round_rewinds(1, 0);
+        assert_eq!((r.target, r.draft), (1, 0));
+    }
+
+    /// An accepted draft that is EOS: the drafts from it on are dropped from both models, not
+    /// only the rejected ones. Before, the target kept every accepted draft and ended past the
+    /// cache key, so the next turn could not resume.
+    #[test]
+    fn an_eos_among_the_accepted_drafts_rewinds_both_models_past_it() {
+        // drafts [7, EOS, 9, 9]; the target accepts 7 and EOS, rejects the first 9.
+        let mut out = vec![1; 5];
+        let got = settle_round(&mut out, 4, &[7, 2], 8, 16, &[2]);
+        assert_eq!(out, vec![1, 1, 1, 1, 1, 7]);
+        assert!(got.hit_eos && !got.hit_max);
+        assert_eq!((got.rewinds.target, got.rewinds.draft), (3, 2));
+    }
+
+    /// Depths of a finishing round's capture, from the engine's own bookkeeping. Before the
+    /// round (prompt `p`, `o` tokens out) the target holds `p + o - 1` positions (the last token
+    /// out is the correction it has not been fed) and the draft `p + o`. The round feeds the
+    /// target `[prev_correction, drafts..]` and the draft every draft but the last; a finishing
+    /// round feeds nothing more.
+    struct Capture {
+        draft: usize,
+        target: usize,
+        key: usize,
+        finished: bool,
+    }
+
+    fn finish_round(
+        p: usize,
+        o: usize,
+        drafts: &[i64],
+        accepted: usize,
+        correction: i64,
+        max: usize,
+    ) -> Capture {
+        let mut out = vec![1; o];
+        let r = settle_round(
+            &mut out,
+            drafts.len(),
+            &drafts[..accepted],
+            correction,
+            max,
+            &[2],
         );
+        let target = (p + o - 1) + 1 + drafts.len() - r.rewinds.target;
+        let draft = (p + o) + r.rewinds.draft_fed - r.rewinds.draft;
+        Capture {
+            draft,
+            target,
+            key: p + out.len(),
+            finished: r.hit_eos || r.hit_max,
+        }
+    }
+
+    /// Every way a turn can finish leaves a capture `warm_depth` resumes (EOS id 2, max 16).
+    #[test]
+    fn every_finishing_path_leaves_a_warm_resumable_capture() {
+        let p = 10;
+        let cases: [(&str, Capture); 5] = [
+            // Fills max_tokens exactly, one draft rejected.
+            ("exact max fill", finish_round(p, 13, &[7, 9, 9], 2, 8, 16)),
+            // Fills max_tokens exactly, every draft accepted.
+            (
+                "exact max fill, all accepted",
+                finish_round(p, 12, &[7, 7, 7], 3, 8, 16),
+            ),
+            // Every draft accepted and the budget ends before the correction.
+            (
+                "max with dropped correction",
+                finish_round(p, 13, &[7, 7, 7], 3, 8, 16),
+            ),
+            // The correction is EOS.
+            (
+                "EOS as the correction",
+                finish_round(p, 5, &[7, 8, 9], 1, 2, 16),
+            ),
+            // An accepted draft is EOS.
+            (
+                "EOS among the accepted drafts",
+                finish_round(p, 5, &[7, 2, 9, 9], 2, 8, 16),
+            ),
+        ];
+        for (
+            name,
+            Capture {
+                draft,
+                target,
+                key,
+                finished,
+            },
+        ) in cases
+        {
+            assert!(finished, "{name}: the round must finish the task");
+            assert!(
+                matches!(warm_depth(draft, target, key), WarmDepth::Resume { .. }),
+                "{name}: draft {draft}, target {target}, key {key} is not warm-resumable: {:?}",
+                warm_depth(draft, target, key)
+            );
+        }
+    }
+
+    /// A turn that finishes on its first token: `start_task` fed the prompt to both models and
+    /// the first token only to the draft. Without the draft's rewind on that finish the capture
+    /// has the draft ahead of the target, which `warm_depth` refuses.
+    #[test]
+    fn a_first_token_finish_leaves_a_warm_resumable_capture() {
+        let p = 10;
+        let (target, key) = (p, p + 1);
+        let draft = p + 1 - FIRST_TOKEN_FINISH_DRAFT_REWIND;
         assert_eq!(
-            draft_reconcile(4, 4),
-            DraftReconcile {
-                rewind: 0,
-                feed_last_draft: false
-            }
-        );
-        assert_eq!(
-            draft_reconcile(0, 0),
-            DraftReconcile {
-                rewind: 0,
-                feed_last_draft: false
-            }
+            warm_depth(draft, target, key),
+            WarmDepth::Resume { t_pos: p }
         );
     }
 }
