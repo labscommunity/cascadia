@@ -32,15 +32,15 @@ use cascadia_engine::{Builder, Engine, EngineError, EngineResult, LoadStream};
 use cascadia_ov_genai_shim::{
     advance_emitted, DType as ShimDType, Error as OvError, PluginConfig, Runtime as OvRuntime,
 };
+#[cfg(feature = "kv_coord")]
+use cascadia_transport::MAX_RAW_BYTES;
 use cascadia_transport::{
-    recv_tensor, send_tensor, ActivationClient, ActivationServer, DType as WireDType,
-    Tensor as WireTensor, MAX_RANK, MAX_RAW_BYTES,
+    ActivationClient, ActivationServer, DType as WireDType, Tensor as WireTensor, MAX_RANK,
 };
 use cascadia_types::{Chunk, GenerationTask, LoadProgress, PeerLayout, ShardSpec, TaskId};
 use futures::stream;
 use serde::Deserialize;
 use tokenizers::Tokenizer;
-use tokio::net::TcpStream;
 #[cfg(feature = "kv_coord")]
 use tracing::error;
 use tracing::{info, warn};
@@ -165,6 +165,31 @@ fn argmax(slice: &[f32]) -> usize {
     best_i
 }
 
+/// Issue #76: validate a dist_spec WORKER `reattach_streams` request BEFORE any
+/// stream is swapped. Pure (no engine state) so the rule is unit-testable
+/// without model weights.
+///
+/// Delegates the base rules (>=1 replaced, only sides the stage has, no EP
+/// links) to `check_reattach_streams`, then adds the worker rule: the
+/// connection-fatal path in `OvDistSpecWorkerEngine::step` `close()`s BOTH the
+/// upstream and the downstream, so a partial re-attach would keep a dead hop and
+/// loop. Every link the stage has must be replaced: the upstream always, the
+/// downstream iff the stage has one.
+fn validate_worker_reattach(
+    stage: cascadia_engine::LinkShape,
+    links: &cascadia_engine::StreamLinks,
+) -> EngineResult<()> {
+    cascadia_engine::check_reattach_streams(stage, links)?;
+    if links.upstream.is_none() || (stage.downstream && links.downstream.is_none()) {
+        return Err(EngineError::PeerRejected(
+            "ov-dist-spec worker re-attach must replace every link it has: its connection-fatal \
+             path closes both the upstream and the downstream hop, so both must be re-attached"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 fn map_ov_err(err: OvError) -> EngineError {
     match err {
         OvError::Stub => {
@@ -253,6 +278,15 @@ async fn redial_if_disconnected(
     link: &mut ActivationClient,
     timeout: Duration,
 ) -> Result<bool, cascadia_transport::TransportError> {
+    // An injected link (#76) cannot be peeked and is never dialed: the embedder
+    // watches it and re-attaches a fresh one, so only a dropped one fails here.
+    if link.is_injected() {
+        return if link.is_connected() {
+            Ok(false)
+        } else {
+            Err(cascadia_transport::TransportError::NotConnected)
+        };
+    }
     // Timing out means nothing to read: idle and alive.
     let dead = !link.is_connected()
         || tokio::time::timeout(Duration::from_millis(1), link.wait_readable())
@@ -426,127 +460,6 @@ fn v5_inputs(
     crate::runtime::resolve_canonical_inputs(runtime)
 }
 
-// -------- frame send / recv on the underlying TcpStream --------
-
-async fn send_forward(
-    sock: &mut TcpStream,
-    logical_pos_start: u32,
-    attn_mask_total: usize,
-    attn_mask: &[i64],
-    hidden_shape: [u32; MAX_RANK],
-    hidden_data: Vec<u8>,
-) -> std::io::Result<()> {
-    use tokio::io::AsyncWriteExt;
-    let mut header = [0u8; 8];
-    header[0..4].copy_from_slice(&(FrameKind::Forward as u32).to_be_bytes());
-    header[4..8].copy_from_slice(&logical_pos_start.to_be_bytes());
-    sock.write_all(&header).await?;
-    let attn_tensor = WireTensor::new(
-        WireDType::I64,
-        [1, 1, attn_mask_total as u32],
-        i64_to_bytes(attn_mask),
-    );
-    send_tensor(sock, &attn_tensor).await.map_err(io_err)?;
-    let hidden_tensor = WireTensor::new(WireDType::F16, hidden_shape, hidden_data);
-    send_tensor(sock, &hidden_tensor).await.map_err(io_err)?;
-    Ok(())
-}
-
-async fn send_reset(sock: &mut TcpStream) -> std::io::Result<()> {
-    use tokio::io::AsyncWriteExt;
-    let bytes = (FrameKind::Reset as u32).to_be_bytes();
-    sock.write_all(&bytes).await?;
-    sock.flush().await?;
-    Ok(())
-}
-
-async fn send_logits(
-    sock: &mut TcpStream,
-    logits_shape: [u32; MAX_RANK],
-    logits_data: Vec<u8>,
-) -> std::io::Result<()> {
-    use tokio::io::AsyncWriteExt;
-    let bytes = (FrameKind::LogitsResponse as u32).to_be_bytes();
-    sock.write_all(&bytes).await?;
-    let tensor = WireTensor::new(WireDType::F16, logits_shape, logits_data);
-    send_tensor(sock, &tensor).await.map_err(io_err)?;
-    Ok(())
-}
-
-async fn recv_kind(sock: &mut TcpStream) -> std::io::Result<FrameKind> {
-    use tokio::io::AsyncReadExt;
-    let mut buf = [0u8; 4];
-    sock.read_exact(&mut buf).await?;
-    let v = u32::from_be_bytes(buf);
-    FrameKind::from_u32(v).ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidData, format!("bad kind: {v}"))
-    })
-}
-
-/// After `recv_kind` returned `Forward`, read the rest of the body.
-/// Returns `(logical_pos_start, attention_mask, hidden_states_f32, hidden_shape)`.
-async fn recv_forward_body(
-    sock: &mut TcpStream,
-) -> std::io::Result<(u32, Vec<i64>, Vec<f32>, [usize; MAX_RANK])> {
-    use tokio::io::AsyncReadExt;
-    let mut pos_buf = [0u8; 4];
-    sock.read_exact(&mut pos_buf).await?;
-    let logical_pos_start = u32::from_be_bytes(pos_buf);
-    let (attn, _) = recv_tensor(sock).await.map_err(io_err)?;
-    let attn_mask = bytes_to_i64(&attn.data);
-    let (hidden, _) = recv_tensor(sock).await.map_err(io_err)?;
-    let hs_f32 = match hidden.dtype {
-        WireDType::F32 => hidden
-            .data
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect(),
-        WireDType::F16 => f16_bytes_to_f32(&hidden.data),
-        other => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("unexpected hidden dtype {other:?}"),
-            ))
-        }
-    };
-    let shape = [
-        hidden.shape[0] as usize,
-        hidden.shape[1] as usize,
-        hidden.shape[2] as usize,
-    ];
-    Ok((logical_pos_start, attn_mask, hs_f32, shape))
-}
-
-async fn recv_logits_body(sock: &mut TcpStream) -> std::io::Result<(Vec<f32>, [usize; MAX_RANK])> {
-    let (t, _) = recv_tensor(sock).await.map_err(io_err)?;
-    let f = match t.dtype {
-        WireDType::F32 => t
-            .data
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect(),
-        WireDType::F16 => f16_bytes_to_f32(&t.data),
-        other => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("unexpected logits dtype {other:?}"),
-            ))
-        }
-    };
-    Ok((
-        f,
-        [
-            t.shape[0] as usize,
-            t.shape[1] as usize,
-            t.shape[2] as usize,
-        ],
-    ))
-}
-
-fn io_err(e: cascadia_transport::TransportError) -> std::io::Error {
-    std::io::Error::new(std::io::ErrorKind::Other, e.to_string())
-}
-
 // -------- MaskedReq (local draft / target wrapper with mask-based rewind) --------
 
 /// Bound on every §8 CAPTURE/RESTORE ack wait — a reply to in-flight work must use a strict
@@ -569,6 +482,10 @@ pub struct MaskedReq {
     cache_len: usize,
     logical_pos: usize,
     inputs: std::collections::HashMap<String, String>,
+    /// A `set_state_blob` has been applied and not yet scrubbed by a rebuild, so the next cold
+    /// clear must rebuild the request (see `crate::runtime::clear_ov_state`). Only ever true in
+    /// `kv_coord` builds.
+    state_restored: bool,
 }
 
 #[cfg(feature = "kv_coord")]
@@ -577,6 +494,8 @@ impl MaskedReq {
         self.runtime.get_state_blob().ok()
     }
     pub(crate) fn kv_restore(&mut self, b: &[u8]) -> bool {
+        // Set even on Err: a failed set may have applied PARTIALLY.
+        self.state_restored = true;
         self.runtime.set_state_blob(b).is_ok()
     }
     /// Scrub after a `set_state_blob` this turn is abandoning — failed (the request may be
@@ -585,8 +504,12 @@ impl MaskedReq {
     /// `recreate_request` doc), so rebuild the request, then `reset` the host cursors — the
     /// cold reprefill must not run over half the donor's KV.
     pub(crate) fn kv_scrub(&mut self) {
-        if let Err(e) = self.runtime.recreate_request() {
-            error!(error = %e, "ov-dist-spec: draft recreate_request scrub failed; KV state may be dirty");
+        match self.runtime.recreate_request() {
+            Ok(()) => self.state_restored = false,
+            Err(e) => {
+                self.state_restored = true;
+                error!(error = %e, "ov-dist-spec: draft recreate_request scrub failed; KV state may be dirty");
+            }
         }
         let _ = self.reset();
     }
@@ -637,11 +560,12 @@ impl MaskedReq {
             cache_len: 0,
             logical_pos: 0,
             inputs,
+            state_restored: false,
         })
     }
 
     pub fn reset(&mut self) -> Result<(), EngineError> {
-        self.runtime.reset_state().map_err(map_ov_err)?;
+        crate::runtime::clear_ov_state(&mut self.runtime, &mut self.state_restored)?;
         for m in self.valid_mask.iter_mut() {
             *m = 1;
         }
@@ -767,21 +691,88 @@ impl MaskedReq {
 
 // -------- DistributedMaskedReq (driver-side wrapper for multi-stage target) --------
 
+/// Logits (as f32) and their wire shape from one FORWARD -> LOGITS_RESPONSE round-trip.
+type ForwardReply = Result<(Vec<f32>, [usize; 3]), cascadia_transport::TransportError>;
+
 /// Handle to a target.feed network round-trip in flight. Created by
 /// `feed_send_async`, awaited by `feed_recv_async`.
 ///
 /// **Drop semantics**: dropping a `TargetSendHandle` without calling
-/// `feed_recv_async` does NOT cancel the spawned network task — tokio's
-/// `JoinHandle::drop` only discards the result, the task itself continues
-/// to completion. The bytes are still sent and received over the wire,
-/// and the next operation on the same `DistributedMaskedReq` will queue
-/// behind the orphan via the `downstream` mutex. To actually cancel,
-/// call `JoinHandle::abort` (not currently exposed). In practice
-/// `spec_decode_greedy` always awaits the handle, so this is a
-/// theoretical concern for unusual callers.
+/// `feed_recv_async` (an early return between the two in `spec_decode_greedy`)
+/// cancels the round-trip if it has not started writing yet: the task checks
+/// `cancelled` once it holds the downstream lock and returns without touching
+/// the stream. That lock is what a re-attach holds while it swaps the stream,
+/// so an orphan can never put a stale FORWARD on a re-attached stream.
+///
+/// Not `JoinHandle::abort`: an abort lands at the next await point, which may
+/// be mid-frame, and a truncated FORWARD on a live (kept) link desyncs every
+/// later exchange. A round-trip that already started writing therefore runs to
+/// completion and keeps the link frame-aligned, as it did before.
 pub struct TargetSendHandle {
-    join:
-        tokio::task::JoinHandle<Result<(Vec<f32>, [usize; 3]), cascadia_transport::TransportError>>,
+    join: tokio::task::JoinHandle<ForwardReply>,
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for TargetSendHandle {
+    fn drop(&mut self) {
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Spawn the driver's FORWARD -> LOGITS_RESPONSE round-trip on `downstream` (the network half of
+/// `DistributedMaskedReq::feed_send_async`). `attn` spans the whole `[0, total)` attention window.
+fn spawn_forward_round_trip(
+    runtime_handle: &tokio::runtime::Handle,
+    downstream: Arc<tokio::sync::Mutex<ActivationClient>>,
+    logical_pos_start: u32,
+    attn: Vec<i64>,
+    hidden_shape_wire: [u32; MAX_RANK],
+    hidden_f16: Vec<u8>,
+) -> TargetSendHandle {
+    let total = attn.len();
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let task_cancelled = cancelled.clone();
+    let join = runtime_handle.spawn(async move {
+        let mut g = downstream.lock().await;
+        // Orphaned before it got the lock (see `TargetSendHandle`): nothing written, nothing owed.
+        if task_cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(cascadia_transport::TransportError::SocketClosed);
+        }
+        let mut header = [0u8; 8];
+        header[0..4].copy_from_slice(&(FrameKind::Forward as u32).to_be_bytes());
+        header[4..8].copy_from_slice(&logical_pos_start.to_be_bytes());
+        g.send_raw(&header).await?;
+        let attn_tensor =
+            WireTensor::new(WireDType::I64, [1, 1, total as u32], i64_to_bytes(&attn));
+        g.send(&attn_tensor).await?;
+        let hidden_tensor = WireTensor::new(WireDType::F16, hidden_shape_wire, hidden_f16);
+        g.send(&hidden_tensor).await?;
+        let kind_bytes = g.recv_raw(4).await?;
+        let kind = u32::from_be_bytes([kind_bytes[0], kind_bytes[1], kind_bytes[2], kind_bytes[3]]);
+        if kind != FrameKind::LogitsResponse as u32 {
+            return Err(cascadia_transport::TransportError::SocketClosed);
+        }
+        let (t, _) = g.recv().await?;
+        let logits_f32 = match t.dtype {
+            WireDType::F32 => t
+                .data
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect::<Vec<_>>(),
+            WireDType::F16 => f16_bytes_to_f32(&t.data),
+            _ => return Err(cascadia_transport::TransportError::SocketClosed),
+        };
+        Ok::<_, cascadia_transport::TransportError>((
+            logits_f32,
+            [
+                t.shape[0] as usize,
+                t.shape[1] as usize,
+                t.shape[2] as usize,
+            ],
+        ))
+    });
+    TargetSendHandle { join, cancelled }
 }
 
 pub struct DistributedMaskedReq {
@@ -799,6 +790,10 @@ pub struct DistributedMaskedReq {
     pub t_alpha_infer: std::time::Duration,
     pub t_alpha_output: std::time::Duration,
     pub t_wire: std::time::Duration,
+    /// A `set_state_blob` has been applied and not yet scrubbed by a rebuild, so the next cold
+    /// clear must rebuild the request (see `crate::runtime::clear_ov_state`). Only ever true in
+    /// `kv_coord` builds.
+    state_restored: bool,
 }
 
 #[cfg(feature = "kv_coord")]
@@ -807,14 +802,20 @@ impl DistributedMaskedReq {
         self.stage0.get_state_blob().ok()
     }
     pub(crate) fn stage0_restore(&mut self, b: &[u8]) -> bool {
+        // Set even on Err: a failed set may have applied PARTIALLY.
+        self.state_restored = true;
         self.stage0.set_state_blob(b).is_ok()
     }
     /// Scrub after an abandoned `set_state_blob` (see `MaskedReq::kv_scrub`): rebuild the
     /// stage-0 request — `reset_state` cannot clear post-`set_state` residue — then `reset`,
     /// which also re-broadcasts Reset down the chain.
     pub(crate) fn kv_scrub(&mut self) {
-        if let Err(e) = self.stage0.recreate_request() {
-            error!(error = %e, "ov-dist-spec: target recreate_request scrub failed; KV state may be dirty");
+        match self.stage0.recreate_request() {
+            Ok(()) => self.state_restored = false,
+            Err(e) => {
+                self.state_restored = true;
+                error!(error = %e, "ov-dist-spec: target recreate_request scrub failed; KV state may be dirty");
+            }
         }
         let _ = self.reset();
     }
@@ -977,11 +978,12 @@ impl DistributedMaskedReq {
             t_alpha_infer: std::time::Duration::ZERO,
             t_alpha_output: std::time::Duration::ZERO,
             t_wire: std::time::Duration::ZERO,
+            state_restored: false,
         })
     }
 
     pub fn reset(&mut self) -> Result<(), EngineError> {
-        self.stage0.reset_state().map_err(map_ov_err)?;
+        crate::runtime::clear_ov_state(&mut self.stage0, &mut self.state_restored)?;
         let downstream = self.downstream.clone();
         run_async(&self.runtime_handle, async move {
             let mut g = downstream.lock().await;
@@ -1098,49 +1100,14 @@ impl DistributedMaskedReq {
         self.t_alpha_infer += std::time::Duration::from_micros(infer_us as u64);
         self.t_alpha_output += std::time::Duration::from_micros(output_us as u64);
 
-        let downstream = self.downstream.clone();
-        let attn_clone = attn;
-        let total_clone = total;
-        let join = self.runtime_handle.spawn(async move {
-            let mut g = downstream.lock().await;
-            let mut header = [0u8; 8];
-            header[0..4].copy_from_slice(&(FrameKind::Forward as u32).to_be_bytes());
-            header[4..8].copy_from_slice(&logical_pos_start.to_be_bytes());
-            g.send_raw(&header).await?;
-            let attn_tensor = WireTensor::new(
-                WireDType::I64,
-                [1, 1, total_clone as u32],
-                i64_to_bytes(&attn_clone),
-            );
-            g.send(&attn_tensor).await?;
-            let hidden_tensor = WireTensor::new(WireDType::F16, hidden_shape_wire, hidden_f16);
-            g.send(&hidden_tensor).await?;
-            let kind_bytes = g.recv_raw(4).await?;
-            let kind =
-                u32::from_be_bytes([kind_bytes[0], kind_bytes[1], kind_bytes[2], kind_bytes[3]]);
-            if kind != FrameKind::LogitsResponse as u32 {
-                return Err(cascadia_transport::TransportError::SocketClosed);
-            }
-            let (t, _) = g.recv().await?;
-            let logits_f32 = match t.dtype {
-                WireDType::F32 => t
-                    .data
-                    .chunks_exact(4)
-                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                    .collect::<Vec<_>>(),
-                WireDType::F16 => f16_bytes_to_f32(&t.data),
-                _ => return Err(cascadia_transport::TransportError::SocketClosed),
-            };
-            Ok::<_, cascadia_transport::TransportError>((
-                logits_f32,
-                [
-                    t.shape[0] as usize,
-                    t.shape[1] as usize,
-                    t.shape[2] as usize,
-                ],
-            ))
-        });
-        Ok(TargetSendHandle { join })
+        Ok(spawn_forward_round_trip(
+            &self.runtime_handle,
+            self.downstream.clone(),
+            logical_pos_start,
+            attn,
+            hidden_shape_wire,
+            hidden_f16,
+        ))
     }
 
     /// Block on the network round-trip started by `feed_send_async`.
@@ -1149,9 +1116,9 @@ impl DistributedMaskedReq {
         handle: TargetSendHandle,
     ) -> Result<(Vec<f32>, [usize; 3]), EngineError> {
         let _ts = std::time::Instant::now();
-        let result = run_async(&self.runtime_handle, async move {
-            handle
-                .join
+        let mut handle = handle;
+        let result = run_async(&self.runtime_handle, async {
+            (&mut handle.join)
                 .await
                 .map_err(|e| cascadia_transport::TransportError::Io(std::io::Error::other(e)))?
         });
@@ -1230,9 +1197,6 @@ impl DistributedMaskedReq {
         let downstream = self.downstream.clone();
         let attn_clone = attn.clone();
         let _ts = std::time::Instant::now();
-        let mut t_send = std::time::Duration::ZERO;
-        let mut t_recv = std::time::Duration::ZERO;
-        let mut t_lock = std::time::Duration::ZERO;
         let _ts_lock = std::time::Instant::now();
         let round = run_async(&self.runtime_handle, async move {
             let mut g = downstream.lock().await;
@@ -1300,10 +1264,9 @@ impl DistributedMaskedReq {
         let (logits, _logits_shape, send_d, recv_d) = self
             .drop_link_on_err(round)
             .map_err(|e| EngineError::Backend(e.to_string()))?;
-        t_lock = _ts_lock.elapsed();
+        let t_lock = _ts_lock.elapsed();
         let wire_us = _ts.elapsed().as_micros();
-        t_send = send_d;
-        t_recv = recv_d;
+        let (t_send, t_recv) = (send_d, recv_d);
         tracing::debug!(
             wire_us,
             send_us = t_send.as_micros() as u64,
@@ -1709,6 +1672,44 @@ impl Engine for OvDistSpecEngine {
         }
     }
 
+    /// Issue #76: replace the dead downstream stream on the live driver and return to a clean
+    /// between-requests state without reloading weights. The driver has no upstream, so only a
+    /// `downstream` replacement is valid; pipeline-only, so any EP link in `links` is rejected by
+    /// `check_reattach_streams`.
+    fn reattach_streams(&mut self, links: cascadia_engine::StreamLinks) -> EngineResult<()> {
+        // Validate before touching anything (PeerRejected => engine untouched; the runner does not
+        // fence on it). Head: no upstream, one downstream.
+        cascadia_engine::check_reattach_streams(
+            cascadia_engine::LinkShape::pipeline(false, true),
+            &links,
+        )?;
+        let cascadia_engine::StreamLinks { downstream, .. } = links;
+        // Unreachable after the check above; still pre-swap, so PeerRejected is truthful.
+        let downstream = downstream.ok_or_else(|| {
+            EngineError::PeerRejected("reattach: the driver needs a downstream stream".into())
+        })?;
+
+        // Swap the stream inside the Arc the engine already holds (`DistributedMaskedReq` and any
+        // orphan `feed_send_async` task share this clone). Locking waits out an orphan that is
+        // mid-round-trip; an orphan that had not started yet is cancelled by
+        // `TargetSendHandle`'s drop and never writes on the fresh stream. Use the stored runtime
+        // handle, the one every other transport call in this engine goes through: `run_async`
+        // picks `block_in_place` or a bare `block_on` from the calling thread, and
+        // `Handle::current()` would panic if an embedder drove this from a non-runtime thread.
+        let handle = self.target.runtime_handle.clone();
+        let ds = self.target.downstream.clone();
+        run_async(&handle, cascadia_transport::attach_client(&ds, downstream));
+
+        // Clean between-requests state: drop any active speculation, then reset stage-0 KV +
+        // host cursors and broadcast RESET on the freshly attached stream. Any failure here is
+        // post-swap, so reset() returns Backend (never PeerRejected) and the runner fences until a
+        // retry with fresh streams; the next cold admission (`start_task`) re-sends RESET as a
+        // backstop.
+        self.active = None;
+        self.target.reset()?;
+        Ok(())
+    }
+
     fn step(&mut self) -> EngineResult<Vec<(TaskId, Chunk)>> {
         // ---- Activate next pending task (one-time prompt feed + first sample).
         if self.active.is_none() {
@@ -1791,6 +1792,7 @@ impl Engine for OvDistSpecEngine {
             let new_text =
                 decode_delta(&self.tokenizer, &active.out, &mut active.emitted, !finished);
             if finished {
+                self.draft.rewind(FIRST_TOKEN_FINISH_DRAFT_REWIND);
                 self.finish_task(task_id.clone(), new_text, 1)
             } else {
                 vec![(
@@ -1878,6 +1880,111 @@ impl Engine for OvDistSpecEngine {
         }))
     }
 }
+
+/// Append one round's accepted drafts and its correction to `out`, stopping at EOS (not
+/// appended) or at `max_tokens`. Returns `(hit_eos, hit_max)`. `hit_max` is also set when the
+/// round fills `out` to exactly `max_tokens`: otherwise the task would run one more round that
+/// emits nothing but still feeds the target, leaving its KV deeper than `prompt ++ out` (and a
+/// capture of the turn unusable for warm resume).
+fn push_round_tokens(
+    out: &mut Vec<i64>,
+    accepted_drafts: &[i64],
+    correction: i64,
+    max_tokens: usize,
+    eos_token_ids: &[u32],
+) -> (bool, bool) {
+    let mut hit_eos = false;
+    let mut hit_max = false;
+    for &t in accepted_drafts.iter().chain(std::iter::once(&correction)) {
+        if out.len() >= max_tokens {
+            hit_max = true;
+            break;
+        }
+        if eos_token_ids.contains(&(t as u32)) {
+            hit_eos = true;
+            break;
+        }
+        out.push(t);
+    }
+    if !hit_eos && out.len() >= max_tokens {
+        hit_max = true;
+    }
+    (hit_eos, hit_max)
+}
+
+/// One round's result: whether it ends the task, and how both models' KV is rewound.
+#[derive(Debug, PartialEq, Eq)]
+struct RoundOutcome {
+    hit_eos: bool,
+    hit_max: bool,
+    rewinds: RoundRewinds,
+}
+
+/// Settle a round of `n_drafts` drafts whose first `accepted_drafts.len()` the target accepted:
+/// append them and the correction to `out` (`push_round_tokens`), then size the rewinds on the
+/// accepted drafts that were actually appended. An accepted draft that is EOS stops the append,
+/// so the drafts from it on are dropped from both models too: the target then ends at exactly
+/// the length of `prompt ++ out`, which a capture of the turn is keyed on.
+fn settle_round(
+    out: &mut Vec<i64>,
+    n_drafts: usize,
+    accepted_drafts: &[i64],
+    correction: i64,
+    max_tokens: usize,
+    eos_token_ids: &[u32],
+) -> RoundOutcome {
+    let before = out.len();
+    let (hit_eos, hit_max) =
+        push_round_tokens(out, accepted_drafts, correction, max_tokens, eos_token_ids);
+    let kept = (out.len() - before).min(accepted_drafts.len());
+    RoundOutcome {
+        hit_eos,
+        hit_max,
+        rewinds: round_rewinds(n_drafts, kept),
+    }
+}
+
+/// The KV rewinds after one spec round (see `do_one_round`).
+#[derive(Debug, PartialEq, Eq)]
+struct RoundRewinds {
+    /// Positions to drop from the target: it was fed `[prev_correction, drafts..]` and keeps
+    /// `prev_correction` plus the `kept` drafts.
+    target: usize,
+    /// Positions to drop from the draft, which fed every draft but the last (that one came from
+    /// the previous logits).
+    draft: usize,
+    /// How many drafts the draft model fed this round (`n_drafts - 1`).
+    draft_fed: usize,
+    /// All drafts were kept: the last one was never fed to the draft, so a round that continues
+    /// feeds it before the correction (and nothing is rewound).
+    feed_last_draft: bool,
+}
+
+/// Rewinds for a round of `n_drafts` drafts (at least one) of which the first `kept` were
+/// accepted AND appended to `out`. `kept` is below the accepted count when an accepted draft is
+/// EOS (the EOS and the drafts after it are dropped from both models, so the target ends at the
+/// cache key's length). The target ends one short of `prompt ++ out` (the correction is not fed
+/// yet) or level with it when the correction was not appended; the draft ends level with the
+/// target, or one behind it when every draft was kept.
+fn round_rewinds(n_drafts: usize, kept: usize) -> RoundRewinds {
+    debug_assert!(n_drafts >= 1 && kept <= n_drafts);
+    let draft_fed = n_drafts - 1;
+    let (draft, feed_last_draft) = match draft_fed.checked_sub(kept) {
+        Some(rewind) => (rewind, false),
+        None => (0, true),
+    };
+    RoundRewinds {
+        target: n_drafts - kept,
+        draft,
+        draft_fed,
+        feed_last_draft,
+    }
+}
+
+/// A task that finishes on its first token (`max_tokens` 1, a resume seed reaching the budget,
+/// or a first token that is EOS): `start_task` fed that token to the draft but not to the target,
+/// so the draft drops it again to sit level with the target for a capture of the turn.
+const FIRST_TOKEN_FINISH_DRAFT_REWIND: usize = 1;
 
 struct RoundResult {
     delta: String,
@@ -2018,39 +2125,48 @@ impl OvDistSpecEngine {
 
         // Append [drafts[..accepted], correction] to out, but truncate at first EOS.
         let out_len_before = active.out.len();
-        let mut hit_eos = false;
-        let mut hit_max = false;
-        for &t in drafts[..accepted]
-            .iter()
-            .chain(std::iter::once(&correction))
-        {
-            if active.out.len() >= max_tokens {
-                hit_max = true;
-                break;
-            }
-            if self.eos_token_ids.contains(&(t as u32)) {
-                hit_eos = true;
-                break;
-            }
-            active.out.push(t);
-        }
+        let RoundOutcome {
+            hit_eos,
+            hit_max,
+            rewinds,
+        } = settle_round(
+            &mut active.out,
+            drafts.len(),
+            &drafts[..accepted],
+            correction,
+            max_tokens,
+            &self.eos_token_ids,
+        );
         let n_tokens_added = (active.out.len() - out_len_before) as u32;
         // Slice the ids this round actually appended to `out`, in order — the
         // per-round accepted-ids source for `Chunk::token_ids`.
         let token_ids_added: Vec<i64> = active.out[out_len_before..].to_vec();
 
-        // Rewind any rejected drafts from the target's KV cache.
-        self.target.rewind(drafts.len() - accepted);
+        debug_assert_eq!(rewinds.draft_fed, d_advanced);
 
-        // Reconcile the draft's KV cache to match what the target accepted,
-        // then re-prime with the correction so next round's drafts continue
-        // from the right state.
+        // Drop the target's rejected drafts and any accepted ones past an EOS.
+        self.target.rewind(rewinds.target);
+
+        // Reconcile the draft's KV cache to match what the target kept, then
+        // re-prime with the correction so next round's drafts continue from
+        // the right state.
         if !hit_eos && !hit_max {
-            self.draft.rewind(d_advanced - accepted);
-            let (l, sh) = self.draft.feed(&[correction])?;
+            self.draft.rewind(rewinds.draft);
+            // All drafts accepted: the last one was never fed to the draft (it came from the
+            // previous logits), so feed it ahead of the correction.
+            let mut feed = Vec::with_capacity(2);
+            if rewinds.feed_last_draft {
+                feed.push(*drafts.last().expect("a round has at least one draft"));
+            }
+            feed.push(correction);
+            let (l, sh) = self.draft.feed(&feed)?;
             let dv = sh[2];
             active.d_last_logit = l[l.len() - dv..].to_vec();
             active.prev_correction = correction;
+        } else {
+            // The turn ends here. Still drop what the target dropped from the draft's mask so a
+            // KV capture of this turn holds the draft level with the target (or one behind it).
+            self.draft.rewind(rewinds.draft);
         }
 
         let delta = decode_delta(
@@ -2268,6 +2384,24 @@ impl Builder for OvDistSpecBuilder {
         Ok(())
     }
 
+    /// Issue #76: wire the driver (rank 0) with an already-connected downstream byte stream
+    /// instead of dialing TCP. Role is identical to `connect`: no upstream, exactly one
+    /// downstream. Pipeline-only, so the stage `LinkShape` has `ep_driver=false`, `ep_workers=0`
+    /// and any EP link is rejected by the exact-match `check_connect_streams`. Stored in
+    /// `self.downstream`, exactly where `connect` puts its dialed client.
+    async fn connect_streams(&mut self, links: cascadia_engine::StreamLinks) -> EngineResult<()> {
+        // Driver has no upstream and requires a downstream (see `connect`).
+        cascadia_engine::check_connect_streams(
+            cascadia_engine::LinkShape::pipeline(false, true),
+            &links,
+        )?;
+        let cascadia_engine::StreamLinks { downstream, .. } = links;
+        let downstream = downstream.expect("check_connect_streams guarantees Some downstream");
+        let client = ActivationClient::from_stream(downstream);
+        self.downstream = Some(Arc::new(tokio::sync::Mutex::new(client)));
+        Ok(())
+    }
+
     async fn load(&mut self, _shard: ShardSpec) -> EngineResult<LoadStream> {
         let mut events = Vec::new();
         let pipeline_cfg = read_pipeline_config(&self.pipeline_dir)?;
@@ -2396,6 +2530,10 @@ pub struct OvDistSpecWorkerEngine {
     kv_handoff: std::sync::Arc<crate::kv_coordination::KvHandoffMailbox>,
     #[cfg(feature = "kv_coord")]
     kv_model_id: String,
+    /// A `set_state_blob` has been applied and not yet scrubbed by a rebuild, so the next cold
+    /// clear must rebuild the request (see `crate::runtime::clear_ov_state`). Only ever true in
+    /// `kv_coord` builds.
+    state_restored: bool,
 }
 
 impl Engine for OvDistSpecWorkerEngine {
@@ -2426,7 +2564,9 @@ impl Engine for OvDistSpecWorkerEngine {
         match accepted {
             Ok(true) => {}
             Ok(false) => return Ok(Vec::new()),
-            // The listener is gone: only a rebuild can serve again.
+            // The listener is gone, or an injected upstream (#76) was dropped (it is never
+            // accepted): only a rebuild (TCP) or a re-attach of both links (stream mode) can
+            // serve again.
             Err(cascadia_transport::TransportError::NotStarted) => {
                 return Err(EngineError::NotConnected)
             }
@@ -2469,6 +2609,67 @@ impl Engine for OvDistSpecWorkerEngine {
         Some(self)
     }
 
+    /// Issue #76: replace the dead streams on the live worker and reset this rank. A worker
+    /// always has an upstream; it has a downstream unless it is the last stage. The fatal path in
+    /// `step()` close()s BOTH handles, so `validate_worker_reattach` requires every link the stage
+    /// has (a partial re-attach is `PeerRejected`); attach makes them live again. Pipeline-only, so
+    /// any EP link in `links` is rejected by `check_reattach_streams`.
+    fn reattach_streams(&mut self, links: cascadia_engine::StreamLinks) -> EngineResult<()> {
+        // Validate first (PeerRejected => engine untouched). `self.downstream.is_some()` is this
+        // stage's role: a last stage has none, so a downstream replacement is rejected for it, and
+        // a stage that has one must replace it (the fatal path closed it too).
+        validate_worker_reattach(
+            cascadia_engine::LinkShape::pipeline(true, self.downstream.is_some()),
+            &links,
+        )?;
+        let cascadia_engine::StreamLinks {
+            upstream,
+            downstream,
+            ..
+        } = links;
+
+        // Swap in place inside the Arcs the engine holds. Use the stored runtime handle (see the
+        // driver's `reattach_streams`).
+        let handle = self.runtime_handle.clone();
+        // Resolved before any swap (unreachable after validation): PeerRejected, engine untouched.
+        let downstream = match downstream {
+            Some(s) => Some((
+                self.downstream.clone().ok_or_else(|| {
+                    EngineError::PeerRejected("reattach: downstream handle missing".into())
+                })?,
+                s,
+            )),
+            None => None,
+        };
+        if let Some(upstream) = upstream {
+            run_async(
+                &handle,
+                cascadia_transport::attach_server(&self.upstream, upstream),
+            );
+        }
+        if let Some((down, s)) = downstream {
+            run_async(&handle, cascadia_transport::attach_client(&down, s));
+        }
+
+        // kv_coord: drop any warm-resume slice the dead session parked in the mailbox so it cannot
+        // be applied to a later turn (epoch-blind; the mailbox lock is independent of the engine
+        // lock). First, because it cannot fail: a failing `reset_state` below must not leave the
+        // slice armed. The capture stash (self.kv) is epoch-keyed + capacity-evicted, so it is left
+        // as-is.
+        #[cfg(feature = "kv_coord")]
+        self.kv_handoff.discard_any();
+
+        // Clean between-requests state: reset this rank's KV. The worker is frame-driven and has no
+        // `active`/in-flight state to clear (reattach holds the engine lock, so no step() is live;
+        // a fresh stream carries no partial frame). close() set no flag beyond dropping the stream,
+        // which attach restored. A failure here is post-swap => Backend (never PeerRejected); the
+        // head's next-admission RESET re-syncs the chain regardless. Rebuilds instead of resetting
+        // when the dead session left a restored state (`clear_ov_state`).
+        crate::runtime::clear_ov_state(&mut self.runtime, &mut self.state_restored)?;
+
+        Ok(())
+    }
+
     #[cfg(feature = "kv_coord")]
     fn kv_holder(&self) -> Option<std::sync::Arc<dyn cascadia_engine::KvSnapshotHolder>> {
         Some(std::sync::Arc::new(crate::kv_coordination::OvKvHolder {
@@ -2506,7 +2707,15 @@ impl OvDistSpecWorkerEngine {
 
         match kind {
             FrameKind::Reset => {
-                self.runtime.reset_state().map_err(map_ov_err)?;
+                // The driver's cold-turn reset: after a RESTORE this must rebuild the request.
+                // A failed scrub (the rebuild allocates, so it can fail) is reported, but only
+                // after the Reset went downstream: the ranks below still start the driver's cold
+                // turn, and this rank's flag stays set so its next Reset retries the rebuild.
+                let scrubbed =
+                    crate::runtime::clear_ov_state(&mut self.runtime, &mut self.state_restored);
+                if let Err(e) = &scrubbed {
+                    warn!(error = %e, "ov-dist-spec worker: Reset scrub failed; forwarding the Reset anyway");
+                }
                 if let Some(d) = downstream {
                     run_async(&self.runtime_handle, async move {
                         let mut dg = d.lock().await;
@@ -2514,7 +2723,7 @@ impl OvDistSpecWorkerEngine {
                     })
                     .map_err(|e| EngineError::Backend(e.to_string()))?;
                 }
-                Ok(())
+                scrubbed
             }
             FrameKind::LogitsResponse => Err(EngineError::Backend(
                 "worker received LOGITS_RESPONSE".into(),
@@ -2654,6 +2863,7 @@ impl OvDistSpecWorkerEngine {
                 } else if !carried.is_empty() {
                     match self.runtime.set_state_blob(&carried) {
                         Ok(()) => {
+                            self.state_restored = true;
                             info!(
                                 epoch,
                                 blob_len = carried.len(),
@@ -2669,7 +2879,10 @@ impl OvDistSpecWorkerEngine {
                     }
                 } else if let Some((_, blob)) = self.kv.take_capture(epoch) {
                     match self.runtime.set_state_blob(&blob) {
-                        Ok(()) => true,
+                        Ok(()) => {
+                            self.state_restored = true;
+                            true
+                        }
                         Err(e) => {
                             warn!(error = %e, epoch, "ov-dist-spec worker: set_state(capture) failed; rank cold");
                             self.kv_worker_scrub();
@@ -3026,6 +3239,36 @@ impl Builder for OvDistSpecWorkerBuilder {
         Ok(())
     }
 
+    /// Issue #76: wire a worker (ranks 1..N-1) with already-connected byte streams. A worker
+    /// always has an upstream; it has a downstream unless it is the last stage — the same rule
+    /// `build` uses for `is_last`. Pipeline-only, so the stage `LinkShape` has
+    /// `ep_driver=false`, `ep_workers=0` and any EP link is rejected by the exact-match
+    /// `check_connect_streams`. `configure_listen` is ignored on this path (no listener is opened).
+    /// Stored in `self.upstream`/`self.downstream`, exactly where `connect` puts its accepted
+    /// server and dialed client.
+    async fn connect_streams(&mut self, links: cascadia_engine::StreamLinks) -> EngineResult<()> {
+        let stage_downstream = self.rank + 1 < self.total;
+        cascadia_engine::check_connect_streams(
+            cascadia_engine::LinkShape::pipeline(true, stage_downstream),
+            &links,
+        )?;
+        let cascadia_engine::StreamLinks {
+            upstream,
+            downstream,
+            ..
+        } = links;
+        let upstream = upstream.expect("check_connect_streams guarantees Some upstream");
+        self.upstream = Some(Arc::new(tokio::sync::Mutex::new(
+            ActivationServer::from_stream(upstream),
+        )));
+        if let Some(downstream) = downstream {
+            self.downstream = Some(Arc::new(tokio::sync::Mutex::new(
+                ActivationClient::from_stream(downstream),
+            )));
+        }
+        Ok(())
+    }
+
     async fn load(&mut self, _shard: ShardSpec) -> EngineResult<LoadStream> {
         let mut events = Vec::new();
         let stage_dir = {
@@ -3104,6 +3347,7 @@ impl Builder for OvDistSpecWorkerBuilder {
             kv_handoff: std::sync::Arc::new(crate::kv_coordination::KvHandoffMailbox::new()),
             #[cfg(feature = "kv_coord")]
             kv_model_id: self.pipeline_dir.to_string_lossy().into_owned(),
+            state_restored: false,
         }))
     }
 }
@@ -3208,34 +3452,49 @@ impl OvDistSpecEngine {
                 self.draft.kv_scrub();
                 return 0;
             };
-            // The target defines the resume point, so it alone clamps to the matched prefix.
-            let t_pos = t_raw.min(len);
-            if d_pos <= t_pos && t_pos - d_pos <= 1 {
-                self.target.kv_set_pos(t_pos);
-                self.draft.kv_set_pos(d_pos);
-                // Catch the draft up to the target (gap is prompt[d_pos..t_pos], the accepted tail).
-                if d_pos < t_pos && self.draft.feed(&prompt_ids[d_pos..t_pos]).is_err() {
+            let t_pos = match warm_depth(d_pos, t_raw, len) {
+                WarmDepth::Resume { t_pos } => t_pos,
+                WarmDepth::TargetDeeperThanKey => {
+                    // The target holds positions the cache key does not name (a round fed past
+                    // the turn's last emitted token). Clamping the cursor to `len` would leave it
+                    // short of the restored KV, and the next feed's attention mask would no
+                    // longer match the KV length (an OpenVINO eltwise shape failure). Cold.
+                    warn!(
+                        t_raw,
+                        len, "ov-dist-spec: restored target KV is deeper than the cache key; cold reprefill"
+                    );
                     self.target.kv_scrub();
                     self.draft.kv_scrub();
                     return 0;
                 }
-                info!(
-                    warm_prefix = t_pos,
-                    d_pos,
-                    matched = len,
-                    plane_pulled,
-                    "ov-dist-spec pipeline warm-resumed"
-                );
-                t_pos
-            } else {
-                warn!(
-                    d_pos,
-                    t_pos, len, "ov-dist-spec: draft/target KV depth out of range; cold reprefill"
-                );
+                WarmDepth::DraftOutOfRange => {
+                    warn!(
+                        d_pos,
+                        t_raw,
+                        len,
+                        "ov-dist-spec: draft/target KV depth out of range; cold reprefill"
+                    );
+                    self.target.kv_scrub();
+                    self.draft.kv_scrub();
+                    return 0;
+                }
+            };
+            self.target.kv_set_pos(t_pos);
+            self.draft.kv_set_pos(d_pos);
+            // Catch the draft up to the target (gap is prompt[d_pos..t_pos], the accepted tail).
+            if d_pos < t_pos && self.draft.feed(&prompt_ids[d_pos..t_pos]).is_err() {
                 self.target.kv_scrub();
                 self.draft.kv_scrub();
-                0
+                return 0;
             }
+            info!(
+                warm_prefix = t_pos,
+                d_pos,
+                matched = len,
+                plane_pulled,
+                "ov-dist-spec pipeline warm-resumed"
+            );
+            t_pos
         } else {
             // Restore failed (possibly partial) or the chain NAK'd after a full apply — either
             // way donor state may be live; reset_state alone cannot clear it.
@@ -3244,6 +3503,34 @@ impl OvDistSpecEngine {
             self.draft.kv_scrub();
             0
         }
+    }
+}
+
+/// The warm-resume decision on restored KV depths (see `kv_try_warm_resume`).
+#[cfg(any(feature = "kv_coord", test))]
+#[derive(Debug, PartialEq, Eq)]
+enum WarmDepth {
+    /// Resume: the target's cursor goes to `t_pos` (its real depth); the draft is caught up to it.
+    Resume { t_pos: usize },
+    /// The restored target KV is deeper than the `len` tokens the cache key names.
+    TargetDeeperThanKey,
+    /// The draft is ahead of the target, or more than one token behind it.
+    DraftOutOfRange,
+}
+
+/// Decide a warm resume from the restored draft depth `d_pos`, target depth `t_raw` and the
+/// matched cache-key length `len`. Neither depth is clamped: a cursor that differs from what the
+/// tensors hold makes the next feed's attention mask disagree with the KV length. The target
+/// normally sits at `len - 1` (the turn's last emitted token was never fed) or `len`; deeper is
+/// cold. The draft must be level with the target or one token behind (fed the gap on resume).
+#[cfg(any(feature = "kv_coord", test))]
+fn warm_depth(d_pos: usize, t_raw: usize, len: usize) -> WarmDepth {
+    if t_raw > len {
+        WarmDepth::TargetDeeperThanKey
+    } else if d_pos <= t_raw && t_raw - d_pos <= 1 {
+        WarmDepth::Resume { t_pos: t_raw }
+    } else {
+        WarmDepth::DraftOutOfRange
     }
 }
 
@@ -3328,13 +3615,16 @@ impl OvDistSpecWorkerEngine {
         let mailbox = std::sync::Arc::clone(&self.kv_handoff);
         let fp = self.kv_fingerprint();
         let runtime = &mut self.runtime;
+        let state_restored = &mut self.state_restored;
         crate::kv_coordination::drain_handoff(&mailbox, fp, 0, expected_epoch, |blob| {
+            // Set before the attempt: a failed set_state may be PARTIAL.
+            *state_restored = true;
             match runtime.set_state_blob(blob) {
                 Ok(()) => true,
                 Err(e) => {
                     warn!(error = %e, "ov-dist-spec worker: set_state(handoff) failed; rank cold");
-                    // A failed set_state may be PARTIAL; reset_state cannot scrub it.
-                    if let Err(e2) = runtime.recreate_request() {
+                    // reset_state cannot scrub a partial set; rebuild (flag cleared on success).
+                    if let Err(e2) = crate::runtime::clear_ov_state(runtime, state_restored) {
                         error!(error = %e2, "ov-dist-spec worker: recreate_request scrub failed; KV state may be dirty");
                     }
                     false
@@ -3346,7 +3636,10 @@ impl OvDistSpecWorkerEngine {
     /// `reset_state` cannot clear post-`set_state` residue, and the head's cold fallback
     /// only sends Reset, which bottoms out in exactly that insufficient scrub.
     fn kv_worker_scrub(&mut self) {
-        if let Err(e) = self.runtime.recreate_request() {
+        // A failed rebuild keeps `state_restored` set so the next Reset retries it.
+        if let Err(e) =
+            crate::runtime::scrub_restore_now(&mut self.runtime, &mut self.state_restored)
+        {
             error!(error = %e, "ov-dist-spec worker: recreate_request scrub failed; KV state may be dirty");
         }
     }
@@ -3698,6 +3991,28 @@ mod tests {
         let raw = (FrameKind::Reset as u32).to_be_bytes();
         client.send_raw(&raw).await.unwrap();
         assert_eq!(h.await.unwrap(), FrameKind::Reset);
+    }
+
+    /// An injected downstream (#76) is neither probed nor dialed on RESET: a live
+    /// one carries the RESET as is, a dropped one fails for a re-attach.
+    #[tokio::test]
+    async fn reset_never_redials_an_injected_downstream() {
+        let (near, far) = tokio::io::duplex(1 << 16);
+        let mut client = ActivationClient::from_stream(Box::new(near));
+        let mut server = ActivationServer::from_stream(Box::new(far));
+        assert!(!send_reset_downstream(&mut client, REDIAL_TIMEOUT)
+            .await
+            .unwrap());
+        let kb = server.recv_raw(4).await.unwrap();
+        assert_eq!(
+            FrameKind::from_u32(u32::from_be_bytes([kb[0], kb[1], kb[2], kb[3]])),
+            Some(FrameKind::Reset)
+        );
+        client.close().await;
+        assert!(matches!(
+            send_reset_downstream(&mut client, REDIAL_TIMEOUT).await,
+            Err(cascadia_transport::TransportError::NotConnected)
+        ));
     }
 
     /// The driver's RESET path after the chain dropped its link: the old
@@ -4087,6 +4402,772 @@ mod tests {
         assert_eq!(
             dial_worker_from_loopback("0.0.0.0", "127.0.0.1").await,
             (true, false)
+        );
+    }
+
+    // ---- injected streams: builder connect_streams (#76) ----
+
+    /// Head/driver (rank 0): no upstream, exactly one downstream. `connect_streams` must wire the
+    /// injected downstream into `self.downstream` and reject any other shape.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn head_builder_connect_streams_wires_injected_downstream() {
+        let mut builder = OvDistSpecBuilder::new("/nonexistent", "", "CPU", 4);
+        let (near, far) = tokio::io::duplex(1 << 16);
+        builder
+            .connect_streams(cascadia_engine::StreamLinks::pipeline(
+                None,
+                Some(Box::new(near)),
+            ))
+            .await
+            .expect("head accepts a downstream-only shape");
+
+        let client = builder.downstream.as_ref().expect("downstream wired");
+        assert!(client.lock().await.is_injected());
+
+        // The wired client actually carries a frame to the far end.
+        let mut server = ActivationServer::from_stream(Box::new(far));
+        client
+            .lock()
+            .await
+            .send_raw(&(FrameKind::Reset as u32).to_be_bytes())
+            .await
+            .unwrap();
+        let kb = server.recv_raw(4).await.unwrap();
+        assert_eq!(
+            u32::from_be_bytes([kb[0], kb[1], kb[2], kb[3]]),
+            FrameKind::Reset as u32
+        );
+
+        // Wrong shape: supplying an upstream, or omitting the downstream, is rejected.
+        let mut b_up = OvDistSpecBuilder::new("/nonexistent", "", "CPU", 4);
+        let (u, _u_far) = tokio::io::duplex(64);
+        assert!(matches!(
+            b_up.connect_streams(cascadia_engine::StreamLinks::pipeline(
+                Some(Box::new(u)),
+                None
+            ))
+            .await,
+            Err(EngineError::PeerRejected(_))
+        ));
+        let mut b_none = OvDistSpecBuilder::new("/nonexistent", "", "CPU", 4);
+        assert!(matches!(
+            b_none
+                .connect_streams(cascadia_engine::StreamLinks::default())
+                .await,
+            Err(EngineError::PeerRejected(_))
+        ));
+    }
+
+    /// Worker: always has an upstream; has a downstream unless it is the last stage. Shape is
+    /// derived from rank/total exactly as `build` derives `is_last`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn worker_builder_connect_streams_wires_upstream_and_downstream() {
+        // Middle worker (rank 1 of 3): upstream + downstream.
+        let mut mid = OvDistSpecWorkerBuilder::new("/nonexistent", 1, 3, "CPU");
+        let (u_near, _u_far) = tokio::io::duplex(1 << 16);
+        let (d_near, _d_far) = tokio::io::duplex(1 << 16);
+        mid.connect_streams(cascadia_engine::StreamLinks::pipeline(
+            Some(Box::new(u_near)),
+            Some(Box::new(d_near)),
+        ))
+        .await
+        .expect("middle worker accepts both sides");
+        assert!(mid.upstream.as_ref().unwrap().lock().await.is_injected());
+        assert!(mid.downstream.as_ref().unwrap().lock().await.is_injected());
+
+        // Last worker (rank 2 of 3): upstream only; a downstream stream is a shape error.
+        let mut last = OvDistSpecWorkerBuilder::new("/nonexistent", 2, 3, "CPU");
+        let (u2, _u2_far) = tokio::io::duplex(64);
+        last.connect_streams(cascadia_engine::StreamLinks::pipeline(
+            Some(Box::new(u2)),
+            None,
+        ))
+        .await
+        .expect("last worker accepts an upstream-only shape");
+        assert!(last.upstream.as_ref().unwrap().lock().await.is_injected());
+        assert!(last.downstream.is_none());
+
+        let mut bad_down = OvDistSpecWorkerBuilder::new("/nonexistent", 2, 3, "CPU");
+        let (u3, _u3_far) = tokio::io::duplex(64);
+        let (d3, _d3_far) = tokio::io::duplex(64);
+        assert!(matches!(
+            bad_down
+                .connect_streams(cascadia_engine::StreamLinks::pipeline(
+                    Some(Box::new(u3)),
+                    Some(Box::new(d3)),
+                ))
+                .await,
+            Err(EngineError::PeerRejected(_))
+        ));
+
+        // The upstream is mandatory on every worker.
+        let mut no_up = OvDistSpecWorkerBuilder::new("/nonexistent", 1, 3, "CPU");
+        let (d4, _d4_far) = tokio::io::duplex(64);
+        assert!(matches!(
+            no_up
+                .connect_streams(cascadia_engine::StreamLinks::pipeline(
+                    None,
+                    Some(Box::new(d4))
+                ))
+                .await,
+            Err(EngineError::PeerRejected(_))
+        ));
+    }
+
+    /// dist_spec is pipeline-only: an EP link alongside the correct pipeline shape is still a role
+    /// error (exact-match `check_connect_streams` against a pipeline `LinkShape`), for both roles.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn connect_streams_rejects_ep_links() {
+        // Head: a valid downstream + an EP driver.
+        let mut head = OvDistSpecBuilder::new("/nonexistent", "", "CPU", 4);
+        let (d, _d_far) = tokio::io::duplex(64);
+        let (ep, _ep_far) = tokio::io::duplex(64);
+        assert!(matches!(
+            head.connect_streams({
+                let mut l = cascadia_engine::StreamLinks::pipeline(None, Some(Box::new(d)));
+                l.ep_driver = Some(Box::new(ep));
+                l
+            })
+            .await,
+            Err(EngineError::PeerRejected(_))
+        ));
+        assert!(head.downstream.is_none(), "a rejected shape stores nothing");
+
+        // Worker: a valid upstream + an EP worker link.
+        let mut worker = OvDistSpecWorkerBuilder::new("/nonexistent", 1, 3, "CPU");
+        let (u, _u_far) = tokio::io::duplex(64);
+        let (ep2, _ep2_far) = tokio::io::duplex(64);
+        assert!(matches!(
+            worker
+                .connect_streams({
+                    let mut l = cascadia_engine::StreamLinks::pipeline(Some(Box::new(u)), None);
+                    l.ep_workers = vec![Some(Box::new(ep2))];
+                    l
+                })
+                .await,
+            Err(EngineError::PeerRejected(_))
+        ));
+        assert!(worker.upstream.is_none());
+    }
+
+    // ---- injected streams: re-attach swap mechanism (#76) ----
+
+    /// Head mechanism: the downstream `Arc` is cloned into `DistributedMaskedReq` (and any orphan
+    /// `feed_send_async` task). `reattach_streams` locks that `Arc` and calls `attach`; a clone
+    /// taken earlier must then talk over the fresh stream. The engine-level path, reset included,
+    /// is `driver_reattach_swaps_then_resets_the_target`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn downstream_arc_swap_is_visible_through_the_driver_clone() {
+        let (dead_near, dead_far) = tokio::io::duplex(64);
+        let arc = Arc::new(tokio::sync::Mutex::new(ActivationClient::from_stream(
+            Box::new(dead_near),
+        )));
+        let driver_clone = arc.clone(); // the clone DistributedMaskedReq keeps
+        drop(dead_far); // embedder closes the old far end (contract item 3)
+        assert!(driver_clone
+            .lock()
+            .await
+            .send(&sample_wire_tensor())
+            .await
+            .is_err());
+
+        // Swap in place (exactly what reattach_streams does), never replacing the Arc.
+        let (fresh_near, fresh_far) = tokio::io::duplex(1 << 16);
+        arc.lock().await.attach(Box::new(fresh_near));
+
+        // The driver's clone now round-trips over the fresh stream.
+        let mut server = ActivationServer::from_stream(Box::new(fresh_far));
+        driver_clone
+            .lock()
+            .await
+            .send_raw(&(FrameKind::Reset as u32).to_be_bytes())
+            .await
+            .unwrap();
+        let kb = server.recv_raw(4).await.unwrap();
+        assert_eq!(
+            u32::from_be_bytes([kb[0], kb[1], kb[2], kb[3]]),
+            FrameKind::Reset as u32
+        );
+    }
+
+    /// Worker mechanism: the fatal path `close()`s the upstream server; `attach` revives it, and
+    /// the engine's `Arc` clone sees the live stream. Mirrors `reattach_streams`' upstream swap.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn upstream_arc_swap_revives_a_closed_worker_server() {
+        let (dead_client, _dead_server_far) = tokio::io::duplex(64);
+        let arc = Arc::new(tokio::sync::Mutex::new(ActivationServer::from_stream(
+            Box::new(dead_client),
+        )));
+        let engine_clone = arc.clone();
+        // Fatal path: close() drops the stream (and listener); no other flag is set.
+        arc.lock().await.close().await;
+        assert!(engine_clone.lock().await.recv_raw(4).await.is_err());
+
+        // Re-attach a fresh upstream and prove the engine's clone reads from it.
+        let (fresh_client, fresh_server) = tokio::io::duplex(1 << 16);
+        arc.lock().await.attach(Box::new(fresh_server));
+        let mut peer = ActivationClient::from_stream(Box::new(fresh_client));
+        peer.send_raw(&(FrameKind::Reset as u32).to_be_bytes())
+            .await
+            .unwrap();
+        let kb = engine_clone.lock().await.recv_raw(4).await.unwrap();
+        assert_eq!(
+            u32::from_be_bytes([kb[0], kb[1], kb[2], kb[3]]),
+            FrameKind::Reset as u32
+        );
+    }
+
+    /// dist_spec stages are pipeline-only, so both overrides validate with
+    /// `check_reattach_streams` against a pipeline `LinkShape` whose
+    /// `ep_driver`/`ep_workers` are empty — any EP link is rejected before the
+    /// engine is touched. This pins the exact validation call both overrides make,
+    /// for both roles, without building an engine.
+    #[test]
+    fn reattach_rejects_ep_links_for_dist_spec_shapes() {
+        fn dummy() -> cascadia_engine::ByteStream {
+            let (a, _b) = tokio::io::duplex(64);
+            Box::new(a)
+        }
+        // Head (no upstream, one downstream): a valid downstream + an EP driver.
+        let head = cascadia_engine::LinkShape::pipeline(false, true);
+        let head_links = {
+            let mut l = cascadia_engine::StreamLinks::pipeline(None, Some(dummy()));
+            l.ep_driver = Some(dummy());
+            l
+        };
+        assert!(matches!(
+            cascadia_engine::check_reattach_streams(head, &head_links),
+            Err(EngineError::PeerRejected(_))
+        ));
+        // Worker (upstream + downstream): a valid upstream + an EP worker link.
+        let worker = cascadia_engine::LinkShape::pipeline(true, true);
+        let worker_links = {
+            let mut l = cascadia_engine::StreamLinks::pipeline(Some(dummy()), None);
+            l.ep_workers = vec![Some(dummy())];
+            l
+        };
+        assert!(matches!(
+            cascadia_engine::check_reattach_streams(worker, &worker_links),
+            Err(EngineError::PeerRejected(_))
+        ));
+    }
+
+    /// A dist_spec worker's connection-fatal path `close()`s BOTH hops, so a
+    /// re-attach must replace every link the stage has: keeping a (dead)
+    /// downstream or upstream is rejected before any swap.
+    #[test]
+    fn validate_worker_reattach_requires_every_link_the_stage_has() {
+        fn dummy() -> cascadia_engine::ByteStream {
+            let (a, _b) = tokio::io::duplex(64);
+            Box::new(a)
+        }
+        use cascadia_engine::{LinkShape, StreamLinks};
+        // Middle worker (upstream + downstream).
+        let mid = LinkShape::pipeline(true, true);
+        assert!(matches!(
+            validate_worker_reattach(mid, &StreamLinks::pipeline(Some(dummy()), None)),
+            Err(EngineError::PeerRejected(_))
+        ));
+        assert!(matches!(
+            validate_worker_reattach(mid, &StreamLinks::pipeline(None, Some(dummy()))),
+            Err(EngineError::PeerRejected(_))
+        ));
+        assert!(validate_worker_reattach(
+            mid,
+            &StreamLinks::pipeline(Some(dummy()), Some(dummy()))
+        )
+        .is_ok());
+        // Last worker (upstream only): replacing the upstream is the whole set.
+        let last = LinkShape::pipeline(true, false);
+        assert!(
+            validate_worker_reattach(last, &StreamLinks::pipeline(Some(dummy()), None)).is_ok()
+        );
+        // Base rules still apply: nothing to replace / a link the stage lacks.
+        assert!(matches!(
+            validate_worker_reattach(mid, &StreamLinks::default()),
+            Err(EngineError::PeerRejected(_))
+        ));
+        assert!(matches!(
+            validate_worker_reattach(last, &StreamLinks::pipeline(Some(dummy()), Some(dummy()))),
+            Err(EngineError::PeerRejected(_))
+        ));
+    }
+
+    /// A `TargetSendHandle` dropped before its task reached the downstream lock (the step that
+    /// spawned it returned early) must never write. A re-attach holds that lock while it swaps the
+    /// stream; an orphan that got the lock only afterwards would put a stale FORWARD at the head of
+    /// the FRESH stream and desync the new session's very first exchange.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dropped_target_send_handle_never_writes_on_a_reattached_stream() {
+        use tokio::io::AsyncReadExt;
+        let (dead_near, _dead_far) = tokio::io::duplex(1 << 16);
+        let arc = Arc::new(tokio::sync::Mutex::new(ActivationClient::from_stream(
+            Box::new(dead_near),
+        )));
+        // The re-attach is in progress: it holds the downstream lock for the swap.
+        let mut swap = arc.lock().await;
+        let orphan = spawn_forward_round_trip(
+            &tokio::runtime::Handle::current(),
+            arc.clone(),
+            0,
+            vec![1],
+            [1, 1, 4],
+            vec![0u8; 8],
+        );
+        // Let the task start and queue on the lock, then orphan it.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        drop(orphan);
+        let (fresh_near, mut fresh_far) = tokio::io::duplex(1 << 16);
+        swap.attach(Box::new(fresh_near));
+        drop(swap);
+
+        let mut buf = [0u8; 1];
+        let read = tokio::time::timeout(
+            std::time::Duration::from_millis(300),
+            fresh_far.read(&mut buf),
+        )
+        .await;
+        assert!(
+            read.is_err(),
+            "the orphaned round-trip wrote {read:?} onto the re-attached stream"
+        );
+    }
+
+    /// Build an `OvDistSpecEngine` (driver) without weights. `OvRuntime` is a zero-field struct in a
+    /// stub (non-`openvino`) build, so `OvRuntime {}` constructs with no IR or device; every OV call
+    /// on it returns `Err(Stub)`. Enough to drive the swap and the reset dispatch.
+    #[cfg(not(feature = "openvino"))]
+    fn stub_driver(downstream: Arc<tokio::sync::Mutex<ActivationClient>>) -> OvDistSpecEngine {
+        let json = r#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],
+            "normalizer":null,"pre_tokenizer":{"type":"Whitespace"},"post_processor":null,
+            "decoder":null,"model":{"type":"WordLevel","vocab":{"hi":0},"unk_token":"[UNK]"}}"#;
+        OvDistSpecEngine {
+            target: DistributedMaskedReq {
+                stage0: OvRuntime {},
+                stage0_inputs: std::collections::HashMap::new(),
+                downstream,
+                runtime_handle: tokio::runtime::Handle::current(),
+                valid_mask: vec![1; 8],
+                cache_len: 0,
+                logical_pos: 0,
+                t_alpha_setup: Duration::ZERO,
+                t_alpha_infer: Duration::ZERO,
+                t_alpha_output: Duration::ZERO,
+                t_wire: Duration::ZERO,
+                state_restored: false,
+            },
+            draft: MaskedReq {
+                runtime: OvRuntime {},
+                has_beam: false,
+                valid_mask: vec![1; 8],
+                cache_len: 0,
+                logical_pos: 0,
+                inputs: std::collections::HashMap::new(),
+                state_restored: false,
+            },
+            tokenizer: Arc::new(Tokenizer::from_bytes(json.as_bytes()).unwrap()),
+            prompt_window: None,
+            eos_token_ids: Vec::new(),
+            k: 1,
+            pending: Vec::new(),
+            active: None,
+            #[cfg(feature = "kv_coord")]
+            kv: crate::kv_coordination::OvKvCache::default(),
+            #[cfg(feature = "kv_coord")]
+            kv_share: Arc::new(std::sync::Mutex::new(
+                crate::kv_coordination::OvKvCache::default(),
+            )),
+            #[cfg(feature = "kv_coord")]
+            kv_model_id: String::new(),
+        }
+    }
+
+    /// The driver re-attach clears the active speculation, swaps the downstream inside the Arc the
+    /// target already holds, and then runs `DistributedMaskedReq::reset`. The stub runtime fails
+    /// that reset at its first OV call, which is what this observes: the error is post-swap
+    /// `Backend` carrying the stub's message (the only OV call on this path is the reset's
+    /// `reset_state`), never `PeerRejected`.
+    #[cfg(not(feature = "openvino"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn driver_reattach_swaps_then_resets_the_target() {
+        let (dead, _dead_far) = tokio::io::duplex(64);
+        let ds = Arc::new(tokio::sync::Mutex::new(ActivationClient::from_stream(
+            Box::new(dead),
+        )));
+        let mut e = stub_driver(ds.clone());
+        e.active = Some(ActiveSpec {
+            task: GenerationTask::new("t0", "hi"),
+            #[cfg(feature = "kv_coord")]
+            prompt_ids: vec![0],
+            out: vec![0],
+            resume_seed_len: 0,
+            emitted: Vec::new(),
+            prev_correction: 0,
+            d_last_logit: Vec::new(),
+            stats: SpecDecodeStats::default(),
+            initialized: true,
+        });
+        let (fresh, fresh_far) = tokio::io::duplex(1 << 16);
+        let err = e
+            .reattach_streams(cascadia_engine::StreamLinks::pipeline(
+                None,
+                Some(Box::new(fresh)),
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(&err, EngineError::Backend(m) if m.contains("without --features openvino")),
+            "got {err:?}"
+        );
+        assert!(e.active.is_none(), "the active speculation is dropped");
+        // The target's own clone talks over the fresh stream.
+        let mut server = ActivationServer::from_stream(Box::new(fresh_far));
+        ds.lock()
+            .await
+            .send_raw(&(FrameKind::Reset as u32).to_be_bytes())
+            .await
+            .unwrap();
+        assert_eq!(
+            server.recv_raw(4).await.unwrap(),
+            (FrameKind::Reset as u32).to_be_bytes()
+        );
+    }
+
+    /// Worker re-attach: both links swap in place, then `reset_state` runs (observed through the
+    /// stub's error, see `driver_reattach_swaps_then_resets_the_target`). With kv_coord the
+    /// parked hand-off slice is discarded before the reset, so a failing reset cannot leave it armed.
+    #[cfg(not(feature = "openvino"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn worker_reattach_swaps_both_links_then_resets_state() {
+        let (up_dead, _uf) = tokio::io::duplex(64);
+        let (down_dead, _df) = tokio::io::duplex(64);
+        let up = Arc::new(tokio::sync::Mutex::new(ActivationServer::from_stream(
+            Box::new(up_dead),
+        )));
+        let down = Arc::new(tokio::sync::Mutex::new(ActivationClient::from_stream(
+            Box::new(down_dead),
+        )));
+        let mut w = OvDistSpecWorkerEngine {
+            is_last: false,
+            runtime: OvRuntime {},
+            inputs: std::collections::HashMap::new(),
+            upstream: up.clone(),
+            downstream: Some(down.clone()),
+            runtime_handle: tokio::runtime::Handle::current(),
+            reply_owed: false,
+            #[cfg(feature = "kv_coord")]
+            kv: crate::kv_coordination::OvKvCache::default(),
+            #[cfg(feature = "kv_coord")]
+            kv_share: Arc::new(std::sync::Mutex::new(
+                crate::kv_coordination::OvKvCache::default(),
+            )),
+            #[cfg(feature = "kv_coord")]
+            kv_handoff: Arc::new(crate::kv_coordination::KvHandoffMailbox::new()),
+            #[cfg(feature = "kv_coord")]
+            kv_model_id: String::new(),
+            state_restored: false,
+        };
+        #[cfg(feature = "kv_coord")]
+        {
+            let (m, p) = crate::kv_coordination::blob_to_wire(&[1], &[0xAB], "t", 7, 1);
+            w.kv_handoff.put(7, m, p);
+        }
+        let (up_fresh, up_far) = tokio::io::duplex(1 << 16);
+        let (down_fresh, down_far) = tokio::io::duplex(1 << 16);
+        let err = w
+            .reattach_streams(cascadia_engine::StreamLinks::pipeline(
+                Some(Box::new(up_fresh)),
+                Some(Box::new(down_fresh)),
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(&err, EngineError::Backend(m) if m.contains("without --features openvino")),
+            "got {err:?}"
+        );
+        #[cfg(feature = "kv_coord")]
+        assert!(
+            !w.kv_handoff.discard_any(),
+            "the parked slice was already discarded by the re-attach"
+        );
+        let kind = (FrameKind::Reset as u32).to_be_bytes();
+        let mut peer_up = ActivationClient::from_stream(Box::new(up_far));
+        peer_up.send_raw(&kind).await.unwrap();
+        assert_eq!(up.lock().await.recv_raw(4).await.unwrap(), kind);
+        let mut peer_down = ActivationServer::from_stream(Box::new(down_far));
+        down.lock().await.send_raw(&kind).await.unwrap();
+        assert_eq!(peer_down.recv_raw(4).await.unwrap(), kind);
+    }
+
+    /// A worker whose Reset scrub fails (the stub runtime fails every OV call, like a failing
+    /// rebuild after a RESTORE) still forwards the Reset downstream before returning the error, so
+    /// the ranks below it stay in sync with the driver's cold turn.
+    #[cfg(not(feature = "openvino"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn worker_reset_is_forwarded_even_when_its_scrub_fails() {
+        let (up_near, up_far) = tokio::io::duplex(1 << 16);
+        let (down_near, down_far) = tokio::io::duplex(1 << 16);
+        let mut w = OvDistSpecWorkerEngine {
+            is_last: false,
+            runtime: OvRuntime {},
+            inputs: std::collections::HashMap::new(),
+            upstream: Arc::new(tokio::sync::Mutex::new(ActivationServer::from_stream(
+                Box::new(up_near),
+            ))),
+            downstream: Some(Arc::new(tokio::sync::Mutex::new(
+                ActivationClient::from_stream(Box::new(down_near)),
+            ))),
+            runtime_handle: tokio::runtime::Handle::current(),
+            reply_owed: false,
+            #[cfg(feature = "kv_coord")]
+            kv: crate::kv_coordination::OvKvCache::default(),
+            #[cfg(feature = "kv_coord")]
+            kv_share: Arc::new(std::sync::Mutex::new(
+                crate::kv_coordination::OvKvCache::default(),
+            )),
+            #[cfg(feature = "kv_coord")]
+            kv_handoff: Arc::new(crate::kv_coordination::KvHandoffMailbox::new()),
+            #[cfg(feature = "kv_coord")]
+            kv_model_id: String::new(),
+            state_restored: true,
+        };
+        let kind = (FrameKind::Reset as u32).to_be_bytes();
+        let mut driver = ActivationClient::from_stream(Box::new(up_far));
+        driver.send_raw(&kind).await.unwrap();
+        let (w, res) = tokio::task::spawn_blocking(move || {
+            let res = w.handle_one_frame();
+            (w, res)
+        })
+        .await
+        .unwrap();
+        assert!(res.is_err(), "the failed scrub is still reported");
+        assert!(
+            w.state_restored,
+            "the failed rebuild is retried at the next Reset"
+        );
+        let mut next = ActivationServer::from_stream(Box::new(down_far));
+        let got = tokio::time::timeout(std::time::Duration::from_secs(5), next.recv_raw(4))
+            .await
+            .expect("Reset must reach the next rank")
+            .unwrap();
+        assert_eq!(got, kind);
+    }
+
+    /// The driver's cold-turn reset and the worker's Reset handler both go through
+    /// `clear_ov_state`, so a restored state is rebuilt, not reset. With the stub runtime every OV
+    /// call fails, which leaves the flag set: the next cold reset retries the rebuild.
+    #[cfg(not(feature = "openvino"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_restored_driver_keeps_the_flag_until_a_rebuild_succeeds() {
+        let (dead, _far) = tokio::io::duplex(64);
+        let ds = Arc::new(tokio::sync::Mutex::new(ActivationClient::from_stream(
+            Box::new(dead),
+        )));
+        let mut e = stub_driver(ds);
+        e.target.state_restored = true;
+        e.draft.state_restored = true;
+        assert!(e.target.reset().is_err());
+        assert!(e.draft.reset().is_err());
+        assert!(e.target.state_restored && e.draft.state_restored);
+    }
+
+    fn sample_wire_tensor() -> WireTensor {
+        WireTensor::new(WireDType::I64, [1, 1, 2], i64_to_bytes(&[1, 2]))
+    }
+
+    // ---- warm resume on restored depths, round finish, draft reconcile ----
+
+    /// A target restored deeper than the cache key goes cold. The old code clamped the target
+    /// cursor to `len` and resumed: with the box's depths (draft 28, target 29, key 28) the cursor
+    /// sat one short of the KV and the next feed's attention mask failed OpenVINO's shape check.
+    #[test]
+    fn a_target_deeper_than_the_cache_key_goes_cold() {
+        assert_eq!(warm_depth(28, 29, 28), WarmDepth::TargetDeeperThanKey);
+        assert_eq!(warm_depth(28, 30, 28), WarmDepth::TargetDeeperThanKey);
+    }
+
+    #[test]
+    fn a_target_within_the_key_resumes_at_its_real_depth() {
+        // Normal turn end: target one short of the key, draft level or one behind.
+        assert_eq!(warm_depth(27, 27, 28), WarmDepth::Resume { t_pos: 27 });
+        assert_eq!(warm_depth(26, 27, 28), WarmDepth::Resume { t_pos: 27 });
+        // A round that ended at max_tokens with every draft accepted: target at the key.
+        assert_eq!(warm_depth(27, 28, 28), WarmDepth::Resume { t_pos: 28 });
+    }
+
+    #[test]
+    fn a_draft_ahead_of_or_far_behind_the_target_goes_cold() {
+        assert_eq!(warm_depth(28, 27, 28), WarmDepth::DraftOutOfRange);
+        assert_eq!(warm_depth(25, 27, 28), WarmDepth::DraftOutOfRange);
+    }
+
+    /// A round that fills `out` to exactly `max_tokens` finishes the task. Before, it reported
+    /// not-finished, so one more round ran: it emitted nothing but fed the target, leaving the
+    /// target's KV one or two positions past `prompt ++ out`.
+    #[test]
+    fn a_round_that_fills_max_tokens_exactly_finishes_the_task() {
+        let mut out = vec![1; 14];
+        let got = push_round_tokens(&mut out, &[7], 8, 16, &[]);
+        assert_eq!(got, (false, true));
+        assert_eq!(out.len(), 16);
+        assert_eq!(&out[14..], &[7, 8]);
+    }
+
+    #[test]
+    fn a_round_stops_at_max_tokens_and_at_eos() {
+        // Budget runs out mid-round.
+        let mut out = vec![1; 15];
+        assert_eq!(
+            push_round_tokens(&mut out, &[7, 9], 8, 16, &[]),
+            (false, true)
+        );
+        assert_eq!(&out[15..], &[7]);
+        // EOS among the accepted drafts: not appended, not max.
+        let mut out = vec![1; 10];
+        assert_eq!(
+            push_round_tokens(&mut out, &[7, 2, 9], 8, 16, &[2]),
+            (true, false)
+        );
+        assert_eq!(&out[10..], &[7]);
+        // A round under the budget keeps going.
+        let mut out = vec![1; 10];
+        assert_eq!(
+            push_round_tokens(&mut out, &[7], 8, 16, &[]),
+            (false, false)
+        );
+        assert_eq!(out.len(), 12);
+    }
+
+    /// Every draft kept: the draft fed one fewer token than were kept, so the old
+    /// `d_advanced - accepted` underflowed (a panic in debug builds; in release it wrapped and the
+    /// rewind wiped the draft's whole mask). Nothing is rewound; the last draft is fed instead.
+    #[test]
+    fn all_drafts_kept_feeds_the_last_draft_instead_of_rewinding() {
+        let r = round_rewinds(5, 5);
+        assert_eq!((r.target, r.draft, r.feed_last_draft), (0, 0, true));
+        let r = round_rewinds(1, 1);
+        assert_eq!((r.target, r.draft, r.feed_last_draft), (0, 0, true));
+    }
+
+    #[test]
+    fn rejected_drafts_are_rewound_from_both_models() {
+        let r = round_rewinds(5, 2);
+        assert_eq!((r.target, r.draft, r.draft_fed), (3, 2, 4));
+        assert!(!r.feed_last_draft);
+        let r = round_rewinds(5, 4);
+        assert_eq!((r.target, r.draft), (1, 0));
+        let r = round_rewinds(1, 0);
+        assert_eq!((r.target, r.draft), (1, 0));
+    }
+
+    /// An accepted draft that is EOS: the drafts from it on are dropped from both models, not
+    /// only the rejected ones. Before, the target kept every accepted draft and ended past the
+    /// cache key, so the next turn could not resume.
+    #[test]
+    fn an_eos_among_the_accepted_drafts_rewinds_both_models_past_it() {
+        // drafts [7, EOS, 9, 9]; the target accepts 7 and EOS, rejects the first 9.
+        let mut out = vec![1; 5];
+        let got = settle_round(&mut out, 4, &[7, 2], 8, 16, &[2]);
+        assert_eq!(out, vec![1, 1, 1, 1, 1, 7]);
+        assert!(got.hit_eos && !got.hit_max);
+        assert_eq!((got.rewinds.target, got.rewinds.draft), (3, 2));
+    }
+
+    /// Depths of a finishing round's capture, from the engine's own bookkeeping. Before the
+    /// round (prompt `p`, `o` tokens out) the target holds `p + o - 1` positions (the last token
+    /// out is the correction it has not been fed) and the draft `p + o`. The round feeds the
+    /// target `[prev_correction, drafts..]` and the draft every draft but the last; a finishing
+    /// round feeds nothing more.
+    struct Capture {
+        draft: usize,
+        target: usize,
+        key: usize,
+        finished: bool,
+    }
+
+    fn finish_round(
+        p: usize,
+        o: usize,
+        drafts: &[i64],
+        accepted: usize,
+        correction: i64,
+        max: usize,
+    ) -> Capture {
+        let mut out = vec![1; o];
+        let r = settle_round(
+            &mut out,
+            drafts.len(),
+            &drafts[..accepted],
+            correction,
+            max,
+            &[2],
+        );
+        let target = (p + o - 1) + 1 + drafts.len() - r.rewinds.target;
+        let draft = (p + o) + r.rewinds.draft_fed - r.rewinds.draft;
+        Capture {
+            draft,
+            target,
+            key: p + out.len(),
+            finished: r.hit_eos || r.hit_max,
+        }
+    }
+
+    /// Every way a turn can finish leaves a capture `warm_depth` resumes (EOS id 2, max 16).
+    #[test]
+    fn every_finishing_path_leaves_a_warm_resumable_capture() {
+        let p = 10;
+        let cases: [(&str, Capture); 5] = [
+            // Fills max_tokens exactly, one draft rejected.
+            ("exact max fill", finish_round(p, 13, &[7, 9, 9], 2, 8, 16)),
+            // Fills max_tokens exactly, every draft accepted.
+            (
+                "exact max fill, all accepted",
+                finish_round(p, 12, &[7, 7, 7], 3, 8, 16),
+            ),
+            // Every draft accepted and the budget ends before the correction.
+            (
+                "max with dropped correction",
+                finish_round(p, 13, &[7, 7, 7], 3, 8, 16),
+            ),
+            // The correction is EOS.
+            (
+                "EOS as the correction",
+                finish_round(p, 5, &[7, 8, 9], 1, 2, 16),
+            ),
+            // An accepted draft is EOS.
+            (
+                "EOS among the accepted drafts",
+                finish_round(p, 5, &[7, 2, 9, 9], 2, 8, 16),
+            ),
+        ];
+        for (
+            name,
+            Capture {
+                draft,
+                target,
+                key,
+                finished,
+            },
+        ) in cases
+        {
+            assert!(finished, "{name}: the round must finish the task");
+            assert!(
+                matches!(warm_depth(draft, target, key), WarmDepth::Resume { .. }),
+                "{name}: draft {draft}, target {target}, key {key} is not warm-resumable: {:?}",
+                warm_depth(draft, target, key)
+            );
+        }
+    }
+
+    /// A turn that finishes on its first token: `start_task` fed the prompt to both models and
+    /// the first token only to the draft. Without the draft's rewind on that finish the capture
+    /// has the draft ahead of the target, which `warm_depth` refuses.
+    #[test]
+    fn a_first_token_finish_leaves_a_warm_resumable_capture() {
+        let p = 10;
+        let (target, key) = (p, p + 1);
+        let draft = p + 1 - FIRST_TOKEN_FINISH_DRAFT_REWIND;
+        assert_eq!(
+            warm_depth(draft, target, key),
+            WarmDepth::Resume { t_pos: p }
         );
     }
 }
