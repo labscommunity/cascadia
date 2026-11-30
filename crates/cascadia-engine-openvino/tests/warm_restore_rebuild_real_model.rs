@@ -64,9 +64,14 @@
 //!   --test warm_restore_rebuild_real_model -- --nocapture --test-threads=1
 //! ```
 //!
-//! Each test skip-passes with a `SKIP:` line when its env var is unset. With
-//! the env var set but built without `kv_coord`, it fails (there is no
-//! restore to test), rather than passing silently.
+//! Each test skip-passes with a `SKIP:` line when its env var is unset, and
+//! also when the binary was built without `kv_coord` (there is no restore to
+//! test). The env vars are shared with the other real-model tests, so a
+//! crate-wide `--features openvino` run must not fail here.
+//!
+//! The tests share one global log of engine events, so each one holds a
+//! process-wide lock for its whole run: `--test-threads=1` is still advised
+//! (to keep two models from loading at once) but no longer required.
 #![cfg(feature = "openvino")]
 
 #[cfg(feature = "kv_coord")]
@@ -78,10 +83,10 @@ const DISTSPEC_ENV: &str = "CASCADIA_TEST_DISTSPEC_2STAGE";
 const DISTSPEC_DRAFT_ENV: &str = "CASCADIA_TEST_DISTSPEC_DRAFT";
 
 #[cfg(not(feature = "kv_coord"))]
-fn needs_kv_coord(env: &str) -> ! {
-    panic!(
-        "{env} is set, but this test binary was built without the `kv_coord` feature, so no \
-         engine restores KV: rebuild with `--features openvino,kv_coord`"
+fn skip_without_kv_coord(env: &str) {
+    eprintln!(
+        "SKIP: {env} is set, but this test needs --features kv_coord (built without it, no \
+         engine restores KV): run with `--features openvino,kv_coord`"
     );
 }
 
@@ -95,7 +100,7 @@ async fn ov_runtime_cold_turn_after_warm_restore_matches_cold_reference() {
     #[cfg(not(feature = "kv_coord"))]
     {
         let _ = dir;
-        needs_kv_coord(OV_RUNTIME_ENV);
+        skip_without_kv_coord(OV_RUNTIME_ENV);
     }
     #[cfg(feature = "kv_coord")]
     {
@@ -122,7 +127,7 @@ async fn gemma4_cold_turn_after_warm_restore_matches_cold_reference() {
     #[cfg(not(feature = "kv_coord"))]
     {
         let _ = dir;
-        needs_kv_coord(GEMMA4_ENV);
+        skip_without_kv_coord(GEMMA4_ENV);
     }
     #[cfg(feature = "kv_coord")]
     {
@@ -157,7 +162,7 @@ async fn dist_spec_cold_turn_after_warm_restore_matches_cold_reference() {
     #[cfg(not(feature = "kv_coord"))]
     {
         let _ = (dir, draft);
-        needs_kv_coord(DISTSPEC_ENV);
+        skip_without_kv_coord(DISTSPEC_ENV);
     }
     #[cfg(feature = "kv_coord")]
     {
@@ -328,6 +333,12 @@ mod real {
             .clone()
     }
 
+    /// Held across a whole `prove_warm_restore_rebuild`, see there.
+    fn serial() -> &'static tokio::sync::Mutex<()> {
+        static SERIAL: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+        SERIAL.get_or_init(|| tokio::sync::Mutex::new(()))
+    }
+
     /// Run `task` and return its reply plus the `warm_prefix` of every
     /// `warm_event` the head logged while it ran.
     async fn turn(
@@ -426,6 +437,9 @@ mod real {
             continuation,
             warm_event,
         } = case;
+        // One test at a time: the event log is global, and a parallel test's
+        // `clear()` would wipe this one's warm-resume event.
+        let _serial = serial().lock().await;
         // Install the recorder before anything logs.
         let _ = events();
 

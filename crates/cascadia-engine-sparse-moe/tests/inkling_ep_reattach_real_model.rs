@@ -18,10 +18,13 @@
 //! 2. A greedy request through the driver is the cold reference. The prompt
 //!    is `reference.json`'s `prompt_ids` (written by the tiny export) as
 //!    words of the word-level tokenizer. The test prints how the reply
-//!    compares with that file's HF `greedy_ids` but does not assert it: the
-//!    served engine path (with or without expert parallelism) is not what
-//!    that reference pins, and this test is about re-attach, so its oracle
-//!    is the engine's own cold reply.
+//!    compares with that file's HF `greedy_ids` but does not assert it. The
+//!    served path applies `repetition_penalty` 1.05 (over a 64-token window)
+//!    even at temperature 0 (`sampling_from_task` in `src/engine.rs`), while
+//!    the HF reference is the plain argmax. On the tiny fixture the two
+//!    agree for the first six tokens and part at index 6 (79 vs 106).
+//!    This test is about re-attach, so its oracle is the engine's own cold
+//!    reply.
 //! 3. Worker 0's link dies (its pump is aborted, dropping the embedder's
 //!    ends). A request must fail instead of hanging (worker 0 holds shared
 //!    expert 0, so every MoE layer dispatches to it), worker 0's relay must
@@ -39,9 +42,11 @@
 //!
 //! Model: the deterministic tiny Inkling export, pure Rust shells and int4
 //! experts (no OpenVINO), so this test is not gated on the `openvino`
-//! feature. Either the committed fixture
-//! (`crates/cascadia-engine-sparse-moe/tests/fixtures/inkling_export`) or a
-//! fresh export:
+//! feature. By default it runs on the committed fixture
+//! (`crates/cascadia-engine-sparse-moe/tests/fixtures/inkling_export`, the
+//! one `inkling_ep.rs` and `inkling_streams_*.rs` use), so plain `cargo test`
+//! and CI run it. `CASCADIA_TEST_INKLING_EP` overrides it with another tree,
+//! e.g. a fresh export:
 //!
 //! ```text
 //! pip install torch safetensors "transformers>=5.16"
@@ -58,12 +63,13 @@
 //! fixture's tokenizer); the weights are untouched.
 //!
 //! ```text
-//! CASCADIA_TEST_INKLING_EP=<dir> \
-//!   cargo test -p cascadia-engine-sparse-moe \
+//! cargo test -p cascadia-engine-sparse-moe \
 //!   --test inkling_ep_reattach_real_model -- --nocapture
+//! CASCADIA_TEST_INKLING_EP=<dir> cargo test ...   # another tree
 //! ```
 //!
-//! Unset `CASCADIA_TEST_INKLING_EP` => skip-pass with a `SKIP:` line.
+//! With neither the env var nor the committed fixture (its `manifest.json`)
+//! present, it skip-passes with a `SKIP:` line.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -378,11 +384,25 @@ fn assert_not_failed(what: &str, runner: &Runner) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn inkling_ep_worker_link_reattach_keeps_greedy_output() {
-    let Ok(src) = std::env::var(MODEL_ENV) else {
-        eprintln!("SKIP: {MODEL_ENV} not set (point it at a tiny Inkling export)");
-        return;
+    let src = match std::env::var(MODEL_ENV) {
+        Ok(dir) => PathBuf::from(dir),
+        Err(_) => {
+            let fixture =
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/inkling_export");
+            if !fixture.join("manifest.json").exists() {
+                eprintln!(
+                    "SKIP: {MODEL_ENV} not set and the committed fixture {} is missing",
+                    fixture.display()
+                );
+                return;
+            }
+            eprintln!(
+                "{MODEL_ENV} not set: using the committed fixture {}",
+                fixture.display()
+            );
+            fixture
+        }
     };
-    let src = PathBuf::from(src);
     let manifest = read_json(&src.join("manifest.json"));
     assert_eq!(
         manifest["arch"].as_str(),
