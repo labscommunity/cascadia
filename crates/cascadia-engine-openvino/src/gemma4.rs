@@ -1235,7 +1235,7 @@ impl Gemma4Engine {
         self.block_on(async move {
             let mut guard = downstream.lock().await;
             guard.send(&pos).await?;
-            guard.send(&hid).await?;
+            guard.send_prefill_hidden(&hid).await?;
             guard.send(&header).await?;
             for f in &cross_frames {
                 guard.send(f).await?;

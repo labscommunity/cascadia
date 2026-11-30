@@ -3168,7 +3168,7 @@ impl Qwen36Engine {
             let mut g = downstream.lock().await;
             g.send_raw(&frame_header(FRAME_FORWARD, epoch, t0 as u32))
                 .await?;
-            g.send(&tensor).await?;
+            g.send_prefill_hidden(&tensor).await?;
             let (kind, e, _) = recv_reply_header(&mut *g, ph, drain, FRAME_TOKEN, epoch).await?;
             if kind != FRAME_TOKEN || e != epoch {
                 return Err(TransportError::SocketClosed);

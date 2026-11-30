@@ -792,7 +792,7 @@ async fn send_hidden_frames(
     let lead = encode_wire_lead(seq, position);
     let mut guard = downstream.lock().await;
     guard.send(&lead).await?;
-    guard.send(&hid).await?;
+    guard.send_prefill_hidden(&hid).await?;
     Ok(())
 }
 
