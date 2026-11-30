@@ -282,9 +282,8 @@ pub fn spawn_relay(runner: &Arc<Runner>) -> JoinHandle<cascadia_runner::RelayExi
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Reply {
-    /// `token_id` of every chunk, in order. For engines that emit one token
-    /// per chunk (ov-runtime, gemma4; the final chunk carries the last token)
-    /// this is exactly the generated sequence.
+    /// The generated ids, collected per [`Ids`] ([`run`] uses
+    /// [`Ids::PerChunk`]).
     pub ids: Vec<i64>,
     pub text: String,
 }
@@ -296,18 +295,46 @@ pub async fn run(
     task: GenerationTask,
     timeout: Duration,
 ) -> Result<Reply, String> {
-    run_counting(head, task, timeout)
+    run_counting(head, task, timeout, Ids::PerChunk)
         .await
         .map(|(reply, _)| reply)
 }
 
-/// [`run`], plus the sum of the chunks' `n_tokens` (a chunk without one counts
-/// 0). That is the generated token count for an engine that sets `n_tokens` on
-/// every chunk that adds tokens (dist_spec); for others it is a lower bound.
+/// How [`Reply::ids`] is collected from a stream's chunks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ids {
+    /// Each chunk's `token_id`: the generated sequence for engines that emit
+    /// one token per chunk (ov-runtime, gemma4; their final chunk carries the
+    /// last token). Wrong for multi-token chunks, whose `token_id` is only
+    /// their last token.
+    PerChunk,
+    /// The generated sequence for dist_spec, whose chunks carry several
+    /// tokens: a chunk's `token_ids` when it has them, else its `token_id` when
+    /// it reports one new token (`n_tokens == Some(1)`, the first-token chunk),
+    /// else nothing (a final chunk that adds no token repeats the previous one
+    /// in `token_id`).
+    Generated,
+}
+
+/// The ids `chunk` contributes to [`Reply::ids`] under `ids`.
+pub fn chunk_ids(chunk: &Chunk, ids: Ids) -> Vec<i64> {
+    match ids {
+        Ids::PerChunk => vec![chunk.token_id],
+        Ids::Generated if !chunk.token_ids.is_empty() => chunk.token_ids.clone(),
+        Ids::Generated if chunk.n_tokens == Some(1) => vec![chunk.token_id],
+        Ids::Generated => Vec::new(),
+    }
+}
+
+/// [`run`] with `ids` choosing how the reply's ids are collected, plus the
+/// sum of the chunks' `n_tokens` (a chunk without one counts 0). That is the
+/// generated token count for an engine that sets `n_tokens` on every chunk
+/// that adds tokens (dist_spec); for others it is a lower bound.
 pub async fn run_counting(
     head: &Arc<Runner>,
     task: GenerationTask,
     timeout: Duration,
+    ids: Ids,
 ) -> Result<(Reply, u32), String> {
     let id = task.task_id.clone();
     let go = async {
@@ -321,7 +348,7 @@ pub async fn run_counting(
             if let Some(err) = chunk.error {
                 return Err(err);
             }
-            reply.ids.push(chunk.token_id);
+            reply.ids.extend(chunk_ids(&chunk, ids));
             reply.text.push_str(&chunk.text);
             tokens += chunk.n_tokens.unwrap_or(0);
             if chunk.is_final {
