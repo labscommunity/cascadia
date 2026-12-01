@@ -423,6 +423,13 @@ mod sys {
             handle: *mut cascadia_pipeline_t,
         ) -> *mut cascadia_tokenizer_t;
 
+        pub fn cascadia_tokenizer_create(
+            models_path: *const c_char,
+            properties_kv: *const *const c_char,
+            properties_count: usize,
+            out_handle: *mut *mut cascadia_tokenizer_t,
+        ) -> c_int;
+
         pub fn cascadia_tokenizer_destroy(tok: *mut cascadia_tokenizer_t);
 
         pub fn cascadia_tokenizer_count_tokens(
@@ -1016,46 +1023,59 @@ impl LlmPipeline {
     }
 }
 
-impl LlmPipeline {
-    /// A copy of the pipeline's tokenizer that counts tokens without the
-    /// pipeline itself, so a prompt can be counted while another thread
-    /// generates on the pipeline. `None` when the native call fails (and
-    /// always in stub builds). The caller must drop it before the pipeline
-    /// (the native handle must not outlive it, see `shim.cpp`).
-    #[cfg(not(feature = "openvino"))]
-    pub fn tokenizer(&self) -> Option<PipelineTokenizer> {
-        None
-    }
-
-    #[cfg(feature = "openvino")]
-    pub fn tokenizer(&self) -> Option<PipelineTokenizer> {
-        // SAFETY: `self.handle` is a live pipeline; the returned handle is
-        // owned by `PipelineTokenizer` and destroyed in its `Drop`.
-        let handle = unsafe { sys::cascadia_pipeline_get_tokenizer(self.handle) };
-        (!handle.is_null()).then_some(PipelineTokenizer { handle })
-    }
-}
-
-/// An owned tokenizer handle from [`LlmPipeline::tokenizer`].
+/// A tokenizer of its own, loaded from a model directory the way an
+/// [`LlmPipeline`] built from that directory loads its tokenizer (same
+/// directory, same plugin properties). It shares nothing with any pipeline,
+/// so it counts a prompt while a pipeline generates on another thread
+/// without touching that pipeline, and it may outlive one.
 ///
-/// It shares the pipeline's tokenizer models (ov-genai's `Tokenizer` is a
-/// handle on a shared implementation that keeps its own queue of infer
-/// requests for concurrent use), so counting here needs no access to the
-/// pipeline. The handle itself is not thread-safe, like every shim handle:
-/// it is `Send` but not `Sync`, so callers serialise it (`&mut`-free calls
-/// through a mutex). It must be dropped before the [`LlmPipeline`] it came
-/// from.
-pub struct PipelineTokenizer {
+/// The handle itself is not thread-safe, like every shim handle: it is `Send`
+/// but not `Sync`, so callers serialise it (calls through a mutex).
+pub struct StandaloneTokenizer {
     #[cfg(feature = "openvino")]
     handle: *mut sys::cascadia_tokenizer_t,
 }
 
 // SAFETY: the handle is owned exclusively and has no thread affinity; it is
 // deliberately not `Sync` (see the type's docs).
-unsafe impl Send for PipelineTokenizer {}
+unsafe impl Send for StandaloneTokenizer {}
 
-impl PipelineTokenizer {
-    /// The token count of `text`, as [`LlmPipeline::count_tokens`] gives it.
+impl StandaloneTokenizer {
+    /// Load the tokenizer IRs in `model_path` with `plugin`, the properties
+    /// the pipeline over the same directory is given.
+    #[cfg(not(feature = "openvino"))]
+    pub fn new(_model_path: &str, _plugin: &PluginConfig) -> Result<Self> {
+        Err(Error::Stub)
+    }
+
+    #[cfg(feature = "openvino")]
+    pub fn new(model_path: &str, plugin: &PluginConfig) -> Result<Self> {
+        let model_c = cstr(model_path)?;
+        let mut owned: Vec<CString> = Vec::with_capacity(plugin.entries.len() * 2);
+        for (k, v) in &plugin.entries {
+            owned.push(cstr(k)?);
+            owned.push(cstr(v)?);
+        }
+        let ptrs: Vec<*const c_char> = owned.iter().map(|s| s.as_ptr()).collect();
+        let mut handle: *mut sys::cascadia_tokenizer_t = ptr::null_mut();
+        // SAFETY: every pointer outlives the call; on success the handle is
+        // owned by the returned value and destroyed in its `Drop`.
+        let rc = unsafe {
+            sys::cascadia_tokenizer_create(
+                model_c.as_ptr(),
+                ptrs.as_ptr(),
+                plugin.entries.len(),
+                &mut handle,
+            )
+        };
+        if rc != 0 || handle.is_null() {
+            return Err(Error::Native(last_native_error()));
+        }
+        Ok(Self { handle })
+    }
+
+    /// The token count of `text`, counted as [`LlmPipeline::count_tokens`]
+    /// counts it (the same encode call, special tokens added by default).
     #[cfg(not(feature = "openvino"))]
     pub fn count_tokens(&self, _text: &str) -> Option<u32> {
         None
@@ -1073,7 +1093,7 @@ impl PipelineTokenizer {
 }
 
 #[cfg(feature = "openvino")]
-impl Drop for PipelineTokenizer {
+impl Drop for StandaloneTokenizer {
     fn drop(&mut self) {
         if !self.handle.is_null() {
             unsafe { sys::cascadia_tokenizer_destroy(self.handle) };

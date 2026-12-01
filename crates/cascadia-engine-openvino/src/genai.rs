@@ -24,7 +24,7 @@ use cascadia_engine::{
 };
 use cascadia_ov_genai_shim::{
     CbFinish, CbHandle, CbPipeline, CbRead, CbSchedulerConfig, CbStatus, Error as OvError,
-    GenConfig, GenResult, LlmPipeline, PipelineTokenizer, PluginConfig, PollFn,
+    GenConfig, GenResult, LlmPipeline, PluginConfig, PollFn, StandaloneTokenizer,
 };
 use cascadia_types::{
     Chunk, FinishReason, GenerationTask, LoadProgress, PeerLayout, SamplingParams, ShardSpec,
@@ -72,6 +72,9 @@ pub struct OvGenaiBuilder {
     /// is generated (see the `stream_writes` method). Off by default.
     pub stream_writes: bool,
     pipe: Option<Box<dyn StatefulPipe>>,
+    /// The stateful engine's [`PromptCounter`] tokenizer, loaded beside
+    /// `pipe` (`None`: it failed to load, and `submit` counts through the pipe).
+    prompt_tok: Option<Box<dyn TokenCount>>,
     cb_pipe: Option<CbPipeline>,
     /// The shard's `model_id` from `load`: the `model` label of the engine's
     /// own metrics.
@@ -104,6 +107,7 @@ impl OvGenaiBuilder {
             engine_stop_check: true,
             stream_writes: false,
             pipe: None,
+            prompt_tok: None,
             cb_pipe: None,
             model_id: String::new(),
         }
@@ -393,6 +397,16 @@ impl Builder for OvGenaiBuilder {
             )));
             LlmPipeline::new(&self.model_path, &self.device, &plugin).map_err(map_ov_err)?
         };
+        // The prompt counter's own tokenizer, loaded as the pipeline loaded
+        // its own, so a queued prompt is counted without touching the
+        // pipeline while it generates.
+        self.prompt_tok = match StandaloneTokenizer::new(&self.model_path, &plugin) {
+            Ok(tok) => Some(Box::new(tok)),
+            Err(e) => {
+                warn!(error = %e, "ov-genai: no separate prompt tokenizer; prompts are counted through the pipeline");
+                None
+            }
+        };
         progress.push(LoadProgress::ready());
 
         self.pipe = Some(Box::new(pipe));
@@ -426,7 +440,7 @@ impl Builder for OvGenaiBuilder {
             engine_stop_check: self.engine_stop_check,
             stream_text: self.stream_writes,
         };
-        let mut engine = OvGenaiEngine::new(pipe, params, self.model_id)?;
+        let mut engine = OvGenaiEngine::new(pipe, self.prompt_tok, params, self.model_id)?;
         engine.prompt_token_limit = prompt_token_limit;
         Ok(Box::new(engine))
     }
@@ -508,12 +522,6 @@ pub(crate) fn stateful_max_new(
 /// [`CbPipe`], so `step()`'s cancel and stop handling runs without OpenVINO.
 pub(crate) trait StatefulPipe: Send {
     fn count_tokens(&self, text: &str) -> Option<u32>;
-    /// A counter that needs no access to the pipe, so a prompt can be
-    /// counted while a generation holds the pipe (see [`PromptCounter`]).
-    /// `None`: only [`Self::count_tokens`] can count.
-    fn tokenizer(&self) -> Option<Box<dyn TokenCount>> {
-        None
-    }
     fn generate(&self, prompt: &str, cfg: &GenConfig) -> Result<GenResult, OvError>;
     fn generate_polled(
         &self,
@@ -528,9 +536,6 @@ pub(crate) trait StatefulPipe: Send {
 impl StatefulPipe for LlmPipeline {
     fn count_tokens(&self, text: &str) -> Option<u32> {
         LlmPipeline::count_tokens(self, text)
-    }
-    fn tokenizer(&self) -> Option<Box<dyn TokenCount>> {
-        LlmPipeline::tokenizer(self).map(|t| Box::new(t) as Box<dyn TokenCount>)
     }
     fn generate(&self, prompt: &str, cfg: &GenConfig) -> Result<GenResult, OvError> {
         LlmPipeline::generate(self, prompt, cfg)
@@ -547,26 +552,26 @@ impl StatefulPipe for LlmPipeline {
     }
 }
 
-/// Counts tokens apart from a [`StatefulPipe`] ([`StatefulPipe::tokenizer`]).
+/// Counts tokens apart from a [`StatefulPipe`]: a [`StandaloneTokenizer`]
+/// loaded from the pipe's model directory.
 pub(crate) trait TokenCount: Send {
     fn count_tokens(&self, text: &str) -> Option<u32>;
 }
 
-impl TokenCount for PipelineTokenizer {
+impl TokenCount for StandaloneTokenizer {
     fn count_tokens(&self, text: &str) -> Option<u32> {
-        PipelineTokenizer::count_tokens(self, text)
+        StandaloneTokenizer::count_tokens(self, text)
     }
 }
 
 /// The stateful engine's prompt counter, usable while a generation holds the
 /// pipe: `submit` (the streaming worker holds the pipe for a whole answer)
-/// and the lock-free [`StatefulAdmission`] count with it.
+/// and the lock-free [`StatefulAdmission`] count with it. Its tokenizer is
+/// its own, not the pipeline's, so counting never touches the pipeline a
+/// generation is running on.
 struct PromptCounter {
     /// One caller at a time: a shim handle is not thread-safe.
     tok: Mutex<Box<dyn TokenCount>>,
-    /// Keeps the pipe alive until `tok` is gone: a tokenizer handle must not
-    /// outlive its pipeline. Fields drop in order, `tok` first.
-    _pipe: SharedPipe,
 }
 
 impl PromptCounter {
@@ -663,8 +668,8 @@ pub struct OvGenaiEngine {
     params: GenParams,
     /// Largest prompt, in tokens, `submit` accepts; 0 = no limit.
     prompt_token_limit: u32,
-    /// Counts a prompt without the pipe (`None`: the pipe has no separate
-    /// tokenizer, and `submit` counts through the pipe).
+    /// Counts a prompt without the pipe (`None`: no separate tokenizer
+    /// loaded, and `submit` counts through the pipe).
     counter: Option<Arc<PromptCounter>>,
     pending: Vec<GenerationTask>,
     /// `pending.len()`, kept current in `submit`, `step` and `cancel` for the
@@ -699,13 +704,16 @@ struct Running {
 }
 
 impl OvGenaiEngine {
-    fn new(pipe: Box<dyn StatefulPipe>, params: GenParams, model_id: String) -> EngineResult<Self> {
-        let tok = pipe.tokenizer();
+    fn new(
+        pipe: Box<dyn StatefulPipe>,
+        prompt_tok: Option<Box<dyn TokenCount>>,
+        params: GenParams,
+        model_id: String,
+    ) -> EngineResult<Self> {
         let pipe: SharedPipe = Arc::new(Mutex::new(pipe));
-        let counter = tok.map(|tok| {
+        let counter = prompt_tok.map(|tok| {
             Arc::new(PromptCounter {
                 tok: Mutex::new(tok),
-                _pipe: pipe.clone(),
             })
         });
         let inflight = Arc::new(InflightCancel::new());
@@ -2625,8 +2633,8 @@ mod tests {
         st: Arc<Mutex<StatefulState>>,
     }
 
-    /// [`MockStatefulPipe::tokenizer`]: counts words like the pipe, without
-    /// the pipe, and records each count in `tokenizer_counts`.
+    /// The engine's separate prompt tokenizer: counts words like the pipe,
+    /// without the pipe, and records each count in `tokenizer_counts`.
     struct MockTokenizer {
         st: Arc<Mutex<StatefulState>>,
     }
@@ -2655,11 +2663,6 @@ mod tests {
                 }
             }
             Some(text.split_whitespace().count() as u32)
-        }
-        fn tokenizer(&self) -> Option<Box<dyn TokenCount>> {
-            Some(Box::new(MockTokenizer {
-                st: self.st.clone(),
-            }))
         }
         fn generate(&self, _prompt: &str, cfg: &GenConfig) -> Result<GenResult, OvError> {
             let mut st = self.st.lock().unwrap();
@@ -2856,6 +2859,7 @@ mod tests {
     ) -> Box<dyn Engine> {
         let mut b = configure(OvGenaiBuilder::new("/x", "CPU"));
         b.pipe = Some(Box::new(MockStatefulPipe { st: st.clone() }));
+        b.prompt_tok = Some(Box::new(MockTokenizer { st: st.clone() }));
         Box::new(b).build().expect("build")
     }
 
@@ -4165,6 +4169,7 @@ mod tests {
         };
         OvGenaiEngine::new(
             Box::new(MockStatefulPipe { st: st.clone() }),
+            Some(Box::new(MockTokenizer { st: st.clone() })),
             params,
             String::new(),
         )

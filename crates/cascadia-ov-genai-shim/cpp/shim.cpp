@@ -1046,6 +1046,30 @@ cascadia_tokenizer_t* cascadia_pipeline_get_tokenizer(cascadia_pipeline_t* handl
     }
 }
 
+// A tokenizer of its own, loaded from `models_path` exactly as LLMPipeline and
+// VLMPipeline load theirs (`Tokenizer(models_path, properties)`, with the
+// properties the pipeline was given; ov-genai keeps only CPU perf hints from
+// them). It shares nothing with any pipeline, so it can count while a
+// pipeline generates, and it may outlive one.
+int32_t cascadia_tokenizer_create(
+    const char* models_path,
+    const char* const* properties_kv, size_t properties_count,
+    cascadia_tokenizer_t** out_handle) {
+    if (!models_path || !out_handle) {
+        set_last_error("null arg in tokenizer_create"); return 1;
+    }
+    try {
+        auto props = collect_properties(properties_kv, properties_count);
+        *out_handle = new cascadia_tokenizer_t{
+            ov::genai::Tokenizer(std::filesystem::path(models_path), props)};
+        return 0;
+    } catch (const std::exception& e) {
+        set_last_error(e); return 1;
+    } catch (...) {
+        set_last_error("unknown C++ exception in tokenizer_create"); return 1;
+    }
+}
+
 void cascadia_tokenizer_destroy(cascadia_tokenizer_t* tok) { delete tok; }
 
 int32_t cascadia_tokenizer_count_tokens(

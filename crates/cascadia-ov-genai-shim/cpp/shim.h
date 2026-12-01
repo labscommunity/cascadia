@@ -5,8 +5,9 @@
 // property, or InferRequest::reset_state().
 //
 // Thread safety: all handles are NOT thread-safe; serialise calls from
-// the Rust side. Tokenizer handles are owned by their pipeline and live
-// only as long as the pipeline does.
+// the Rust side. A tokenizer handle from cascadia_pipeline_get_tokenizer
+// lives only as long as its pipeline does; one from cascadia_tokenizer_create
+// stands alone.
 //
 // Error reporting: every entry point returns 0 on success, non-zero on
 // failure. The most recent error message is retrievable via cascadia_last_error_message.
@@ -313,6 +314,15 @@ int32_t cascadia_cb_count_tokens(
 /// refcount on the pipeline's model resources; outliving the pipeline
 /// triggers undefined behaviour.
 cascadia_tokenizer_t* cascadia_pipeline_get_tokenizer(cascadia_pipeline_t* handle);
+
+/// Load a tokenizer of its own from `models_path`, as a pipeline built from
+/// that directory with these properties loads its tokenizer. It is not tied to
+/// any pipeline: destroy it with cascadia_tokenizer_destroy() at any time.
+int32_t cascadia_tokenizer_create(
+    const char* models_path,
+    const char* const* properties_kv,
+    size_t properties_count,
+    cascadia_tokenizer_t** out_handle);
 
 void cascadia_tokenizer_destroy(cascadia_tokenizer_t* tok);
 
