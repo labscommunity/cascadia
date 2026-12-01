@@ -15379,4 +15379,121 @@ level={{ effort_map[eff] }}";
         let (status, a_body) = a.await.unwrap();
         assert_eq!(status, StatusCode::OK, "{a_body}");
     }
+
+    /// A prompt over the engine's limit that queues behind a running
+    /// generation passes the queue's admission check, so its response has
+    /// started before the engine refuses it. The refusal then reaches the
+    /// client as the engine's `prompt too long` error: a streamed request gets
+    /// its 200, one SSE error event and `[DONE]`; a non-streamed one gets a
+    /// 503 with that error. The refused prompt never takes an engine step.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn over_limit_prompt_queued_behind_a_generation_gets_the_prompt_too_long_answer() {
+        const REASON: &str = "prompt too long: prompt does not fit the window";
+        for (uri, id_prefix) in [
+            ("/v1/chat/completions", "chatcmpl-"),
+            ("/v1/completions", "cmpl-"),
+        ] {
+            for stream in [true, false] {
+                let case = format!("{uri} stream={stream}");
+                let (app, log, _) = script_app_opts(
+                    &["a "],
+                    ScriptOpts {
+                        step_delay: Duration::from_millis(100),
+                        inflight: true,
+                        admission: true,
+                        refuse_prompt: Some("TOO-LONG"),
+                        ..ScriptOpts::default()
+                    },
+                )
+                .await;
+                // A holds the engine: 10 slices of 100 ms.
+                let a_app = app.clone();
+                let a = tokio::spawn(async move {
+                    let payload = serde_json::json!({"model": "mock-model", "prompt": "a",
+                        "max_tokens": 10});
+                    post_text(a_app, "/v1/completions", &payload).await
+                });
+                wait_for(&log.step_starts, 1, Duration::from_secs(5))
+                    .await
+                    .unwrap_or_else(|| panic!("{case}: A's step never started"));
+
+                let mut payload = if uri == "/v1/completions" {
+                    serde_json::json!({"model": "mock-model", "prompt": "TOO-LONG"})
+                } else {
+                    serde_json::json!({"model": "mock-model",
+                        "messages": [{"role": "user", "content": "TOO-LONG"}]})
+                };
+                payload["max_tokens"] = serde_json::json!(4);
+                payload["stream"] = serde_json::json!(stream);
+                let request = Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap();
+                let resp = tokio::time::timeout(Duration::from_secs(10), app.oneshot(request))
+                    .await
+                    .unwrap_or_else(|_| panic!("{case}: no response"))
+                    .unwrap();
+                let status = resp.status();
+                if stream {
+                    // The headers go out while A still runs: the prompt was
+                    // queued, not refused at submit.
+                    assert!(
+                        log.step_ends.lock().unwrap().is_empty(),
+                        "{case}: the headers must come while A still runs"
+                    );
+                    assert_eq!(status, StatusCode::OK, "{case}");
+                    assert_eq!(
+                        resp.headers()[header::CONTENT_TYPE],
+                        "text/event-stream",
+                        "{case}"
+                    );
+                }
+                let body = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    to_bytes(resp.into_body(), 1 << 20),
+                )
+                .await
+                .unwrap_or_else(|_| panic!("{case}: the body must end, not hang"))
+                .unwrap();
+                let body = String::from_utf8_lossy(&body).into_owned();
+                if stream {
+                    let frames: Vec<&str> = body
+                        .split_inclusive("\n\n")
+                        .filter(|f| *f != SSE_KEEPALIVE_COMMENT)
+                        .collect();
+                    assert_eq!(frames.len(), 2, "{case}: {body}");
+                    assert_eq!(frames[1], "data: [DONE]\n\n", "{case}: {body}");
+                    let event: Value = serde_json::from_str(
+                        frames[0]
+                            .strip_prefix("data: ")
+                            .and_then(|f| f.strip_suffix("\n\n"))
+                            .unwrap_or_else(|| panic!("{case}: not a data frame: {body}")),
+                    )
+                    .unwrap();
+                    let id = event["id"].as_str().unwrap_or_default();
+                    assert!(id.starts_with(id_prefix), "{case}: {event}");
+                    assert_eq!(
+                        event,
+                        serde_json::json!({"id": id, "object": "error",
+                            "error": {"message": REASON, "type": "engine_error"}}),
+                        "{case}"
+                    );
+                } else {
+                    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{case}: {body}");
+                    let v: Value = serde_json::from_str(&body).unwrap();
+                    assert_eq!(v, serde_json::json!({"error": REASON}), "{case}");
+                }
+
+                let (status, a_body) = a.await.unwrap();
+                assert_eq!(status, StatusCode::OK, "{case}: {a_body}");
+                assert_eq!(
+                    log.step_starts.lock().unwrap().len(),
+                    1,
+                    "{case}: the refused prompt took an engine step"
+                );
+            }
+        }
+    }
 }
