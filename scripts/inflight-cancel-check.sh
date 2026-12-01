@@ -18,7 +18,9 @@
 #   --round-tokens K     tokens one engine round may add after a cancel (1; draft / prompt-lookup: k;
 #                        ov-genai CB-adapter backend: 2)
 #   --eps S              latency allowance for the hang-up to reach the node, seconds (0.5)
-#   --n-tol PCT          tolerance on the cancelled task's token count vs RC*(D-S), percent (25)
+#   --n-tol PCT          tolerance on the cancelled task's token count vs RC*(D-S), percent (25). The
+#                        engine's tokens_at_signal gives the overrun (tokens - it <= K); with K > 1
+#                        (speculative) the overrun replaces the count check, as the rate is not fixed
 #   --prefill-s S        the long prompt's prefill takes S seconds (a token-by-token prefill on a large
 #                        model): hang up S seconds later, so the cancel lands in decode, take R as the decode-
 #                        only rate (tokens / (elapsed - S)) and expect R*(D-S) tokens. Read S from the node
@@ -84,6 +86,32 @@ count_expect() {
 }
 # count_ok n nexp tol -> 0 when n is a count within tol of nexp
 count_ok() { awk -v n="${1:-x}" -v e="$2" -v t="$3" 'BEGIN { d = n - e; if (d < 0) d = -d; exit !(n ~ /^[0-9]+$/ && d <= t) }'; }
+field() { printf '%s\n' "$1" | sed -nE "s/.*[[:space:]]$2=([^[:space:]]+).*/\1/p" | head -1; }
+# cancel_counts label task-line: the token checks of a cancelled task (calls verdict; uses ROUND, RC,
+# D, CNT_S). Overrun: tokens - tokens_at_signal (what ran past the signal) <= K, when the engine logs
+# tokens_at_signal. A speculative row (K > 1) has no fixed rate (a round writes up to K ids at once and
+# the acceptance varies), so there the overrun replaces the RC*(D-S) count; elsewhere both run. Without
+# the field the count runs on every row.
+cancel_counts() {
+  local lab=$1 n at ov nexp tol
+  n=$(field "$2" tokens); at=$(field "$2" tokens_at_signal)
+  if [[ "$n" =~ ^[0-9]+$ && "$at" =~ ^[0-9]+$ ]]; then
+    ov=$((n - at))
+    [ "$ov" -ge 0 ] && [ "$ov" -le "$ROUND" ] \
+      && verdict "$lab: overrun tokens - tokens_at_signal = $n - $at = $ov <= $ROUND" ok \
+      || verdict "$lab: overrun tokens - tokens_at_signal <= $ROUND" bad "$n - $at = $ov"
+    if [ "$ROUND" -gt 1 ]; then
+      echo "count: not a fixed rate under speculative decoding; the overrun and timing bound guard this row"
+      return
+    fi
+  else
+    echo "overrun check: not available on this engine (no tokens_at_signal in the task line)"
+  fi
+  read -r nexp tol <<<"$(count_expect "$RC" "$D" "$CNT_S")"
+  count_ok "$n" "$nexp" "$tol" \
+    && verdict "$lab: tokens=$n ~ RC*(D-S) = $RC*($D-$CNT_S) = $nexp (+-$tol)" ok \
+    || verdict "$lab: tokens ~ RC*(D-S)" bad "tokens=${n:-?} vs $RC*($D-$CNT_S) = $nexp +-$tol"
+}
 # Sourced (scripts/test_inflight_cancel_check.py): stop here, with the helpers above defined.
 (return 0 2>/dev/null) && return 0
 
@@ -110,7 +138,7 @@ while [ $# -gt 0 ]; do
     --no-task-log) NO_TASK_LOG=1 ;;
     --no-thinking-flag) THINK=0 ;;
     --dry-run) DRY=1 ;;
-    -h|--help) sed -n '3,38p' "$0"; exit 0 ;;
+    -h|--help) sed -n '3,40p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1 (see --help)"; exit 2 ;;
   esac
   shift
@@ -150,8 +178,11 @@ EOF
 EOF
   want stream && echo "   stream     case 2: LONG streamed, client hangs up at D (curl --max-time D); T0 sent 0.1 s later.
               PASS: curl timed out (the task was running); the next task line in the log is 'task cancelled'
-              for the long task (not 'task done'); its elapsed_s <= D + K/R + eps; |tokens - RC*(D-S)| <= K +
-              max(2, ${NTOL}% of RC*(D-S)); the T0 follow-up's first byte <= T0's own + (K+1)/R + eps; its text = T0."
+              for the long task (not 'task done'); its elapsed_s <= D + K/R + eps; overrun = tokens - tokens_at_signal
+              <= K; |tokens - RC*(D-S)| <= K + max(2, ${NTOL}% of RC*(D-S)), except on a speculative row (K > 1)
+              with tokens_at_signal, where the overrun replaces it (no fixed rate). No tokens_at_signal in the
+              line (another engine, an older build): 'overrun check: not available', the count runs.
+              The T0 follow-up's first byte <= T0's own + (K+1)/R + eps; its text = T0."
   want nonstream && echo "   nonstream  case 3: the same with LONG not streamed."
   want stop && echo "   stop       case 4: LONG max_tokens $REF_MAX with stop [\"twenty\"]: the stop rule below against T (the token bound is
               scaled to where 'twenty' sits in T, so a model that writes a preamble first still passes);
@@ -368,7 +399,6 @@ wait_term() { # offset count timeout_s -> the task lines since offset (waits for
   done
   printf '%s\n' "$out"
 }
-field() { printf '%s\n' "$1" | sed -nE "s/.*[[:space:]]$2=([^[:space:]]+).*/\1/p" | head -1; }
 kind_of() {
   case "$1" in
     *"task cancelled"*) echo cancelled ;;
@@ -436,7 +466,7 @@ health() { curl -s -o "$WORK/models.$2" --max-time 10 "$1/v1/models" -w '%{http_
 
 # --- the shared cancel checks ---
 check_cancel_log() { # label offset follow-up-name
-  local lab=$1 off=$2 fol=$3 lines first fid k tid el n nexp tol bound
+  local lab=$1 off=$2 fol=$3 lines first fid k tid el bound
   if [ "$NO_TASK_LOG" = 1 ]; then skip "$lab: engine task-line checks (--no-task-log)"; return; fi
   if [ "$LOGSYNC_OK" != 1 ]; then skip "$lab: engine task-line checks (log sync incomplete)"; return; fi
   lines=$(wait_term "$off" 2 "$LOG_WAIT"); first=$(printf '%s\n' "$lines" | head -1)
@@ -447,15 +477,12 @@ check_cancel_log() { # label offset follow-up-name
     verdict "$lab: the long task's log line is 'task cancelled'" bad "next task line: ${first:-none within ${LOG_WAIT}s}"
     return
   fi
-  el=$(field "$first" elapsed_s); n=$(field "$first" tokens)
+  el=$(field "$first" elapsed_s)
   bound=$(calc "$D + $ROUND / $R + $EPS")
   fle "${el:-1e9}" "$bound" \
     && verdict "$lab: cancelled within $ROUND token time(s) of the hang-up (elapsed_s=$el <= D + $ROUND/R + eps = $bound)" ok \
     || verdict "$lab: cancelled within $ROUND token time(s) of the hang-up" bad "elapsed_s=${el:-?} > $bound"
-  read -r nexp tol <<<"$(count_expect "$RC" "$D" "$CNT_S")"
-  count_ok "$n" "$nexp" "$tol" \
-    && verdict "$lab: tokens=$n ~ RC*(D-S) = $RC*($D-$CNT_S) = $nexp (+-$tol)" ok \
-    || verdict "$lab: tokens ~ RC*(D-S)" bad "tokens=${n:-?} vs $RC*($D-$CNT_S) = $nexp +-$tol"
+  cancel_counts "$lab" "$first"
 }
 check_followup() { # label follow-up-name
   local lab=$1 fol=$2 tt code bound
