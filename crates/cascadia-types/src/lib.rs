@@ -6,6 +6,7 @@
 //! behaviour).
 
 pub mod chunk;
+pub mod context_window;
 pub mod decision;
 pub use decision::*;
 pub mod error;
@@ -16,6 +17,7 @@ pub mod stats;
 pub mod task;
 
 pub use chunk::{Chunk, FinishReason, TokenLogprobs, TopLogprob};
+pub use context_window::context_window_of;
 pub use error::Error;
 pub use load::LoadProgress;
 pub use peer::{PeerEndpoint, PeerLayout};
