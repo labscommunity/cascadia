@@ -14670,6 +14670,65 @@ level={{ effort_map[eff] }}";
         disconnect_ends_the_running_step("/v1/completions", false, "api-inflight-cmpl").await;
     }
 
+    /// A non-streamed client that shuts only its write half after the request
+    /// (`shutdown(SHUT_WR)`, as raw sockets and `nc -N` do) and keeps reading
+    /// counts as a disconnect: the server sees the read side end mid-request,
+    /// so the running step is interrupted and exactly one cancel is booked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_non_streamed_client_that_half_closes_is_cancelled() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const MODEL: &str = "api-inflight-half-close";
+        let (app, log, _) = script_app_opts(
+            &[],
+            ScriptOpts {
+                final_text: "done",
+                step_delay: SLICE,
+                inflight: true,
+                metrics_model: MODEL,
+                ..ScriptOpts::default()
+            },
+        )
+        .await;
+        let addr = serve_local(app).await;
+        // 400 slices: 10 s, if nothing ends the step.
+        let payload = serde_json::json!({"model": "mock-model", "stream": false,
+            "max_tokens": 400, "messages": [{"role": "user", "content": "hi"}]});
+        let mut sock = raw_post(addr, "/v1/chat/completions", &payload).await;
+        wait_for(&log.step_starts, 1, Duration::from_secs(5))
+            .await
+            .expect("the step never started");
+        tokio::time::sleep(SLICE * 2).await;
+        let closed = std::time::Instant::now();
+        // Shut the write half only; the read half stays open.
+        sock.shutdown().await.unwrap();
+        let (ended, cancelled) = wait_for(&log.step_ends, 1, Duration::from_secs(15))
+            .await
+            .expect("the step never ended");
+        let took = ended.saturating_duration_since(closed);
+        assert!(cancelled, "the step ran to its end ({took:?})");
+        assert!(
+            took < SLICE * 6,
+            "the step ended {took:?} after the half-close"
+        );
+        assert_eq!(outcome_samples(MODEL, "cancelled", 1).await, 1);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            cascadia_metrics::TASKS_CANCELLED_TOTAL
+                .with_label_values(&[MODEL])
+                .get(),
+            1
+        );
+        // The server ends the connection without an answer: the still-open
+        // read half sees end-of-file, not a 200.
+        let mut reply = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), sock.read_to_end(&mut reply))
+            .await
+            .expect("the server kept the half-closed connection open")
+            .unwrap();
+        let reply = String::from_utf8_lossy(&reply);
+        assert!(!reply.contains("HTTP/1.1 200"), "{reply}");
+    }
+
     /// A request queued behind a running one-shot step starts as soon as the
     /// running request's client goes away, not when its step would end.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
