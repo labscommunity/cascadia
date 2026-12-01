@@ -101,5 +101,58 @@ class CancelCount(unittest.TestCase):
         self.assertEqual(basis(40, 24, 0.4, 128, 3.0)[1], 0.0)
 
 
+LINE = ("2026-12-01T22:40:05Z  INFO cascadia_engine_openvino::genai: task cancelled task=c1 "
+        "tokens={n}{at} elapsed_s=3.336")
+
+
+def counts(n, at, k, rc=52.283, d=3, s=0.609):
+    """cancel_counts on a recorded task line; verdict prints 'PASS|FAIL <label>'."""
+    line = LINE.format(n=n, at=f" tokens_at_signal={at}" if at is not None else "")
+    _, out = sh(
+        'verdict() { if [ "$2" = ok ]; then echo "PASS $1"; else echo "FAIL $1 (${3:-})"; fi; }; '
+        f'ROUND={k} RC={rc} D={d} CNT_S={s} NTOL=25; cancel_counts "case 2" "{line}"'
+    )
+    print(out)
+    return out.splitlines()
+
+
+@unittest.skipUnless(shutil.which("bash") and shutil.which("awk"), "needs bash and awk")
+class Overrun(unittest.TestCase):
+    def test_speculative_overrun_passes_and_replaces_the_count(self):
+        # Draft-model row, run 1: 177 tokens, 172 at the signal, K = 6.
+        out = counts(177, 172, 6)
+        self.assertEqual(out[0], "PASS case 2: overrun tokens - tokens_at_signal = 177 - 172 = 5 <= 6")
+        self.assertEqual(out[1], "count: not a fixed rate under speculative decoding; "
+                                 "the overrun and timing bound guard this row")
+        self.assertEqual(len(out), 2)
+
+    def test_speculative_overrun_rejects_18(self):
+        out = counts(190, 172, 6)
+        self.assertTrue(out[0].startswith("FAIL case 2: overrun"), out)
+        self.assertIn("190 - 172 = 18", out[0])
+
+    def test_speculative_without_the_field_keeps_the_count(self):
+        out = counts(177, None, 6)
+        self.assertEqual(out[0], "overrun check: not available on this engine "
+                                 "(no tokens_at_signal in the task line)")
+        # The same count verdict as before: run 1 still fails it.
+        self.assertTrue(out[1].startswith("FAIL case 2: tokens ~ RC*(D-S)"), out)
+        self.assertIn("125.009 +-37.252", out[1])
+
+    def test_non_speculative_runs_both(self):
+        # The NPU numbers from CancelCount: RC 25.667, S 0.588, 50 tokens; at K 1.
+        out = counts(50, 50, 1, rc=25.667, s=0.588)
+        self.assertEqual(out[0], "PASS case 2: overrun tokens - tokens_at_signal = 50 - 50 = 0 <= 1")
+        self.assertTrue(out[1].startswith("PASS case 2: tokens=50 ~ RC*(D-S)"), out)
+        self.assertIn("61.909 (+-16.477)", out[1])
+        out = counts(120, 119, 1, rc=25.667, s=0.588)
+        self.assertTrue(out[0].startswith("PASS case 2: overrun"), out)
+        self.assertTrue(out[1].startswith("FAIL case 2: tokens ~ RC*(D-S)"), out)
+
+    def test_non_speculative_overrun_of_2_fails(self):
+        out = counts(52, 50, 1, rc=25.667, s=0.588)
+        self.assertTrue(out[0].startswith("FAIL case 2: overrun"), out)
+
+
 if __name__ == "__main__":
     unittest.main()
