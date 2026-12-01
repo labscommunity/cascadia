@@ -613,7 +613,13 @@ impl Engine for OvGenaiEngine {
         let task = self.pending.remove(0);
         let _end = EndInflight(self.inflight.clone());
         if self.inflight.begin(&task.task_id) {
-            info!(task = %task.task_id, tokens = 0u64, elapsed_s = 0.0, "task cancelled");
+            info!(
+                task = %task.task_id,
+                tokens = 0u64,
+                tokens_at_signal = 0u64,
+                elapsed_s = 0.0,
+                "task cancelled"
+            );
             let chunk = cancelled_chunk(&task.task_id, None);
             return Ok(vec![(task.task_id, chunk)]);
         }
@@ -665,6 +671,9 @@ impl Engine for OvGenaiEngine {
         // would give a different answer than a run with the check off.
         let mut arm = VisibleArm::new(&task.prompt, tail_tokens);
         let mut polled_tokens: u64 = 0;
+        // The count when the poll first saw the cancel (this poll's tokens
+        // included): `tokens - tokens_at_signal` is what ran past the signal.
+        let mut tokens_at_signal: Option<u64> = None;
         let mut stopped_on_match = false;
         // Which thread ov-genai calls the streamer on, probed on the first
         // poll of the engine's life only: inline (the stateful backend) or its
@@ -688,6 +697,7 @@ impl Engine for OvGenaiEngine {
                     return action;
                 }
                 if inflight.cancelled() {
+                    tokens_at_signal = Some(polled_tokens);
                     ended = Some(PollAction::Cancel);
                     return PollAction::Cancel;
                 }
@@ -712,9 +722,12 @@ impl Engine for OvGenaiEngine {
         if self.inflight.cancelled() {
             // Also when generate failed after the CANCEL: the task ends as
             // cancelled, never as an error or a partial success.
+            // No poll saw the signal (it came after the last one): nothing ran
+            // past it.
             info!(
                 task = %task.task_id,
                 tokens = polled_tokens,
+                tokens_at_signal = tokens_at_signal.unwrap_or(polled_tokens),
                 elapsed_s = started.elapsed().as_secs_f64(),
                 "task cancelled"
             );
@@ -2588,6 +2601,78 @@ mod tests {
         assert!(logs.contains("tokens=3"), "{logs}");
         // end() ran: the handle is free for the next task.
         assert!(!h.cancelled());
+    }
+
+    /// `key=value` of the first log line holding `line`, as the hardware
+    /// check reads it.
+    fn log_field(logs: &str, line: &str, key: &str) -> Option<u64> {
+        let l = logs.lines().find(|l| l.contains(line))?;
+        let at = l.find(&format!(" {key}="))? + key.len() + 2;
+        l[at..]
+            .split(|c: char| !c.is_ascii_digit())
+            .next()?
+            .parse()
+            .ok()
+    }
+
+    /// The cancelled task's line carries the count at the moment the poll saw
+    /// the signal (this poll's tokens included), never above the final count;
+    /// the hardware check takes `tokens - tokens_at_signal` as the overrun.
+    #[test]
+    fn stateful_cancel_logs_the_tokens_at_the_signal() {
+        let st = Arc::new(Mutex::new(StatefulState::default()));
+        let mut e = stateful_engine(&st);
+        let h = e.inflight_cancel().unwrap();
+        {
+            let mut s = st.lock().unwrap();
+            // A speculative round writes several ids at once: the signal lands
+            // before the third write (2 ids), which the poll still counts.
+            s.writes = vec![
+                vec!["one".into()],
+                vec![" two".into(), " three".into()],
+                vec![" four".into(), " five".into()],
+                vec![" six".into()],
+            ];
+            s.cancel_before = Some((2, h.clone(), TaskId::from("t1")));
+        }
+        e.submit(task("t1", 64)).unwrap();
+        let (_, logs) = capture_logs(|| e.step().unwrap());
+        let at = log_field(&logs, "task cancelled", "tokens_at_signal");
+        let n = log_field(&logs, "task cancelled", "tokens");
+        assert_eq!(at, Some(5), "{logs}");
+        assert_eq!(n, Some(5), "{logs}");
+        assert!(at <= n, "{logs}");
+    }
+
+    /// The at-signal count exists only for a cancelled task: 0 for one
+    /// cancelled before it began, absent from `task done` and the stop line.
+    #[test]
+    fn stateful_tokens_at_signal_only_on_a_cancel() {
+        let st = Arc::new(Mutex::new(StatefulState::default()));
+        st.lock().unwrap().pieces = pieces(&["a"]);
+        let mut e = stateful_engine(&st);
+        let h = e.inflight_cancel().unwrap();
+        e.submit(task("t1", 64)).unwrap();
+        h.cancel(&TaskId::from("t1"));
+        let (_, logs) = capture_logs(|| e.step().unwrap());
+        assert_eq!(
+            log_field(&logs, "task cancelled", "tokens_at_signal"),
+            Some(0),
+            "{logs}"
+        );
+
+        let (_, logs) = {
+            e.submit(task("t2", 64)).unwrap();
+            capture_logs(|| e.step().unwrap())
+        };
+        assert!(logs.contains("task done"), "{logs}");
+        assert!(!logs.contains("tokens_at_signal"), "{logs}");
+
+        st.lock().unwrap().pieces = pieces(&["one", " two", " tw", "enty", " more"]);
+        e.submit(stop_task("t3", 64, &["twenty"])).unwrap();
+        let (_, logs) = capture_logs(|| e.step().unwrap());
+        assert!(logs.contains("task stopped at stop string"), "{logs}");
+        assert!(!logs.contains("tokens_at_signal"), "{logs}");
     }
 
     /// An interrupted generation still books its prompt: the cancelled final
