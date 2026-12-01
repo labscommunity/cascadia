@@ -16,7 +16,7 @@
 //! token at a time (`supports_batched_prefill` is false), so a cancel during
 //! prefill stops before the next prefill token.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use cascadia_engine::{Engine, InflightCancel};
@@ -43,7 +43,7 @@ fn fixture() -> Option<PathBuf> {
 }
 
 /// The prompt the export's reference records, as runner token ids.
-fn reference_prompt(dir: &PathBuf) -> Vec<u32> {
+fn reference_prompt(dir: &Path) -> Vec<u32> {
     let v: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(dir.join("reference.json")).unwrap())
             .unwrap();
@@ -55,7 +55,7 @@ fn reference_prompt(dir: &PathBuf) -> Vec<u32> {
         .collect()
 }
 
-fn runner(dir: &PathBuf) -> Dsv4Runner {
+fn runner(dir: &Path) -> Dsv4Runner {
     Dsv4Runner::load_staged(dir, MAX_SEQ, 0, 1, 0, 0).expect("single-stage Dsv4Runner::load_staged")
 }
 

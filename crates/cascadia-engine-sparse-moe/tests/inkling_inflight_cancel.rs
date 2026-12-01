@@ -16,7 +16,7 @@
 //! is true), polling only before and after it, so a cancel during prefill waits
 //! for that batch and then ends without decoding.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use cascadia_engine::{Engine, InflightCancel};
 use cascadia_engine_sparse_moe::dist::StageTransport;
@@ -46,12 +46,12 @@ fn fixture() -> Option<PathBuf> {
     }
 }
 
-fn runner(dir: &PathBuf) -> InklingRunner {
+fn runner(dir: &Path) -> InklingRunner {
     InklingRunner::load_staged(dir, MAX_SEQ, 0, 1, 0, 0, Some("eager".into()), None)
         .expect("single-stage InklingRunner::load_staged")
 }
 
-fn engine(dir: &PathBuf, handle: tokio::runtime::Handle, stop_check: bool) -> Box<dyn Engine> {
+fn engine(dir: &Path, handle: tokio::runtime::Handle, stop_check: bool) -> Box<dyn Engine> {
     let tok = tokenizers::Tokenizer::from_file(dir.join("tokenizer.json")).expect("tokenizer");
     let e = PipelineEngine::new(
         runner(dir),
