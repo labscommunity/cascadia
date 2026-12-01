@@ -18,11 +18,13 @@
 #   --round-tokens K     tokens one engine round may add after a cancel (1; draft / prompt-lookup: k;
 #                        ov-genai CB-adapter backend: 2)
 #   --eps S              latency allowance for the hang-up to reach the node, seconds (0.5)
-#   --n-tol PCT          tolerance on the cancelled task's token count vs D*R, percent (25)
+#   --n-tol PCT          tolerance on the cancelled task's token count vs RC*(D-S), percent (25)
 #   --prefill-s S        the long prompt's prefill takes S seconds (a token-by-token prefill on a large
 #                        model): hang up S seconds later, so the cancel lands in decode, take R as the decode-
 #                        only rate (tokens / (elapsed - S)) and expect R*(D-S) tokens. Read S from the node
-#                        log's 'prefill done secs=' line of the count prompt (0)
+#                        log's 'prefill done secs=' line of the count prompt. Without it (0), S is the measured
+#                        first-token time (T0's first byte): the hang-up stays at D, and the cancelled task is
+#                        expected to hold RC*(D-S) tokens, RC = the 128-token run's tokens / (elapsed - S)
 #   --long-max-tokens N  max_tokens of the long request (default: none, the server's window-long default)
 #   --long-timeout S     client limit on a long request that should end early (stop cases) (300)
 #   --settle S           client limit on a request queued behind a long one (600)
@@ -49,6 +51,34 @@ URL=${CHECK_URL:-}; MODEL=${CHECK_MODEL:-}; LOG_FILE=${CHECK_LOG:-}; LOG_CMD=${C
 AB_URL=${CHECK_AB_URL:-}; AB_MODEL=""
 ONLY=""; SKIPS=""; ROUND=1; EPS=0.5; NTOL=25; PREFILL_S=0; LONG_MAX=""; LONG_TIMEOUT=300; SETTLE=600
 LOG_WAIT=20; REF_MAX=200; T0_MAX=24; AB_RUNS=3; AB_BAR=97; NO_TASK_LOG=0; THINK=1; DRY=0
+
+# --- float math (awk) and the cancelled task's expected token count ---
+calc() { awk "BEGIN { printf \"%.3f\", ($1) }"; }
+fle() { awk -v a="$1" -v b="$2" 'BEGIN { exit !(a + 0 <= b + 0) }'; }
+# count_basis R tokens elapsed_s prefill_s ttft_s -> "RC S": the decode rate and the seconds before the
+# first token that the expected count uses. The engines' tok_s (and the client fallback) is
+# tokens / (prefill + decode) time, and the cancelled request spends its own prefill before its first
+# token, so its count is RC * (D - S), not R * D. With --prefill-s, R is already decode-only and D
+# already holds S. Without it, S is the measured first-token time (T0's first byte) and RC is the
+# 128-token run's tokens / (elapsed - S); kept at R, S 0 when that run's numbers are missing or too short.
+count_basis() {
+  if fle 0.01 "$4"; then echo "$1 $4"; return; fi
+  if [ -n "$2" ] && [ -n "$3" ] && fle 0.01 "$5" && fle 0.5 "$(calc "$3 - $5")"; then
+    echo "$(calc "$2 / ($3 - $5)") $5"
+  else
+    echo "$1 0"
+  fi
+}
+# count_expect RC D S -> "nexp tol": RC * max(0, D - S) tokens, +- K + max(2, NTOL % of it)
+count_expect() {
+  local nexp; nexp=$(calc "$1 * ($2 > $3 ? $2 - $3 : 0)")
+  echo "$nexp $(calc "$ROUND + (2 > $NTOL / 100 * $nexp ? 2 : $NTOL / 100 * $nexp)")"
+}
+# count_ok n nexp tol -> 0 when n is a count within tol of nexp
+count_ok() { awk -v n="${1:-x}" -v e="$2" -v t="$3" 'BEGIN { d = n - e; if (d < 0) d = -d; exit !(n ~ /^[0-9]+$/ && d <= t) }'; }
+# Sourced (scripts/test_inflight_cancel_check.py): stop here, with the helpers above defined.
+(return 0 2>/dev/null) && return 0
+
 while [ $# -gt 0 ]; do
   case "$1" in
     --url) URL=$2; shift ;;
@@ -72,7 +102,7 @@ while [ $# -gt 0 ]; do
     --no-task-log) NO_TASK_LOG=1 ;;
     --no-thinking-flag) THINK=0 ;;
     --dry-run) DRY=1 ;;
-    -h|--help) sed -n '3,36p' "$0"; exit 0 ;;
+    -h|--help) sed -n '3,38p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1 (see --help)"; exit 2 ;;
   esac
   shift
@@ -105,11 +135,14 @@ EOF
    baseline   T0 twice (must be equal); LONG max_tokens 128 -> R = tok_s of its 'task done' line
               (else completion_tokens / time); LONG max_tokens $REF_MAX with a never-matching stop -> T.
               D = max(3 s, 20/R s) + --prefill-s; one token time = 1/R. T (no stop) is made twice (see the stop rule).
+              A cancelled task's expected tokens = RC*(D-S): S = --prefill-s (RC = R, already decode-only), else
+              S = T0's first byte and RC = the 128-token run's tokens / (elapsed - S), as the cancelled
+              request spends its own prefill before its first token.
 EOF
   want stream && echo "   stream     case 2: LONG streamed, client hangs up at D (curl --max-time D); T0 sent 0.1 s later.
               PASS: curl timed out (the task was running); the next task line in the log is 'task cancelled'
-              for the long task (not 'task done'); its elapsed_s <= D + K/R + eps; |tokens - R*D| <= K +
-              max(2, ${NTOL}% of R*D); the T0 follow-up's first byte <= T0's own + (K+1)/R + eps; its text = T0."
+              for the long task (not 'task done'); its elapsed_s <= D + K/R + eps; |tokens - RC*(D-S)| <= K +
+              max(2, ${NTOL}% of RC*(D-S)); the T0 follow-up's first byte <= T0's own + (K+1)/R + eps; its text = T0."
   want nonstream && echo "   nonstream  case 3: the same with LONG not streamed."
   want stop && echo "   stop       case 4: LONG max_tokens $REF_MAX with stop [\"twenty\"]: the stop rule below against T (the token bound is
               scaled to where 'twenty' sits in T, so a model that writes a preamble first still passes);
@@ -282,9 +315,7 @@ elif cmd == "median":
 PYEOF
 py() { "$PY" -I -c "$PYH" "$@"; }
 
-# --- float math (awk) and time ---
-calc() { awk "BEGIN { printf \"%.3f\", ($1) }"; }
-fle() { awk -v a="$1" -v b="$2" 'BEGIN { exit !(a + 0 <= b + 0) }'; }
+# --- time ---
 now() { if [ -n "${EPOCHREALTIME:-}" ]; then echo "${EPOCHREALTIME/,/.}"; else "$PY" -c 'import time; print("%.3f" % time.time())'; fi; }
 
 # --- the node log ---
@@ -412,10 +443,10 @@ check_cancel_log() { # label offset follow-up-name
   fle "${el:-1e9}" "$bound" \
     && verdict "$lab: cancelled within $ROUND token time(s) of the hang-up (elapsed_s=$el <= D + $ROUND/R + eps = $bound)" ok \
     || verdict "$lab: cancelled within $ROUND token time(s) of the hang-up" bad "elapsed_s=${el:-?} > $bound"
-  nexp=$(calc "$R * ($D - $PREFILL_S)"); tol=$(calc "$ROUND + (2 > $NTOL / 100 * $nexp ? 2 : $NTOL / 100 * $nexp)")
-  awk -v n="${n:-x}" -v e="$nexp" -v t="$tol" 'BEGIN { d = n - e; if (d < 0) d = -d; exit !(n ~ /^[0-9]+$/ && d <= t) }' \
-    && verdict "$lab: tokens=$n ~ D*R = $nexp (+-$tol)" ok \
-    || verdict "$lab: tokens ~ D*R" bad "tokens=${n:-?} vs $nexp +-$tol"
+  read -r nexp tol <<<"$(count_expect "$RC" "$D" "$CNT_S")"
+  count_ok "$n" "$nexp" "$tol" \
+    && verdict "$lab: tokens=$n ~ RC*(D-S) = $RC*($D-$CNT_S) = $nexp (+-$tol)" ok \
+    || verdict "$lab: tokens ~ RC*(D-S)" bad "tokens=${n:-?} vs $RC*($D-$CNT_S) = $nexp +-$tol"
 }
 check_followup() { # label follow-up-name
   local lab=$1 fol=$2 tt code bound
@@ -431,7 +462,7 @@ check_followup() { # label follow-up-name
 
 # --- cases ---
 case_baseline() {
-  local tps tl ct line off
+  local tps tl ct el line off
   req T0a "$URL" chat t0 "$T0_MAX" 1 none "$SETTLE"
   req T0 "$URL" chat t0 "$T0_MAX" 1 none "$SETTLE"
   py same "$WORK/T0a.json" "$WORK/T0.json" && [ -n "$(py get "$WORK/T0.json" text)" ] \
@@ -448,10 +479,11 @@ case_baseline() {
     ct=$(py get "$WORK/Rrun.json" completion_tokens); tl=$(wget_ Rrun total)
     R=$(calc "${ct:-0} / ($tl > 0 ? $tl : 1)"); echo "baseline: R = $R tok/s ($ct tokens / ${tl}s client time; no tok_s in the log)"
   fi
+  # The rate above counts the prefill too (tokens / elapsed from before the prefill).
+  ct=$(field "$line" tokens); el=$(field "$line" elapsed_s)
+  [ -n "$ct" ] && [ -n "$el" ] || { ct=$(py get "$WORK/Rrun.json" completion_tokens); el=$(wget_ Rrun total); }
   if fle 0.01 "$PREFILL_S"; then
-    # The rate above counts the prefill too; with --prefill-s, take the decode-only rate of the same request.
-    ct=$(field "$line" tokens); el=$(field "$line" elapsed_s)
-    [ -n "$ct" ] && [ -n "$el" ] || { ct=$(py get "$WORK/Rrun.json" completion_tokens); el=$(wget_ Rrun total); }
+    # With --prefill-s, take the decode-only rate of the same request.
     if fle 0.5 "$(calc "${el:-0} - $PREFILL_S")"; then
       R=$(calc "${ct:-0} / (${el} - $PREFILL_S)"); echo "baseline: decode-only R = $R tok/s ($ct tokens / (${el}s - prefill ${PREFILL_S}s))"
     fi
@@ -459,6 +491,12 @@ case_baseline() {
   fle 0.01 "$R" || { verdict "baseline: a decode rate" bad "R=$R"; R=1; }
   D=$(calc "((20 / $R > 3) ? 20 / $R : 3) + $PREFILL_S")
   echo "baseline: D = max(3, 20/R) + prefill $PREFILL_S = ${D}s, one token time = $(calc "1 / $R")s, T0 first byte ${TTFB0}s"
+  read -r RC CNT_S <<<"$(count_basis "$R" "$ct" "$el" "$PREFILL_S" "$TTFB0")"
+  if fle 0.01 "$PREFILL_S"; then
+    echo "baseline: a cancelled task's tokens ~ R * (D - prefill) = $RC * ($D - $CNT_S)"
+  else
+    echo "baseline: a cancelled task's tokens ~ RC * (D - S), S = T0's first byte $CNT_S s, decode-only RC = $RC tok/s ($ct tokens / (${el}s - S))"
+  fi
   ref_pair T "$URL" chat count "$REF_MAX"
   echo "baseline: reference T ($(py get "$WORK/T.json" completion_tokens) tokens, $(py get "$WORK/T.json" finish)): $(py show "$WORK/T.json" 100)"
 }
@@ -689,7 +727,7 @@ log_dump | grep -q . || echo "warning: the node log is empty so far (${LOG_FILE:
 echo "node $URL model $MODEL${AB_URL:+ ; base node $AB_URL model $AB_MODEL}; K=$ROUND eps=${EPS}s long max_tokens=${LONG_MAX:-server default}"
 startup=$(log_dump | grep -m1 'request defaults'); [ -n "$startup" ] && echo "startup: ${startup#*INFO }"
 
-TERM0=$(count_term); R=1; D=3; TTFB0=0
+TERM0=$(count_term); R=1; D=3; TTFB0=0; RC=1; CNT_S=0
 [ "$NEED_BASE" = 1 ] && case_baseline
 want stream && case_disconnect "case 2 streamed disconnect" 1
 want nonstream && case_disconnect "case 3 non-streamed disconnect" 0
