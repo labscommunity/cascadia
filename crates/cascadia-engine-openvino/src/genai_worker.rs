@@ -46,21 +46,13 @@ pub(crate) struct GenParams {
 }
 
 impl GenParams {
-    /// SEED CAVEAT (validated on-HW, OpenVINO GenAI 2026.1; not re-checked on
-    /// the current 2026.2 floor): `seed` is forwarded to
-    /// `GenerationConfig.rng_seed`, but it does NOT make ov-genai reproducible
-    /// across requests on this reused `LLMPipeline`. OV-GenAI's
-    /// `StatefulLLMPipeline` only re-seeds when the seed VALUE CHANGES between
-    /// consecutive `generate()` calls (`if (m_sampler.get_seed() !=
-    /// config.rng_seed) set_seed(...)`) and never calls `clear_request_info`,
-    /// so two identical seeds in a row reuse the advanced RNG and diverge.
-    /// Different seeds DO change the output, and the Rust-sampler engines
-    /// (ov-runtime/sparse-moe) honor seed fully — they re-seed per request.
-    ///
-    /// This is a property of `StatefulLLMPipeline`, so it does not describe
-    /// [`crate::OvGenaiCbEngine`]: `ContinuousBatchingPipeline` builds a fresh
-    /// request context per request. Whether that yields per-request
-    /// reproducibility in practice is untested here.
+    /// Seeds: `seed` is `GenerationConfig.rng_seed`. Since OpenVINO GenAI
+    /// 2026.2 (checked in the 2026.2.0.0 and 2026.4.1.0 sources) the sampler
+    /// builds each request's RNG from it and drops it when the request ends,
+    /// so the same seed gives the same sampled answer on this reused
+    /// `LLMPipeline` (2026.1 kept one RNG across requests and did not). An
+    /// unset seed is 0 there, so [`build_gen_config`] gives an unseeded
+    /// sampling request a fresh one; greedy requests are left as they are.
     pub(crate) fn gen_config(
         &self,
         max_tokens: u32,

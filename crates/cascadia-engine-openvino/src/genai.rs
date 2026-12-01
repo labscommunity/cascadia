@@ -1621,6 +1621,19 @@ impl Engine for OvGenaiCbEngine {
     }
 }
 
+/// A seed for one unseeded sampling request: different per call and per
+/// process. std's `RandomState` keys are random per process (no workspace
+/// crate depends on a random-number crate directly), and the counter makes
+/// each call's hash differ.
+fn fresh_seed() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u64(N.fetch_add(1, Ordering::Relaxed));
+    h.finish()
+}
+
 /// Shared `GenConfig` assembly for both ov-genai engines (the CB engine
 /// passes 0 for the speculative knobs — the CB scheduler owns batching).
 pub(crate) fn build_gen_config(
@@ -1648,10 +1661,10 @@ pub(crate) fn build_gen_config(
         // sampling regime (do_sample, i.e. temperature > 0); penalties and
         // seed are forwarded regardless.
         //
-        // `seed` maps to GenerationConfig.rng_seed. What that buys you differs
-        // per pipeline, so the caveat lives on the monolithic engine's
-        // gen_config (the pipeline it applies to) rather than here — this
-        // function also builds configs for the continuous-batching path.
+        // `seed` maps to GenerationConfig.rng_seed. ov-genai seeds each
+        // request's sampler from it and defaults it to 0, so an unseeded
+        // sampling request gets a fresh seed here; else every such request
+        // drew the same answer.
         top_p: if sampling.top_p > 0.0 {
             sampling.top_p.min(1.0)
         } else {
@@ -1660,7 +1673,10 @@ pub(crate) fn build_gen_config(
         top_k: sampling.top_k,
         frequency_penalty: sampling.frequency_penalty,
         presence_penalty: sampling.presence_penalty,
-        seed: sampling.seed,
+        seed: match sampling.seed {
+            None if do_sample => Some(fresh_seed()),
+            seed => seed,
+        },
     };
     if speculative_k > 0 {
         cfg.num_assistant_tokens = speculative_k;
@@ -1678,6 +1694,28 @@ mod tests {
 
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
+
+    fn seed_of(temperature: f32, seed: Option<u64>) -> Option<u64> {
+        let sampling = SamplingParams {
+            seed,
+            ..SamplingParams::default()
+        };
+        build_gen_config(0, 0, false, 16, temperature, false, &sampling).seed
+    }
+
+    #[test]
+    fn unseeded_sampling_gets_a_fresh_seed_and_a_set_seed_stays() {
+        // Unseeded sampling: a seed, a different one per request.
+        let (a, b) = (seed_of(1.5, None), seed_of(1.5, None));
+        assert!(a.is_some() && b.is_some(), "{a:?} {b:?}");
+        assert_ne!(a, b, "two unseeded sampling requests drew the same seed");
+        // A request's own seed is kept, 0 included.
+        assert_eq!(seed_of(1.5, Some(1)), Some(1));
+        assert_eq!(seed_of(1.5, Some(0)), Some(0));
+        // Greedy draws nothing: no seed is invented, a set one passes through.
+        assert_eq!(seed_of(0.0, None), None);
+        assert_eq!(seed_of(0.0, Some(7)), Some(7));
+    }
 
     #[test]
     fn stateful_answers_end_where_prompt_plus_answer_fill_the_window() {
