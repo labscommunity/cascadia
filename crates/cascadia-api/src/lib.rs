@@ -3963,7 +3963,10 @@ impl StopMatcher {
     }
 }
 
-/// What a stream got while waiting on the engine.
+/// What a stream got while waiting on the engine. Matched as soon as it is
+/// returned, once per chunk, so the chunk stays inline: boxing it would add an
+/// allocation per token to keep a short-lived value small.
+#[allow(clippy::large_enum_variant)]
 enum StreamNext {
     Chunk(Option<cascadia_types::Chunk>),
     /// Nothing was sent for the keep-alive interval: send the comment.
