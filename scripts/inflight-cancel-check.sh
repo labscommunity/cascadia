@@ -18,15 +18,13 @@
 #   --round-tokens K     tokens one engine round may add after a cancel (1; draft / prompt-lookup: k;
 #                        ov-genai CB-adapter backend: 2)
 #   --eps S              latency allowance for the hang-up to reach the node, seconds (0.5)
-#   --n-tol PCT          tolerance on the cancelled task's token count vs RC*(D-S), percent (25). The
-#                        engine's tokens_at_signal gives the overrun (tokens - it <= K); with K > 1
-#                        (speculative) the overrun replaces the count check, as the rate is not fixed
+#   --n-tol PCT          tolerance on the cancelled task's token count vs D*R, percent (25); used only when
+#                        the engine's 'task cancelled' line lacks tokens_at_signal (else the overrun
+#                        tokens - tokens_at_signal <= K replaces that count)
 #   --prefill-s S        the long prompt's prefill takes S seconds (a token-by-token prefill on a large
 #                        model): hang up S seconds later, so the cancel lands in decode, take R as the decode-
 #                        only rate (tokens / (elapsed - S)) and expect R*(D-S) tokens. Read S from the node
-#                        log's 'prefill done secs=' line of the count prompt. Without it (0), S is fitted: the
-#                        hang-up stays at D, and the cancelled task is expected to hold RC*(D-S) tokens,
-#                        RC and S from the T0 and 128-token task lines (elapsed = S + tokens/RC; see the plan)
+#                        log's 'prefill done secs=' line of the count prompt (0)
 #   --long-max-tokens N  max_tokens of the long request (default: none, the server's window-long default)
 #   --long-timeout S     client limit on a long request that should end early (stop cases) (300)
 #   --settle S           client limit on a request queued behind a long one (600)
@@ -53,187 +51,6 @@ URL=${CHECK_URL:-}; MODEL=${CHECK_MODEL:-}; LOG_FILE=${CHECK_LOG:-}; LOG_CMD=${C
 AB_URL=${CHECK_AB_URL:-}; AB_MODEL=""
 ONLY=""; SKIPS=""; ROUND=1; EPS=0.5; NTOL=25; PREFILL_S=0; LONG_MAX=""; LONG_TIMEOUT=300; SETTLE=600
 LOG_WAIT=20; REF_MAX=200; T0_MAX=24; AB_RUNS=3; AB_BAR=97; NO_TASK_LOG=0; THINK=1; DRY=0
-
-# --- float math (awk) and the cancelled task's expected token count ---
-calc() { awk "BEGIN { printf \"%.3f\", ($1) }"; }
-fle() { awk -v a="$1" -v b="$2" 'BEGIN { exit !(a + 0 <= b + 0) }'; }
-# count_basis R prefill_s n_t0 e_t0 n_long e_long -> "RC S fit|nofit": the decode rate and the seconds
-# before the first token that the expected count uses. The engines' tok_s is tokens / (prefill +
-# decode) time, and the cancelled request spends its own prefill before its first token, so its count is
-# RC * (D - S), not R * D. Both come from the engine's own clock, which holds with or without per-token
-# streaming: two task lines on the same prompt kind, T0 (n_t0 tokens in e_t0 s) and the 128-token LONG
-# run, fit elapsed = p + n / r: r = (n_long - n_t0) / (e_long - e_t0), p = e_t0 - n_t0 / r clamped to
-# [0, e_t0]. RC = r, S = p; --prefill-s overrides S (RC stays r). No fit (a line missing, e_long <= e_t0,
-# r <= 0): RC = R, S = --prefill-s (R then already decode-only) or 0, that is R * D.
-count_basis() {
-  local fit r p
-  if fit=$(awk -v n0="$3" -v e0="$4" -v n1="$5" -v e1="$6" 'BEGIN {
-      num = "^[0-9]+([.][0-9]+)?([eE][-+]?[0-9]+)?$"
-      if (n0 !~ num || e0 !~ num || n1 !~ num || e1 !~ num || e1 + 0 <= e0 + 0) exit 1
-      r = (n1 - n0) / (e1 - e0); if (r <= 0) exit 1
-      p = e0 - n0 / r; if (p < 0) p = 0; if (p > e0 + 0) p = e0 + 0
-      printf "%.3f %.3f", r, p }'); then
-    read -r r p <<<"$fit"
-    if fle 0.01 "$2"; then echo "$r $2 fit"; else echo "$r $p fit"; fi
-  else
-    if fle 0.01 "$2"; then echo "$1 $2 nofit"; else echo "$1 0 nofit"; fi
-  fi
-}
-# count_expect RC D S -> "nexp tol": RC * max(0, D - S) tokens, +- K + max(2, NTOL % of it)
-count_expect() {
-  local nexp; nexp=$(calc "$1 * ($2 > $3 ? $2 - $3 : 0)")
-  echo "$nexp $(calc "$ROUND + (2 > $NTOL / 100 * $nexp ? 2 : $NTOL / 100 * $nexp)")"
-}
-# count_ok n nexp tol -> 0 when n is a count within tol of nexp
-count_ok() { awk -v n="${1:-x}" -v e="$2" -v t="$3" 'BEGIN { d = n - e; if (d < 0) d = -d; exit !(n ~ /^[0-9]+$/ && d <= t) }'; }
-field() { printf '%s\n' "$1" | sed -nE "s/.*[[:space:]]$2=([^[:space:]]+).*/\1/p" | head -1; }
-# cancel_counts label task-line: the token checks of a cancelled task (calls verdict; uses ROUND, RC,
-# D, CNT_S). Overrun: tokens - tokens_at_signal (what ran past the signal) <= K, when the engine logs
-# tokens_at_signal. A speculative row (K > 1) has no fixed rate (a round writes up to K ids at once and
-# the acceptance varies), so there the overrun replaces the RC*(D-S) count; elsewhere both run. Without
-# the field the count runs on every row.
-cancel_counts() {
-  local lab=$1 n at ov nexp tol
-  n=$(field "$2" tokens); at=$(field "$2" tokens_at_signal)
-  if [[ "$n" =~ ^[0-9]+$ && "$at" =~ ^[0-9]+$ ]]; then
-    ov=$((n - at))
-    [ "$ov" -ge 0 ] && [ "$ov" -le "$ROUND" ] \
-      && verdict "$lab: overrun tokens - tokens_at_signal = $n - $at = $ov <= $ROUND" ok \
-      || verdict "$lab: overrun tokens - tokens_at_signal <= $ROUND" bad "$n - $at = $ov"
-    if [ "$ROUND" -gt 1 ]; then
-      echo "count: not a fixed rate under speculative decoding; the overrun and timing bound guard this row"
-      return
-    fi
-  else
-    echo "overrun check: not available on this engine (no tokens_at_signal in the task line)"
-  fi
-  read -r nexp tol <<<"$(count_expect "$RC" "$D" "$CNT_S")"
-  count_ok "$n" "$nexp" "$tol" \
-    && verdict "$lab: tokens=$n ~ RC*(D-S) = $RC*($D-$CNT_S) = $nexp (+-$tol)" ok \
-    || verdict "$lab: tokens ~ RC*(D-S)" bad "tokens=${n:-?} vs $RC*($D-$CNT_S) = $nexp +-$tol"
-}
-# Sourced (scripts/test_inflight_cancel_check.py): stop here, with the helpers above defined.
-(return 0 2>/dev/null) && return 0
-
-while [ $# -gt 0 ]; do
-  case "$1" in
-    --url) URL=$2; shift ;;
-    --model) MODEL=$2; shift ;;
-    --log) LOG_FILE=$2; shift ;;
-    --log-cmd) LOG_CMD=$2; shift ;;
-    --ab) AB_URL=$2; shift ;;
-    --only) ONLY=$2; shift ;;
-    --skip) SKIPS=$2; shift ;;
-    --round-tokens) ROUND=$2; shift ;;
-    --eps) EPS=$2; shift ;;
-    --n-tol) NTOL=$2; shift ;;
-    --prefill-s) PREFILL_S=$2; shift ;;
-    --long-max-tokens) LONG_MAX=$2; shift ;;
-    --long-timeout) LONG_TIMEOUT=$2; shift ;;
-    --settle) SETTLE=$2; shift ;;
-    --log-wait) LOG_WAIT=$2; shift ;;
-    --ref-max-tokens) REF_MAX=$2; shift ;;
-    --ab-runs) AB_RUNS=$2; shift ;;
-    --ab-bar) AB_BAR=$2; shift ;;
-    --no-task-log) NO_TASK_LOG=1 ;;
-    --no-thinking-flag) THINK=0 ;;
-    --dry-run) DRY=1 ;;
-    -h|--help) sed -n '3,40p' "$0"; exit 0 ;;
-    *) echo "unknown argument: $1 (see --help)"; exit 2 ;;
-  esac
-  shift
-done
-URL=${URL%/}; AB_URL=${AB_URL%/}
-
-ALL="baseline stream nonstream stop cancel prefill h1 h2 h7 h8"
-[ -n "$AB_URL" ] && ALL="$ALL ab h6"
-want() { # case name -> 0 when it runs
-  local c=$1
-  [[ " $ALL " == *" $c "* ]] || return 1
-  if [ -n "$ONLY" ] && [[ ",$ONLY," != *",$c,"* ]]; then return 1; fi
-  [[ ",$SKIPS," == *",$c,"* ]] && return 1
-  return 0
-}
-# The baseline (T0, R, the reference text) feeds every case but the A/B ones.
-NEED_BASE=0; for c in stream nonstream stop cancel h1 h2 h7 h8; do want "$c" && NEED_BASE=1; done
-want baseline && NEED_BASE=1
-
-if [ "$DRY" = 1 ]; then
-  cat <<EOF
-INFLIGHT CANCEL CHECK plan (dry run; nothing is sent)
-  node: ${URL:-<--url unset>}  model: ${MODEL:-<first of /v1/models>}  log: ${LOG_FILE:-${LOG_CMD:-<unset>}}
-  A/B base node: ${AB_URL:-none}   round tokens K=$ROUND  eps=${EPS}s  long max_tokens: ${LONG_MAX:-server default}
-  T0 = chat "Write one sentence about the sea.", temperature 0, max_tokens $T0_MAX, streamed
-  LONG = chat "Count from 1 to 100000 in words, separated by commas.", temperature 0
-  cases:
-EOF
-  want baseline || [ "$NEED_BASE" = 1 ] && cat <<EOF
-   baseline   T0 twice (must be equal); LONG max_tokens 128 -> R = tok_s of its 'task done' line
-              (else completion_tokens / time); LONG max_tokens $REF_MAX with a never-matching stop -> T.
-              D = max(3 s, 20/R s) + --prefill-s; one token time = 1/R. T (no stop) is made twice (see the stop rule).
-              A cancelled task's expected tokens = RC*(D-S), as it spends its own prefill before its first
-              token. From the engine's task lines of T0 (median of the two) and LONG 128, elapsed = S + n/RC:
-              RC = (n_long - n_t0) / (e_long - e_t0), S = e_t0 - n_t0/RC in [0, e_t0]; --prefill-s overrides S.
-              No fit (a line missing, e_long <= e_t0): RC = R, S = --prefill-s or 0 (R*D).
-EOF
-  want stream && echo "   stream     case 2: LONG streamed, client hangs up at D (curl --max-time D); T0 sent 0.1 s later.
-              PASS: curl timed out (the task was running); the next task line in the log is 'task cancelled'
-              for the long task (not 'task done'); its elapsed_s <= D + K/R + eps; overrun = tokens - tokens_at_signal
-              <= K; |tokens - RC*(D-S)| <= K + max(2, ${NTOL}% of RC*(D-S)), except on a speculative row (K > 1)
-              with tokens_at_signal, where the overrun replaces it (no fixed rate). No tokens_at_signal in the
-              line (another engine, an older build): 'overrun check: not available', the count runs.
-              The T0 follow-up's first byte <= T0's own + (K+1)/R + eps; its text = T0."
-  want nonstream && echo "   nonstream  case 3: the same with LONG not streamed."
-  want stop && echo "   stop       case 4: LONG max_tokens $REF_MAX with stop [\"twenty\"]: the stop rule below against T (the token bound is
-              scaled to where 'twenty' sits in T, so a model that writes a preamble first still passes);
-              the next T0 text = T0."
-  want cancel && echo "   cancel     case 5: LONG streamed; the task id is read from the first streamed frame, then
-              POST /v1/cancel/<id> at D; the case 2 checks. A one-shot engine sends no frame before its final
-              chunk, so no client can learn the id while it runs: then SKIP (the hang-up still ends the task)."
-  want h1 && echo "   h1         stops [\"<|end|>\"], [\"<|assistant|>\"], [\"</s>\"] on LONG max_tokens $REF_MAX: each the stop rule below."
-  want h2 && echo "   h2         stops [\"\\nThirty\"], [\" thirty\"] on LONG max_tokens $REF_MAX: the stop rule below."
-  want h7 && echo "   h7         a CJK answer with stop [\"\\u3002\"] and the near miss [\"\\u3003\"]; an emoji answer with
-              its first emoji as the stop and the next code point as a near miss: the stop rule below."
-  want prefill && echo "   prefill    a ~3k-token prompt, max_tokens 1, timed: P. Then the same size of prompt (a fresh one, so no
-              prefix cache hit) with the client hanging up at P/2, inside the prefill. INFO only: when the
-              task line came and how long after the hang-up (ov-genai's prefill is one call a cancel waits for)."
-  want h8 && echo "   h8         /v1/completions, empty prompt, stop [\"\\n\"], max_tokens 32: the stop rule below against a
-              reference with a never-matching stop, cut at its first stop. The log line is INFO only: the engine
-              may leave a stop in leading whitespace to the API."
-  echo "              stop rule: a reference run with no stop, made twice, gives Tr. If Tr holds the stop: finish
-              stop, text = Tr up to the first stop, log 'task stopped at stop string' with tokens <= 1.25 x
-              (Tr's tokens up to the stop) + K + 2. Else: no stop, log 'task done', text and finish = Tr.
-              If the two runs differ (INFO): the answer must match either one by that rule; one matching
-              neither is SKIPped as unverifiable, but an engine stop when neither run holds the stop FAILs.
-              If they agree and the answer matches neither, up to EXTRA_REFS (env, 3) more reference runs are made
-              first; one that differs makes the device varying (as above). An answer equal to no reference
-              run passes only by the stop rule: no stop text in it and it ran to max_tokens (finish length);
-              its log line must still be 'task done'. The token bound counts at least
-              the stop's UTF-8 bytes + 1 (a byte-fallback tokenizer spends a token per byte of an emoji).
-              With --ab, the content and finish also equal the base node's (H4), when both nodes' references
-              are stable over the extra runs too (else INFO)."
-  want ab && echo "   ab         case 6: LONG max_tokens 512, $AB_RUNS timed runs per node alternating; median tok/s
-              (completion_tokens / time); PASS tip >= ${AB_BAR}% of base."
-  want h6 && echo "   h6         the A/B with stops [\"zzzz-never\", <256-byte never-matching string>]."
-  echo "   always     the node log holds no 'stop-text invariant' line. Before each case the script waits for the task line
-              of every request sent so far (HTTP 200, or a hang-up after the body was sent), and ignores task
-              lines of ids it has already seen. If they don't all show in --log-wait it prints WARN and the
-              case's log checks SKIP."
-  exit 0
-fi
-
-[ -n "$URL" ] || { echo "--url is required (see --help)"; exit 2; }
-[ -n "$LOG_FILE$LOG_CMD" ] || { echo "--log or --log-cmd is required (see --help)"; exit 2; }
-PY=${PYTHON:-}
-if [ -z "$PY" ]; then for p in python3 python; do "$p" -c 'import json' >/dev/null 2>&1 && { PY=$p; break; }; done; fi
-[ -n "$PY" ] || { echo "python3 is required"; exit 2; }
-command -v curl >/dev/null || { echo "curl is required"; exit 2; }
-
-WORK=$(mktemp -d 2>/dev/null || mktemp -d -t icc)
-trap 'rm -rf "$WORK"' EXIT
-FAILS=0; SEQ=0
-verdict() { if [ "$2" = ok ]; then echo "PASS $1"; else echo "FAIL $1 (${3:-})"; FAILS=$((FAILS+1)); fi; }
-skip() { echo "SKIP $1"; }
 
 # --- JSON, SSE and text helpers (python; every argument and output is ASCII) ---
 read -r -d '' PYH <<'PYEOF'
@@ -306,6 +123,8 @@ elif cmd == "parse":
 elif cmd == "get":
     v = load(a[0]).get(a[1])
     print("" if v is None else (int(v) if isinstance(v, bool) else v))
+elif cmd == "hastext":
+    sys.exit(0 if load(a[0])["text"] else 1)
 elif cmd == "show":
     print(short(load(a[0])["text"], int(a[1]) if len(a) > 1 else 90))
 elif cmd == "same":
@@ -354,6 +173,155 @@ elif cmd == "median":
     print("%.3f" % ((v[n // 2] if n % 2 else (v[n // 2 - 1] + v[n // 2]) / 2) if n else 0))
 PYEOF
 py() { "$PY" -I -c "$PYH" "$@"; }
+
+# --- float math (awk) and the cancelled task's token checks ---
+calc() { awk "BEGIN { printf \"%.3f\", ($1) }"; }
+fle() { awk -v a="$1" -v b="$2" 'BEGIN { exit !(a + 0 <= b + 0) }'; }
+field() { printf '%s\n' "$1" | sed -nE "s/.*[[:space:]]$2=([^[:space:]]+).*/\1/p" | head -1; }
+# t0_same a.json b.json -> 0 when the two answers have the same text and finish and the text is not
+# empty. Python judges both: the text may hold bytes (NUL, C1 controls) that a shell substitution
+# drops or a non-UTF-8 console (cp1252 on Windows) cannot print.
+t0_same() { py same "$1" "$2" && py hastext "$2"; }
+# cancel_counts label task-line: the token checks of a cancelled task (calls verdict; uses ROUND, R,
+# D, PREFILL_S, NTOL). When the engine logs tokens_at_signal (the count when it saw the cancel), the
+# overrun tokens - tokens_at_signal <= K replaces the rate count on every row: it checks the claim
+# directly, while a rate model fails on a speculative or warming-up engine. Without it, the count:
+# |tokens - R*(D - PREFILL_S)| <= K + max(2, NTOL % of it).
+cancel_counts() {
+  local lab=$1 n at ov nexp tol
+  n=$(field "$2" tokens); at=$(field "$2" tokens_at_signal)
+  if [ -n "$at" ]; then
+    ov=x; [[ "$n" =~ ^[0-9]+$ && "$at" =~ ^[0-9]+$ ]] && ov=$((n - at))
+    [ "$ov" != x ] && [ "$ov" -ge 0 ] && [ "$ov" -le "$ROUND" ] \
+      && verdict "$lab: overrun tokens - tokens_at_signal = $n - $at = $ov <= $ROUND" ok \
+      || verdict "$lab: overrun tokens - tokens_at_signal <= $ROUND" bad "tokens=${n:-?} tokens_at_signal=$at"
+    echo "count: replaced by the overrun check (the engine logs tokens_at_signal)"
+    return
+  fi
+  echo "overrun check: not available on this engine (no tokens_at_signal in the task line)"
+  nexp=$(calc "$R * ($D - $PREFILL_S)"); tol=$(calc "$ROUND + (2 > $NTOL / 100 * $nexp ? 2 : $NTOL / 100 * $nexp)")
+  awk -v n="${n:-x}" -v e="$nexp" -v t="$tol" 'BEGIN { d = n - e; if (d < 0) d = -d; exit !(n ~ /^[0-9]+$/ && d <= t) }' \
+    && verdict "$lab: tokens=$n ~ D*R = $nexp (+-$tol)" ok \
+    || verdict "$lab: tokens ~ D*R" bad "tokens=${n:-?} vs $nexp +-$tol"
+}
+# Sourced (scripts/test_inflight_cancel_check.py, with PY set): stop here, with the helpers above defined.
+(return 0 2>/dev/null) && return 0
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --url) URL=$2; shift ;;
+    --model) MODEL=$2; shift ;;
+    --log) LOG_FILE=$2; shift ;;
+    --log-cmd) LOG_CMD=$2; shift ;;
+    --ab) AB_URL=$2; shift ;;
+    --only) ONLY=$2; shift ;;
+    --skip) SKIPS=$2; shift ;;
+    --round-tokens) ROUND=$2; shift ;;
+    --eps) EPS=$2; shift ;;
+    --n-tol) NTOL=$2; shift ;;
+    --prefill-s) PREFILL_S=$2; shift ;;
+    --long-max-tokens) LONG_MAX=$2; shift ;;
+    --long-timeout) LONG_TIMEOUT=$2; shift ;;
+    --settle) SETTLE=$2; shift ;;
+    --log-wait) LOG_WAIT=$2; shift ;;
+    --ref-max-tokens) REF_MAX=$2; shift ;;
+    --ab-runs) AB_RUNS=$2; shift ;;
+    --ab-bar) AB_BAR=$2; shift ;;
+    --no-task-log) NO_TASK_LOG=1 ;;
+    --no-thinking-flag) THINK=0 ;;
+    --dry-run) DRY=1 ;;
+    -h|--help) sed -n '3,38p' "$0"; exit 0 ;;
+    *) echo "unknown argument: $1 (see --help)"; exit 2 ;;
+  esac
+  shift
+done
+URL=${URL%/}; AB_URL=${AB_URL%/}
+
+ALL="baseline stream nonstream stop cancel prefill h1 h2 h7 h8"
+[ -n "$AB_URL" ] && ALL="$ALL ab h6"
+want() { # case name -> 0 when it runs
+  local c=$1
+  [[ " $ALL " == *" $c "* ]] || return 1
+  if [ -n "$ONLY" ] && [[ ",$ONLY," != *",$c,"* ]]; then return 1; fi
+  [[ ",$SKIPS," == *",$c,"* ]] && return 1
+  return 0
+}
+# The baseline (T0, R, the reference text) feeds every case but the A/B ones.
+NEED_BASE=0; for c in stream nonstream stop cancel h1 h2 h7 h8; do want "$c" && NEED_BASE=1; done
+want baseline && NEED_BASE=1
+
+if [ "$DRY" = 1 ]; then
+  cat <<EOF
+INFLIGHT CANCEL CHECK plan (dry run; nothing is sent)
+  node: ${URL:-<--url unset>}  model: ${MODEL:-<first of /v1/models>}  log: ${LOG_FILE:-${LOG_CMD:-<unset>}}
+  A/B base node: ${AB_URL:-none}   round tokens K=$ROUND  eps=${EPS}s  long max_tokens: ${LONG_MAX:-server default}
+  T0 = chat "Write one sentence about the sea.", temperature 0, max_tokens $T0_MAX, streamed
+  LONG = chat "Count from 1 to 100000 in words, separated by commas.", temperature 0
+  cases:
+EOF
+  want baseline || [ "$NEED_BASE" = 1 ] && cat <<EOF
+   baseline   T0 twice (must be equal); LONG max_tokens 128 -> R = tok_s of its 'task done' line
+              (else completion_tokens / time); LONG max_tokens $REF_MAX with a never-matching stop -> T.
+              D = max(3 s, 20/R s) + --prefill-s; one token time = 1/R. T (no stop) is made twice (see the stop rule).
+EOF
+  want stream && echo "   stream     case 2: LONG streamed, client hangs up at D (curl --max-time D); T0 sent 0.1 s later.
+              PASS: curl timed out (the task was running); the next task line in the log is 'task cancelled'
+              for the long task (not 'task done'); its elapsed_s <= D + K/R + eps; when the line has
+              tokens_at_signal, the overrun tokens - tokens_at_signal <= K (it replaces the count); else
+              'overrun check: not available' and |tokens - R*(D - prefill)| <= K + max(2, ${NTOL}% of it);
+              the T0 follow-up's first byte <= T0's own + (K+1)/R + eps; its text = T0."
+  want nonstream && echo "   nonstream  case 3: the same with LONG not streamed."
+  want stop && echo "   stop       case 4: LONG max_tokens $REF_MAX with stop [\"twenty\"]: the stop rule below against T (the token bound is
+              scaled to where 'twenty' sits in T, so a model that writes a preamble first still passes);
+              the next T0 text = T0."
+  want cancel && echo "   cancel     case 5: LONG streamed; the task id is read from the first streamed frame, then
+              POST /v1/cancel/<id> at D; the case 2 checks. A one-shot engine sends no frame before its final
+              chunk, so no client can learn the id while it runs: then SKIP (the hang-up still ends the task)."
+  want h1 && echo "   h1         stops [\"<|end|>\"], [\"<|assistant|>\"], [\"</s>\"] on LONG max_tokens $REF_MAX: each the stop rule below."
+  want h2 && echo "   h2         stops [\"\\nThirty\"], [\" thirty\"] on LONG max_tokens $REF_MAX: the stop rule below."
+  want h7 && echo "   h7         a CJK answer with stop [\"\\u3002\"] and the near miss [\"\\u3003\"]; an emoji answer with
+              its first emoji as the stop and the next code point as a near miss: the stop rule below."
+  want prefill && echo "   prefill    a ~3k-token prompt, max_tokens 1, timed: P. Then the same size of prompt (a fresh one, so no
+              prefix cache hit) with the client hanging up at P/2, inside the prefill. INFO only: when the
+              task line came and how long after the hang-up (ov-genai's prefill is one call a cancel waits for)."
+  want h8 && echo "   h8         /v1/completions, empty prompt, stop [\"\\n\"], max_tokens 32: the stop rule below against a
+              reference with a never-matching stop, cut at its first stop. The log line is INFO only: the engine
+              may leave a stop in leading whitespace to the API."
+  echo "              stop rule: a reference run with no stop, made twice, gives Tr. If Tr holds the stop: finish
+              stop, text = Tr up to the first stop, log 'task stopped at stop string' with tokens <= 1.25 x
+              (Tr's tokens up to the stop) + K + 2. Else: no stop, log 'task done', text and finish = Tr.
+              If the two runs differ (INFO): the answer must match either one by that rule; one matching
+              neither is SKIPped as unverifiable, but an engine stop when neither run holds the stop FAILs.
+              If they agree and the answer matches neither, up to EXTRA_REFS (env, 3) more reference runs are made
+              first; one that differs makes the device varying (as above). An answer equal to no reference
+              run passes only by the stop rule: no stop text in it and it ran to max_tokens (finish length);
+              its log line must still be 'task done'. The token bound counts at least
+              the stop's UTF-8 bytes + 1 (a byte-fallback tokenizer spends a token per byte of an emoji).
+              With --ab, the content and finish also equal the base node's (H4), when both nodes' references
+              are stable over the extra runs too (else INFO)."
+  want ab && echo "   ab         case 6: LONG max_tokens 512, $AB_RUNS timed runs per node alternating; median tok/s
+              (completion_tokens / time); PASS tip >= ${AB_BAR}% of base."
+  want h6 && echo "   h6         the A/B with stops [\"zzzz-never\", <256-byte never-matching string>]."
+  echo "   always     the node log holds no 'stop-text invariant' line. Before each case the script waits for the task line
+              of every request sent so far (HTTP 200, or a hang-up after the body was sent), and ignores task
+              lines of ids it has already seen. If they don't all show in --log-wait it prints WARN and the
+              case's log checks SKIP."
+  exit 0
+fi
+
+[ -n "$URL" ] || { echo "--url is required (see --help)"; exit 2; }
+[ -n "$LOG_FILE$LOG_CMD" ] || { echo "--log or --log-cmd is required (see --help)"; exit 2; }
+PY=${PYTHON:-}
+if [ -z "$PY" ]; then for p in python3 python; do "$p" -c 'import json' >/dev/null 2>&1 && { PY=$p; break; }; done; fi
+[ -n "$PY" ] || { echo "python3 is required"; exit 2; }
+command -v curl >/dev/null || { echo "curl is required"; exit 2; }
+
+WORK=$(mktemp -d 2>/dev/null || mktemp -d -t icc)
+trap 'rm -rf "$WORK"' EXIT
+FAILS=0; SEQ=0
+verdict() { if [ "$2" = ok ]; then echo "PASS $1"; else echo "FAIL $1 (${3:-})"; FAILS=$((FAILS+1)); fi; }
+skip() { echo "SKIP $1"; }
+
 
 # --- time ---
 now() { if [ -n "${EPOCHREALTIME:-}" ]; then echo "${EPOCHREALTIME/,/.}"; else "$PY" -c 'import time; print("%.3f" % time.time())'; fi; }
@@ -498,22 +466,13 @@ check_followup() { # label follow-up-name
 
 # --- cases ---
 case_baseline() {
-  local tps tl ct el line off off0 t0n t0e
-  sync_log; off0=$OFF
+  local tps tl ct line off
   req T0a "$URL" chat t0 "$T0_MAX" 1 none "$SETTLE"
   req T0 "$URL" chat t0 "$T0_MAX" 1 none "$SETTLE"
-  py same "$WORK/T0a.json" "$WORK/T0.json" && [ -n "$(py get "$WORK/T0.json" text)" ] \
+  t0_same "$WORK/T0a.json" "$WORK/T0.json" \
     && verdict "baseline: T0 is the same twice at temperature 0 ($(py show "$WORK/T0.json" 60))" ok \
     || verdict "baseline: T0 is deterministic" bad "$(py show "$WORK/T0a.json") vs $(py show "$WORK/T0.json")"
   TTFB0=$(wget_ T0 ttfb)
-  t0n=""; t0e=""
-  if [ "$NO_TASK_LOG" != 1 ]; then
-    # T0's own task lines (median of the two runs): the short point of the rate/prefill fit.
-    read -r t0n t0e <<<"$(wait_term "$off0" 2 "$LOG_WAIT" | grep 'task done' | sed -nE \
-      's/.*[[:space:]]tokens=([^[:space:]]+).*[[:space:]]elapsed_s=([^[:space:]]+).*/\1 \2/p' \
-      | LC_ALL=C sort -n -k2 | awk '{ n[NR] = $1; e[NR] = $2 } END { if (NR) { m = int((NR + 1) / 2); \
-        if (NR % 2) print n[m], e[m]; else print (n[m] + n[m + 1]) / 2, (e[m] + e[m + 1]) / 2 } }')"
-  fi
   sync_log; off=$OFF
   req Rrun "$URL" chat count 128 0 none "$SETTLE"
   line=""; [ "$NO_TASK_LOG" = 1 ] || line=$(wait_term "$off" 1 "$LOG_WAIT" | head -1)
@@ -524,11 +483,10 @@ case_baseline() {
     ct=$(py get "$WORK/Rrun.json" completion_tokens); tl=$(wget_ Rrun total)
     R=$(calc "${ct:-0} / ($tl > 0 ? $tl : 1)"); echo "baseline: R = $R tok/s ($ct tokens / ${tl}s client time; no tok_s in the log)"
   fi
-  # The rate above counts the prefill too (tokens / elapsed from before the prefill).
-  ct=$(field "$line" tokens); el=$(field "$line" elapsed_s)
-  [ -n "$ct" ] && [ -n "$el" ] || { ct=$(py get "$WORK/Rrun.json" completion_tokens); el=$(wget_ Rrun total); }
   if fle 0.01 "$PREFILL_S"; then
-    # With --prefill-s, take the decode-only rate of the same request.
+    # The rate above counts the prefill too; with --prefill-s, take the decode-only rate of the same request.
+    ct=$(field "$line" tokens); el=$(field "$line" elapsed_s)
+    [ -n "$ct" ] && [ -n "$el" ] || { ct=$(py get "$WORK/Rrun.json" completion_tokens); el=$(wget_ Rrun total); }
     if fle 0.5 "$(calc "${el:-0} - $PREFILL_S")"; then
       R=$(calc "${ct:-0} / (${el} - $PREFILL_S)"); echo "baseline: decode-only R = $R tok/s ($ct tokens / (${el}s - prefill ${PREFILL_S}s))"
     fi
@@ -536,12 +494,6 @@ case_baseline() {
   fle 0.01 "$R" || { verdict "baseline: a decode rate" bad "R=$R"; R=1; }
   D=$(calc "((20 / $R > 3) ? 20 / $R : 3) + $PREFILL_S")
   echo "baseline: D = max(3, 20/R) + prefill $PREFILL_S = ${D}s, one token time = $(calc "1 / $R")s, T0 first byte ${TTFB0}s"
-  read -r RC CNT_S fit <<<"$(count_basis "$R" "$PREFILL_S" "$t0n" "$t0e" "$(field "$line" tokens)" "$(field "$line" elapsed_s)")"
-  if [ "$fit" = fit ]; then
-    echo "baseline: a cancelled task's tokens ~ RC * (D - S) = $RC * ($D - $CNT_S): fit of T0 ${t0n} tokens/${t0e}s and LONG $(field "$line" tokens)/$(field "$line" elapsed_s)s$(fle 0.01 "$PREFILL_S" && echo ", S = --prefill-s")"
-  else
-    echo "S: no two-point fit; using R*D (T0 ${t0n:-?} tokens/${t0e:-?}s, LONG $(field "$line" tokens)/$(field "$line" elapsed_s)s)"
-  fi
   ref_pair T "$URL" chat count "$REF_MAX"
   echo "baseline: reference T ($(py get "$WORK/T.json" completion_tokens) tokens, $(py get "$WORK/T.json" finish)): $(py show "$WORK/T.json" 100)"
 }
@@ -772,7 +724,7 @@ log_dump | grep -q . || echo "warning: the node log is empty so far (${LOG_FILE:
 echo "node $URL model $MODEL${AB_URL:+ ; base node $AB_URL model $AB_MODEL}; K=$ROUND eps=${EPS}s long max_tokens=${LONG_MAX:-server default}"
 startup=$(log_dump | grep -m1 'request defaults'); [ -n "$startup" ] && echo "startup: ${startup#*INFO }"
 
-TERM0=$(count_term); R=1; D=3; TTFB0=0; RC=1; CNT_S=0
+TERM0=$(count_term); R=1; D=3; TTFB0=0
 [ "$NEED_BASE" = 1 ] && case_baseline
 want stream && case_disconnect "case 2 streamed disconnect" 1
 want nonstream && case_disconnect "case 3 non-streamed disconnect" 0
