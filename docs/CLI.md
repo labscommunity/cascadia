@@ -250,9 +250,13 @@ context window still ends an answer where the prompt plus the answer fill it
   `config.json` window (`max_position_embeddings` and similar, `text_config`
   first, then the top level; model root, then `tokenizer/`; with that
   object's `rope_scaling` (or `rope_parameters`) applied as vLLM does: a
-  numeric `factor` multiplies the window, except for the types whose window
-  already counts the scaling (`su`, `longrope`, `llama3`, `yarn`,
-  `deepseek_yarn`, `deepseek_llama_scaling`) and for Gemma 3); else 4096. With `--packed-slots N` the ov-runtime limit is one slot's region,
+  numeric `factor` of 1 or more multiplies the window, except for the types
+  whose window already counts the scaling (`su`, `longrope`, `llama3`, and a
+  YaRN type — `yarn`, `deepseek_yarn`, `deepseek_llama_scaling` — without
+  `original_max_position_embeddings`) and for Gemma 3. A YaRN entry that
+  states both `factor` and `original_max_position_embeddings` spans
+  `original × factor` when that is larger (Qwen3 with YaRN: 131072). The
+  ov-genai prompt check (413) reads the same window); else 4096. With `--packed-slots N` the ov-runtime limit is one slot's region,
   `(static_context - 1 - packed_prefix) / N`, and so is its context window:
   the packed engine slides a full region rather than ending the request, and
   a slot that doesn't reuse the shared prefix fills its region first. An

@@ -102,8 +102,8 @@ impl OvGenaiBuilder {
     /// Refuse prompts over `limit` tokens at `submit` with `PromptTooLong`, before any
     /// generation starts. Past the model's window ov-genai does not fail on its own: on CPU
     /// it generates junk with a normal finish. Unset, the limit is the served window: the NPU
-    /// `MAX_PROMPT_LEN` (GenAI's default 1024), else the model config's
-    /// `max_position_embeddings`. The count is of the prompt as submitted, so when ov-genai
+    /// `MAX_PROMPT_LEN` (GenAI's default 1024), else the model config's window
+    /// ([`cascadia_types::context_window_of`], RoPE scaling applied). The count is of the prompt as submitted, so when ov-genai
     /// applies the chat template itself the template's own tokens are not counted.
     pub fn with_prompt_token_limit(mut self, limit: u32) -> Self {
         self.prompt_token_limit = limit;
@@ -488,8 +488,8 @@ fn has_recurrent_layers(cfg: &serde_json::Value) -> bool {
 }
 
 /// The prompt limit when the embedder sets none: on NPU the `MAX_PROMPT_LEN` GenAI is
-/// given (else its default 1024), elsewhere the model's window from its config
-/// (top level or `text_config`); 0 (off) when the model records none.
+/// given (else its default 1024), elsewhere the model's window from its config, read by
+/// [`cascadia_types::context_window_of`]; 0 (off) when the model records none.
 fn default_prompt_token_limit(device: &str, model_path: &str, props: &[(String, String)]) -> u32 {
     // Same NPU test the CLI uses to decide MAX_PROMPT_LEN applies ("NPU", "NPU.0").
     if device.trim().to_ascii_uppercase().starts_with("NPU") {
@@ -502,26 +502,10 @@ fn default_prompt_token_limit(device: &str, model_path: &str, props: &[(String, 
     let cfg = std::fs::read_to_string(std::path::Path::new(model_path).join("config.json"))
         .ok()
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
-    let window = |v: &serde_json::Value| -> Option<u64> {
-        let positions = v.get("max_position_embeddings")?.as_u64()?;
-        // YaRN / linear / dynamic scaling extend the window to original * factor.
-        // Without the original length, the stated positions are already the scaled
-        // window (Gemma 3), and llama3 and longrope configs state it too. Tradeoff:
-        // Llama-2-era linear configs without the original length (vicuna-7b-v1.5-16k)
-        // get the base 4096 and refuse longer prompts with a 413, not junk.
-        let scaled = v.get("rope_scaling").and_then(|r| {
-            let kind = r.get("rope_type").or_else(|| r.get("type"))?.as_str()?;
-            if !matches!(kind, "yarn" | "linear" | "dynamic") {
-                return None;
-            }
-            let base = r.get("original_max_position_embeddings")?.as_u64()?;
-            Some((base as f64 * r.get("factor")?.as_f64()?) as u64)
-        });
-        Some(positions.max(scaled.unwrap_or(0)))
-    };
+    // The same reader the API sizes answers by, so a prompt this accepts always leaves the
+    // API's window room to answer.
     cfg.as_ref()
-        .and_then(|c| window(c).or_else(|| window(c.get("text_config")?)))
-        .and_then(|n| u32::try_from(n).ok())
+        .and_then(cascadia_types::context_window_of)
         .unwrap_or(0)
 }
 
@@ -1731,7 +1715,8 @@ mod tests {
         assert_eq!(default_prompt_token_limit("CPU", model, &[]), 40960);
         // Gemma 3 (google/gemma-3-4b-it): 131072 is the scaled window, not the base.
         write(
-            r#"{"text_config":{"max_position_embeddings":131072,
+            r#"{"model_type":"gemma3","text_config":{"model_type":"gemma3_text",
+                "max_position_embeddings":131072,
                 "rope_scaling":{"factor":8.0,"rope_type":"linear"}}}"#,
         );
         assert_eq!(default_prompt_token_limit("CPU", model, &[]), 131072);
@@ -1743,8 +1728,8 @@ mod tests {
     }
 
     /// Linear and dynamic scale like YaRN, also under `text_config`. A missing factor or a
-    /// factor below 1 keeps `max_position_embeddings`, and the top level wins over
-    /// `text_config`.
+    /// factor below 1 keeps `max_position_embeddings`, and `text_config` wins over the top
+    /// level.
     #[test]
     fn default_prompt_limit_scales_linear_dynamic_and_nested_rope() {
         let dir = tempfile::tempdir().unwrap();
@@ -1775,10 +1760,15 @@ mod tests {
                 "original_max_position_embeddings":8192}}"#,
         );
         assert_eq!(default_prompt_token_limit("CPU", model, &[]), 8192);
+        // The language model's own config wins, as in vLLM's `hf_text_config`.
         write(
             r#"{"max_position_embeddings":4096,"text_config":{"max_position_embeddings":131072}}"#,
         );
-        assert_eq!(default_prompt_token_limit("CPU", model, &[]), 4096);
+        assert_eq!(default_prompt_token_limit("CPU", model, &[]), 131072);
+        // Without the original length, linear and dynamic multiply the stated window
+        // (lmsys/vicuna-7b-v1.5-16k: 4096 x 4).
+        write(r#"{"max_position_embeddings":4096,"rope_scaling":{"type":"linear","factor":4.0}}"#);
+        assert_eq!(default_prompt_token_limit("CPU", model, &[]), 16384);
     }
 
     /// Past the window ov-genai generates junk instead of failing, so the limit must be

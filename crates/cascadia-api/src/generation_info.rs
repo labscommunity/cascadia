@@ -8,9 +8,9 @@ use std::path::Path;
 /// the files are missing, malformed, or do not carry the key.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ModelGenerationInfo {
-    /// The model's context window from `config.json` (its `text_config`
-    /// first, then the root), with that object's `rope_scaling` applied as
-    /// vLLM does.
+    /// The model's context window from `config.json`, read by
+    /// [`cascadia_types::context_window_of`] (the reader the engines' prompt
+    /// check uses too).
     pub context_window: Option<u32>,
     /// The compiled KV size of a static-shape (NPU) `cascadia shard` export:
     /// the smallest `static_context` over the `stage_<r>/stage_config.json`
@@ -21,17 +21,6 @@ pub struct ModelGenerationInfo {
     /// `generation_config.json` `top_p`.
     pub top_p: Option<f32>,
 }
-
-/// Context-window keys in `config.json`, first match wins (vLLM's list).
-const WINDOW_KEYS: [&str; 7] = [
-    "max_position_embeddings",
-    "n_positions",
-    "max_seq_len",
-    "seq_length",
-    "max_sequence_length",
-    "max_seq_length",
-    "seq_len",
-];
 
 /// Reads `generation_config.json` and `config.json` from `model_dir`, then
 /// from `model_dir/tokenizer/` for any value the root does not give, plus the
@@ -50,26 +39,9 @@ pub fn read_model_generation_info(model_dir: &Path) -> ModelGenerationInfo {
         })
     };
     ModelGenerationInfo {
-        // `text_config` first: a multimodal config's root window belongs to
-        // the wrapper, not the language model (qwen35 `read_max_ctx`, vLLM).
-        // Each takes the `rope_scaling` of the object it came from.
-        context_window: first(&dirs, "config.json", |v| {
-            // Gemma 3's window already counts its RoPE scaling (vLLM skips
-            // it for that family).
-            let is_gemma3 = [Some(v), v.get("text_config")]
-                .into_iter()
-                .flatten()
-                .filter_map(|o| o.get("model_type").and_then(|t| t.as_str()))
-                .any(|t| t.contains("gemma3"));
-            let window = |o: &serde_json::Value| {
-                if is_gemma3 {
-                    window_of(o)
-                } else {
-                    scaled_window_of(o)
-                }
-            };
-            v.get("text_config").and_then(window).or_else(|| window(v))
-        }),
+        // One reader for this and the engines' prompt check (see
+        // `cascadia_types::context_window_of`).
+        context_window: first(&dirs, "config.json", cascadia_types::context_window_of),
         static_context: static_context(model_dir),
         temperature: sampling("temperature"),
         top_p: sampling("top_p"),
@@ -90,74 +62,6 @@ fn first<T>(
 
 fn read_json(path: &Path) -> Option<serde_json::Value> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
-}
-
-/// The first positive window key in `v` that fits a `u32`.
-fn window_of(v: &serde_json::Value) -> Option<u32> {
-    WINDOW_KEYS.iter().find_map(|k| {
-        v.get(*k)
-            .and_then(|x| x.as_u64())
-            .filter(|&w| w > 0)
-            .and_then(|w| u32::try_from(w).ok())
-    })
-}
-
-/// [`window_of`] with `v`'s RoPE scaling applied, by vLLM's rule: a
-/// `rope_scaling` (or `rope_parameters`) object with a numeric `factor`
-/// multiplies the window, unless its `rope_type` (or `type`) is one whose
-/// window already counts the scaling: `su`, `longrope`, `llama3`, or a YaRN
-/// variant (`yarn`, `deepseek_yarn`, `deepseek_llama_scaling`). Per-layer-type
-/// `rope_parameters` (one object per layer type) use the first layer entry
-/// that has a factor, as vLLM assumes they share it.
-fn scaled_window_of(v: &serde_json::Value) -> Option<u32> {
-    let window = window_of(v)?;
-    let Some(params) = v
-        .get("rope_scaling")
-        .and_then(|r| r.as_object())
-        .or_else(|| v.get("rope_parameters").and_then(|r| r.as_object()))
-    else {
-        return Some(window);
-    };
-    let is_entry = |o: &serde_json::Map<String, serde_json::Value>| {
-        ["rope_type", "type", "factor"]
-            .iter()
-            .any(|k| o.contains_key(*k))
-    };
-    let scaling = if is_entry(params) {
-        params
-    } else {
-        // Nested per layer type: the first entry with a factor, else the first.
-        let mut entries = params.values().filter_map(|e| e.as_object());
-        match params
-            .values()
-            .filter_map(|e| e.as_object())
-            .find(|e| e.contains_key("factor"))
-            .or_else(|| entries.next())
-        {
-            Some(e) => e,
-            None => return Some(window),
-        }
-    };
-    let kind = scaling
-        .get("rope_type")
-        .or_else(|| scaling.get("type"))
-        .and_then(|t| t.as_str());
-    if matches!(
-        kind,
-        Some("su" | "longrope" | "llama3" | "yarn" | "deepseek_yarn" | "deepseek_llama_scaling")
-    ) {
-        return Some(window);
-    }
-    let Some(factor) = scaling
-        .get("factor")
-        .and_then(|f| f.as_f64())
-        .filter(|f| f.is_finite() && *f > 0.0)
-    else {
-        return Some(window);
-    };
-    // Truncated as vLLM's `int()`; a result past `u32` saturates.
-    let scaled = (f64::from(window) * factor) as u64;
-    Some(u32::try_from(scaled).unwrap_or(u32::MAX).max(1))
 }
 
 /// Smallest `static_context` over `stage_*/stage_config.json` with
@@ -435,13 +339,31 @@ mod tests {
     #[test]
     fn rope_scaling_multiplies_the_window_as_vllm_does() {
         for (config, want) in [
-            // YaRN variants already count the scaling in the window.
+            // A YaRN entry with both a factor and the original length spans
+            // original x factor (what the RoPE is built for, and the length
+            // vLLM's context-extension guide serves), unless the stated
+            // window is larger.
             (
                 r#"{"max_position_embeddings": 40960, "rope_scaling":
                     {"rope_type": "yarn", "factor": 4.0,
                      "original_max_position_embeddings": 32768}}"#,
-                40960,
+                131072,
             ),
+            (
+                r#"{"max_position_embeddings": 32768, "rope_scaling":
+                    {"type": "yarn", "factor": 4.0,
+                     "original_max_position_embeddings": 32768}}"#,
+                131072,
+            ),
+            // DeepSeek-V3 states the scaled window already: 4096 x 40.
+            (
+                r#"{"max_position_embeddings": 163840, "rope_scaling":
+                    {"type": "yarn", "factor": 40.0,
+                     "original_max_position_embeddings": 4096}}"#,
+                163840,
+            ),
+            // Without the original length, YaRN variants already count the
+            // scaling in the window (vLLM).
             (
                 r#"{"max_position_embeddings": 32768, "rope_scaling":
                     {"type": "yarn", "factor": 4.0}}"#,
@@ -520,6 +442,12 @@ mod tests {
                 r#"{"max_position_embeddings": 40960, "rope_parameters":
                     {"full_attention": {"rope_type": "yarn", "factor": 4.0}}}"#,
                 40960,
+            ),
+            // A factor below 1 is not an extension: unchanged.
+            (
+                r#"{"max_position_embeddings": 8192, "rope_scaling":
+                    {"rope_type": "linear", "factor": 0.5}}"#,
+                8192,
             ),
             // Absent, null, or without a numeric factor: unchanged.
             (r#"{"max_position_embeddings": 4096}"#, 4096),
