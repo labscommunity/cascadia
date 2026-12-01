@@ -2349,6 +2349,11 @@ mod tests {
     impl Engine for PollingCancelEngine {
         fn warmup(&mut self) {}
         fn submit(&mut self, task: GenerationTask) -> Result<(), EngineError> {
+            if task.prompt == "too-long" {
+                // The submit-time refusal an engine with a known window gives an over-window
+                // prompt: nothing is queued.
+                return Err(EngineError::PromptTooLong("over the window".into()));
+            }
             self.queue.push_back(task);
             Ok(())
         }
@@ -2722,6 +2727,53 @@ mod tests {
         );
         assert!(rig.ic.begin(&id), "interrupt never signalled the handle");
         rig.ic.end();
+    }
+
+    /// A prompt the engine refuses at submit (over its window) never reaches the in-flight
+    /// handle: `generate_async` returns the refusal, nothing signals the handle (no early-cancel
+    /// entry left behind for an id that will never begin), no tombstone, no engine cancel, and the
+    /// next task runs normally.
+    #[tokio::test]
+    async fn a_prompt_refused_at_submit_leaves_no_inflight_entry() {
+        let rig = polling_cancel_rig("runner-inflight-refused-model").await;
+        let id = "refused-1".to_string();
+        match rig
+            .runner
+            .generate_async(GenerationTask::new(id.clone(), "too-long"))
+            .await
+        {
+            Err(EngineError::PromptTooLong(_)) => {}
+            Err(e) => panic!("expected PromptTooLong, got {e:?}"),
+            Ok(_) => panic!("expected PromptTooLong, got a stream"),
+        }
+        assert!(
+            !rig.runner.slot.buffers.lock().cancelled.contains(&id),
+            "a refused submit wrote a tombstone"
+        );
+        assert!(
+            rig.cancels.lock().is_empty(),
+            "a refused submit reached Engine::cancel"
+        );
+        assert!(rig.log.lock().is_empty(), "a refused prompt began a step");
+        assert!(
+            !rig.ic.begin(&id),
+            "a refused submit left an early-cancel entry in the handle"
+        );
+        rig.ic.end();
+        let mut next = rig
+            .runner
+            .generate_async(GenerationTask::new("after-refused", "quick"))
+            .await
+            .expect("the next task is admitted");
+        let mut last = None;
+        while let Some(c) = next.next().await {
+            last = Some(c);
+        }
+        let last = last.expect("the next task yielded nothing");
+        assert!(
+            last.is_final && last.finish_reason != Some(FinishReason::Cancelled),
+            "the task after a refusal must run, not be cancelled: {last:?}"
+        );
     }
 
     /// A stream that `fail_stream` ended (here: no progress) while its task is still queued
