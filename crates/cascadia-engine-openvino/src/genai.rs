@@ -3080,6 +3080,45 @@ mod tests {
         }
     }
 
+    /// The fallback when the separate prompt tokenizer did not load (`prompt_tok` is `None`):
+    /// the admission cannot count without the pipe, so it lets an over-limit prompt through
+    /// without touching the pipe, and `submit` (which the runner calls at drain for a queued
+    /// task) refuses it there, counting through the pipe, with the usual `PromptTooLong`.
+    #[test]
+    fn stateful_admission_without_a_prompt_tokenizer_leaves_the_limit_to_submit() {
+        for stream in MODES {
+            let st = Arc::new(Mutex::new(StatefulState::default()));
+            let mut b = OvGenaiBuilder::new("/x", "CPU")
+                .stream_writes(stream)
+                .with_prompt_token_limit(3);
+            b.pipe = Some(Box::new(MockStatefulPipe { st: st.clone() }));
+            assert!(b.prompt_tok.is_none());
+            let mut e = Box::new(b).build().expect("build");
+            let admission = e.submit_admission().unwrap();
+            let over = GenerationTask::new("over", "one two three four").with_client_streams(true);
+            admission
+                .check(&over)
+                .expect("without a prompt tokenizer the admission cannot apply the limit");
+            assert_eq!(
+                st.lock().unwrap().count_calls,
+                0,
+                "the admission never counts through the pipe"
+            );
+            let refused = e.submit(over).expect_err("submit refuses it at drain");
+            assert!(
+                matches!(refused, EngineError::PromptTooLong(_)),
+                "{refused:?}"
+            );
+            assert_eq!(
+                refused.to_string(),
+                "prompt too long: prompt is 4 tokens but this model accepts at most 3"
+            );
+            let s = st.lock().unwrap();
+            assert_eq!(s.count_calls, 1, "submit counted through the pipe");
+            assert_eq!(s.tokenizer_counts, 0);
+        }
+    }
+
     /// While the streaming worker generates it holds the pipe, so the limit check of a submit
     /// and of the admission must not count through the pipe: both answer while a generation is
     /// parked mid-answer.
