@@ -3318,12 +3318,14 @@ async fn cmd_worker(args: WorkerArgs) -> Result<()> {
                 "no chat_template found; /v1/chat/completions will use legacy formatting"
             );
         }
-        let mut cfg = cascadia_api::Config::default();
-        // Special-token message framing (Inkling): translated back into the
-        // textual delimiters the API's response side understands.
-        cfg.marker_dialect = marker_dialect.clone();
-        cfg.chat_template = chat_template;
-        cfg.decisions = decisions;
+        let mut cfg = cascadia_api::Config {
+            // Special-token message framing (Inkling): translated back into the
+            // textual delimiters the API's response side understands.
+            marker_dialect: marker_dialect.clone(),
+            chat_template,
+            decisions,
+            ..Default::default()
+        };
         if let Some(p) =
             decision_dump_target(args.decision_dump.as_deref(), cfg.decisions.is_some())
         {

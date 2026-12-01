@@ -16,7 +16,7 @@
 //! (`supports_batched_prefill` is true), polling only before and after it, so a
 //! cancel during prefill waits for that batch and then ends without decoding.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use cascadia_engine::{Engine, InflightCancel};
@@ -45,7 +45,7 @@ fn fixture() -> Option<PathBuf> {
     }
 }
 
-fn runner(dir: &PathBuf) -> GlmRunner {
+fn runner(dir: &Path) -> GlmRunner {
     GlmRunner::load_staged(dir, MAX_SEQ, 0, 1, 0, 0, Default::default())
         .expect("single-stage GlmRunner::load_staged")
 }
