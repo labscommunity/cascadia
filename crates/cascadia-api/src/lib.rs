@@ -4413,8 +4413,11 @@ impl TextStream {
                 self.held_tokens = n_tokens;
                 continue;
             }
+            // A stop cut ends the stream here, so the engine's final count
+            // never arrives: report the tokens received so far, the number
+            // `usage` reports.
             let completion_tokens = if self.stop.stopped() {
-                None
+                Some(self.completion.load(Ordering::Relaxed))
             } else {
                 chunk.completion_tokens
             };
@@ -4589,7 +4592,9 @@ impl ToolStream {
                     chunks.finish_early(cascadia_types::FinishReason::Stop);
                 }
                 self.phase = ToolStreamPhase::Tail;
-                Some(self.close_choice(&text, None, "stop"))
+                // The tokens received so far, as `usage` reports them.
+                let completion = self.completion.load(Ordering::Relaxed);
+                Some(self.close_choice(&text, Some(completion), "stop"))
             } else if chunk.is_final {
                 text.push_str(&self.stop.finish());
                 self.finished =
@@ -13169,6 +13174,62 @@ level={{ effort_map[eff] }}";
         assert_eq!(events[n - 1]["usage"]["prompt_tokens"], 5, "{body}");
         assert_eq!(events[n - 1]["usage"]["completion_tokens"], 2, "{body}");
         assert_cancelled(&log).await;
+    }
+
+    /// The frame a stop cut ends with carries the completion count, the same
+    /// number `usage` reports: mid-stream and on the final chunk, for chat,
+    /// tools and /v1/completions.
+    #[tokio::test]
+    async fn a_stream_cut_at_a_stop_reports_its_completion_count() {
+        const CHAT: &str = "/v1/chat/completions";
+        const CUT: &[&str] = &["one ", "two STOP x"];
+        // Two tokens arrive in every case: "one " and the chunk with the stop.
+        let want = 2;
+        for (path, tools, parts, final_text) in [
+            (CHAT, false, CUT, ""),
+            (CHAT, true, CUT, ""),
+            ("/v1/completions", false, CUT, ""),
+            // A one-shot engine: the stop is on the final chunk.
+            (CHAT, false, &["one "][..], "two STOP x"),
+        ] {
+            let (app, _log, _) = script_app_full(
+                parts,
+                final_text,
+                true,
+                false,
+                SSE_KEEPALIVE_INTERVAL,
+                Duration::ZERO,
+            )
+            .await;
+            let mut body = serde_json::json!({"model": "mock-model",
+                "stop": "STOP", "stream": true,
+                "stream_options": {"include_usage": true}});
+            if path == "/v1/completions" {
+                body["prompt"] = serde_json::json!("hi");
+            } else {
+                body["messages"] = serde_json::json!([{"role": "user", "content": "hi"}]);
+            }
+            if tools {
+                body["tools"] =
+                    serde_json::json!([{"type": "function", "function": {"name": "f"}}]);
+            }
+            let (status, text) = post_text(app, path, &body).await;
+            assert_eq!(status, StatusCode::OK, "{path} tools={tools}: {text}");
+            let events = sse_events(&text);
+            let cut = events
+                .iter()
+                .find(|e| e["choices"][0]["finish_reason"] == "stop")
+                .unwrap_or_else(|| panic!("{path} tools={tools}: no stop frame: {text}"));
+            assert_eq!(
+                cut["completion_tokens"], want,
+                "{path} tools={tools} final_text={final_text:?}: {text}"
+            );
+            assert_eq!(
+                events.last().unwrap()["usage"]["completion_tokens"],
+                want,
+                "{path} tools={tools}: {text}"
+            );
+        }
     }
 
     #[tokio::test]
