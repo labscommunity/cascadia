@@ -22,10 +22,9 @@
 #   --prefill-s S        the long prompt's prefill takes S seconds (a token-by-token prefill on a large
 #                        model): hang up S seconds later, so the cancel lands in decode, take R as the decode-
 #                        only rate (tokens / (elapsed - S)) and expect R*(D-S) tokens. Read S from the node
-#                        log's 'prefill done secs=' line of the count prompt. Without it (0), S is the measured
-#                        first-token time (a streamed T0's first content chunk, not its first byte; none or
-#                        < 0.01 s: R*D): the hang-up stays at D, and the cancelled task is
-#                        expected to hold RC*(D-S) tokens, RC = the 128-token run's tokens / (elapsed - S)
+#                        log's 'prefill done secs=' line of the count prompt. Without it (0), S is fitted: the
+#                        hang-up stays at D, and the cancelled task is expected to hold RC*(D-S) tokens,
+#                        RC and S from the T0 and 128-token task lines (elapsed = S + tokens/RC; see the plan)
 #   --long-max-tokens N  max_tokens of the long request (default: none, the server's window-long default)
 #   --long-timeout S     client limit on a long request that should end early (stop cases) (300)
 #   --settle S           client limit on a request queued behind a long one (600)
@@ -56,19 +55,26 @@ LOG_WAIT=20; REF_MAX=200; T0_MAX=24; AB_RUNS=3; AB_BAR=97; NO_TASK_LOG=0; THINK=
 # --- float math (awk) and the cancelled task's expected token count ---
 calc() { awk "BEGIN { printf \"%.3f\", ($1) }"; }
 fle() { awk -v a="$1" -v b="$2" 'BEGIN { exit !(a + 0 <= b + 0) }'; }
-# count_basis R tokens elapsed_s prefill_s ttft_s -> "RC S": the decode rate and the seconds before the
-# first token that the expected count uses. The engines' tok_s (and the client fallback) is
-# tokens / (prefill + decode) time, and the cancelled request spends its own prefill before its first
-# token, so its count is RC * (D - S), not R * D. With --prefill-s, R is already decode-only and D
-# already holds S. Without it, S is the measured first-token time (a streamed T0's first content
-# chunk) and RC is the 128-token run's tokens / (elapsed - S); kept at R, S 0 when S is under 0.01 s
-# or that run's numbers are missing or too short.
+# count_basis R prefill_s n_t0 e_t0 n_long e_long -> "RC S fit|nofit": the decode rate and the seconds
+# before the first token that the expected count uses. The engines' tok_s is tokens / (prefill +
+# decode) time, and the cancelled request spends its own prefill before its first token, so its count is
+# RC * (D - S), not R * D. Both come from the engine's own clock, which holds with or without per-token
+# streaming: two task lines on the same prompt kind, T0 (n_t0 tokens in e_t0 s) and the 128-token LONG
+# run, fit elapsed = p + n / r: r = (n_long - n_t0) / (e_long - e_t0), p = e_t0 - n_t0 / r clamped to
+# [0, e_t0]. RC = r, S = p; --prefill-s overrides S (RC stays r). No fit (a line missing, e_long <= e_t0,
+# r <= 0): RC = R, S = --prefill-s (R then already decode-only) or 0, that is R * D.
 count_basis() {
-  if fle 0.01 "$4"; then echo "$1 $4"; return; fi
-  if [ -n "$2" ] && [ -n "$3" ] && fle 0.01 "$5" && fle 0.5 "$(calc "$3 - $5")"; then
-    echo "$(calc "$2 / ($3 - $5)") $5"
+  local fit r p
+  if fit=$(awk -v n0="$3" -v e0="$4" -v n1="$5" -v e1="$6" 'BEGIN {
+      num = "^[0-9]+([.][0-9]+)?([eE][-+]?[0-9]+)?$"
+      if (n0 !~ num || e0 !~ num || n1 !~ num || e1 !~ num || e1 + 0 <= e0 + 0) exit 1
+      r = (n1 - n0) / (e1 - e0); if (r <= 0) exit 1
+      p = e0 - n0 / r; if (p < 0) p = 0; if (p > e0 + 0) p = e0 + 0
+      printf "%.3f %.3f", r, p }'); then
+    read -r r p <<<"$fit"
+    if fle 0.01 "$2"; then echo "$r $2 fit"; else echo "$r $p fit"; fi
   else
-    echo "$1 0"
+    if fle 0.01 "$2"; then echo "$1 $2 nofit"; else echo "$1 0 nofit"; fi
   fi
 }
 # count_expect RC D S -> "nexp tol": RC * max(0, D - S) tokens, +- K + max(2, NTOL % of it)
@@ -78,36 +84,6 @@ count_expect() {
 }
 # count_ok n nexp tol -> 0 when n is a count within tol of nexp
 count_ok() { awk -v n="${1:-x}" -v e="$2" -v t="$3" 'BEGIN { d = n - e; if (d < 0) d = -d; exit !(n ~ /^[0-9]+$/ && d <= t) }'; }
-# sse_stamp t0 out: copies an SSE stream on stdin to <out>, each line as "<seconds since t0>\t<line>",
-# stamped when it arrives (curl's first byte is the headers or an empty role chunk, not a token).
-sse_stamp() {
-  "${PY:-python3}" -I -c '
-import os, sys, time
-t0, out, buf = float(sys.argv[1]), open(sys.argv[2], "w"), b""
-while True:
-    d = os.read(0, 65536)
-    if not d: break
-    t = time.time() - t0; buf += d
-    while b"\n" in buf:
-        l, buf = buf.split(b"\n", 1)
-        out.write("%.4f\t%s\n" % (t, l.decode("utf-8", "replace").rstrip("\r"))); out.flush()
-' "$1" "$2"
-}
-# first_token_s stamped-file -> the seconds to the first SSE chunk with non-empty delta.content or
-# text (the first content token), or "" when there is none.
-first_token_s() {
-  "${PY:-python3}" -I -c '
-import json, sys
-for row in open(sys.argv[1], encoding="utf-8"):
-    t, _, l = row.rstrip("\n").partition("\t")
-    if not l.startswith("data: "): continue
-    try: j = json.loads(l[6:])
-    except ValueError: continue
-    for c in (j.get("choices") or []) if isinstance(j, dict) else []:
-        if (c.get("delta") or {}).get("content") or c.get("text"):
-            print("%.3f" % float(t)); sys.exit(0)
-' "$1"
-}
 # Sourced (scripts/test_inflight_cancel_check.py): stop here, with the helpers above defined.
 (return 0 2>/dev/null) && return 0
 
@@ -134,7 +110,7 @@ while [ $# -gt 0 ]; do
     --no-task-log) NO_TASK_LOG=1 ;;
     --no-thinking-flag) THINK=0 ;;
     --dry-run) DRY=1 ;;
-    -h|--help) sed -n '3,39p' "$0"; exit 0 ;;
+    -h|--help) sed -n '3,38p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1 (see --help)"; exit 2 ;;
   esac
   shift
@@ -167,10 +143,10 @@ EOF
    baseline   T0 twice (must be equal); LONG max_tokens 128 -> R = tok_s of its 'task done' line
               (else completion_tokens / time); LONG max_tokens $REF_MAX with a never-matching stop -> T.
               D = max(3 s, 20/R s) + --prefill-s; one token time = 1/R. T (no stop) is made twice (see the stop rule).
-              A cancelled task's expected tokens = RC*(D-S): S = --prefill-s (RC = R, already decode-only), else
-              S = the time to a streamed T0's first non-empty content chunk (a third T0; under 0.01 s or none:
-              S 0, R*D) and RC = the 128-token run's tokens / (elapsed - S), as the cancelled
-              request spends its own prefill before its first token.
+              A cancelled task's expected tokens = RC*(D-S), as it spends its own prefill before its first
+              token. From the engine's task lines of T0 (median of the two) and LONG 128, elapsed = S + n/RC:
+              RC = (n_long - n_t0) / (e_long - e_t0), S = e_t0 - n_t0/RC in [0, e_t0]; --prefill-s overrides S.
+              No fit (a line missing, e_long <= e_t0): RC = R, S = --prefill-s or 0 (R*D).
 EOF
   want stream && echo "   stream     case 2: LONG streamed, client hangs up at D (curl --max-time D); T0 sent 0.1 s later.
               PASS: curl timed out (the task was running); the next task line in the log is 'task cancelled'
@@ -495,22 +471,22 @@ check_followup() { # label follow-up-name
 
 # --- cases ---
 case_baseline() {
-  local tps tl ct el line off t0
+  local tps tl ct el line off off0 t0n t0e
+  sync_log; off0=$OFF
   req T0a "$URL" chat t0 "$T0_MAX" 1 none "$SETTLE"
   req T0 "$URL" chat t0 "$T0_MAX" 1 none "$SETTLE"
   py same "$WORK/T0a.json" "$WORK/T0.json" && [ -n "$(py get "$WORK/T0.json" text)" ] \
     && verdict "baseline: T0 is the same twice at temperature 0 ($(py show "$WORK/T0.json" 60))" ok \
     || verdict "baseline: T0 is deterministic" bad "$(py show "$WORK/T0a.json") vs $(py show "$WORK/T0.json")"
   TTFB0=$(wget_ T0 ttfb)
-  # S: time from send to the first content token of a streamed T0 (not curl's first byte, which is the
-  # headers or an empty role chunk). ov-genai logs no TTFT line, so the client measures it.
-  CK_MODEL=$MODEL CK_THINK=$THINK py body chat t0 "$T0_MAX" 1 none > "$WORK/T0s.body"
-  t0=$(now)
-  curl -s -N --max-time "$SETTLE" -H 'content-type: application/json' --data-binary @- \
-    "$URL/v1/chat/completions" < "$WORK/T0s.body" | sse_stamp "$t0" "$WORK/T0s.stamp"
-  grep -q "$(printf '\t')data: {" "$WORK/T0s.stamp" 2>/dev/null && SENT=$((SENT + 1))
-  TTFT0=$(first_token_s "$WORK/T0s.stamp")
-  echo "baseline: T0 streamed: first content token at ${TTFT0:-none}s (first byte ${TTFB0}s)"
+  t0n=""; t0e=""
+  if [ "$NO_TASK_LOG" != 1 ]; then
+    # T0's own task lines (median of the two runs): the short point of the rate/prefill fit.
+    read -r t0n t0e <<<"$(wait_term "$off0" 2 "$LOG_WAIT" | grep 'task done' | sed -nE \
+      's/.*[[:space:]]tokens=([^[:space:]]+).*[[:space:]]elapsed_s=([^[:space:]]+).*/\1 \2/p' \
+      | LC_ALL=C sort -n -k2 | awk '{ n[NR] = $1; e[NR] = $2 } END { if (NR) { m = int((NR + 1) / 2); \
+        if (NR % 2) print n[m], e[m]; else print (n[m] + n[m + 1]) / 2, (e[m] + e[m + 1]) / 2 } }')"
+  fi
   sync_log; off=$OFF
   req Rrun "$URL" chat count 128 0 none "$SETTLE"
   line=""; [ "$NO_TASK_LOG" = 1 ] || line=$(wait_term "$off" 1 "$LOG_WAIT" | head -1)
@@ -533,13 +509,11 @@ case_baseline() {
   fle 0.01 "$R" || { verdict "baseline: a decode rate" bad "R=$R"; R=1; }
   D=$(calc "((20 / $R > 3) ? 20 / $R : 3) + $PREFILL_S")
   echo "baseline: D = max(3, 20/R) + prefill $PREFILL_S = ${D}s, one token time = $(calc "1 / $R")s, T0 first byte ${TTFB0}s"
-  read -r RC CNT_S <<<"$(count_basis "$R" "$ct" "$el" "$PREFILL_S" "${TTFT0:-0}")"
-  if fle 0.01 "$PREFILL_S"; then
-    echo "baseline: a cancelled task's tokens ~ R * (D - prefill) = $RC * ($D - $CNT_S)"
-  elif [ "$CNT_S" = 0 ]; then
-    echo "S: no first-token time; using R*D"
+  read -r RC CNT_S fit <<<"$(count_basis "$R" "$PREFILL_S" "$t0n" "$t0e" "$(field "$line" tokens)" "$(field "$line" elapsed_s)")"
+  if [ "$fit" = fit ]; then
+    echo "baseline: a cancelled task's tokens ~ RC * (D - S) = $RC * ($D - $CNT_S): fit of T0 ${t0n} tokens/${t0e}s and LONG $(field "$line" tokens)/$(field "$line" elapsed_s)s$(fle 0.01 "$PREFILL_S" && echo ", S = --prefill-s")"
   else
-    echo "baseline: a cancelled task's tokens ~ RC * (D - S), S = T0's first content token $CNT_S s, decode-only RC = $RC tok/s ($ct tokens / (${el}s - S))"
+    echo "S: no two-point fit; using R*D (T0 ${t0n:-?} tokens/${t0e:-?}s, LONG $(field "$line" tokens)/$(field "$line" elapsed_s)s)"
   fi
   ref_pair T "$URL" chat count "$REF_MAX"
   echo "baseline: reference T ($(py get "$WORK/T.json" completion_tokens) tokens, $(py get "$WORK/T.json" finish)): $(py show "$WORK/T.json" 100)"
