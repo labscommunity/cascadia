@@ -1441,8 +1441,11 @@ fn read_error_body(
 /// the prompt's fault, worded so the API reads the counts ("prompt is M
 /// tokens; the model's window is N"); any other refusal is a request the
 /// child rejected, with its own message.
-/// Both become 400s at the API rather than a 5xx that marks the server
-/// unready.
+/// Streamed, the API sends the over-window refusal as an
+/// `invalid_request_error` / `context_length_exceeded` error event; a
+/// non-streamed request answers 503 for now, as every engine chunk error does
+/// there (cascadia-api's non-streamed chunk-error branch); the typed 400
+/// for that case is not done yet.
 fn child_refusal(status: &str, body: &str) -> EngineError {
     let v: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
     let err = v.get("error").filter(|e| e.is_object()).unwrap_or(&v);
