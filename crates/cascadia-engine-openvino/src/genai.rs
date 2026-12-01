@@ -24,7 +24,7 @@ use cascadia_engine::{
 };
 use cascadia_ov_genai_shim::{
     CbFinish, CbHandle, CbPipeline, CbRead, CbSchedulerConfig, CbStatus, Error as OvError,
-    GenConfig, GenResult, LlmPipeline, PluginConfig, PollFn,
+    GenConfig, GenResult, LlmPipeline, PipelineTokenizer, PluginConfig, PollFn,
 };
 use cascadia_types::{
     Chunk, FinishReason, GenerationTask, LoadProgress, PeerLayout, SamplingParams, ShardSpec,
@@ -508,6 +508,12 @@ pub(crate) fn stateful_max_new(
 /// [`CbPipe`], so `step()`'s cancel and stop handling runs without OpenVINO.
 pub(crate) trait StatefulPipe: Send {
     fn count_tokens(&self, text: &str) -> Option<u32>;
+    /// A counter that needs no access to the pipe, so a prompt can be
+    /// counted while a generation holds the pipe (see [`PromptCounter`]).
+    /// `None`: only [`Self::count_tokens`] can count.
+    fn tokenizer(&self) -> Option<Box<dyn TokenCount>> {
+        None
+    }
     fn generate(&self, prompt: &str, cfg: &GenConfig) -> Result<GenResult, OvError>;
     fn generate_polled(
         &self,
@@ -523,6 +529,9 @@ impl StatefulPipe for LlmPipeline {
     fn count_tokens(&self, text: &str) -> Option<u32> {
         LlmPipeline::count_tokens(self, text)
     }
+    fn tokenizer(&self) -> Option<Box<dyn TokenCount>> {
+        LlmPipeline::tokenizer(self).map(|t| Box::new(t) as Box<dyn TokenCount>)
+    }
     fn generate(&self, prompt: &str, cfg: &GenConfig) -> Result<GenResult, OvError> {
         LlmPipeline::generate(self, prompt, cfg)
     }
@@ -535,6 +544,37 @@ impl StatefulPipe for LlmPipeline {
         poll: &mut PollFn<'_>,
     ) -> Result<GenResult, OvError> {
         LlmPipeline::generate_polled(self, prompt, cfg, tail_tokens, stream_text, poll)
+    }
+}
+
+/// Counts tokens apart from a [`StatefulPipe`] ([`StatefulPipe::tokenizer`]).
+pub(crate) trait TokenCount: Send {
+    fn count_tokens(&self, text: &str) -> Option<u32>;
+}
+
+impl TokenCount for PipelineTokenizer {
+    fn count_tokens(&self, text: &str) -> Option<u32> {
+        PipelineTokenizer::count_tokens(self, text)
+    }
+}
+
+/// The stateful engine's prompt counter, usable while a generation holds the
+/// pipe: `submit` (the streaming worker holds the pipe for a whole answer)
+/// and the lock-free [`StatefulAdmission`] count with it.
+struct PromptCounter {
+    /// One caller at a time: a shim handle is not thread-safe.
+    tok: Mutex<Box<dyn TokenCount>>,
+    /// Keeps the pipe alive until `tok` is gone: a tokenizer handle must not
+    /// outlive its pipeline. Fields drop in order, `tok` first.
+    _pipe: SharedPipe,
+}
+
+impl PromptCounter {
+    fn count(&self, text: &str) -> Option<u32> {
+        self.tok
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .count_tokens(text)
     }
 }
 
@@ -579,14 +619,29 @@ fn check_stateful_task(task: &GenerationTask) -> EngineResult<()> {
 ///
 /// It also reports the engine's pending queue against [`crate::dist_spec::MAX_PENDING_TASKS`], so
 /// the runner refuses a submit that would only be refused at drain before any response starts.
+///
+/// And it refuses a prompt over the engine's limit, as `submit` does, so an over-window prompt
+/// queued behind a running generation is still refused before any response starts. That needs
+/// the [`PromptCounter`]; without one only `submit` can count, at drain.
 struct StatefulAdmission {
     /// [`OvGenaiEngine::pending_len`].
     pending: Arc<AtomicUsize>,
+    /// [`OvGenaiEngine::prompt_token_limit`].
+    prompt_token_limit: u32,
+    /// [`OvGenaiEngine::counter`].
+    counter: Option<Arc<PromptCounter>>,
 }
 
 impl SubmitAdmission for StatefulAdmission {
     fn check(&self, task: &GenerationTask) -> EngineResult<()> {
-        check_stateful_task(task)
+        check_stateful_task(task)?;
+        if self.prompt_token_limit > 0 {
+            if let Some(counter) = &self.counter {
+                let n = counter.count(&task.prompt);
+                refuse_over_limit(&task.task_id, n, self.prompt_token_limit)?;
+            }
+        }
+        Ok(())
     }
 
     fn pending_load(&self) -> Option<PendingLoad> {
@@ -608,6 +663,9 @@ pub struct OvGenaiEngine {
     params: GenParams,
     /// Largest prompt, in tokens, `submit` accepts; 0 = no limit.
     prompt_token_limit: u32,
+    /// Counts a prompt without the pipe (`None`: the pipe has no separate
+    /// tokenizer, and `submit` counts through the pipe).
+    counter: Option<Arc<PromptCounter>>,
     pending: Vec<GenerationTask>,
     /// `pending.len()`, kept current in `submit`, `step` and `cancel` for the
     /// [`StatefulAdmission`], which reads it without the engine lock.
@@ -642,7 +700,14 @@ struct Running {
 
 impl OvGenaiEngine {
     fn new(pipe: Box<dyn StatefulPipe>, params: GenParams, model_id: String) -> EngineResult<Self> {
+        let tok = pipe.tokenizer();
         let pipe: SharedPipe = Arc::new(Mutex::new(pipe));
+        let counter = tok.map(|tok| {
+            Arc::new(PromptCounter {
+                tok: Mutex::new(tok),
+                _pipe: pipe.clone(),
+            })
+        });
         let inflight = Arc::new(InflightCancel::new());
         let stream = if params.stream_text {
             Some(Streaming {
@@ -656,6 +721,7 @@ impl OvGenaiEngine {
             pipe,
             params,
             prompt_token_limit: 0,
+            counter,
             pending: Vec::new(),
             pending_len: Arc::new(AtomicUsize::new(0)),
             inflight,
@@ -663,6 +729,16 @@ impl OvGenaiEngine {
             stream,
             model_id,
         })
+    }
+
+    /// The prompt's token count for the limit check: through the
+    /// [`PromptCounter`] when there is one, so a submit never waits for the
+    /// streaming worker's generation to free the pipe.
+    fn count_prompt(&self, prompt: &str) -> Option<u32> {
+        match &self.counter {
+            Some(counter) => counter.count(prompt),
+            None => lock_pipe(&self.pipe).count_tokens(prompt),
+        }
     }
 
     /// Publish `pending.len()` to the [`StatefulAdmission`].
@@ -1024,7 +1100,7 @@ impl Engine for OvGenaiEngine {
             });
         }
         if self.prompt_token_limit > 0 {
-            let n = lock_pipe(&self.pipe).count_tokens(&task.prompt);
+            let n = self.count_prompt(&task.prompt);
             refuse_over_limit(&task.task_id, n, self.prompt_token_limit)?;
         }
         self.pending.push(task);
@@ -1052,6 +1128,8 @@ impl Engine for OvGenaiEngine {
     fn submit_admission(&self) -> Option<Arc<dyn SubmitAdmission>> {
         Some(Arc::new(StatefulAdmission {
             pending: self.pending_len.clone(),
+            prompt_token_limit: self.prompt_token_limit,
+            counter: self.counter.clone(),
         }))
     }
 
@@ -2532,6 +2610,8 @@ mod tests {
         /// the generation is over.
         cancel_at_count: Option<(usize, Arc<InflightCancel>, TaskId)>,
         count_calls: usize,
+        /// Counts made through [`MockTokenizer`].
+        tokenizer_counts: usize,
         /// Pieces polled (the end flush not included).
         consumed: usize,
         /// Every poll call: (text, n_tokens, answer).
@@ -2543,6 +2623,19 @@ mod tests {
 
     struct MockStatefulPipe {
         st: Arc<Mutex<StatefulState>>,
+    }
+
+    /// [`MockStatefulPipe::tokenizer`]: counts words like the pipe, without
+    /// the pipe, and records each count in `tokenizer_counts`.
+    struct MockTokenizer {
+        st: Arc<Mutex<StatefulState>>,
+    }
+
+    impl TokenCount for MockTokenizer {
+        fn count_tokens(&self, text: &str) -> Option<u32> {
+            self.st.lock().unwrap().tokenizer_counts += 1;
+            Some(text.split_whitespace().count() as u32)
+        }
     }
 
     impl StatefulPipe for MockStatefulPipe {
@@ -2562,6 +2655,11 @@ mod tests {
                 }
             }
             Some(text.split_whitespace().count() as u32)
+        }
+        fn tokenizer(&self) -> Option<Box<dyn TokenCount>> {
+            Some(Box::new(MockTokenizer {
+                st: self.st.clone(),
+            }))
         }
         fn generate(&self, _prompt: &str, cfg: &GenConfig) -> Result<GenResult, OvError> {
             let mut st = self.st.lock().unwrap();
@@ -2941,6 +3039,93 @@ mod tests {
                 .check(&task("t2", 8))
                 .expect("a plain task passes the admission");
         }
+    }
+
+    /// #184's submit-time refusal holds for a submit the runner queues behind a running
+    /// generation: the admission refuses a prompt over the limit exactly as `submit` does, with the
+    /// same error, before any response starts, and passes one at the limit. Counted with the
+    /// pipe-free tokenizer.
+    #[test]
+    fn stateful_admission_refuses_an_over_limit_prompt_like_submit() {
+        for stream in MODES {
+            let st = Arc::new(Mutex::new(StatefulState::default()));
+            let mut e =
+                stateful_engine_with(&st, |b| b.stream_writes(stream).with_prompt_token_limit(3));
+            let admission = e.submit_admission().unwrap();
+            let over = GenerationTask::new("over", "one two three four").with_client_streams(true);
+            let checked = admission
+                .check(&over)
+                .expect_err("an over-limit prompt is refused without the engine lock");
+            assert!(
+                matches!(checked, EngineError::PromptTooLong(_)),
+                "{checked:?}"
+            );
+            let submitted = e.submit(over).expect_err("and by submit");
+            assert_eq!(checked.to_string(), submitted.to_string());
+            let fits = GenerationTask::new("fits", "one two three").with_client_streams(true);
+            admission
+                .check(&fits)
+                .expect("a prompt at the limit passes");
+            e.submit(fits).expect("and submit takes it");
+            assert_eq!(
+                st.lock().unwrap().count_calls,
+                0,
+                "the limit check never counts through the pipe"
+            );
+            assert_eq!(st.lock().unwrap().tokenizer_counts, 4);
+        }
+    }
+
+    /// While the streaming worker generates it holds the pipe, so the limit check of a submit
+    /// and of the admission must not count through the pipe: both answer while a generation is
+    /// parked mid-answer.
+    #[test]
+    fn stateful_limit_check_does_not_wait_for_a_running_generation() {
+        let st = Arc::new(Mutex::new(StatefulState::default()));
+        let gate = Arc::new(std::sync::Barrier::new(2));
+        {
+            let mut s = st.lock().unwrap();
+            s.pieces = pieces(&["a", " b"]);
+            s.gate = Some(gate.clone());
+        }
+        let mut e = streaming_engine(&st);
+        e.prompt_token_limit = 3;
+        let admission = e.submit_admission().unwrap();
+        e.submit(task("t1", 64)).unwrap();
+        let out = e.step().unwrap();
+        assert!(out[0].1.is_progress(), "{out:?}");
+        // The worker now holds the pipe, parked at the gate. A watchdog frees it if the checks
+        // below block, so a regression fails instead of hanging.
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let watchdog = {
+            let gate = gate.clone();
+            std::thread::spawn(move || {
+                let hung = done_rx.recv_timeout(Duration::from_secs(5)).is_err();
+                if hung {
+                    gate.wait();
+                }
+                hung
+            })
+        };
+        let over = GenerationTask::new("over", "one two three four");
+        let checked = admission.check(&over);
+        let submitted = e.submit(over);
+        let _ = done_tx.send(());
+        let hung = watchdog.join().unwrap();
+        assert!(!hung, "the limit check waited for the running generation");
+        assert!(
+            matches!(checked, Err(EngineError::PromptTooLong(_))),
+            "{checked:?}"
+        );
+        assert!(
+            matches!(submitted, Err(EngineError::PromptTooLong(_))),
+            "{submitted:?}"
+        );
+        st.lock().unwrap().gate = None;
+        gate.wait();
+        let mut boxed: Box<dyn Engine> = Box::new(e);
+        let out = until_final(&mut boxed);
+        assert_eq!(joined(&out), "a b");
     }
 
     /// The runner refuses a queued submit past the engine's own pending cap

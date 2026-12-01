@@ -1016,6 +1016,72 @@ impl LlmPipeline {
     }
 }
 
+impl LlmPipeline {
+    /// A copy of the pipeline's tokenizer that counts tokens without the
+    /// pipeline itself, so a prompt can be counted while another thread
+    /// generates on the pipeline. `None` when the native call fails (and
+    /// always in stub builds). The caller must drop it before the pipeline
+    /// (the native handle must not outlive it, see `shim.cpp`).
+    #[cfg(not(feature = "openvino"))]
+    pub fn tokenizer(&self) -> Option<PipelineTokenizer> {
+        None
+    }
+
+    #[cfg(feature = "openvino")]
+    pub fn tokenizer(&self) -> Option<PipelineTokenizer> {
+        // SAFETY: `self.handle` is a live pipeline; the returned handle is
+        // owned by `PipelineTokenizer` and destroyed in its `Drop`.
+        let handle = unsafe { sys::cascadia_pipeline_get_tokenizer(self.handle) };
+        (!handle.is_null()).then_some(PipelineTokenizer { handle })
+    }
+}
+
+/// An owned tokenizer handle from [`LlmPipeline::tokenizer`].
+///
+/// It shares the pipeline's tokenizer models (ov-genai's `Tokenizer` is a
+/// handle on a shared implementation that keeps its own queue of infer
+/// requests for concurrent use), so counting here needs no access to the
+/// pipeline. The handle itself is not thread-safe, like every shim handle:
+/// it is `Send` but not `Sync`, so callers serialise it (`&mut`-free calls
+/// through a mutex). It must be dropped before the [`LlmPipeline`] it came
+/// from.
+pub struct PipelineTokenizer {
+    #[cfg(feature = "openvino")]
+    handle: *mut sys::cascadia_tokenizer_t,
+}
+
+// SAFETY: the handle is owned exclusively and has no thread affinity; it is
+// deliberately not `Sync` (see the type's docs).
+unsafe impl Send for PipelineTokenizer {}
+
+impl PipelineTokenizer {
+    /// The token count of `text`, as [`LlmPipeline::count_tokens`] gives it.
+    #[cfg(not(feature = "openvino"))]
+    pub fn count_tokens(&self, _text: &str) -> Option<u32> {
+        None
+    }
+
+    #[cfg(feature = "openvino")]
+    pub fn count_tokens(&self, text: &str) -> Option<u32> {
+        let text_c = cstr(text).ok()?;
+        let mut out: u32 = 0;
+        // SAFETY: `self.handle` is live until `Drop`; `text_c` outlives the call.
+        let rc =
+            unsafe { sys::cascadia_tokenizer_count_tokens(self.handle, text_c.as_ptr(), &mut out) };
+        (rc == 0).then_some(out)
+    }
+}
+
+#[cfg(feature = "openvino")]
+impl Drop for PipelineTokenizer {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe { sys::cascadia_tokenizer_destroy(self.handle) };
+            self.handle = ptr::null_mut();
+        }
+    }
+}
+
 #[cfg(feature = "openvino")]
 impl Drop for LlmPipeline {
     fn drop(&mut self) {
