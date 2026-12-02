@@ -1955,13 +1955,74 @@ fn build_chat_env(template_src: &str) -> Result<minijinja::Environment<'static>,
     // bracket form `m.content[0]` that minijinja accepts. GLM-5's tool handling
     // hits this; without the rewrite the whole template fails to parse and the
     // API silently drops to the legacy formatter.
-    let src = sanitize_numeric_dot_index(template_src);
+    //
+    // HF's `{% generation %}` / `{% endgeneration %}` (Qwen3.8 wraps assistant
+    // turns in them) only mark assistant tokens for transformers'
+    // `return_assistant_tokens_mask`; rendering is unchanged. minijinja has no
+    // such statement and fails the whole parse, so turn them into the no-op
+    // `{% if true %}` / `{% endif %}`.
+    let src = sanitize_hf_generation_tags(template_src);
+    let src = sanitize_numeric_dot_index(&src).into_owned();
 
     // add_template_owned (not add_template) so the Environment owns the source
     // and is 'static — it can then live in AppState behind an Arc.
-    env.add_template_owned("chat", src.into_owned())
+    env.add_template_owned("chat", src)
         .map_err(|e| format!("template parse: {e}"))?;
     Ok(env)
+}
+
+/// Whether `template_src` builds into a chat environment, i.e. whether the API
+/// will render prompts with it rather than fall back to the legacy formatter.
+/// `Err` carries the parse error. For callers outside the router (the CLI) that
+/// must agree with the API on whether the prompt arrives already templated.
+pub fn check_chat_template(template_src: &str) -> Result<(), String> {
+    build_chat_env(template_src).map(|_| ())
+}
+
+/// Rewrite HF's `{% generation %}` / `{% endgeneration %}` statements to the
+/// no-op `{% if true %}` / `{% endif %}`, keeping whitespace-control markers
+/// (`{%-`, `{%+`, `-%}`, `+%}`) and inner whitespace as they were. Only the
+/// statement name directly after the block opener is matched, as a whole word,
+/// so `add_generation_prompt` and `generation` elsewhere are left alone.
+fn sanitize_hf_generation_tags(src: &str) -> std::borrow::Cow<'_, str> {
+    let b = src.as_bytes();
+    let mut out = String::new();
+    let mut last = 0usize;
+    let mut i = 0usize;
+    while let Some(off) = src[i..].find("{%") {
+        let open = i + off;
+        let mut j = open + 2;
+        if matches!(b.get(j), Some(b'-' | b'+')) {
+            j += 1;
+        }
+        while b.get(j).is_some_and(u8::is_ascii_whitespace) {
+            j += 1;
+        }
+        let rest = &src[j..];
+        let (name_len, replacement) = if rest.starts_with("endgeneration") {
+            ("endgeneration".len(), "endif")
+        } else if rest.starts_with("generation") {
+            ("generation".len(), "if true")
+        } else {
+            i = open + 2;
+            continue;
+        };
+        let end = j + name_len;
+        let word_ends = b
+            .get(end)
+            .is_none_or(|c| !(c.is_ascii_alphanumeric() || *c == b'_'));
+        if word_ends {
+            out.push_str(&src[last..j]);
+            out.push_str(replacement);
+            last = end;
+        }
+        i = end;
+    }
+    if last == 0 {
+        return std::borrow::Cow::Borrowed(src);
+    }
+    out.push_str(&src[last..]);
+    std::borrow::Cow::Owned(out)
 }
 
 /// Rewrite Jinja2 numeric dot-index (`foo.0`, `bar.12`) to bracket-index
@@ -4853,6 +4914,119 @@ mod tests {
         // minijinja rejects the raw form, proving the sanitizer is what fixes it.
         let mut raw = minijinja::Environment::new();
         assert!(raw.add_template_owned("t", src.to_owned()).is_err());
+    }
+
+    /// Qwen/Qwen3.8-27B's own chat_template.jinja (Apache-2.0, see
+    /// THIRD_PARTY_NOTICES.md), byte for byte.
+    const QWEN38_TEMPLATE: &str = include_str!("testdata/qwen3.8-27b.chat_template.jinja");
+
+    #[test]
+    fn qwen38_template_with_generation_tags_builds() {
+        // The template wraps assistant turns in HF's `{%- generation %}` /
+        // `{%- endgeneration %}`. Unknown to minijinja, they failed the whole
+        // parse and every request dropped to the legacy formatter (bare last
+        // user message: no chat markers, history, system prompt or tools).
+        assert!(QWEN38_TEMPLATE.contains("{%- generation %}"));
+        if let Err(e) = build_chat_env(QWEN38_TEMPLATE) {
+            panic!("Qwen3.8 template must build: {e}");
+        }
+        assert!(check_chat_template(QWEN38_TEMPLATE).is_ok());
+    }
+
+    #[test]
+    fn qwen38_template_renders_like_transformers() {
+        // Golden prompts rendered by transformers from the same template
+        // (source + version in the fixture). Each case goes through the
+        // request path: the request JSON is deserialized, and the effort
+        // arguments and thinking flag are derived exactly as
+        // `chat_completions` derives them before `render_or_fallback`.
+        let golden: serde_json::Value =
+            serde_json::from_str(include_str!("testdata/qwen3.8-27b.golden.json")).unwrap();
+        let env = build_chat_env(QWEN38_TEMPLATE).expect("template builds");
+        let template_words = template_speaks_effort_words(&env, "", "");
+        let cases = golden["cases"].as_array().unwrap();
+        assert_eq!(cases.len(), 4);
+        for case in cases {
+            let name = case["name"].as_str().unwrap();
+            assert_eq!(case["add_generation_prompt"], true, "{name}");
+            let req: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+                "model": "x",
+                "messages": case["messages"],
+                "chat_template_kwargs": case["kwargs"],
+            }))
+            .unwrap();
+            let got = render_or_fallback(
+                Some(&env),
+                &req.messages,
+                "",
+                "",
+                req.effective_enable_thinking(),
+                EffortArgs {
+                    mapped: Some(req.effective_reasoning_effort()),
+                    raw: req.reasoning_effort.as_deref(),
+                    explicit_thinking: req.enable_thinking.is_some(),
+                    template_words,
+                },
+                req.tools.as_deref(),
+            )
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(got, case["expected"].as_str().unwrap(), "{name}");
+        }
+    }
+
+    #[test]
+    fn sanitizes_hf_generation_tags() {
+        use std::borrow::Cow;
+        let s = sanitize_hf_generation_tags;
+        // Plain and every whitespace-control variant, markers kept as written.
+        assert_eq!(
+            s("{% generation %}x{% endgeneration %}"),
+            "{% if true %}x{% endif %}"
+        );
+        assert_eq!(
+            s("{%- generation -%}x{%- endgeneration -%}"),
+            "{%- if true -%}x{%- endif -%}"
+        );
+        assert_eq!(
+            s("{%+ generation +%}x{%+ endgeneration +%}"),
+            "{%+ if true +%}x{%+ endif +%}"
+        );
+        assert_eq!(
+            s("{%generation%}x{%endgeneration%}"),
+            "{%if true%}x{%endif%}"
+        );
+        assert_eq!(
+            s("{%-  \n\tgeneration  %}x{%-\nendgeneration\n-%}"),
+            "{%-  \n\tif true  %}x{%-\nendif\n-%}"
+        );
+        // Every rewritten form parses.
+        for src in [
+            "{%- generation %}a{%- endgeneration %}",
+            "{%+ generation +%}a{%+ endgeneration +%}",
+            "{%generation%}a{%endgeneration%}",
+        ] {
+            assert!(build_chat_env(src).is_ok(), "{src}");
+        }
+        // `generation` anywhere but the statement name is untouched.
+        let untouched = [
+            "{%- if add_generation_prompt %}x{%- endif %}",
+            "{{ generation }}{% set generation_x = 1 %}{% if generation %}{% endif %}",
+            "{% generations %}{% endgenerationx %}{% generation_prompt %}",
+            "a generation of text",
+        ];
+        for src in untouched {
+            assert!(matches!(s(src), Cow::Borrowed(_)), "{src}");
+            assert_eq!(s(src), src);
+        }
+        // A template without the tag is returned as is, not copied.
+        assert!(matches!(s(QWEN38_TEMPLATE), Cow::Owned(_)));
+        let plain = "{%- for m in messages %}{{ m.content }}{%- endfor %}";
+        assert!(matches!(s(plain), Cow::Borrowed(p) if p == plain));
+        // Multi-byte text around the tag survives.
+        assert_eq!(
+            s("é{% generation %}ü{% endgeneration %}→"),
+            "é{% if true %}ü{% endif %}→"
+        );
     }
 
     // Guards the contract the ov-genai usage fix (#55) depends on: when an

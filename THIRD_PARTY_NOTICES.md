@@ -141,3 +141,19 @@ read the formulas and the wire format through Kev's Apache-2.0
 
 **Implementation:** Rust re-implementation. No TypeSafe source files have
 been copied into the cascadia tree.
+
+## Qwen3.8-27B chat template (Apache-2.0)
+
+**Repository:** <https://huggingface.co/Qwen/Qwen3.8-27B>, file
+`chat_template.jinja` at revision `37561816e66b5b9153b1b64c10968c18c1e6f4a0`.
+
+**Author:** Qwen team, Alibaba Cloud.
+
+**Licence:** Apache-2.0 (the repository's `LICENSE`).
+
+**What we borrowed (data, test only):**
+- the template, copied verbatim to
+  `crates/cascadia-api/src/testdata/qwen3.8-27b.chat_template.jinja`, and
+  the prompts transformers renders from it
+  (`qwen3.8-27b.golden.json` beside it). Only the `cascadia-api` unit tests
+  read them; nothing from them is compiled into a release build.
