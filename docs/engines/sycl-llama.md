@@ -377,22 +377,32 @@ runs within 2.5% of the median). Chart: [fig17](../perf/sycl-elastic/fig17_mtp.p
   Arc B390, named choice). An unknown string,
   a malformed object, or a name absent from `tools` is rejected with a 400
   before the request reaches the engine. The child's streamed `delta.tool_calls` fragments
-  are re-assembled and emitted as `<tool_call>` text before the final chunk,
-  so streaming and non-streaming clients get the same structured
-  `tool_calls` the API produces for other engines. At load the API reads the
-  GGUF's `tokenizer.chat_template` (from the file `--model` names; a split
-  GGUF's first shard) only to tell whether the model reasons in
-  `<think>…</think>` before a call and honours `enable_thinking`; the prompt
-  is still rendered by the child alone. When the template cannot be read, the
-  API assumes the model may reason. Either way a streamed call reaches the
-  client as a header plus one arguments fragment, since the call is passed on
-  whole at the end of the child's stream. Multimodal parts are not
+  are passed on as `<tool_call>` text as they arrive: a call goes out as
+  `{"name":…,"arguments":` once its first arguments piece opens a JSON
+  object, then each later piece, then `}</tool_call>` when the next call, the
+  content, or the end of the stream comes. A call whose arguments do not open
+  an object (or are empty), and any call after one, is re-assembled and sent
+  whole before the final chunk, its arguments as a string when they are not
+  JSON. A stream that ends inside a call's arguments adds nothing, so the API
+  ends that call cut short as it does for any engine. Streaming and
+  non-streaming clients get the same structured `tool_calls` the API produces
+  for other engines, and a streamed call's arguments arrive in pieces.
+  Whether a call can be drafted inside reasoning depends on the child's
+  `--reasoning-format` (`--llama-args`, else `LLAMA_ARG_THINK`, else `auto`):
+  `auto` and `deepseek` put reasoning in `reasoning_content`, which never
+  reaches the text, so no call waits for `</think>`; `none`,
+  `deepseek-legacy` or an unknown value leave `<think>…</think>` in the text,
+  and the API then guards calls by the GGUF's `tokenizer.chat_template` (read
+  at load from the file `--model` names, a split GGUF's first shard, only for
+  this; the prompt is still rendered by the child alone). The startup log
+  says which applies and why. Multimodal parts are not
   plumbed; `prompt` remains the fallback for non-chat engines.
 The API uses the child's final completion-token count when available, including
 reasoning and tool generation that does not appear as visible content. Tool-enabled
-streams send content as it is generated and emit the structured calls (re-assembled
-from the child's fragments) at the end, each as a header delta plus its
-arguments ([stream shape](../CLI.md#streaming)); they include a final usage
+streams send content as it is generated and each structured call as a header
+delta followed by its arguments in the pieces the child streams them in (a call
+re-assembled as above: one piece) ([stream shape](../CLI.md#streaming)); they
+include a final usage
 event when `stream_options.include_usage` is true.
 
 

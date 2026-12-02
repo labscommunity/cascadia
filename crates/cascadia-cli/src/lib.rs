@@ -3346,8 +3346,31 @@ async fn cmd_worker(args: WorkerArgs) -> Result<()> {
                 ),
                 None => info!(
                     model = %args.model,
-                    "no tokenizer.chat_template readable in the GGUF; tool calls are held \
-                     until the reply ends or closes a reasoning block"
+                    "no tokenizer.chat_template readable in the GGUF; the model is assumed \
+                     to reason when its reasoning stays in the text"
+                ),
+            }
+            // llama-server keeps reasoning out of the text it streams unless
+            // its --reasoning-format says otherwise; only reasoning in the
+            // text can hold a drafted tool call for the API to guard against.
+            let think_env =
+                std::env::var_os("LLAMA_ARG_THINK").map(|v| v.to_string_lossy().into_owned());
+            let (placement, source) = cascadia_engine_llamacpp::reasoning_placement(
+                &args.llama_args,
+                think_env.as_deref(),
+            );
+            cfg.engine_separates_reasoning =
+                placement == cascadia_engine_llamacpp::ReasoningPlacement::Separated;
+            match placement {
+                cascadia_engine_llamacpp::ReasoningPlacement::Separated => info!(
+                    %source,
+                    "llama-server returns reasoning apart from the text: tool calls stream \
+                     without waiting for </think>"
+                ),
+                cascadia_engine_llamacpp::ReasoningPlacement::Inline => info!(
+                    %source,
+                    "llama-server leaves reasoning inline in the text: tool calls drafted \
+                     inside <think> are guarded by the chat template's thinking rule"
                 ),
             }
         }

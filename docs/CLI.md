@@ -433,12 +433,16 @@ ending with `data: [DONE]`) or not:
   never reads `enable_thinking`, as with R1-distill, QwQ or Qwen3 Thinking-2507)
   is treated the same even with `enable_thinking: false`; one whose template
   honours the switch (Qwen3) writes no reasoning when it is off, so its calls
-  count from the start. On sycl-llama, llama-server renders the prompt, and the
-  API reads the GGUF's `tokenizer.chat_template` at load only to make this same
-  choice (it never renders it); a GGUF whose template cannot be read is treated
-  as one that may reason, whatever `enable_thinking` says. The sycl-llama engine
-  passes a call on only once llama-server has finished it, so there a call's
-  arguments arrive in one fragment either way. A committed call
+  count from the start. On sycl-llama, llama-server renders the prompt and
+  parses the calls; the engine passes each call's arguments on as llama-server
+  streams them. By default (`--reasoning-format` `auto` or `deepseek`)
+  llama-server keeps reasoning out of the text, so nothing waits for
+  `</think>`. With `--llama-args "--reasoning-format none"` (or
+  `deepseek-legacy`, or the same in `LLAMA_ARG_THINK`) the reasoning stays in
+  the text and the rule above applies, decided from the GGUF's
+  `tokenizer.chat_template`, which the API reads at load for this alone (it
+  never renders it); a GGUF whose template cannot be read is treated as one
+  that may reason, whatever `enable_thinking` says. A committed call
   cannot be taken back: if the model then breaks its JSON but closes the
   arguments object, the stream keeps it with the model's raw arguments and ends
   `tool_calls` (the non-streamed reply returns that text as content). A call

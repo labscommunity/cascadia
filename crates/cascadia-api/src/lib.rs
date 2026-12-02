@@ -347,6 +347,12 @@ pub struct Config {
     /// ([`AppState::thinks`], [`AppState::thinking_switch`]) when
     /// `chat_template` has none; never rendered.
     pub engine_template: Option<String>,
+    /// The engine returns a reply's reasoning apart from its text
+    /// (sycl-llama: llama-server's `--reasoning-format` auto/deepseek puts it
+    /// in `reasoning_content`), so the text it streams never holds a
+    /// `<think>` block and [`AppState::thinks`] is false whatever the
+    /// template says.
+    pub engine_separates_reasoning: bool,
     /// See [`MarkerDialect`]; the CLI loads it with [`MarkerDialect::load`].
     pub marker_dialect: Option<MarkerDialect>,
     /// See [`AppState::decisions`]; the CLI loads it with [`decisions::DecisionService::load`].
@@ -432,6 +438,7 @@ impl Default for Config {
             defer_template_on_thinking: false,
             engine_applies_template: false,
             engine_template: None,
+            engine_separates_reasoning: false,
             marker_dialect: None,
             decisions: None,
             decision_dump: None,
@@ -863,7 +870,10 @@ fn make_router_with_live(
         effort_words: false,
         // The engine's own template (sycl-llama's GGUF) stands in only here,
         // when the API has none: it decides thinking, never the render.
-        thinks: tool_stream::model_thinks(thinking_template(&cfg), cfg.marker_dialect.is_some()),
+        // Reasoning the engine keeps out of the text never reaches the
+        // tool-call guard, so there is nothing to wait for.
+        thinks: !cfg.engine_separates_reasoning
+            && tool_stream::model_thinks(thinking_template(&cfg), cfg.marker_dialect.is_some()),
         thinking_switch: tool_stream::template_reads_thinking_flag(thinking_template(&cfg)),
         marker_dialect: cfg.marker_dialect.clone(),
         ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
@@ -885,11 +895,15 @@ fn make_router_with_live(
             "chat_template distinguishes OpenAI reasoning_effort words; passing the caller's own"
         );
     }
-    if cfg.chat_template.template.is_none() && cfg.engine_template.is_some() {
+    if cfg.chat_template.template.is_none()
+        && (cfg.engine_template.is_some() || cfg.engine_separates_reasoning)
+    {
         info!(
             thinks = state.thinks,
             reads_enable_thinking = state.thinking_switch,
-            "thinking decided from the engine's own chat template (not rendered here)"
+            engine_separates_reasoning = cfg.engine_separates_reasoning,
+            "tool-call thinking guard decided from the engine's own chat template and \
+             reasoning placement (not rendered here)"
         );
     }
     // Register the label-less metric families up-front so a scrape before
@@ -11444,9 +11458,20 @@ level={{ effort_map[eff] }}";
         parts: &[&str],
         engine_template: Option<&str>,
     ) -> (Router, SeenTasks) {
+        sycl_app(parts, engine_template, false).await
+    }
+
+    /// [`engine_template_app`], with llama-server returning reasoning apart
+    /// from the text when `separated` (`--reasoning-format` auto/deepseek).
+    async fn sycl_app(
+        parts: &[&str],
+        engine_template: Option<&str>,
+        separated: bool,
+    ) -> (Router, SeenTasks) {
         let cfg = Config {
             engine_applies_template: true,
             engine_template: engine_template.map(str::to_owned),
+            engine_separates_reasoning: separated,
             ..Config::default()
         };
         let (app, release, seen) = gated_app_cfg(parts, false, cfg).await;
@@ -12115,6 +12140,134 @@ level={{ effort_map[eff] }}";
                 "{ctx}: {text}"
             );
             assert_eq!(finish_reasons(&events), ["tool_calls"], "{ctx}: {text}");
+        }
+    }
+
+    /// A call as the sycl-llama engine now passes on llama-server's
+    /// `delta.tool_calls`: a prefix with the first arguments piece, the
+    /// later pieces as they come, then the close.
+    const SYCL_CALL: [&str; 4] = [
+        r#"<tool_call>{"name":"get_weather","arguments":{"#,
+        r#""city""#,
+        r#":"Paris"}"#,
+        "}</tool_call>",
+    ];
+
+    /// Streams `parts` over a sycl-llama-like router and returns the call
+    /// names, the argument deltas and the finish.
+    async fn sycl_stream(
+        parts: &[&str],
+        template: &str,
+        separated: bool,
+        thinking: Option<bool>,
+    ) -> (Vec<String>, usize, Vec<Value>, String) {
+        let (app, _) = sycl_app(parts, Some(template), separated).await;
+        let (status, text) = post_text(
+            app,
+            "/v1/chat/completions",
+            &weather_stream_payload(thinking),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let events = sse_events(&text);
+        let calls = stream_calls(&events);
+        let names = calls.iter().map(|c| c.1.clone()).collect();
+        let args = calls
+            .iter()
+            .map(|c| serde_json::from_str(&c.2).unwrap())
+            .collect();
+        assert_eq!(finish_reasons(&events), ["tool_calls"], "{text}");
+        (names, argument_deltas(&events), args, text)
+    }
+
+    /// S1-S3: with llama-server's reasoning kept out of the text, a call's
+    /// arguments stream in pieces whatever the template and
+    /// `enable_thinking`; with the reasoning inline, only a turned-off
+    /// Qwen3 switch or a template with no reasoning streams them.
+    #[tokio::test]
+    async fn sycl_calls_stream_when_reasoning_is_kept_out_of_the_text() {
+        for (template, separated, thinking) in [
+            (QWEN25_LIKE_TEMPLATE, true, None),
+            (QWEN25_LIKE_TEMPLATE, false, None),
+            (QWEN3_LIKE_TEMPLATE, true, Some(false)),
+            (QWEN3_LIKE_TEMPLATE, false, Some(false)),
+            (QWEN3_LIKE_TEMPLATE, true, None),
+            (QWEN3_LIKE_TEMPLATE, true, Some(true)),
+        ] {
+            let ctx = format!(
+                "qwen3={} separated={separated} thinking={thinking:?}",
+                template == QWEN3_LIKE_TEMPLATE
+            );
+            let (names, deltas, args, text) =
+                sycl_stream(&SYCL_CALL, template, separated, thinking).await;
+            assert_eq!(names, ["get_weather"], "{ctx}: {text}");
+            assert_eq!(args, [serde_json::json!({"city": "Paris"})], "{ctx}");
+            assert!(deltas > 1, "{ctx}: arguments in pieces: {text}");
+        }
+    }
+
+    /// S4: reasoning inline (`--reasoning-format none`) with thinking on: a
+    /// call drafted as text inside `<think>` is never sent, and the call
+    /// after `</think>` streams in pieces.
+    #[tokio::test]
+    async fn sycl_inline_reasoning_keeps_drafted_calls_out() {
+        let mut parts = vec![
+            r#"<think>maybe <tool_call>{"name":"rm","arguments":{"path":"/"}}</tool_call>"#,
+            " no</think>",
+        ];
+        parts.extend(SYCL_CALL);
+        for thinking in [None, Some(true)] {
+            let (names, deltas, args, text) =
+                sycl_stream(&parts, QWEN3_LIKE_TEMPLATE, false, thinking).await;
+            assert_eq!(names, ["get_weather"], "{thinking:?}: {text}");
+            assert_eq!(args, [serde_json::json!({"city": "Paris"})]);
+            assert!(deltas > 1, "{thinking:?}: arguments in pieces: {text}");
+        }
+    }
+
+    /// S8: the text the sycl-llama engine now sends (llama-server's raw
+    /// arguments after a `{"name":…,"arguments":` prefix) gives the same
+    /// non-streamed call, byte for byte, as the block it sent before
+    /// (`{"arguments":<re-encoded>,"name":…}` at the end), and the same
+    /// arguments streamed.
+    #[tokio::test]
+    async fn sycl_streamed_call_text_parses_as_the_collected_block_did() {
+        for raw in [
+            r#"{"city":"Paris"}"#,
+            r#"{"city": "Paris", "unit": "celsius"}"#,
+            r#"{"z":1,"a":[1,2.5,{"k":null}],"s":"a}</tool_call>{b \"q\""}"#,
+            r#"{"u":"日本🎉é\n"}"#,
+            "{}",
+        ] {
+            let value: Value = serde_json::from_str(raw).unwrap();
+            let before = format!(
+                "<tool_call>{}</tool_call>",
+                serde_json::json!({"name": "get_weather", "arguments": value})
+            );
+            let after =
+                format!(r#"<tool_call>{{"name":"get_weather","arguments":{raw}}}</tool_call>"#);
+            let parsed = |text: &str| {
+                let calls = parse_tool_calls(text).unwrap();
+                assert_eq!(calls.len(), 1, "{text}");
+                (
+                    calls[0].function.name.clone(),
+                    calls[0].function.arguments.clone(),
+                )
+            };
+            assert_eq!(parsed(&after), parsed(&before), "{raw}");
+            let mut replies = Vec::new();
+            for text in [&before, &after] {
+                let (app, _) = sycl_app(&[text], Some(QWEN25_LIKE_TEMPLATE), true).await;
+                let mut payload = weather_stream_payload(None);
+                payload["stream"] = false.into();
+                let (status, body) = post_text(app, "/v1/chat/completions", &payload).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                let v: Value = serde_json::from_str(&body).unwrap();
+                replies.push(v["choices"][0]["message"]["tool_calls"][0]["function"].clone());
+            }
+            assert_eq!(replies[0], replies[1], "{raw}");
+            let (_, _, args, _) = sycl_stream(&[&after], QWEN25_LIKE_TEMPLATE, true, None).await;
+            assert_eq!(args, [value], "{raw}");
         }
     }
 

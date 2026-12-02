@@ -676,6 +676,51 @@ const RESERVED_LLAMA_ARGS: &[(&str, &str)] = &[
     ("--ctx-size", "use --llama-ctx instead"),
 ];
 
+/// Where llama-server puts a reply's reasoning, by its effective
+/// `--reasoning-format`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReasoningPlacement {
+    /// `auto` (the default) or `deepseek`: in `reasoning_content`, apart
+    /// from the text the engine passes on.
+    Separated,
+    /// `none` or `deepseek-legacy` (or a value this engine does not know):
+    /// `<think>…</think>` stays in the text.
+    Inline,
+}
+
+/// The child's `--reasoning-format`, from `extra_args`
+/// (`--reasoning-format X` or `--reasoning-format=X`, the last one wins),
+/// else from its `LLAMA_ARG_THINK` environment value, else `auto`; and
+/// where that puts the reasoning. Also returns a short note of where the
+/// value came from, for the startup log.
+pub fn reasoning_placement(
+    extra_args: &[String],
+    env_think: Option<&str>,
+) -> (ReasoningPlacement, String) {
+    const FLAG: &str = "--reasoning-format";
+    let mut from_args = None;
+    let mut it = extra_args.iter();
+    while let Some(a) = it.next() {
+        if a == FLAG {
+            // a trailing flag with no value: llama-server would refuse it;
+            // count it as unknown
+            from_args = Some(it.next().map(String::as_str).unwrap_or(""));
+        } else if let Some(v) = a.strip_prefix(FLAG).and_then(|r| r.strip_prefix('=')) {
+            from_args = Some(v);
+        }
+    }
+    let (value, from) = match (from_args, env_think) {
+        (Some(v), _) => (v, "--llama-args"),
+        (None, Some(v)) => (v, "LLAMA_ARG_THINK"),
+        (None, None) => ("auto", "default"),
+    };
+    let placement = match value.trim() {
+        "auto" | "deepseek" => ReasoningPlacement::Separated,
+        _ => ReasoningPlacement::Inline,
+    };
+    (placement, format!("--reasoning-format {value:?} ({from})"))
+}
+
 /// Reject `extra_args` tokens that shadow engine-owned flags — a token equal
 /// to a reserved flag or of the `<flag>=<value>` form.
 pub fn validate_extra_args(extra_args: &[String], mtp: bool) -> Result<(), String> {
@@ -1605,21 +1650,41 @@ struct SseState {
     /// a partial becomes zero or more SSE events, so events are not tokens).
     predicted_seen: u32,
     /// Tokens `predicted_n` has counted that no emitted chunk carries yet
-    /// (reasoning or tool-call events, which emit no token chunk); the next
-    /// token chunk carries them. Without timings it stays 0: no count is
-    /// invented.
+    /// (reasoning events, and tool-call pieces of a call that is collected,
+    /// which emit no token chunk); the next token chunk carries them.
+    /// Without timings it stays 0: no count is invented.
     uncounted: u32,
     /// Whether a token chunk has carried the prompt count yet.
     prompt_reported: bool,
-    /// OpenAI `delta.tool_calls` fragments accumulated by call index.
+    /// OpenAI `delta.tool_calls` fragments of the calls not streamed (yet),
+    /// by call index.
     tool_calls: std::collections::BTreeMap<u64, ToolCallParts>,
+    /// The call whose arguments are going out as text as they arrive: its
+    /// index and its arguments so far.
+    open_call: Option<(u64, String)>,
+    /// Indexes of the calls streamed, open or closed. A later piece for a
+    /// closed one is collected on its own, never written into another call.
+    streamed: std::collections::BTreeSet<u64>,
 }
 
-/// One streaming tool call assembled from `delta.tool_calls` fragments.
+/// One tool call assembled from `delta.tool_calls` fragments.
 #[derive(Default)]
 struct ToolCallParts {
     name: String,
     arguments: String,
+    /// Sent whole at the end, never streamed: its arguments do not open a
+    /// JSON object, an earlier call is still being collected, or its index
+    /// was already streamed.
+    collect: bool,
+}
+
+/// What opens a streamed call: the Hermes prefix the API's tool-call
+/// streaming commits on, up to the arguments, which follow as they come.
+fn streamed_call_prefix(name: &str) -> String {
+    format!(
+        "<tool_call>{{\"name\":{},\"arguments\":",
+        serde_json::Value::from(name)
+    )
 }
 
 impl SseState {
@@ -1628,24 +1693,105 @@ impl SseState {
         std::mem::take(&mut self.uncounted)
     }
 
-    /// The accumulated calls re-encoded as `<tool_call>` text — the Hermes
-    /// form the API's parse_tool_calls already understands — in call order.
-    /// Drains the map: the stream-end paths ([DONE] and clean EOF) can both
-    /// run, and a call must never be emitted twice.
+    /// One `delta.tool_calls` entry. Returns the text to send now: a
+    /// streamed call's prefix with its first arguments piece, a later piece
+    /// of it, or the close of the call it ends.
+    ///
+    /// A call streams once its first non-empty arguments piece opens a JSON
+    /// object (`{`, after any whitespace) and its name has come. Any other
+    /// call is collected and sent whole at the end ([`Self::tool_call_blocks`]),
+    /// as are later calls while one is collected, so calls keep their order.
+    fn tool_call_piece(
+        &mut self,
+        index: u64,
+        name: Option<&str>,
+        args: Option<&str>,
+    ) -> Vec<String> {
+        let mut out = Vec::new();
+        let closed = self.streamed.contains(&index);
+        match &mut self.open_call {
+            Some((open, so_far)) if *open == index => {
+                // llama-server sends the name before the arguments; a name
+                // piece now has nowhere to go and is dropped
+                if let Some(a) = args.filter(|a| !a.is_empty()) {
+                    so_far.push_str(a);
+                    out.push(a.to_string());
+                }
+                return out;
+            }
+            // a new call ends the open one; a late piece of a closed call
+            // does not (it is collected below)
+            Some(_) if !closed => out.extend(self.close_open_call()),
+            _ => {}
+        }
+        let parts = self.tool_calls.entry(index).or_default();
+        parts.collect |= closed;
+        if let Some(n) = name {
+            parts.name.push_str(n);
+        }
+        if let Some(a) = args {
+            parts.arguments.push_str(a);
+        }
+        if parts.collect || parts.arguments.is_empty() {
+            return out;
+        }
+        if parts.name.is_empty()
+            || !parts.arguments.trim_start().starts_with('{')
+            || self.tool_calls.len() > 1
+        {
+            if let Some(parts) = self.tool_calls.get_mut(&index) {
+                parts.collect = true;
+            }
+            return out;
+        }
+        let Some(parts) = self.tool_calls.remove(&index) else {
+            return out;
+        };
+        out.push(format!(
+            "{}{}",
+            streamed_call_prefix(&parts.name),
+            parts.arguments
+        ));
+        self.streamed.insert(index);
+        self.open_call = Some((index, parts.arguments));
+        out
+    }
+
+    /// Ends the streamed call, if one is open: `}</tool_call>` when its
+    /// arguments are complete JSON. When the stream stopped inside them
+    /// nothing is added, so the API sees the call cut where the child
+    /// stopped, as it would from any engine.
+    fn close_open_call(&mut self) -> Option<String> {
+        let (_, arguments) = self.open_call.take()?;
+        serde_json::from_str::<serde_json::Value>(&arguments)
+            .is_ok()
+            .then(|| "}</tool_call>".to_string())
+    }
+
+    /// The streamed call's close, then the collected calls re-encoded as
+    /// `<tool_call>` text — the Hermes form the API's parse_tool_calls
+    /// already understands — in call order. Drains both: the stream-end
+    /// paths ([DONE] and clean EOF) can both run, and a call must never be
+    /// emitted twice.
     fn tool_call_blocks(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.tool_calls)
-            .values()
-            .filter(|p| !p.name.is_empty())
-            .map(|p| {
-                // arguments as the parsed JSON object when it is one, else
-                // the raw string — parse_tool_calls accepts both
-                let args: serde_json::Value = serde_json::from_str(&p.arguments)
-                    .unwrap_or_else(|_| serde_json::Value::String(p.arguments.clone()));
-                format!(
-                    "<tool_call>{}</tool_call>",
-                    serde_json::json!({"name": p.name, "arguments": args})
-                )
-            })
+        let close = self.close_open_call();
+        close
+            .into_iter()
+            .chain(
+                std::mem::take(&mut self.tool_calls)
+                    .values()
+                    .filter(|p| !p.name.is_empty())
+                    .map(|p| {
+                        // arguments as the parsed JSON object when it is one, else
+                        // the raw string — parse_tool_calls accepts both
+                        let args: serde_json::Value = serde_json::from_str(&p.arguments)
+                            .unwrap_or_else(|_| serde_json::Value::String(p.arguments.clone()));
+                        format!(
+                            "<tool_call>{}</tool_call>",
+                            serde_json::json!({"name": p.name, "arguments": args})
+                        )
+                    }),
+            )
             .collect()
     }
 }
@@ -1739,21 +1885,20 @@ fn handle_sse_line(
         .unwrap_or("");
     // Structured tool calls arrive as OpenAI delta.tool_calls fragments
     // (index + id + function.name + function.arguments pieces, usually
-    // without delta.content); accumulate them for the stream-end emit.
+    // without delta.content); a call's arguments go out as they arrive (see
+    // SseState::tool_call_piece), after any content in the same event.
     let mut active = false;
+    let mut call_texts = Vec::new();
     if let Some(calls) = v["choices"][0]["delta"]["tool_calls"].as_array() {
         active = true;
         for call in calls {
             let idx = call["index"].as_u64().unwrap_or(0);
-            let parts = st.tool_calls.entry(idx).or_default();
-            if let Some(f) = call.get("function") {
-                if let Some(n) = f["name"].as_str() {
-                    parts.name.push_str(n);
-                }
-                if let Some(a) = f["arguments"].as_str() {
-                    parts.arguments.push_str(a);
-                }
-            }
+            let f = call.get("function");
+            call_texts.extend(st.tool_call_piece(
+                idx,
+                f.and_then(|f| f["name"].as_str()),
+                f.and_then(|f| f["arguments"].as_str()),
+            ));
         }
     }
     // reasoning_content deltas carry no visible text but prove the child is
@@ -1779,21 +1924,33 @@ fn handle_sse_line(
     // Empty chunks carry no content; a stop-only chunk only updates the
     // recorded finish_reason (emitted on the [DONE] final). Anything that
     // carried real upstream activity still pings the stall clock.
-    if text.is_empty() {
+    // Content after a streamed call follows its close, outside the block.
+    let mut texts: Vec<String> = Vec::new();
+    if !text.is_empty() {
+        texts.extend(st.close_open_call());
+        texts.push(text.to_string());
+    }
+    texts.extend(call_texts);
+    if texts.is_empty() {
         if active {
             send(Ok((tid.clone(), Chunk::progress(tid.clone()))));
         }
         return true;
     }
-    let n = st.take_uncounted();
-    let mut c = Chunk::token(tid.clone(), st.token_id, text.to_string()).with_n_tokens(n);
-    // the prompt count on the first token, as the token-streaming engines
-    // send it, so the API's window cut counts the prompt too
-    if let Some(p) = st.prompt_tokens.or(st.timings_prompt_tokens) {
-        c = c.with_first_prompt_tokens(&mut st.prompt_reported, p);
+    // One event can send several chunks (a streamed call's close, content,
+    // call pieces): the first carries the tokens counted since the last
+    // chunk and, once per stream, the prompt count; the rest carry none.
+    for t in texts {
+        let n = st.take_uncounted();
+        let mut c = Chunk::token(tid.clone(), st.token_id, t).with_n_tokens(n);
+        // the prompt count on the first token, as the token-streaming engines
+        // send it, so the API's window cut counts the prompt too
+        if let Some(p) = st.prompt_tokens.or(st.timings_prompt_tokens) {
+            c = c.with_first_prompt_tokens(&mut st.prompt_reported, p);
+        }
+        st.token_id += 1;
+        send(Ok((tid.clone(), c)));
     }
-    st.token_id += 1;
-    send(Ok((tid.clone(), c)));
     true
 }
 
@@ -2014,6 +2171,73 @@ impl Drop for LlamaCppEngine {
 mod tests {
     use super::*;
 
+    #[test]
+    fn reasoning_placement_follows_the_flag_then_the_env() {
+        use ReasoningPlacement::{Inline, Separated};
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        for (extra, env, want, from) in [
+            (args(&[]), None, Separated, "default"),
+            (
+                args(&["-fa", "on"]),
+                Some("auto"),
+                Separated,
+                "LLAMA_ARG_THINK",
+            ),
+            (args(&[]), Some("deepseek"), Separated, "LLAMA_ARG_THINK"),
+            (args(&[]), Some("none"), Inline, "LLAMA_ARG_THINK"),
+            (
+                args(&[]),
+                Some("deepseek-legacy"),
+                Inline,
+                "LLAMA_ARG_THINK",
+            ),
+            (
+                args(&["--reasoning-format", "none"]),
+                None,
+                Inline,
+                "--llama-args",
+            ),
+            (
+                args(&["--reasoning-format=none"]),
+                None,
+                Inline,
+                "--llama-args",
+            ),
+            (
+                args(&["--reasoning-format", "deepseek"]),
+                Some("none"),
+                Separated,
+                "--llama-args",
+            ),
+            (
+                args(&["--reasoning-format=auto"]),
+                Some("none"),
+                Separated,
+                "--llama-args",
+            ),
+            (
+                args(&["--reasoning-format", "none", "--reasoning-format=auto"]),
+                None,
+                Separated,
+                "--llama-args",
+            ),
+            // an unknown value fails safe: the guard stays on
+            (
+                args(&["--reasoning-format", "fancy"]),
+                None,
+                Inline,
+                "--llama-args",
+            ),
+            (args(&["--reasoning-format"]), None, Inline, "--llama-args"),
+            (args(&[]), Some("fancy"), Inline, "LLAMA_ARG_THINK"),
+            (args(&[]), Some(""), Inline, "LLAMA_ARG_THINK"),
+        ] {
+            let (got, why) = reasoning_placement(&extra, env);
+            assert_eq!(got, want, "{extra:?} env={env:?}");
+            assert!(why.contains(from), "{extra:?} env={env:?}: {why}");
+        }
+    }
+
     fn collect(
         line: &str,
         tid: &TaskId,
@@ -2039,36 +2263,196 @@ mod tests {
         assert_eq!(c.token_count(), 0, "an SSE fragment is not one model token");
     }
 
-    #[test]
-    fn sse_tool_call_fragments_emit_hermes_block_before_final() {
+    /// A `data:` line carrying one `delta.tool_calls` entry.
+    fn tool_delta(index: u64, name: Option<&str>, arguments: Option<&str>) -> String {
+        let mut function = serde_json::Map::new();
+        if let Some(n) = name {
+            function.insert("name".into(), n.into());
+        }
+        if let Some(a) = arguments {
+            function.insert("arguments".into(), a.into());
+        }
+        let delta = serde_json::json!({"choices": [{"delta": {"tool_calls": [
+            {"index": index, "function": function}]}}]});
+        format!("data: {delta}")
+    }
+
+    /// Feeds `lines`, then the clean-EOF flush when `eof`; returns the text
+    /// of every non-final chunk, in order, and whether a final went out.
+    fn sse_texts(lines: &[String], eof: bool) -> (Vec<String>, bool) {
         let tid = "t1".to_string();
         let mut st = SseState::default();
-        // fragmented delta.tool_calls, the way llama-server streams them
-        collect(
-            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"get_weather","arguments":""}}]}}]}"#,
-            &tid,
-            &mut st,
-        );
-        collect(
-            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"ci"}}]}}]}"#,
-            &tid,
-            &mut st,
-        );
-        collect(
-            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"ty\": \"Paris\"}"}}]},"finish_reason":"tool_calls"}]}"#,
-            &tid,
-            &mut st,
-        );
-        let (_go, out) = collect("data: [DONE]", &tid, &mut st);
-        let chunks: Vec<Chunk> = out.into_iter().map(|r| r.unwrap().1).collect();
-        assert_eq!(chunks.len(), 2);
+        let mut texts = Vec::new();
+        let mut finals = 0;
+        let mut take = |out: Vec<EngineResult<(TaskId, Chunk)>>| {
+            for r in out {
+                let c = r.unwrap().1;
+                if c.is_final {
+                    finals += 1;
+                } else if !c.text.is_empty() {
+                    texts.push(c.text);
+                }
+            }
+        };
+        for line in lines {
+            take(collect(line, &tid, &mut st).1);
+        }
+        if eof {
+            take(
+                st.tool_call_blocks()
+                    .into_iter()
+                    .map(|t| Ok((tid.clone(), Chunk::token(tid.clone(), 0, t))))
+                    .collect(),
+            );
+        }
+        (texts, finals == 1)
+    }
+
+    /// llama-server streams a call's arguments in pieces; each goes out as
+    /// text when it arrives, after a `<tool_call>` prefix that waits for the
+    /// first piece, and `}</tool_call>` closes the call at `[DONE]`.
+    #[test]
+    fn sse_tool_call_arguments_stream_as_they_arrive() {
+        let lines = [
+            tool_delta(0, Some("get_weather"), Some("")),
+            tool_delta(0, None, Some("{")),
+            tool_delta(0, None, Some("\"")),
+            tool_delta(0, None, Some("city")),
+            tool_delta(0, None, Some("\":\"Paris\"}")),
+            r#"data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#.into(),
+            "data: [DONE]".into(),
+        ];
+        let (texts, final_sent) = sse_texts(&lines, false);
         assert_eq!(
-            chunks[0].text,
-            r#"<tool_call>{"arguments":{"city":"Paris"},"name":"get_weather"}</tool_call>"#
+            texts,
+            [
+                r#"<tool_call>{"name":"get_weather","arguments":{"#,
+                "\"",
+                "city",
+                r#"":"Paris"}"#,
+                "}</tool_call>",
+            ]
         );
-        assert!(!chunks[0].is_final);
-        assert!(chunks[1].is_final);
-        // unparseable arguments still surface as a string
+        assert!(final_sent);
+    }
+
+    /// An older llama-server sends the arguments in one piece (S9), and a
+    /// name may come in pieces before them.
+    #[test]
+    fn sse_tool_call_in_one_piece_and_a_split_name() {
+        let lines = [
+            tool_delta(0, Some("get_"), None),
+            tool_delta(0, Some("weather"), Some("")),
+            tool_delta(0, None, Some(r#" {"city": "Paris"}"#)),
+            "data: [DONE]".into(),
+        ];
+        let (texts, _) = sse_texts(&lines, false);
+        assert_eq!(
+            texts.concat(),
+            r#"<tool_call>{"name":"get_weather","arguments": {"city": "Paris"}}</tool_call>"#
+        );
+        assert_eq!(texts.len(), 2, "{texts:?}");
+    }
+
+    /// Two calls, index 0 then 1: the second's first piece closes the first.
+    #[test]
+    fn sse_two_streamed_calls_close_in_turn() {
+        let lines = [
+            tool_delta(0, Some("f"), Some("{\"a\":")),
+            tool_delta(0, None, Some("1}")),
+            tool_delta(1, Some("g"), Some("{\"b\":2}")),
+            "data: [DONE]".into(),
+        ];
+        let (texts, _) = sse_texts(&lines, false);
+        assert_eq!(
+            texts.concat(),
+            r#"<tool_call>{"name":"f","arguments":{"a":1}}</tool_call><tool_call>{"name":"g","arguments":{"b":2}}</tool_call>"#
+        );
+    }
+
+    /// A piece for a call already closed is not written into the next call:
+    /// it is collected on its own, and with no name it is dropped.
+    #[test]
+    fn sse_a_late_piece_for_a_closed_call_does_not_corrupt_the_next() {
+        let lines = [
+            tool_delta(0, Some("f"), Some("{\"a\":1}")),
+            tool_delta(1, Some("g"), Some("{\"b\":")),
+            tool_delta(0, None, Some(",\"late\":2}")),
+            tool_delta(1, None, Some("2}")),
+            "data: [DONE]".into(),
+        ];
+        let (texts, _) = sse_texts(&lines, true);
+        assert_eq!(
+            texts.concat(),
+            r#"<tool_call>{"name":"f","arguments":{"a":1}}</tool_call><tool_call>{"name":"g","arguments":{"b":2}}</tool_call>"#
+        );
+    }
+
+    /// Arguments that do not open an object, or never come, take the
+    /// collected path: one block at the end, as before (S5).
+    #[test]
+    fn sse_non_object_or_missing_arguments_are_collected() {
+        for (pieces, want) in [
+            (
+                vec![Some("\"abc\""), Some(" tail")],
+                r#"<tool_call>{"arguments":"\"abc\" tail","name":"f"}</tool_call>"#,
+            ),
+            (
+                vec![Some(""), None],
+                r#"<tool_call>{"arguments":"","name":"f"}</tool_call>"#,
+            ),
+        ] {
+            let mut lines: Vec<String> = pieces
+                .iter()
+                .enumerate()
+                .map(|(i, a)| tool_delta(0, (i == 0).then_some("f"), *a))
+                .collect();
+            lines.push("data: [DONE]".into());
+            let (texts, _) = sse_texts(&lines, false);
+            assert_eq!(texts, [want], "{pieces:?}");
+        }
+    }
+
+    /// A clean EOF in the middle of a streamed call's arguments (S7) adds
+    /// nothing: the API sees the call cut where the child stopped, as from
+    /// any engine. A complete one is closed once, across [DONE] and EOF.
+    #[test]
+    fn sse_eof_inside_arguments_leaves_the_call_cut() {
+        let lines = [
+            tool_delta(0, Some("get_weather"), Some("{\"city\":")),
+            tool_delta(0, None, Some("\"Pa")),
+        ];
+        let (texts, final_sent) = sse_texts(&lines, true);
+        assert_eq!(
+            texts.concat(),
+            r#"<tool_call>{"name":"get_weather","arguments":{"city":"Pa"#
+        );
+        assert!(!final_sent);
+        let lines = [tool_delta(0, Some("f"), Some("{}")), "data: [DONE]".into()];
+        let (texts, _) = sse_texts(&lines, true);
+        assert_eq!(
+            texts.concat(),
+            r#"<tool_call>{"name":"f","arguments":{}}</tool_call>"#
+        );
+    }
+
+    /// Content arriving while a call streams closes the call first.
+    #[test]
+    fn sse_content_after_a_streamed_call_follows_its_close() {
+        let lines = [
+            tool_delta(0, Some("f"), Some("{}")),
+            r#"data: {"choices":[{"delta":{"content":" done"}}]}"#.into(),
+            "data: [DONE]".into(),
+        ];
+        let (texts, _) = sse_texts(&lines, false);
+        assert_eq!(
+            texts.concat(),
+            r#"<tool_call>{"name":"f","arguments":{}}</tool_call> done"#
+        );
+    }
+
+    #[test]
+    fn sse_unparseable_arguments_surface_as_a_string() {
         let tid2 = "t2".to_string();
         let mut st2 = SseState::default();
         collect(
@@ -2084,24 +2468,26 @@ mod tests {
         );
     }
 
-    /// [DONE] emits the assembled calls and drains them; the clean-EOF path
-    /// that runs next must not emit them a second time.
+    /// A call goes out once: [DONE] closes the streamed call and drains the
+    /// collected ones; the clean-EOF path that runs next must not emit
+    /// either a second time.
     #[test]
     fn sse_tool_calls_emit_once_across_done_and_eof() {
         let tid = "t1".to_string();
         let mut st = SseState::default();
-        collect(
-            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"f","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#,
+        let (_go, mut out) = collect(
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"f","arguments":"{}"}},{"index":1,"function":{"name":"g","arguments":"x"}}]},"finish_reason":"tool_calls"}]}"#,
             &tid,
             &mut st,
         );
-        let (_go, out) = collect("data: [DONE]", &tid, &mut st);
-        assert_eq!(
+        out.extend(collect("data: [DONE]", &tid, &mut st).1);
+        let count = |tag: &str| {
             out.iter()
-                .filter(|r| r.as_ref().unwrap().1.text.contains("<tool_call>"))
-                .count(),
-            1
-        );
+                .filter(|r| r.as_ref().unwrap().1.text.contains(tag))
+                .count()
+        };
+        assert_eq!(count("<tool_call>"), 2);
+        assert_eq!(count("</tool_call>"), 2);
         // the EOF path emits whatever remains — nothing left now
         assert!(st.tool_call_blocks().is_empty());
     }
@@ -2236,6 +2622,7 @@ mod tests {
         let tid = "t".to_owned();
         let mut st = SseState::default();
         let mut total = 0;
+        let mut texts = String::new();
         for line in [
             r#"data: {"choices":[{"delta":{"reasoning_content":"hidden thinking"}}]}"#,
             r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"get_weather","arguments":"{}"}}]}}]}"#,
@@ -2248,15 +2635,18 @@ mod tests {
             for (_, chunk) in out.into_iter().map(Result::unwrap) {
                 chunk.accumulate_tokens(&mut total);
                 assert_eq!(chunk.completion_tokens, None);
+                texts.push_str(&chunk.text);
             }
         }
         assert_eq!(
             total, 0,
             "no total is invented before successful completion"
         );
+        // the call streamed as it came; [DONE] closes it, then the final
+        assert!(texts.contains("get_weather"), "{texts}");
         let (_, out) = collect("data: [DONE]", &tid, &mut st);
         assert_eq!(out.len(), 2);
-        assert!(out[0].as_ref().unwrap().1.text.contains("get_weather"));
+        assert_eq!(out[0].as_ref().unwrap().1.text, "}</tool_call>");
         assert_eq!(out[1].as_ref().unwrap().1.prompt_tokens, Some(10));
         for (_, chunk) in out.into_iter().map(Result::unwrap) {
             chunk.accumulate_tokens(&mut total);
