@@ -2073,6 +2073,16 @@ fn ovgenai_chat_template(model: &str) -> cascadia_api::ChatTemplateConfig {
     }
 }
 
+/// Whether ov-genai receives prompts the API already templated. Only when the
+/// template also parses: an unparseable one leaves the API on its legacy
+/// formatter (the last message's text, no chat markers), and ov-genai must then
+/// apply its own template instead of being told to skip it.
+fn ovgenai_prompt_pretemplated(cfg: &cascadia_api::ChatTemplateConfig) -> bool {
+    cfg.template
+        .as_deref()
+        .is_some_and(|src| cascadia_api::check_chat_template(src).is_ok())
+}
+
 /// Warn when a performance flag the user explicitly set will be silently
 /// ignored for the chosen engine/device, so an ineffective flag is visible at
 /// runtime instead of vanishing (mirrors the `--ffn-sparsity-capture-dir`
@@ -2278,10 +2288,13 @@ fn ov_genai_builder(args: &WorkerArgs, engine_stop_check: bool) -> Result<OvGena
     } else if args.prompt_lookup > 0 {
         b = b.with_prompt_lookup(args.prompt_lookup);
     }
-    // If the model ships a chat template, the API renders it (honoring
-    // enable_thinking) and the engine tells ov-genai to skip its own
-    // internal apply. No template → leave ov-genai's apply on.
-    b = b.with_prompt_pretemplated(ovgenai_chat_template(&args.model).template.is_some());
+    // If the model ships a chat template the API can render, the API
+    // renders it (honoring enable_thinking) and the engine tells
+    // ov-genai to skip its own internal apply. No template, or one the
+    // API cannot parse or render → leave ov-genai's apply on.
+    b = b.with_prompt_pretemplated(ovgenai_prompt_pretemplated(&ovgenai_chat_template(
+        &args.model,
+    )));
     // Without --cb one generate() call makes the whole answer, so the
     // engine cuts its limit to what the prompt leaves of the window.
     let info = cascadia_api::read_model_generation_info(std::path::Path::new(&args.model));
@@ -5751,6 +5764,29 @@ mod tests {
         }
         assert!(check_api_addr_is_tcp(Some("0.0.0.0:8000")).is_ok());
         assert!(check_api_addr_is_tcp(None).is_ok());
+    }
+
+    /// ov-genai is told to skip its own chat template only when the API will
+    /// really render one: a template file that fails to parse must not count.
+    #[test]
+    fn ovgenai_pretemplated_only_when_template_parses() {
+        let cfg = |t: Option<&str>| cascadia_api::ChatTemplateConfig {
+            template: t.map(str::to_owned),
+            ..Default::default()
+        };
+        assert!(!ovgenai_prompt_pretemplated(&cfg(None)));
+        assert!(ovgenai_prompt_pretemplated(&cfg(Some(
+            "{%- for m in messages %}{{ m.content }}{%- endfor %}"
+        ))));
+        // Present but unparseable: the API falls back to its legacy formatter,
+        // so ov-genai has to keep applying its own template.
+        assert!(!ovgenai_prompt_pretemplated(&cfg(Some(
+            "{% no_such_statement %}"
+        ))));
+        // HF's generation tags (Qwen3.8) parse now, so they count.
+        assert!(ovgenai_prompt_pretemplated(&cfg(Some(
+            "{%- for m in messages %}{%- generation %}{{ m.content }}{%- endgeneration %}{%- endfor %}"
+        ))));
     }
 
     /// --ep-workers may mix an in-host unix worker with a TCP one.
