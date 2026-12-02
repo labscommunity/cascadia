@@ -441,8 +441,9 @@ ending with `data: [DONE]`) or not:
   `deepseek-legacy`, or the same in `LLAMA_ARG_THINK`) the reasoning stays in
   the text and the rule above applies, decided from the GGUF's
   `tokenizer.chat_template`, which the API reads at load for this alone (it
-  never renders it); a GGUF whose template cannot be read is treated as one
-  that may reason, whatever `enable_thinking` says. A committed call
+  never renders it); a GGUF whose template cannot be read, or one the child
+  replaces (`--chat-template`, `--chat-template-file`), is treated as one that
+  may reason, whatever `enable_thinking` says. A committed call
   cannot be taken back: if the model then breaks its JSON but closes the
   arguments object, the stream keeps it with the model's raw arguments and ends
   `tool_calls` (the non-streamed reply returns that text as content). A call

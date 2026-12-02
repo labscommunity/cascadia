@@ -689,7 +689,8 @@ pub enum ReasoningPlacement {
 }
 
 /// The child's `--reasoning-format`, from `extra_args`
-/// (`--reasoning-format X` or `--reasoning-format=X`, the last one wins),
+/// (`--reasoning-format X` or `--reasoning-format=X`, `_` for `-` as
+/// llama-server allows; the last one wins),
 /// else from its `LLAMA_ARG_THINK` environment value, else `auto`; and
 /// where that puts the reasoning. Also returns a short note of where the
 /// value came from, for the startup log.
@@ -698,18 +699,19 @@ pub fn reasoning_placement(
     env_think: Option<&str>,
 ) -> (ReasoningPlacement, String) {
     const FLAG: &str = "--reasoning-format";
-    let mut from_args = None;
+    let mut from_args: Option<String> = None;
     let mut it = extra_args.iter();
     while let Some(a) = it.next() {
+        let a = long_flag(a);
         if a == FLAG {
             // a trailing flag with no value: llama-server would refuse it;
             // count it as unknown
-            from_args = Some(it.next().map(String::as_str).unwrap_or(""));
+            from_args = Some(it.next().cloned().unwrap_or_default());
         } else if let Some(v) = a.strip_prefix(FLAG).and_then(|r| r.strip_prefix('=')) {
-            from_args = Some(v);
+            from_args = Some(v.to_string());
         }
     }
-    let (value, from) = match (from_args, env_think) {
+    let (value, from) = match (from_args.as_deref(), env_think) {
         (Some(v), _) => (v, "--llama-args"),
         (None, Some(v)) => (v, "LLAMA_ARG_THINK"),
         (None, None) => ("auto", "default"),
@@ -719,6 +721,42 @@ pub fn reasoning_placement(
         _ => ReasoningPlacement::Inline,
     };
     (placement, format!("--reasoning-format {value:?} ({from})"))
+}
+
+/// Whether the child renders a chat template other than the GGUF's own:
+/// `--chat-template` / `--chat-template-file` in `extra_args` (any spelling
+/// llama-server accepts: `_` for `-`, with or without `=`), or their
+/// environment values `LLAMA_ARG_CHAT_TEMPLATE` /
+/// `LLAMA_ARG_CHAT_TEMPLATE_FILE` (llama.cpp `common/arg.cpp`). Returns
+/// where the override comes from, for the startup log.
+pub fn chat_template_override(
+    extra_args: &[String],
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Option<String> {
+    for a in extra_args {
+        let flag = long_flag(a);
+        let name = flag.split('=').next().unwrap_or_default();
+        if matches!(name, "--chat-template" | "--chat-template-file") {
+            return Some(format!("{name} in --llama-args"));
+        }
+    }
+    ["LLAMA_ARG_CHAT_TEMPLATE", "LLAMA_ARG_CHAT_TEMPLATE_FILE"]
+        .into_iter()
+        .find(|k| env(k).is_some())
+        .map(|k| format!("{k} in the environment"))
+}
+
+/// A `--` flag as llama-server matches it: `_` read as `-` in its name
+/// (llama.cpp `common/arg.cpp`), any `=value` kept as written. Other
+/// tokens are returned as they are.
+fn long_flag(arg: &str) -> String {
+    match arg.strip_prefix("--") {
+        Some(rest) => {
+            let (name, value) = rest.split_at(rest.find('=').unwrap_or(rest.len()));
+            format!("--{}{value}", name.replace('_', "-"))
+        }
+        None => arg.to_string(),
+    }
 }
 
 /// Reject `extra_args` tokens that shadow engine-owned flags — a token equal
@@ -1711,8 +1749,9 @@ impl SseState {
         let closed = self.streamed.contains(&index);
         match &mut self.open_call {
             Some((open, so_far)) if *open == index => {
-                // llama-server sends the name before the arguments; a name
-                // piece now has nowhere to go and is dropped
+                // llama-server sends a call's whole name in its first delta,
+                // before the arguments; a name piece now could only come
+                // from another server, has nowhere to go and is dropped
                 if let Some(a) = args.filter(|a| !a.is_empty()) {
                     so_far.push_str(a);
                     out.push(a.to_string());
@@ -1720,7 +1759,8 @@ impl SseState {
                 return out;
             }
             // a new call ends the open one; a late piece of a closed call
-            // does not (it is collected below)
+            // does not (it is collected below). llama-server finishes a
+            // call before starting the next, so that is a safeguard only.
             Some(_) if !closed => out.extend(self.close_open_call()),
             _ => {}
         }
@@ -1732,7 +1772,8 @@ impl SseState {
         if let Some(a) = args {
             parts.arguments.push_str(a);
         }
-        if parts.collect || parts.arguments.is_empty() {
+        // whitespace alone does not decide: wait for the first other byte
+        if parts.collect || parts.arguments.trim_start().is_empty() {
             return out;
         }
         if parts.name.is_empty()
@@ -1883,18 +1924,23 @@ fn handle_sse_line(
         .as_str()
         .or(v["choices"][0]["text"].as_str())
         .unwrap_or("");
+    // Content first: it ends a streamed call (it is not part of the block).
+    let mut texts: Vec<String> = Vec::new();
+    if !text.is_empty() {
+        texts.extend(st.close_open_call());
+        texts.push(text.to_string());
+    }
     // Structured tool calls arrive as OpenAI delta.tool_calls fragments
     // (index + id + function.name + function.arguments pieces, usually
     // without delta.content); a call's arguments go out as they arrive (see
     // SseState::tool_call_piece), after any content in the same event.
     let mut active = false;
-    let mut call_texts = Vec::new();
     if let Some(calls) = v["choices"][0]["delta"]["tool_calls"].as_array() {
         active = true;
         for call in calls {
             let idx = call["index"].as_u64().unwrap_or(0);
             let f = call.get("function");
-            call_texts.extend(st.tool_call_piece(
+            texts.extend(st.tool_call_piece(
                 idx,
                 f.and_then(|f| f["name"].as_str()),
                 f.and_then(|f| f["arguments"].as_str()),
@@ -1924,13 +1970,6 @@ fn handle_sse_line(
     // Empty chunks carry no content; a stop-only chunk only updates the
     // recorded finish_reason (emitted on the [DONE] final). Anything that
     // carried real upstream activity still pings the stall clock.
-    // Content after a streamed call follows its close, outside the block.
-    let mut texts: Vec<String> = Vec::new();
-    if !text.is_empty() {
-        texts.extend(st.close_open_call());
-        texts.push(text.to_string());
-    }
-    texts.extend(call_texts);
     if texts.is_empty() {
         if active {
             send(Ok((tid.clone(), Chunk::progress(tid.clone()))));
@@ -2230,12 +2269,111 @@ mod tests {
             ),
             (args(&["--reasoning-format"]), None, Inline, "--llama-args"),
             (args(&[]), Some("fancy"), Inline, "LLAMA_ARG_THINK"),
+            // llama-server reads `_` as `-` in long flags
+            (
+                args(&["--reasoning_format", "none"]),
+                None,
+                Inline,
+                "--llama-args",
+            ),
+            (
+                args(&["--reasoning_format=none"]),
+                None,
+                Inline,
+                "--llama-args",
+            ),
+            (
+                args(&["--reasoning_format", "deepseek"]),
+                Some("none"),
+                Separated,
+                "--llama-args",
+            ),
             (args(&[]), Some(""), Inline, "LLAMA_ARG_THINK"),
         ] {
             let (got, why) = reasoning_placement(&extra, env);
             assert_eq!(got, want, "{extra:?} env={env:?}");
             assert!(why.contains(from), "{extra:?} env={env:?}: {why}");
         }
+    }
+
+    #[test]
+    fn chat_template_override_is_seen_in_args_and_env() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let no_env = |_: &str| None;
+        for (extra, from) in [
+            (args(&["--chat-template", "chatml"]), "--chat-template"),
+            (args(&["--chat-template=chatml"]), "--chat-template"),
+            (args(&["--chat_template", "chatml"]), "--chat-template"),
+            (
+                args(&["-fa", "on", "--chat-template-file", "t.jinja"]),
+                "--chat-template-file",
+            ),
+            (
+                args(&["--chat_template_file=t.jinja"]),
+                "--chat-template-file",
+            ),
+        ] {
+            let got = chat_template_override(&extra, &no_env);
+            assert!(
+                got.as_deref().is_some_and(|g| g.contains(from)),
+                "{extra:?}: {got:?}"
+            );
+        }
+        for key in ["LLAMA_ARG_CHAT_TEMPLATE", "LLAMA_ARG_CHAT_TEMPLATE_FILE"] {
+            let env = |k: &str| (k == key).then(|| "x".to_string());
+            let got = chat_template_override(&[], &env);
+            assert!(
+                got.as_deref().is_some_and(|g| g.contains(key)),
+                "{key}: {got:?}"
+            );
+        }
+        // other flags and env do not count; a value that looks like the
+        // flag is not the flag
+        let env = |k: &str| (k == "LLAMA_ARG_THINK").then(|| "none".to_string());
+        for extra in [
+            args(&[]),
+            args(&["--jinja", "-c", "512"]),
+            args(&["--alias", "--chat-template-x"]),
+        ] {
+            assert_eq!(chat_template_override(&extra, &env), None, "{extra:?}");
+        }
+    }
+
+    /// One event with both content and a call's first piece: the content
+    /// goes first, then the call opens, and [DONE] closes it once.
+    #[test]
+    fn sse_content_and_a_call_in_one_event_keep_their_order() {
+        let lines = [
+            r#"data: {"choices":[{"delta":{"content":"ok","tool_calls":[{"index":0,"function":{"name":"f","arguments":"{\"a\":1}"}}]}}]}"#.to_string(),
+            "data: [DONE]".into(),
+        ];
+        let (texts, _) = sse_texts(&lines, true);
+        assert_eq!(
+            texts.concat(),
+            r#"ok<tool_call>{"name":"f","arguments":{"a":1}}</tool_call>"#
+        );
+    }
+
+    /// A first arguments piece of only whitespace waits for the next one,
+    /// which decides; the whitespace stays in front of it.
+    #[test]
+    fn sse_whitespace_before_the_arguments_does_not_decide() {
+        let lines = [
+            tool_delta(0, Some("f"), Some(" ")),
+            tool_delta(0, None, Some("\n")),
+            tool_delta(0, None, Some("{\"a\":")),
+            tool_delta(0, None, Some("1}")),
+            "data: [DONE]".into(),
+        ];
+        let (texts, _) = sse_texts(&lines, true);
+        assert_eq!(
+            texts,
+            [
+                "<tool_call>{\"name\":\"f\",\"arguments\": \n{\"a\":",
+                "1}",
+                "}</tool_call>",
+            ]
+        );
     }
 
     fn collect(

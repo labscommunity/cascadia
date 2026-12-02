@@ -2189,6 +2189,51 @@ fn preflight_model_path(args: &WorkerArgs) -> Result<()> {
     Ok(())
 }
 
+/// The `--llama-args` the sycl-llama child is started with.
+fn llama_extra_args(args: &WorkerArgs) -> Vec<String> {
+    args.llama_args
+        .iter()
+        .filter(|a| !a.is_empty())
+        .cloned()
+        .collect()
+}
+
+/// What the API is told about a sycl-llama model's reasoning, read before
+/// the load: the template that decides whether it reasons (the GGUF's,
+/// unless the child renders another), and where llama-server puts the
+/// reasoning.
+struct SyclThinking {
+    /// The GGUF's `tokenizer.chat_template`, `None` when unreadable or when
+    /// the child renders another template.
+    engine_template: Option<String>,
+    /// Where a template override comes from, when there is one.
+    template_override: Option<String>,
+    placement: cascadia_engine_llamacpp::ReasoningPlacement,
+    placement_source: String,
+}
+
+fn sycl_thinking(
+    model: &std::path::Path,
+    extra_args: &[String],
+    env: &dyn Fn(&str) -> Option<String>,
+) -> SyclThinking {
+    let (placement, placement_source) = cascadia_engine_llamacpp::reasoning_placement(
+        extra_args,
+        env("LLAMA_ARG_THINK").as_deref(),
+    );
+    // the child renders another template: the GGUF's says nothing about it
+    let template_override = cascadia_engine_llamacpp::chat_template_override(extra_args, env);
+    SyclThinking {
+        engine_template: template_override
+            .is_none()
+            .then(|| cascadia_engine_llamacpp::gguf::read_chat_template(model))
+            .flatten(),
+        template_override,
+        placement,
+        placement_source,
+    }
+}
+
 /// `prefix_cache_bytes` is resolved by the caller before the model loads (see
 /// [`cmd_worker`]); only the qwen35 arm has anywhere to put it.
 fn build_builder(args: &WorkerArgs, prefix_cache_bytes: usize) -> Result<Box<dyn Builder>> {
@@ -2406,12 +2451,7 @@ fn build_builder(args: &WorkerArgs, prefix_cache_bytes: usize) -> Result<Box<dyn
                      (device weight streaming; ~8 GB/s / model_GB decode, KV still reserved)"
                 );
             }
-            let extra_args: Vec<String> = args
-                .llama_args
-                .iter()
-                .filter(|a| !a.is_empty())
-                .cloned()
-                .collect();
+            let extra_args = llama_extra_args(args);
             validate_extra_args(&extra_args, args.llama_mtp).map_err(|e| anyhow!("{e}"))?;
             Ok(Box::new(LlamaCppBuilder::new(LlamaCppConfig {
                 llama_bin: bin,
@@ -3334,45 +3374,46 @@ async fn cmd_worker(args: WorkerArgs) -> Result<()> {
         // The GGUF's own template is read only so the API knows whether the
         // model reasons before a tool call; the child still renders it.
         if args.engine == EngineKind::SyclLlama {
-            cfg.engine_template = cascadia_engine_llamacpp::gguf::read_chat_template(
+            let env = |k: &str| std::env::var_os(k).map(|v| v.to_string_lossy().into_owned());
+            let t = sycl_thinking(
                 std::path::Path::new(&args.model),
+                &llama_extra_args(&args),
+                &env,
             );
-            match &cfg.engine_template {
-                Some(t) => info!(
+            match (&t.engine_template, &t.template_override) {
+                (_, Some(from)) => info!(
                     model = %args.model,
-                    bytes = t.len(),
+                    %from,
+                    "llama-server renders a chat template other than the GGUF's; the model is \
+                     assumed to reason when its reasoning stays in the text"
+                ),
+                (Some(tmpl), None) => info!(
+                    model = %args.model,
+                    bytes = tmpl.len(),
                     "read tokenizer.chat_template from the GGUF; used only to decide \
                      whether the model reasons, llama-server renders the prompt"
                 ),
-                None => info!(
+                (None, None) => info!(
                     model = %args.model,
                     "no tokenizer.chat_template readable in the GGUF; the model is assumed \
                      to reason when its reasoning stays in the text"
                 ),
             }
-            // llama-server keeps reasoning out of the text it streams unless
-            // its --reasoning-format says otherwise; only reasoning in the
-            // text can hold a drafted tool call for the API to guard against.
-            let think_env =
-                std::env::var_os("LLAMA_ARG_THINK").map(|v| v.to_string_lossy().into_owned());
-            let (placement, source) = cascadia_engine_llamacpp::reasoning_placement(
-                &args.llama_args,
-                think_env.as_deref(),
-            );
-            cfg.engine_separates_reasoning =
-                placement == cascadia_engine_llamacpp::ReasoningPlacement::Separated;
-            match placement {
+            match t.placement {
                 cascadia_engine_llamacpp::ReasoningPlacement::Separated => info!(
-                    %source,
+                    source = %t.placement_source,
                     "llama-server returns reasoning apart from the text: tool calls stream \
                      without waiting for </think>"
                 ),
                 cascadia_engine_llamacpp::ReasoningPlacement::Inline => info!(
-                    %source,
+                    source = %t.placement_source,
                     "llama-server leaves reasoning inline in the text: tool calls drafted \
                      inside <think> are guarded by the chat template's thinking rule"
                 ),
             }
+            cfg.engine_separates_reasoning =
+                t.placement == cascadia_engine_llamacpp::ReasoningPlacement::Separated;
+            cfg.engine_template = t.engine_template;
         }
         cfg.engine_name = engine_name(args.engine).to_owned();
         // Chat's pool and decision admission, sized and checked before the model load.
@@ -5685,6 +5726,92 @@ mod tests {
 #[cfg(test)]
 mod sycl_llama_flag_tests {
     use super::*;
+
+    /// A GGUF v3 header holding only `tokenizer.chat_template`.
+    fn gguf_with_template(dir: &std::path::Path, template: &str) -> std::path::PathBuf {
+        let mut b = b"GGUF".to_vec();
+        b.extend(3u32.to_le_bytes());
+        b.extend(0u64.to_le_bytes());
+        b.extend(1u64.to_le_bytes());
+        let key = "tokenizer.chat_template";
+        b.extend((key.len() as u64).to_le_bytes());
+        b.extend(key.as_bytes());
+        b.extend(8u32.to_le_bytes());
+        b.extend((template.len() as u64).to_le_bytes());
+        b.extend(template.as_bytes());
+        let path = dir.join("m.gguf");
+        std::fs::write(&path, b).unwrap();
+        path
+    }
+
+    /// The sycl-llama wiring: `--llama-args` (as the child gets them) and
+    /// `LLAMA_ARG_THINK` decide where reasoning goes, and a template the
+    /// child renders instead of the GGUF's clears the engine template.
+    #[test]
+    fn sycl_thinking_reads_the_args_the_env_and_a_template_override() {
+        use cascadia_engine_llamacpp::ReasoningPlacement::{Inline, Separated};
+        let dir = tempfile::tempdir().unwrap();
+        let model = gguf_with_template(dir.path(), "{{ messages }}</think>");
+        let argv = |a: &[&str]| -> Vec<String> {
+            let a = worker_args(
+                &[
+                    &[
+                        "cascadia",
+                        "worker",
+                        "--rank",
+                        "0",
+                        "--total",
+                        "1",
+                        "--model",
+                        "m.gguf",
+                        "--engine",
+                        "sycl-llama",
+                    ][..],
+                    a,
+                ]
+                .concat(),
+            );
+            llama_extra_args(&a)
+        };
+        let env_of = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| v.to_string())
+            }
+        };
+        let t = sycl_thinking(&model, &argv(&[]), &env_of(&[]));
+        assert_eq!(t.placement, Separated);
+        assert_eq!(t.engine_template.as_deref(), Some("{{ messages }}</think>"));
+        assert!(t.template_override.is_none());
+        let t = sycl_thinking(&model, &argv(&[]), &env_of(&[("LLAMA_ARG_THINK", "none")]));
+        assert_eq!(t.placement, Inline, "{}", t.placement_source);
+        let t = sycl_thinking(
+            &model,
+            &argv(&["--llama-args", "--reasoning_format deepseek"]),
+            &env_of(&[("LLAMA_ARG_THINK", "none")]),
+        );
+        assert_eq!(t.placement, Separated, "{}", t.placement_source);
+        for (args, env) in [
+            (
+                argv(&["--llama-args", "--chat-template chatml"]),
+                env_of(&[]),
+            ),
+            (
+                argv(&["--llama-args", "--chat_template_file=t.jinja"]),
+                env_of(&[]),
+            ),
+            (
+                argv(&[]),
+                env_of(&[("LLAMA_ARG_CHAT_TEMPLATE_FILE", "t.jinja")]),
+            ),
+        ] {
+            let t = sycl_thinking(&model, &args, &env);
+            assert_eq!(t.engine_template, None, "{args:?}");
+            assert!(t.template_override.is_some(), "{args:?}");
+        }
+    }
 
     fn run_args(argv: &[&str]) -> RunArgs {
         let cli = Cli::try_parse_from(argv).expect("parse run argv");

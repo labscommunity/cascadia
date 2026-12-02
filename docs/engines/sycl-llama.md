@@ -378,23 +378,32 @@ runs within 2.5% of the median). Chart: [fig17](../perf/sycl-elastic/fig17_mtp.p
   a malformed object, or a name absent from `tools` is rejected with a 400
   before the request reaches the engine. The child's streamed `delta.tool_calls` fragments
   are passed on as `<tool_call>` text as they arrive: a call goes out as
-  `{"name":…,"arguments":` once its first arguments piece opens a JSON
-  object, then each later piece, then `}</tool_call>` when the next call, the
-  content, or the end of the stream comes. A call whose arguments do not open
-  an object (or are empty), and any call after one, is re-assembled and sent
-  whole before the final chunk, its arguments as a string when they are not
-  JSON. A stream that ends inside a call's arguments adds nothing, so the API
-  ends that call cut short as it does for any engine. Streaming and
-  non-streaming clients get the same structured `tool_calls` the API produces
-  for other engines, and a streamed call's arguments arrive in pieces.
+  `{"name":…,"arguments":` once its first arguments piece that is not only
+  whitespace opens a JSON object, then each later piece. When the next call,
+  content, or the end of the stream comes, `}</tool_call>` closes it if its
+  arguments are complete JSON; if they are not (the child stopped inside
+  them), nothing is added and the call stays cut. A cut call never fires: a
+  streamed reply keeps the arguments sent so far and finishes `stop` or
+  `length`, never `tool_calls`, and a non-streamed reply returns the text as
+  written (`<tool_call>` included) in `content`, as for any engine. A call
+  whose arguments do not open an object (or are empty), and any call after
+  one, is re-assembled and sent whole before the final chunk, its arguments
+  as a string when they are not JSON. Streaming and non-streaming clients get
+  the same structured `tool_calls` the API produces for other engines, and a
+  streamed call's arguments arrive in pieces.
   Whether a call can be drafted inside reasoning depends on the child's
-  `--reasoning-format` (`--llama-args`, else `LLAMA_ARG_THINK`, else `auto`):
-  `auto` and `deepseek` put reasoning in `reasoning_content`, which never
-  reaches the text, so no call waits for `</think>`; `none`,
-  `deepseek-legacy` or an unknown value leave `<think>…</think>` in the text,
-  and the API then guards calls by the GGUF's `tokenizer.chat_template` (read
-  at load from the file `--model` names, a split GGUF's first shard, only for
-  this; the prompt is still rendered by the child alone). The startup log
+  `--reasoning-format` (from `--llama-args`, `--reasoning_format` too, else
+  `LLAMA_ARG_THINK`, else `auto`): `auto` and `deepseek` put reasoning in
+  `reasoning_content`, which never reaches the text, so no call waits for
+  `</think>`; `none` and `deepseek-legacy` leave `<think>…</think>` in the
+  text (llama-server refuses to start with any other value; the engine counts
+  one as inline, to keep the guard on). With reasoning in the text the API
+  guards calls by the GGUF's `tokenizer.chat_template` (read at load from the
+  file `--model` names, a split GGUF's first shard, only for this; the prompt
+  is still rendered by the child alone). When the child renders another
+  template (`--chat-template` or `--chat-template-file` in `--llama-args`, or
+  `LLAMA_ARG_CHAT_TEMPLATE` / `LLAMA_ARG_CHAT_TEMPLATE_FILE`), the GGUF's is
+  not used and the model is assumed to reason. The startup log
   says which applies and why. Multimodal parts are not
   plumbed; `prompt` remains the fallback for non-chat engines.
 The API uses the child's final completion-token count when available, including

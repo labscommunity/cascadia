@@ -11325,6 +11325,8 @@ level={{ effort_map[eff] }}";
         pending: Option<(cascadia_types::TaskId, usize)>,
         /// Every task submitted, as the engine received it.
         seen: Arc<std::sync::Mutex<Vec<GenerationTask>>>,
+        /// The final chunk's finish reason.
+        finish: cascadia_types::FinishReason,
     }
 
     impl cascadia_engine::Engine for GatedEngine {
@@ -11351,7 +11353,7 @@ level={{ effort_map[eff] }}";
                 Chunk::error(&id, "gated engine failure")
             } else {
                 Chunk::final_marker(&id, "")
-                    .with_finish_reason(cascadia_types::FinishReason::Stop)
+                    .with_finish_reason(self.finish)
                     .with_prompt_tokens(5)
                     .with_completion_tokens(self.parts.len() as u32)
             };
@@ -11427,6 +11429,16 @@ level={{ effort_map[eff] }}";
         fail: bool,
         cfg: Config,
     ) -> (Router, Arc<std::sync::atomic::AtomicBool>, SeenTasks) {
+        gated_app_finish(parts, fail, cascadia_types::FinishReason::Stop, cfg).await
+    }
+
+    /// [`gated_app_cfg`] whose engine ends with `finish`.
+    async fn gated_app_finish(
+        parts: &[&str],
+        fail: bool,
+        finish: cascadia_types::FinishReason,
+        cfg: Config,
+    ) -> (Router, Arc<std::sync::atomic::AtomicBool>, SeenTasks) {
         let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let seen = SeenTasks::default();
         let runner = Runner::new(Box::new(GatedBuilder(GatedEngine {
@@ -11435,6 +11447,7 @@ level={{ effort_map[eff] }}";
             fail,
             pending: None,
             seen: seen.clone(),
+            finish,
         })));
         runner
             .start(
@@ -12269,6 +12282,61 @@ level={{ effort_map[eff] }}";
             let (_, _, args, _) = sycl_stream(&[&after], QWEN25_LIKE_TEMPLATE, true, None).await;
             assert_eq!(args, [value], "{raw}");
         }
+    }
+
+    /// A non-streamed reply cut inside a call's arguments (`length`) fires
+    /// no call: the client gets the text as written, `<tool_call>` and all,
+    /// in `content`, finish `length`. That is what every engine's cut-off
+    /// call gives (`build_choice` finds no complete block), and since the
+    /// sycl-llama engine passes llama-server's arguments on as they come it
+    /// gives the same. (It used to re-encode the cut call as a whole block
+    /// with string arguments, which parsed as a call.)
+    #[tokio::test]
+    async fn a_non_streamed_reply_cut_inside_a_call_returns_its_text() {
+        let parts = [
+            r#"<tool_call>{"name":"get_weather","arguments":{"city":"#,
+            r#""Pa"#,
+        ];
+        let other_engine = Config {
+            chat_template: ChatTemplateConfig {
+                template: Some(PLAIN_TEMPLATE.into()),
+                bos_token: None,
+                eos_token: None,
+            },
+            ..Config::default()
+        };
+        let sycl = |separated| Config {
+            engine_applies_template: true,
+            engine_template: Some(QWEN25_LIKE_TEMPLATE.into()),
+            engine_separates_reasoning: separated,
+            ..Config::default()
+        };
+        let mut replies = Vec::new();
+        for cfg in [other_engine, sycl(true), sycl(false)] {
+            let (app, release, _) =
+                gated_app_finish(&parts, false, cascadia_types::FinishReason::Length, cfg).await;
+            release.store(true, Ordering::SeqCst);
+            let mut payload = weather_stream_payload(None);
+            payload["stream"] = false.into();
+            let (status, body) = post_text(app, "/v1/chat/completions", &payload).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let v: Value = serde_json::from_str(&body).unwrap();
+            let choice = v["choices"][0].clone();
+            assert_eq!(choice["finish_reason"], "length", "{body}");
+            assert!(
+                choice["message"]
+                    .get("tool_calls")
+                    .is_none_or(Value::is_null),
+                "{body}"
+            );
+            assert_eq!(choice["message"]["content"], parts.concat(), "{body}");
+            replies.push(choice);
+        }
+        assert_eq!(replies[0], replies[1]);
+        assert_eq!(replies[0], replies[2]);
+        // the old re-encoded block for the same cut call did parse as one
+        let old = r#"<tool_call>{"arguments":"{\"city\":\"Pa","name":"get_weather"}</tool_call>"#;
+        assert!(parse_tool_calls(old).is_some());
     }
 
     /// The engine template decides thinking only: the task llama-server
