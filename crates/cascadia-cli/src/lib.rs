@@ -2074,9 +2074,10 @@ fn ovgenai_chat_template(model: &str) -> cascadia_api::ChatTemplateConfig {
 }
 
 /// Whether ov-genai receives prompts the API already templated. Only when the
-/// template also parses: an unparseable one leaves the API on its legacy
-/// formatter (the last message's text, no chat markers), and ov-genai must then
-/// apply its own template instead of being told to skip it.
+/// template parses and renders the smoke cases ([`cascadia_api::check_chat_template`]):
+/// otherwise the API falls back to its legacy formatter (the last message's
+/// text, no chat markers), and ov-genai must then apply its own template
+/// instead of being told to skip it.
 fn ovgenai_prompt_pretemplated(cfg: &cascadia_api::ChatTemplateConfig) -> bool {
     cfg.template
         .as_deref()
@@ -5767,7 +5768,8 @@ mod tests {
     }
 
     /// ov-genai is told to skip its own chat template only when the API will
-    /// really render one: a template file that fails to parse must not count.
+    /// really render one: a template file that fails to parse or to render
+    /// must not count.
     #[test]
     fn ovgenai_pretemplated_only_when_template_parses() {
         let cfg = |t: Option<&str>| cascadia_api::ChatTemplateConfig {
@@ -5782,6 +5784,10 @@ mod tests {
         // so ov-genai has to keep applying its own template.
         assert!(!ovgenai_prompt_pretemplated(&cfg(Some(
             "{% no_such_statement %}"
+        ))));
+        // Parses, but fails to render: the API falls back the same way.
+        assert!(!ovgenai_prompt_pretemplated(&cfg(Some(
+            "{{ messages[0].content.missing.deeper }}"
         ))));
         // HF's generation tags (Qwen3.8) parse now, so they count.
         assert!(ovgenai_prompt_pretemplated(&cfg(Some(
