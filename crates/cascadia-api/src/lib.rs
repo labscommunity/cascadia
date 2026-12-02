@@ -342,6 +342,11 @@ pub struct Config {
     pub defer_template_on_thinking: bool,
     /// See [`AppState::engine_applies_template`]. Set by the CLI for sycl-llama.
     pub engine_applies_template: bool,
+    /// The engine's own chat template (sycl-llama: the GGUF's
+    /// `tokenizer.chat_template`), read only to decide thinking
+    /// ([`AppState::thinks`], [`AppState::thinking_switch`]) when
+    /// `chat_template` has none; never rendered.
+    pub engine_template: Option<String>,
     /// See [`MarkerDialect`]; the CLI loads it with [`MarkerDialect::load`].
     pub marker_dialect: Option<MarkerDialect>,
     /// See [`AppState::decisions`]; the CLI loads it with [`decisions::DecisionService::load`].
@@ -426,6 +431,7 @@ impl Default for Config {
             chat_template: ChatTemplateConfig::default(),
             defer_template_on_thinking: false,
             engine_applies_template: false,
+            engine_template: None,
             marker_dialect: None,
             decisions: None,
             decision_dump: None,
@@ -801,6 +807,15 @@ fn make_router_inner(
     )
 }
 
+/// The template that decides whether the model reasons: the API's own,
+/// else the engine's ([`Config::engine_template`]).
+fn thinking_template(cfg: &Config) -> Option<&str> {
+    cfg.chat_template
+        .template
+        .as_deref()
+        .or(cfg.engine_template.as_deref())
+}
+
 /// [`make_router_inner`] over a given [`stream_shape::LiveStreams`],
 /// which tests read.
 fn make_router_with_live(
@@ -846,13 +861,10 @@ fn make_router_with_live(
         defer_template_on_thinking: cfg.defer_template_on_thinking,
         engine_applies_template: cfg.engine_applies_template,
         effort_words: false,
-        thinks: tool_stream::model_thinks(
-            cfg.chat_template.template.as_deref(),
-            cfg.marker_dialect.is_some(),
-        ),
-        thinking_switch: tool_stream::template_reads_thinking_flag(
-            cfg.chat_template.template.as_deref(),
-        ),
+        // The engine's own template (sycl-llama's GGUF) stands in only here,
+        // when the API has none: it decides thinking, never the render.
+        thinks: tool_stream::model_thinks(thinking_template(&cfg), cfg.marker_dialect.is_some()),
+        thinking_switch: tool_stream::template_reads_thinking_flag(thinking_template(&cfg)),
         marker_dialect: cfg.marker_dialect.clone(),
         ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         decisions: cfg.decisions.clone(),
@@ -871,6 +883,13 @@ fn make_router_with_live(
     if state.effort_words {
         info!(
             "chat_template distinguishes OpenAI reasoning_effort words; passing the caller's own"
+        );
+    }
+    if cfg.chat_template.template.is_none() && cfg.engine_template.is_some() {
+        info!(
+            thinks = state.thinks,
+            reads_enable_thinking = state.thinking_switch,
+            "thinking decided from the engine's own chat template (not rendered here)"
         );
     }
     // Register the label-less metric families up-front so a scrape before
@@ -11290,11 +11309,14 @@ level={{ effort_map[eff] }}";
         release: Arc<std::sync::atomic::AtomicBool>,
         fail: bool,
         pending: Option<(cascadia_types::TaskId, usize)>,
+        /// Every task submitted, as the engine received it.
+        seen: Arc<std::sync::Mutex<Vec<GenerationTask>>>,
     }
 
     impl cascadia_engine::Engine for GatedEngine {
         fn warmup(&mut self) {}
         fn submit(&mut self, task: GenerationTask) -> cascadia_engine::EngineResult<()> {
+            self.seen.lock().unwrap().push(task.clone());
             self.pending = Some((task.task_id, 0));
             Ok(())
         }
@@ -11369,20 +11391,6 @@ level={{ effort_map[eff] }}";
         fail: bool,
         template: &str,
     ) -> (Router, Arc<std::sync::atomic::AtomicBool>) {
-        let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let runner = Runner::new(Box::new(GatedBuilder(GatedEngine {
-            parts: parts.iter().map(|p| (*p).to_owned()).collect(),
-            release: release.clone(),
-            fail,
-            pending: None,
-        })));
-        runner
-            .start(
-                PeerLayout::single_stage(),
-                ShardSpec::single_stage("mock-model", "CPU"),
-            )
-            .await
-            .unwrap();
         let cfg = Config {
             chat_template: ChatTemplateConfig {
                 template: Some(template.into()),
@@ -11391,10 +11399,109 @@ level={{ effort_map[eff] }}";
             },
             ..Config::default()
         };
+        let (app, release, _) = gated_app_cfg(parts, fail, cfg).await;
+        (app, release)
+    }
+
+    /// Tasks a [`GatedEngine`] received.
+    type SeenTasks = Arc<std::sync::Mutex<Vec<GenerationTask>>>;
+
+    /// [`gated_app`] with config `cfg`; also returns the tasks the engine
+    /// receives.
+    async fn gated_app_cfg(
+        parts: &[&str],
+        fail: bool,
+        cfg: Config,
+    ) -> (Router, Arc<std::sync::atomic::AtomicBool>, SeenTasks) {
+        let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = SeenTasks::default();
+        let runner = Runner::new(Box::new(GatedBuilder(GatedEngine {
+            parts: parts.iter().map(|p| (*p).to_owned()).collect(),
+            release: release.clone(),
+            fail,
+            pending: None,
+            seen: seen.clone(),
+        })));
+        runner
+            .start(
+                PeerLayout::single_stage(),
+                ShardSpec::single_stage("mock-model", "CPU"),
+            )
+            .await
+            .unwrap();
         (
             make_router_with_config(Arc::new(runner), "mock-model", cfg),
             release,
+            seen,
         )
+    }
+
+    /// A router over a [`GatedEngine`] that renders the model's own template,
+    /// as sycl-llama's llama-server does: the API has no template to render,
+    /// and `engine_template` is the one read from the GGUF. Released, so the
+    /// engine runs to its end.
+    async fn engine_template_app(
+        parts: &[&str],
+        engine_template: Option<&str>,
+    ) -> (Router, SeenTasks) {
+        let cfg = Config {
+            engine_applies_template: true,
+            engine_template: engine_template.map(str::to_owned),
+            ..Config::default()
+        };
+        let (app, release, seen) = gated_app_cfg(parts, false, cfg).await;
+        release.store(true, Ordering::SeqCst);
+        (app, seen)
+    }
+
+    /// A Qwen2.5-Instruct-like GGUF template: tools, no reasoning block.
+    const QWEN25_LIKE_TEMPLATE: &str = "{%- if tools %}<|im_start|>system\n<tools>\
+        {%- for tool in tools %}{{ tool | tojson }}{%- endfor %}</tools>\n\
+        <tool_call>{\"name\": <function-name>, \"arguments\": <args-json-object>}</tool_call>\
+        <|im_end|>\n{%- endif %}{%- for m in messages %}<|im_start|>{{ m.role }}\n\
+        {{ m.content }}<|im_end|>\n{%- endfor %}<|im_start|>assistant\n";
+
+    /// A Qwen3-like GGUF template: reasons in `<think>…</think>` and turns
+    /// it off with `enable_thinking`.
+    const QWEN3_LIKE_TEMPLATE: &str = "{%- for m in messages %}<|im_start|>{{ m.role }}\n\
+        {%- if m.reasoning_content %}<think>\n{{ m.reasoning_content }}\n</think>\n\n{%- endif %}\
+        {{ m.content }}<|im_end|>\n{%- endfor %}<|im_start|>assistant\n\
+        {%- if enable_thinking is defined and enable_thinking is false %}<think>\n\n</think>\n\n{%- endif %}";
+
+    /// The Hermes call of
+    /// [`streaming_tool_call_arguments_arrive_as_they_are_generated`], over
+    /// four engine chunks.
+    const CALL_IN_PIECES: [&str; 4] = [
+        r#"<tool_call>{"name": "get_weather", "arguments": {"#,
+        r#""city": "#,
+        r#""Paris", "days": 3"#,
+        "}}</tool_call>",
+    ];
+
+    /// The streamed deltas that carry part of a call's arguments.
+    fn argument_deltas(events: &[Value]) -> usize {
+        events
+            .iter()
+            .filter_map(|e| e["choices"][0]["delta"]["tool_calls"].as_array())
+            .flatten()
+            .filter(|c| {
+                c["function"]["arguments"]
+                    .as_str()
+                    .is_some_and(|a| !a.is_empty())
+            })
+            .count()
+    }
+
+    /// A streamed `get_weather` tool request, `enable_thinking` as given.
+    fn weather_stream_payload(thinking: Option<bool>) -> Value {
+        let mut payload = serde_json::json!({"model": "mock-model",
+            "messages": [{"role": "user", "content": "hi"}], "stream": true,
+            "tools": [{"type": "function", "function": {"name": "get_weather"}},
+                      {"type": "function", "function": {"name": "rm"}}]});
+        if let Some(on) = thinking {
+            payload["enable_thinking"] = on.into();
+        }
+        payload
     }
 
     fn tool_stream_request() -> Request<Body> {
@@ -11935,6 +12042,109 @@ level={{ effort_map[eff] }}";
                 };
                 assert_eq!(names, want, "{ctx}");
             }
+        }
+    }
+
+    /// sycl-llama: llama-server renders the GGUF's own template, so the API
+    /// has none of its own. The GGUF template read at load tells it a
+    /// Qwen2.5-like model has no reasoning block, so a call's arguments
+    /// stream as they are generated. Without it the API cannot tell, and
+    /// holds the call to the end of the reply, as before.
+    #[tokio::test]
+    async fn an_engine_template_without_reasoning_streams_arguments_in_pieces() {
+        for (engine_template, pieces) in [(Some(QWEN25_LIKE_TEMPLATE), true), (None, false)] {
+            let ctx = format!("engine_template={}", engine_template.is_some());
+            let (app, _) = engine_template_app(&CALL_IN_PIECES, engine_template).await;
+            let (status, text) =
+                post_text(app, "/v1/chat/completions", &weather_stream_payload(None)).await;
+            assert_eq!(status, StatusCode::OK, "{ctx}: {text}");
+            let events = sse_events(&text);
+            let deltas = argument_deltas(&events);
+            if pieces {
+                assert!(deltas > 1, "{ctx}: arguments in pieces: {text}");
+            } else {
+                assert_eq!(deltas, 1, "{ctx}: arguments whole at the end: {text}");
+            }
+            let calls = stream_calls(&events);
+            assert_eq!(calls.len(), 1, "{ctx}: {text}");
+            assert_eq!(calls[0].1, "get_weather", "{ctx}");
+            assert_eq!(
+                serde_json::from_str::<Value>(&calls[0].2).unwrap(),
+                serde_json::json!({"city": "Paris", "days": 3}),
+                "{ctx}: {text}"
+            );
+            assert_eq!(finish_reasons(&events), ["tool_calls"], "{ctx}: {text}");
+        }
+    }
+
+    /// sycl-llama with a Qwen3-like GGUF template: `enable_thinking: false`
+    /// streams a call's arguments as they come, and the default (reasoning
+    /// on) still sends nothing drafted inside `<think>`, only the call after
+    /// `</think>`.
+    #[tokio::test]
+    async fn an_engine_template_that_reasons_guards_calls_until_think_closes() {
+        let (app, _) = engine_template_app(&CALL_IN_PIECES, Some(QWEN3_LIKE_TEMPLATE)).await;
+        let (status, text) = post_text(
+            app,
+            "/v1/chat/completions",
+            &weather_stream_payload(Some(false)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let events = sse_events(&text);
+        assert!(argument_deltas(&events) > 1, "arguments in pieces: {text}");
+        assert_eq!(finish_reasons(&events), ["tool_calls"], "{text}");
+
+        for thinking in [None, Some(true)] {
+            let ctx = format!("thinking={thinking:?}");
+            let (app, _) = engine_template_app(&DRAFT_THEN_CALL, Some(QWEN3_LIKE_TEMPLATE)).await;
+            let (status, text) = post_text(
+                app,
+                "/v1/chat/completions",
+                &weather_stream_payload(thinking),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{ctx}: {text}");
+            let events = sse_events(&text);
+            let calls = stream_calls(&events);
+            let names: Vec<&str> = calls.iter().map(|c| c.1.as_str()).collect();
+            assert_eq!(names, ["get_weather"], "{ctx}: {text}");
+            assert_eq!(
+                serde_json::from_str::<Value>(&calls[0].2).unwrap(),
+                serde_json::json!({"city": "Paris"}),
+                "{ctx}: {text}"
+            );
+            assert_eq!(finish_reasons(&events), ["tool_calls"], "{ctx}: {text}");
+        }
+    }
+
+    /// The engine template decides thinking only: the task llama-server
+    /// receives (its fallback prompt, the structured turns, the tools, the
+    /// thinking flag) is the same with or without it, and the prompt is not
+    /// rendered through it.
+    #[tokio::test]
+    async fn an_engine_template_never_changes_what_the_engine_receives() {
+        let payload = serde_json::json!({"model": "mock-model", "stream": false,
+            "enable_thinking": false,
+            "messages": [{"role": "system", "content": "be brief"},
+                         {"role": "user", "content": "weather in Paris?"}],
+            "tools": [{"type": "function", "function": {"name": "get_weather"}}]});
+        let mut tasks = Vec::new();
+        for engine_template in [None, Some(QWEN25_LIKE_TEMPLATE), Some(QWEN3_LIKE_TEMPLATE)] {
+            let (app, seen) = engine_template_app(&["Sunny."], engine_template).await;
+            let (status, text) = post_text(app, "/v1/chat/completions", &payload).await;
+            assert_eq!(status, StatusCode::OK, "{text}");
+            let mut seen = seen.lock().unwrap().clone();
+            assert_eq!(seen.len(), 1);
+            tasks.push(seen.remove(0));
+        }
+        let first = tasks[0].clone();
+        assert!(!first.prompt.contains("<|im_start|>"), "{}", first.prompt);
+        assert_eq!(first.messages.len(), 2);
+        assert!(first.tools.is_some());
+        for mut task in tasks {
+            task.task_id = first.task_id.clone();
+            assert_eq!(task, first);
         }
     }
 

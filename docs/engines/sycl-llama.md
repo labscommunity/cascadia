@@ -379,7 +379,14 @@ runs within 2.5% of the median). Chart: [fig17](../perf/sycl-elastic/fig17_mtp.p
   before the request reaches the engine. The child's streamed `delta.tool_calls` fragments
   are re-assembled and emitted as `<tool_call>` text before the final chunk,
   so streaming and non-streaming clients get the same structured
-  `tool_calls` the API produces for other engines. Multimodal parts are not
+  `tool_calls` the API produces for other engines. At load the API reads the
+  GGUF's `tokenizer.chat_template` (from the file `--model` names; a split
+  GGUF's first shard) only to tell whether the model reasons in
+  `<think>…</think>` before a call and honours `enable_thinking`; the prompt
+  is still rendered by the child alone. When the template cannot be read, the
+  API assumes the model may reason. Either way a streamed call reaches the
+  client as a header plus one arguments fragment, since the call is passed on
+  whole at the end of the child's stream. Multimodal parts are not
   plumbed; `prompt` remains the fallback for non-chat engines.
 The API uses the child's final completion-token count when available, including
 reasoning and tool generation that does not appear as visible content. Tool-enabled

@@ -3331,6 +3331,26 @@ async fn cmd_worker(args: WorkerArgs) -> Result<()> {
         // forwards the structured turns + tools); the API-side render is
         // only a placeholder so tool requests are not refused here
         cfg.engine_applies_template = matches!(args.engine, EngineKind::SyclLlama);
+        // The GGUF's own template is read only so the API knows whether the
+        // model reasons before a tool call; the child still renders it.
+        if args.engine == EngineKind::SyclLlama {
+            cfg.engine_template = cascadia_engine_llamacpp::gguf::read_chat_template(
+                std::path::Path::new(&args.model),
+            );
+            match &cfg.engine_template {
+                Some(t) => info!(
+                    model = %args.model,
+                    bytes = t.len(),
+                    "read tokenizer.chat_template from the GGUF; used only to decide \
+                     whether the model reasons, llama-server renders the prompt"
+                ),
+                None => info!(
+                    model = %args.model,
+                    "no tokenizer.chat_template readable in the GGUF; tool calls are held \
+                     until the reply ends or closes a reasoning block"
+                ),
+            }
+        }
         cfg.engine_name = engine_name(args.engine).to_owned();
         // Chat's pool and decision admission, sized and checked before the model load.
         cfg.max_concurrent_requests = max_concurrent_requests;
