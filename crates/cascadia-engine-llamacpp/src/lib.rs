@@ -21,6 +21,8 @@
 //! decode scales as ~8.1 GB/s / model_GB; KV is still reserved (O2 open);
 //! fused ops and SYCL graphs are disabled while streaming; single-device.
 
+pub mod gguf;
+
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
