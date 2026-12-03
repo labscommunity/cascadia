@@ -473,6 +473,8 @@ pub struct WorkerArgs {
     /// Temperature for a request that sets none (0..=2). Default: the
     /// model's `generation_config.json`, else 1.0. `0` restores the old
     /// greedy default (and keeps sparse-moe speculative decoding on).
+    /// ov-runtime, ov-dist-spec, gemma4 and qwen35 decode greedily and read
+    /// no temperature or top_p.
     #[arg(long, value_name = "T")]
     pub default_temperature: Option<f32>,
 
@@ -1763,6 +1765,26 @@ fn resolve_generation_defaults(
             top_p: top_p_src,
         },
     )
+}
+
+/// The startup log's temperature / top_p source for an engine that decodes
+/// greedily (see [`sampling_log_label`]).
+const GREEDY_SAMPLING_LABEL: &str = "unused: this engine decodes greedily";
+
+/// The source the startup log names for the temperature / top_p default.
+/// ov-runtime, ov-dist-spec, gemma4 and qwen35 take the argmax and read
+/// neither, so for them it says so instead of naming a flag or
+/// `generation_config.json` value they never apply. Pure.
+fn sampling_log_label(engine: EngineKind, src: DefaultSource) -> &'static str {
+    match engine {
+        EngineKind::OvRuntime
+        | EngineKind::OvDistSpec
+        | EngineKind::Gemma4
+        | EngineKind::Qwen36Moe => GREEDY_SAMPLING_LABEL,
+        EngineKind::Mock | EngineKind::OvGenai | EngineKind::SparseMoe | EngineKind::SyclLlama => {
+            src.label()
+        }
+    }
 }
 
 /// The OpenAI temperature range, 0..=2.
@@ -3320,9 +3342,9 @@ async fn cmd_worker(args: WorkerArgs) -> Result<()> {
             max_tokens = defaults.max_tokens,
             max_tokens_source = sources.max_tokens.label(),
             temperature = defaults.temperature,
-            temperature_source = sources.temperature.label(),
+            temperature_source = sampling_log_label(args.engine, sources.temperature),
             top_p = defaults.top_p,
-            top_p_source = sources.top_p.label(),
+            top_p_source = sampling_log_label(args.engine, sources.top_p),
             context_window = ?defaults.context_window,
             "request defaults for unset max_tokens/temperature/top_p \
              (override: --default-max-tokens, --default-temperature, --default-top-p); \
@@ -6142,6 +6164,46 @@ mod generation_defaults_tests {
             DefaultSource::GenerationConfig.label(),
             "generation_config.json"
         );
+    }
+
+    /// ov-runtime, ov-dist-spec, gemma4 and qwen35 take the argmax and read
+    /// no temperature or top_p, so the startup log must not name a
+    /// generation_config.json (or flag) value as theirs.
+    #[test]
+    fn greedy_engines_log_greedy_decoding_not_a_sampling_source() {
+        let info = info_from_dir(&[(
+            "generation_config.json",
+            r#"{"temperature": 0.6, "top_p": 0.95}"#,
+        )]);
+        for engine in [
+            EngineKind::OvRuntime,
+            EngineKind::OvDistSpec,
+            EngineKind::Gemma4,
+            EngineKind::Qwen36Moe,
+        ] {
+            let w = worker(engine, "GPU");
+            let (_, s) = resolve(&w, info);
+            assert_eq!(s.temperature, DefaultSource::GenerationConfig);
+            for src in [s.temperature, s.top_p, DefaultSource::Fallback] {
+                assert_eq!(
+                    sampling_log_label(engine, src),
+                    GREEDY_SAMPLING_LABEL,
+                    "{engine:?}"
+                );
+            }
+        }
+        for engine in [
+            EngineKind::OvGenai,
+            EngineKind::SyclLlama,
+            EngineKind::SparseMoe,
+            EngineKind::Mock,
+        ] {
+            assert_eq!(
+                sampling_log_label(engine, DefaultSource::GenerationConfig),
+                "generation_config.json",
+                "{engine:?}"
+            );
+        }
     }
 
     #[test]
