@@ -894,7 +894,9 @@ pub struct RunArgs {
     pub default_max_tokens: Option<u32>,
 
     /// Temperature for a request that sets none (0..=2). Default: the model's
-    /// `generation_config.json`, else 1.0. See `cascadia worker --help`.
+    /// `generation_config.json`, else 1.0; sycl-llama leaves it to
+    /// llama-server, and ov-runtime, ov-dist-spec, gemma4 and qwen35 decode
+    /// greedily. See `cascadia worker --help`.
     #[arg(long, value_name = "T")]
     pub default_temperature: Option<f32>,
 
