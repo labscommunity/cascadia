@@ -502,8 +502,9 @@ fn default_prompt_token_limit(device: &str, model_path: &str, props: &[(String, 
     let cfg = std::fs::read_to_string(std::path::Path::new(model_path).join("config.json"))
         .ok()
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
-    // The same reader the API sizes answers by, so a prompt this accepts always leaves the
-    // API's window room to answer.
+    // The same reader the API sizes answers by. Only a prompt over the window is refused: one
+    // shorter leaves the API's window room to answer, and one exactly at it is accepted with
+    // no room left, so the API's window cut skips it and the engine bounds that answer.
     cfg.as_ref()
         .and_then(cascadia_types::context_window_of)
         .unwrap_or(0)
