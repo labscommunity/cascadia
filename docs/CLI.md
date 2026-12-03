@@ -271,7 +271,8 @@ context window still ends an answer where the prompt plus the answer fill it
     chunk that reaches it is the last.
   - sycl-llama asks `llama-server` for its running token count on every
     stream event (`timings_per_token`), so each chunk counts the tokens
-    generated since the last one and the first carries the prompt count. A
+    generated since the last one and the first carries the prompt count
+    (`prompt_n` + `cache_n`, so a prompt-cache hit counts the whole prompt). A
     `llama-server` that does not send those timings gives no counts, so the
     API cannot cut there: the answer is bounded by the default limit (the
     `--llama-ctx` window) and by `llama-server`, which bounds the KV itself

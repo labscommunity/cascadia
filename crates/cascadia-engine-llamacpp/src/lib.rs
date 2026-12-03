@@ -1500,6 +1500,8 @@ struct SseState {
     token_id: i64,
     finish_reason: Option<FinishReason>,
     prompt_tokens: Option<u32>,
+    /// The prompt from `timings`: `prompt_n` + `cache_n`, the whole prompt
+    /// even on a prompt-cache hit. Stands in until a `usage` chunk arrives.
     timings_prompt_tokens: Option<u32>,
     completion_tokens: Option<u32>,
     predicted_tokens: Option<u32>,
@@ -1610,8 +1612,12 @@ fn handle_sse_line(
     {
         st.prompt_tokens = Some(n);
     }
+    // `prompt_n` counts only the prompt tokens processed for this request; on
+    // a prompt-cache hit the rest are `cache_n` (absent on older builds), so
+    // the prompt is the two together.
     if let Some(n) = v["timings"]["prompt_n"]
         .as_u64()
+        .map(|n| n.saturating_add(v["timings"]["cache_n"].as_u64().unwrap_or(0)))
         .and_then(|n| u32::try_from(n).ok())
     {
         st.timings_prompt_tokens = Some(n);
@@ -2103,6 +2109,33 @@ mod tests {
         let (_go, out) = collect("data: [DONE]", &tid, &mut st);
         assert_eq!(out[0].as_ref().unwrap().1.prompt_tokens, Some(7));
         assert_eq!(out[0].as_ref().unwrap().1.completion_tokens, Some(38));
+    }
+
+    #[test]
+    fn sse_timings_prompt_count_includes_the_cached_prompt() {
+        // A prompt-cache hit: llama-server processes only the uncached tail
+        // (`prompt_n`) and reports the rest as `cache_n`; the prompt is both.
+        let tid = "t".to_string();
+        let mut st = SseState::default();
+        let (_go, out) = collect(
+            r#"data: {"choices":[{"delta":{"content":"Once"}}],"timings":{"cache_n":45,"prompt_n":1,"predicted_n":1}}"#,
+            &tid,
+            &mut st,
+        );
+        let first = &out[0].as_ref().unwrap().1;
+        assert_eq!(first.text, "Once");
+        assert_eq!(first.prompt_tokens, Some(46), "the window guard reads this");
+        // A stream with no usage chunk falls back to the same count.
+        let (_go, _out) = collect(
+            r#"data: {"choices":[{"delta":{},"finish_reason":"length"}],"timings":{"cache_n":45,"prompt_n":1,"predicted_n":2}}"#,
+            &tid,
+            &mut st,
+        );
+        let (_go, out) = collect("data: [DONE]", &tid, &mut st);
+        assert_eq!(
+            out.last().unwrap().as_ref().unwrap().1.prompt_tokens,
+            Some(46)
+        );
     }
 
     #[test]
