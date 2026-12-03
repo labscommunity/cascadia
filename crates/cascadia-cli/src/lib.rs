@@ -2056,10 +2056,14 @@ fn api_chat_template(engine: EngineKind, model: &str) -> cascadia_api::ChatTempl
 /// engine's text isn't the text the API matches stops against, so the engine
 /// must not end an answer at a `stop` match itself (a cancel still works).
 /// ov-genai hands out text only, so with a dialect it also keeps the special
-/// tokens in its decode, for the API to read the markers off the text.
+/// tokens in its decode, and the API reads the markers off the text
+/// (`in_text`); every other engine sends the ids and keeps the id-only read.
 fn model_marker_dialect(engine: EngineKind, model: &str) -> Option<cascadia_api::MarkerDialect> {
     let template = api_chat_template(engine, model).template;
-    cascadia_api::MarkerDialect::load(std::path::Path::new(model), template.as_deref())
+    let mut d =
+        cascadia_api::MarkerDialect::load(std::path::Path::new(model), template.as_deref())?;
+    d.in_text = engine == EngineKind::OvGenai;
+    Some(d)
 }
 
 /// Load a whole-model chat template for ov-genai, tolerating both layouts:
@@ -5072,9 +5076,12 @@ mod tests {
             (EngineKind::SparseMoe, "sparse-moe"),
         ] {
             let m = marker.path().to_str().unwrap();
-            assert!(
-                model_marker_dialect(engine, m).is_some(),
-                "{engine:?}: the fixture must give the API a marker dialect"
+            let d = model_marker_dialect(engine, m)
+                .expect("the fixture must give the API a marker dialect");
+            assert_eq!(
+                d.in_text,
+                engine == EngineKind::OvGenai,
+                "{engine:?}: only ov-genai's text carries the markers"
             );
             assert!(!built(engine, name, m), "{engine:?}: marker model");
             assert!(

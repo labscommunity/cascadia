@@ -421,9 +421,9 @@ impl Default for Config {
 /// keeps a single dialect.
 ///
 /// An engine that hands out text only (ov-genai) keeps the special tokens in
-/// its decode instead: [`MarkerFilter`] then reads the same markers off the
-/// text (the marker strings, also split across chunks) and drops the text of
-/// every other special token, as a stripped decode would.
+/// its decode instead ([`Self::in_text`]): [`MarkerFilter`] then reads the same
+/// markers off the text (the marker strings, also split across chunks) and
+/// drops the text of every other special token, as a stripped decode would.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MarkerDialect {
     pub message_model: i64,
@@ -434,6 +434,12 @@ pub struct MarkerDialect {
     /// The text of every other special token (`special: true` in
     /// `added_tokens_decoder`), dropped where it appears in chunk text.
     pub specials: Vec<String>,
+    /// The engine keeps special tokens in its text, so the markers are read
+    /// off the text. Off (the default from [`Self::load`]), only ids are read
+    /// and text passes as is: an engine that strips special tokens can only
+    /// carry `<|…|>` text the model wrote as ordinary tokens. The CLI sets it
+    /// for ov-genai.
+    pub in_text: bool,
 }
 
 /// The marker strings of a [`MarkerDialect`], in its field order.
@@ -513,6 +519,7 @@ impl MarkerDialect {
             end_message: need(MARKER_TEXTS[3])?,
             invoke_tool_json: need(MARKER_TEXTS[4])?,
             specials,
+            in_text: false,
         };
         info!(
             ?d,
@@ -702,8 +709,8 @@ impl MarkerFilter {
     /// Translate one chunk. Marker ids (empty text after special-token
     /// stripping) drive the state; other text is routed by the current state.
     /// A chunk carrying several ids (spec-decode) routes its text by the state
-    /// after all of them. Marker text in the chunk's text drives the state the
-    /// same way (see [`MarkerDialect`]).
+    /// after all of them. With [`MarkerDialect::in_text`], marker text in the
+    /// chunk's text drives the state the same way.
     pub fn feed(&mut self, chunk: &cascadia_types::Chunk) -> String {
         let mut out = String::new();
         let ids: Vec<i64> = if chunk.token_ids.is_empty() {
@@ -713,6 +720,12 @@ impl MarkerFilter {
         };
         let mut all_markers = !ids.is_empty();
         for id in ids {
+            if self.is_marker(id) {
+                // Held text came before this marker: it belongs to the
+                // state the marker ends.
+                let pending = std::mem::take(&mut self.pending);
+                self.route(&pending, &mut out);
+            }
             if !self.on_marker(id, &mut out) {
                 all_markers = false;
             }
@@ -720,8 +733,24 @@ impl MarkerFilter {
         if all_markers && chunk.text.is_empty() {
             return out;
         }
-        out.push_str(&self.feed_text(&chunk.text));
+        if self.d.in_text {
+            out.push_str(&self.feed_text(&chunk.text));
+        } else {
+            self.route(&chunk.text, &mut out);
+        }
         out
+    }
+
+    fn is_marker(&self, id: i64) -> bool {
+        let d = &self.d;
+        [
+            d.message_model,
+            d.content_text,
+            d.content_thinking,
+            d.end_message,
+            d.invoke_tool_json,
+        ]
+        .contains(&id)
     }
 
     /// Flush anything still withheld (the stream ended mid-header / mid-call,
@@ -10444,6 +10473,7 @@ level={{ effort_map[eff] }}";
             end_message: 200010,
             invoke_tool_json: 200049,
             specials: Vec::new(),
+            in_text: false,
         };
         let tok = |id: i64, text: &str| {
             let mut c = Chunk::token(String::from("t"), id, text.to_string());
@@ -10512,6 +10542,7 @@ level={{ effort_map[eff] }}";
                 "<|endoftext|>".into(),
                 "<|message_user|>".into(),
             ],
+            in_text: true,
         }
     }
 
@@ -10618,6 +10649,55 @@ level={{ effort_map[eff] }}";
         assert_eq!(
             parse_tool_calls(&all).unwrap()[0].function.name,
             "get_weather"
+        );
+    }
+
+    /// Id path: text held as a possible marker start, then an id-only
+    /// marker chunk: the held text stays in the state the marker ends.
+    #[test]
+    fn marker_filter_flushes_held_text_before_an_id_marker() {
+        use cascadia_types::Chunk;
+        let mut f = MarkerFilter::new(inkling_dialect());
+        let mut out = String::new();
+        for c in [
+            Chunk::token("t", 200001, ""),
+            Chunk::token("t", 200008, ""),
+            Chunk::token("t", 7, "so x <"),
+            Chunk::token("t", 200010, ""),
+            Chunk::token("t", 200001, ""),
+            Chunk::token("t", 200004, ""),
+            Chunk::token("t", 9, "The answer"),
+        ] {
+            out.push_str(&f.feed(&c));
+        }
+        out.push_str(&f.finish());
+        assert_eq!(out, "<think>so x <</think>The answer");
+    }
+
+    /// An id-sending engine (special tokens stripped, `in_text` off): `<|…|>`
+    /// text is what the model wrote and passes unchanged; only ids frame.
+    #[test]
+    fn marker_filter_without_in_text_reads_ids_only() {
+        use cascadia_types::Chunk;
+        let d = MarkerDialect {
+            in_text: false,
+            ..inkling_dialect()
+        };
+        let mut f = MarkerFilter::new(d);
+        let mut out = String::new();
+        for c in [
+            Chunk::token("t", 200001, ""),
+            Chunk::token("t", 200008, ""),
+            Chunk::token("t", 7, "a <|end_message|> b <|endoftext|> <"),
+            Chunk::token("t", 200010, ""),
+            Chunk::token("t", 9, "<|content_text|>x"),
+        ] {
+            out.push_str(&f.feed(&c));
+        }
+        out.push_str(&f.finish());
+        assert_eq!(
+            out,
+            "<think>a <|end_message|> b <|endoftext|> <</think><|content_text|>x"
         );
     }
 
@@ -13414,6 +13494,7 @@ level={{ effort_map[eff] }}";
                     end_message: 200010,
                     invoke_tool_json: 200049,
                     specials: vec!["<|content_model_end_sampling|>".into()],
+                    in_text: true,
                 }),
                 ..ScriptOpts::default()
             },
