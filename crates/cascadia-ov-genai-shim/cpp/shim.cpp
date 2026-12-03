@@ -301,10 +301,12 @@ static bool abandon_request(std::shared_ptr<ov::InferRequest>& req) noexcept {
 
 namespace {
 
-// A rendered chat template already starts with the model's BOS. GenAI's string
-// entry points encode their prompt with special tokens added, which prepends a
-// second one: a silently degraded prompt. Encode it the way GenAI encodes its
-// own rendered template instead.
+// A rendered chat template carries whatever BOS the template writes. GenAI's
+// string entry points encode their prompt with special tokens added, which
+// prepends a second one on a template that writes its own: a silently degraded
+// prompt. Encode it the way GenAI and Hugging Face encode their own rendered
+// template instead (no special tokens added; a template that writes no BOS
+// gets none).
 ov::genai::TokenizedInputs encode_templated(ov::genai::Tokenizer& tok, const std::string& prompt) {
     return tok.encode(prompt, ov::AnyMap{{"add_special_tokens", false}});
 }
