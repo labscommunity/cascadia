@@ -419,6 +419,11 @@ impl Default for Config {
 /// the textual delimiters every other served template uses (`<think>…</think>`,
 /// Hermes `<tool_call>{"name","arguments"}</tool_call>`), so the response side
 /// keeps a single dialect.
+///
+/// An engine that hands out text only (ov-genai) keeps the special tokens in
+/// its decode instead: [`MarkerFilter`] then reads the same markers off the
+/// text (the marker strings, also split across chunks) and drops the text of
+/// every other special token, as a stripped decode would.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MarkerDialect {
     pub message_model: i64,
@@ -426,7 +431,19 @@ pub struct MarkerDialect {
     pub content_thinking: i64,
     pub end_message: i64,
     pub invoke_tool_json: i64,
+    /// The text of every other special token (`special: true` in
+    /// `added_tokens_decoder`), dropped where it appears in chunk text.
+    pub specials: Vec<String>,
 }
+
+/// The marker strings of a [`MarkerDialect`], in its field order.
+const MARKER_TEXTS: [&str; 5] = [
+    "<|message_model|>",
+    "<|content_text|>",
+    "<|content_thinking|>",
+    "<|end_message|>",
+    "<|content_invoke_tool_json|>",
+];
 
 impl MarkerDialect {
     /// Read the marker ids from `<tok_dir>/tokenizer_config.json`
@@ -480,12 +497,22 @@ impl MarkerDialect {
             }
             id
         };
+        let mut specials: Vec<String> = table
+            .values()
+            .filter(|tok| tok.get("special").and_then(|v| v.as_bool()) == Some(true))
+            .filter_map(|tok| tok.get("content")?.as_str())
+            .filter(|t| !t.is_empty() && !MARKER_TEXTS.contains(t))
+            .map(str::to_owned)
+            .collect();
+        specials.sort();
+        specials.dedup();
         let d = Self {
-            message_model: need("<|message_model|>")?,
-            content_text: need("<|content_text|>")?,
-            content_thinking: need("<|content_thinking|>")?,
-            end_message: need("<|end_message|>")?,
-            invoke_tool_json: need("<|content_invoke_tool_json|>")?,
+            message_model: need(MARKER_TEXTS[0])?,
+            content_text: need(MARKER_TEXTS[1])?,
+            content_thinking: need(MARKER_TEXTS[2])?,
+            end_message: need(MARKER_TEXTS[3])?,
+            invoke_tool_json: need(MARKER_TEXTS[4])?,
+            specials,
         };
         info!(
             ?d,
@@ -516,16 +543,104 @@ pub struct MarkerFilter {
     mode: MarkerMode,
     header: String,
     tool_json: String,
+    /// Every special token's text with its marker id (`None`: dropped).
+    texts: Vec<(String, Option<i64>)>,
+    /// The bytes a special token's text starts with.
+    first_bytes: [bool; 256],
+    /// Chunk text that may be the start of a special token's text the next
+    /// chunk completes: held until it does, or doesn't.
+    pending: String,
 }
 
 impl MarkerFilter {
     pub fn new(d: MarkerDialect) -> Self {
+        let ids = [
+            d.message_model,
+            d.content_text,
+            d.content_thinking,
+            d.end_message,
+            d.invoke_tool_json,
+        ];
+        let texts: Vec<(String, Option<i64>)> = MARKER_TEXTS
+            .iter()
+            .zip(ids)
+            .map(|(t, id)| ((*t).to_owned(), Some(id)))
+            .chain(d.specials.iter().map(|t| (t.clone(), None)))
+            .filter(|(t, _)| !t.is_empty())
+            .collect();
+        let mut first_bytes = [false; 256];
+        for (t, _) in &texts {
+            first_bytes[t.as_bytes()[0] as usize] = true;
+        }
         Self {
             d,
             mode: MarkerMode::Idle,
             header: String::new(),
             tool_json: String::new(),
+            texts,
+            first_bytes,
+            pending: String::new(),
         }
+    }
+
+    /// Plain text, routed by the current state.
+    fn route(&mut self, text: &str, out: &mut String) {
+        match self.mode {
+            MarkerMode::Header => self.header.push_str(text),
+            MarkerMode::Tool => self.tool_json.push_str(text),
+            _ => out.push_str(text),
+        }
+    }
+
+    /// The special token text `s` starts with (the longest): its length and
+    /// marker id.
+    fn special_at(&self, s: &str) -> Option<(usize, Option<i64>)> {
+        self.texts
+            .iter()
+            .filter(|(t, _)| s.starts_with(t.as_str()))
+            .max_by_key(|(t, _)| t.len())
+            .map(|(t, id)| (t.len(), *id))
+    }
+
+    /// `s` is the start of a special token's text, cut short.
+    fn starts_special(&self, s: &str) -> bool {
+        self.texts
+            .iter()
+            .any(|(t, _)| t.len() > s.len() && t.starts_with(s))
+    }
+
+    /// Chunk text with the special tokens' text in it (an engine that keeps
+    /// them in its decode): a marker drives the state as its id does, any
+    /// other special token's text is dropped, plain text is routed. A tail
+    /// that may be a special token cut short is held for the next chunk.
+    fn feed_text(&mut self, text: &str) -> String {
+        let mut out = String::new();
+        let mut buf = std::mem::take(&mut self.pending);
+        buf.push_str(text);
+        let mut plain = 0;
+        let mut i = 0;
+        while i < buf.len() {
+            let rest = &buf[i..];
+            if self.first_bytes[rest.as_bytes()[0] as usize] {
+                if let Some((len, id)) = self.special_at(rest) {
+                    self.route(&buf[plain..i], &mut out);
+                    if let Some(id) = id {
+                        self.on_marker(id, &mut out);
+                    }
+                    i += len;
+                    plain = i;
+                    continue;
+                }
+                if self.starts_special(rest) {
+                    self.route(&buf[plain..i], &mut out);
+                    self.pending = rest.to_owned();
+                    return out;
+                }
+            }
+            i += rest.chars().next().map_or(1, char::len_utf8);
+        }
+        self.route(&buf[plain..], &mut out);
+        out
     }
 
     fn on_marker(&mut self, id: i64, out: &mut String) -> bool {
@@ -587,7 +702,8 @@ impl MarkerFilter {
     /// Translate one chunk. Marker ids (empty text after special-token
     /// stripping) drive the state; other text is routed by the current state.
     /// A chunk carrying several ids (spec-decode) routes its text by the state
-    /// after all of them.
+    /// after all of them. Marker text in the chunk's text drives the state the
+    /// same way (see [`MarkerDialect`]).
     pub fn feed(&mut self, chunk: &cascadia_types::Chunk) -> String {
         let mut out = String::new();
         let ids: Vec<i64> = if chunk.token_ids.is_empty() {
@@ -604,17 +720,17 @@ impl MarkerFilter {
         if all_markers && chunk.text.is_empty() {
             return out;
         }
-        match self.mode {
-            MarkerMode::Header => self.header.push_str(&chunk.text),
-            MarkerMode::Tool => self.tool_json.push_str(&chunk.text),
-            _ => out.push_str(&chunk.text),
-        }
+        out.push_str(&self.feed_text(&chunk.text));
         out
     }
 
-    /// Flush anything still withheld (the stream ended mid-header / mid-call).
+    /// Flush anything still withheld (the stream ended mid-header / mid-call,
+    /// or on text that only looked like the start of a special token).
     pub fn finish(&mut self) -> String {
-        let mut out = std::mem::take(&mut self.header);
+        let mut out = String::new();
+        let pending = std::mem::take(&mut self.pending);
+        self.route(&pending, &mut out);
+        out.push_str(&std::mem::take(&mut self.header));
         if self.mode == MarkerMode::Tool && !self.tool_json.is_empty() {
             out.push_str(&self.tool_call_block());
         } else if self.mode == MarkerMode::Thinking {
@@ -10327,6 +10443,7 @@ level={{ effort_map[eff] }}";
             content_thinking: 200008,
             end_message: 200010,
             invoke_tool_json: 200049,
+            specials: Vec::new(),
         };
         let tok = |id: i64, text: &str| {
             let mut c = Chunk::token(String::from("t"), id, text.to_string());
@@ -10379,6 +10496,154 @@ level={{ effort_map[eff] }}";
         let mut f = MarkerFilter::new(d);
         assert_eq!(f.feed(&tok(9, "42")), "42");
         assert_eq!(f.finish(), "");
+    }
+
+    /// Inkling's dialect as [`MarkerDialect::load`] reads it, with the other
+    /// special tokens an ov-genai decode that keeps them can carry.
+    fn inkling_dialect() -> MarkerDialect {
+        MarkerDialect {
+            message_model: 200001,
+            content_text: 200004,
+            content_thinking: 200008,
+            end_message: 200010,
+            invoke_tool_json: 200049,
+            specials: vec![
+                "<|content_model_end_sampling|>".into(),
+                "<|endoftext|>".into(),
+                "<|message_user|>".into(),
+            ],
+        }
+    }
+
+    /// What an ov-genai decode that keeps special tokens gives for Inkling's
+    /// "reasoning, then answer", eos included.
+    const INKLING_RAW: &str = "<|message_model|><|content_thinking|>The user asks a simple \
+        factual question. No extra.<|end_message|><|message_model|><|content_text|>The \
+        capital of France is Paris.<|end_message|><|content_model_end_sampling|>";
+    const INKLING_OUT: &str = "<think>The user asks a simple factual question. No \
+        extra.</think>The capital of France is Paris.";
+
+    /// Text chunks as the ov-genai engine sends them (token id 0, the
+    /// framing as text): every piece's translation, then the finish.
+    fn feed_texts(f: &mut MarkerFilter, pieces: &[&str]) -> Vec<String> {
+        let mut out: Vec<String> = pieces
+            .iter()
+            .map(|p| f.feed(&cascadia_types::Chunk::token(String::from("t"), 0, *p)))
+            .collect();
+        out.push(f.finish());
+        out
+    }
+
+    /// The framing read off the text gives what the id path gives:
+    /// `<think>reasoning</think>answer`, other special tokens dropped.
+    #[test]
+    fn marker_filter_reads_markers_off_the_text() {
+        let pieces = [
+            "<|message_model|>",
+            "<|content_thinking|>The user asks",
+            " a simple factual question. No extra.<|end_message|>",
+            "<|message_model|><|content_text|>The capital of France is Paris.",
+            "<|end_message|>",
+            "<|content_model_end_sampling|>",
+        ];
+        assert_eq!(pieces.concat(), INKLING_RAW);
+        let out = feed_texts(&mut MarkerFilter::new(inkling_dialect()), &pieces);
+        assert_eq!(out.concat(), INKLING_OUT);
+        // Streamed: the reasoning opens at once, nothing waits for the end.
+        assert_eq!(out[1], "<think>The user asks");
+        // Non-streamed: the whole answer on one (final) chunk.
+        let mut f = MarkerFilter::new(inkling_dialect());
+        let fin = cascadia_types::Chunk::final_marker("t", INKLING_RAW);
+        let mut whole = f.feed(&fin);
+        whole.push_str(&f.finish());
+        assert_eq!(whole, INKLING_OUT);
+    }
+
+    /// A marker split across two chunks, at every byte: the same answer, and
+    /// no half marker ever goes out.
+    #[test]
+    fn marker_filter_holds_a_marker_split_across_chunks() {
+        for at in 1..INKLING_RAW.len() {
+            if !INKLING_RAW.is_char_boundary(at) {
+                continue;
+            }
+            let out = feed_texts(
+                &mut MarkerFilter::new(inkling_dialect()),
+                &[&INKLING_RAW[..at], &INKLING_RAW[at..]],
+            );
+            assert_eq!(out.concat(), INKLING_OUT, "split at {at}");
+            for piece in &out {
+                assert!(!piece.contains("<|"), "split at {at} leaked {piece:?}");
+            }
+        }
+    }
+
+    /// Text without framing (thinking off, or a model that writes `<|` as
+    /// text) comes out unchanged; a `<|` that ends a chunk is held, then
+    /// released by the next chunk or the finish.
+    #[test]
+    fn marker_filter_passes_unframed_text_through() {
+        let text = "a <| b |> c <|not_special|> <think>x</think> done <|";
+        for at in 0..=text.len() {
+            let out = feed_texts(
+                &mut MarkerFilter::new(inkling_dialect()),
+                &[&text[..at], &text[at..]],
+            );
+            assert_eq!(out.concat(), text, "split at {at}");
+        }
+        let mut f = MarkerFilter::new(inkling_dialect());
+        let out = feed_texts(&mut f, &["x <|", "nope"]);
+        assert_eq!(out, ["x ", "<|nope", ""]);
+        let out = feed_texts(&mut MarkerFilter::new(inkling_dialect()), &["x <|end_"]);
+        assert_eq!(out, ["x ", "<|end_"], "held, then flushed by the finish");
+    }
+
+    /// A tool call framed in text: one Hermes block, nothing of the name or
+    /// the JSON before the closing marker.
+    #[test]
+    fn marker_filter_reads_a_tool_call_off_the_text() {
+        let pieces = [
+            "<|message_model|>get_",
+            "weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",",
+            "\"args\":{\"city\":\"Paris\"}}<|end_",
+            "message|><|content_model_end_sampling|>",
+        ];
+        let out = feed_texts(&mut MarkerFilter::new(inkling_dialect()), &pieces);
+        assert_eq!(out[..3].concat(), "", "withheld until the closing marker");
+        let all = out.concat();
+        assert_eq!(
+            all,
+            "<tool_call>{\"arguments\":{\"city\":\"Paris\"},\"name\":\"get_weather\"}</tool_call>"
+        );
+        assert_eq!(
+            parse_tool_calls(&all).unwrap()[0].function.name,
+            "get_weather"
+        );
+    }
+
+    /// `load` keeps every other special token's text to drop, not the
+    /// markers and not the added tokens that are plain text.
+    #[test]
+    fn marker_dialect_load_lists_the_other_special_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        let tok = |c: &str, special: bool| serde_json::json!({"content": c, "special": special});
+        let cfg = serde_json::json!({"added_tokens_decoder": {
+            "200001": tok("<|message_model|>", true),
+            "200004": tok("<|content_text|>", true),
+            "200006": tok("<|content_model_end_sampling|>", true),
+            "200008": tok("<|content_thinking|>", true),
+            "200010": tok("<|end_message|>", true),
+            "200049": tok("<|content_invoke_tool_json|>", true),
+            "199999": tok("<|endoftext|>", true),
+            "151667": tok("<think>", false),
+        }});
+        std::fs::write(dir.path().join("tokenizer_config.json"), cfg.to_string()).unwrap();
+        let d = MarkerDialect::load(dir.path(), Some("<|content_thinking|>")).unwrap();
+        assert_eq!(d.content_thinking, 200008);
+        assert_eq!(
+            d.specials,
+            ["<|content_model_end_sampling|>", "<|endoftext|>"]
+        );
     }
 
     #[test]
@@ -13006,6 +13271,8 @@ level={{ effort_map[eff] }}";
         admission: bool,
         /// See [`ScriptEngine::refuse_prompt`].
         refuse_prompt: Option<&'static str>,
+        /// The server's [`Config::marker_dialect`].
+        marker_dialect: Option<MarkerDialect>,
     }
 
     impl Default for ScriptOpts<'_> {
@@ -13023,6 +13290,7 @@ level={{ effort_map[eff] }}";
                 inflight: false,
                 admission: false,
                 refuse_prompt: None,
+                marker_dialect: None,
             }
         }
     }
@@ -13044,6 +13312,7 @@ level={{ effort_map[eff] }}";
             inflight,
             admission,
             refuse_prompt,
+            marker_dialect,
         } = opts;
         let log = Arc::new(ScriptLog::default());
         let gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -13080,6 +13349,7 @@ level={{ effort_map[eff] }}";
                 context_window: window,
                 ..GenerationDefaults::default()
             },
+            marker_dialect,
             ..Config::default()
         };
         (
@@ -13087,6 +13357,127 @@ level={{ effort_map[eff] }}";
             log,
             gate,
         )
+    }
+
+    /// The content an answer carries: the message's, or every content
+    /// delta's of a stream, with the finish reason.
+    async fn chat_content(app: Router, stream: bool, stop: Option<&str>) -> (String, String) {
+        let mut body = serde_json::json!({"model": "mock-model",
+            "messages": [{"role": "user", "content": "What is the capital of France?"}],
+            "stream": stream});
+        if let Some(stop) = stop {
+            body["stop"] = serde_json::json!(stop);
+        }
+        let (status, text) = post_text(app, "/v1/chat/completions", &body).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        if !stream {
+            let v: Value = serde_json::from_str(&text).unwrap();
+            let choice = &v["choices"][0];
+            return (
+                choice["message"]["content"].as_str().unwrap().to_owned(),
+                choice["finish_reason"].as_str().unwrap().to_owned(),
+            );
+        }
+        let events = sse_events(&text);
+        let content = events
+            .iter()
+            .filter_map(|e| e["choices"][0]["delta"]["content"].as_str())
+            .collect();
+        let finish = events
+            .iter()
+            .find_map(|e| e["choices"][0]["finish_reason"].as_str())
+            .unwrap_or_else(|| panic!("no finish: {text}"))
+            .to_owned();
+        (content, finish)
+    }
+
+    /// The parts an ov-genai engine that keeps special tokens sends for
+    /// Inkling (token chunks, then the rest on the final), and the answer.
+    const INKLING_PARTS: [&str; 4] = [
+        "<|message_model|><|content_thinking|>The user asks",
+        " a simple factual question.<|end_",
+        "message|><|message_model|><|content_text|>The capital",
+        " of France is Paris.",
+    ];
+    const INKLING_FINAL: &str = "<|end_message|><|content_model_end_sampling|>";
+
+    /// The parts, with and without the server's marker dialect.
+    async fn inkling_app(dialect: bool) -> Router {
+        script_app_opts(
+            &INKLING_PARTS,
+            ScriptOpts {
+                final_text: INKLING_FINAL,
+                marker_dialect: dialect.then(|| MarkerDialect {
+                    message_model: 200001,
+                    content_text: 200004,
+                    content_thinking: 200008,
+                    end_message: 200010,
+                    invoke_tool_json: 200049,
+                    specials: vec!["<|content_model_end_sampling|>".into()],
+                }),
+                ..ScriptOpts::default()
+            },
+        )
+        .await
+        .0
+    }
+
+    /// Inkling over a text-only engine: streamed and not, the answer is
+    /// `<think>reasoning</think>answer`, not the reasoning glued to it.
+    #[tokio::test]
+    async fn marker_text_from_a_text_engine_becomes_think_tags() {
+        for stream in [false, true] {
+            let (content, finish) = chat_content(inkling_app(true).await, stream, None).await;
+            assert_eq!(
+                content,
+                "<think>The user asks a simple factual question.</think>The capital of France \
+                 is Paris.",
+                "stream={stream}"
+            );
+            assert_eq!(finish, "length", "stream={stream}");
+        }
+    }
+
+    /// A stop inside the answer cuts the translated text there.
+    #[tokio::test]
+    async fn a_stop_in_the_answer_cuts_the_translated_text() {
+        for stream in [false, true] {
+            let (content, finish) =
+                chat_content(inkling_app(true).await, stream, Some("Paris")).await;
+            assert_eq!(
+                content,
+                "<think>The user asks a simple factual question.</think>The capital of France \
+                 is ",
+                "stream={stream}"
+            );
+            assert_eq!(finish, "stop", "stream={stream}");
+        }
+    }
+
+    /// Without a dialect (every other model, Qwen's `<think>` included) the
+    /// engine's text goes out byte for byte.
+    #[tokio::test]
+    async fn without_a_dialect_the_text_is_unchanged() {
+        let raw = format!("{}{INKLING_FINAL}", INKLING_PARTS.concat());
+        for stream in [false, true] {
+            let (content, _) = chat_content(inkling_app(false).await, stream, None).await;
+            assert_eq!(content, raw, "stream={stream}");
+        }
+        let qwen = ["<think>\nplan", "</think>\n\nThe capital", " is Paris."];
+        for stream in [false, true] {
+            let app = script_app_full(
+                &qwen,
+                "",
+                true,
+                false,
+                SSE_KEEPALIVE_INTERVAL,
+                Duration::ZERO,
+            )
+            .await
+            .0;
+            let (content, _) = chat_content(app, stream, None).await;
+            assert_eq!(content, qwen.concat(), "stream={stream}");
+        }
     }
 
     /// Twenty filler parts after `head`: an engine that ran to its end would
