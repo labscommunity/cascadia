@@ -1767,6 +1767,17 @@ fn sampling_log_label(engine: EngineKind, src: DefaultSource) -> &'static str {
     }
 }
 
+/// The temperature / top_p value the startup log shows. sycl-llama sends no
+/// value nobody set, so its fallback is not what llama-server runs at: shown
+/// as `unset`. Every other value prints as tracing prints an f32. Pure.
+fn sampling_log_value(engine: EngineKind, src: DefaultSource, value: f32) -> String {
+    if engine == EngineKind::SyclLlama && src == DefaultSource::Fallback {
+        "unset".to_string()
+    } else {
+        format!("{:?}", value as f64)
+    }
+}
+
 /// The OpenAI temperature range, 0..=2.
 fn temperature_in_range(t: f32) -> bool {
     (0.0..=2.0).contains(&t)
@@ -3296,9 +3307,9 @@ async fn cmd_worker(args: WorkerArgs) -> Result<()> {
         info!(
             max_tokens = defaults.max_tokens,
             max_tokens_source = sources.max_tokens.label(),
-            temperature = defaults.temperature,
+            temperature = %sampling_log_value(args.engine, sources.temperature, defaults.temperature),
             temperature_source = sampling_log_label(args.engine, sources.temperature),
-            top_p = defaults.top_p,
+            top_p = %sampling_log_value(args.engine, sources.top_p, defaults.top_p),
             top_p_source = sampling_log_label(args.engine, sources.top_p),
             context_window = ?defaults.context_window,
             "request defaults for unset max_tokens/temperature/top_p \
@@ -6137,6 +6148,32 @@ mod generation_defaults_tests {
         assert_eq!(
             sampling_log_label(EngineKind::OvGenai, DefaultSource::Fallback),
             "fallback"
+        );
+    }
+
+    #[test]
+    fn sycl_llama_logs_an_unset_sampling_value_as_unset() {
+        // Nothing is sent, so the 1.0 fallback is not what llama-server runs at.
+        assert_eq!(
+            sampling_log_value(EngineKind::SyclLlama, DefaultSource::Fallback, 1.0),
+            "unset"
+        );
+        // A value that is sent prints as tracing printed the f32 before.
+        assert_eq!(
+            sampling_log_value(
+                EngineKind::SyclLlama,
+                DefaultSource::Flag("--default-temperature"),
+                0.3
+            ),
+            "0.30000001192092896"
+        );
+        assert_eq!(
+            sampling_log_value(EngineKind::OvGenai, DefaultSource::Fallback, 1.0),
+            "1.0"
+        );
+        assert_eq!(
+            sampling_log_value(EngineKind::Mock, DefaultSource::GenerationConfig, 0.7),
+            format!("{:?}", 0.7f32 as f64)
         );
     }
 
