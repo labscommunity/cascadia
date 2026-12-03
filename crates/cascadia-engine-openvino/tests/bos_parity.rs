@@ -1,5 +1,6 @@
 //! A prompt the API rendered through the model's chat template reaches the
-//! model with exactly one BOS, on both ov-genai pipelines.
+//! model with no BOS added beyond what the template writes, on both ov-genai
+//! pipelines.
 //!
 //! A rendered template carries whatever BOS the template writes (Llama-3.x
 //! `<|begin_of_text|>`, Gemma `<bos>`, Mistral `<s>`; TinyLlama-Chat's writes
@@ -10,7 +11,8 @@
 //! (`apply_chat_template` on), which encodes the rendered text without adding
 //! special tokens. Greedy decoding makes the text comparison exact.
 //!
-//! Hardware + a real IR whose template starts with BOS are required:
+//! Hardware + a real IR whose tokenizer adds special tokens are required (see
+//! below):
 //!
 //!   CASCADIA_BOS_PARITY_MODEL=<ir-dir> \
 //!     cargo test -p cascadia-engine-openvino --features openvino \
