@@ -1,10 +1,11 @@
 //! A prompt the API rendered through the model's chat template reaches the
 //! model with exactly one BOS, on both ov-genai pipelines.
 //!
-//! A rendered template already starts with the model's BOS (Llama-3.x
-//! `<|begin_of_text|>`, Gemma `<bos>`, Mistral `<s>`). Handing that text to
-//! ov-genai's string entry points encodes it with special tokens added, which
-//! prepends a second BOS: the output stays fluent and just gets quietly worse.
+//! A rendered template carries whatever BOS the template writes (Llama-3.x
+//! `<|begin_of_text|>`, Gemma `<bos>`, Mistral `<s>`; TinyLlama-Chat's writes
+//! none). Handing a template that writes one to ov-genai's string entry points
+//! encodes it with special tokens added, which prepends a second BOS: the
+//! output stays fluent and just gets quietly worse.
 //! The reference is the pipeline templating the raw user message itself
 //! (`apply_chat_template` on), which encodes the rendered text without adding
 //! special tokens. Greedy decoding makes the text comparison exact.
