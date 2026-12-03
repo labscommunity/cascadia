@@ -303,9 +303,11 @@ context window still ends an answer where the prompt plus the answer fill it
   temperature was `0` (greedy) and an unset top_p `1`.
 - ov-runtime, dist-spec, `gemma4` and `qwen35` decode greedily whatever the
   temperature (until those engines implement sampling), so only their limit changes.
-  For requests that omit them, sycl-llama sends `llama-server` the temperature
-  above (it used to send `0`) and, whenever it is not 1, the `top_p` above, so
-  a `generation_config.json` `top_p` (e.g. 0.95) now reaches `llama-server`.
+  sycl-llama's model is a GGUF file, which has no `generation_config.json`
+  beside it, so for requests that omit them only the flags apply: without
+  `--default-temperature` no temperature is sent and `llama-server` applies
+  its own default (it used to get `0`); `--default-top-p` is sent
+  whenever it is not 1.
 - sparse-moe speculative decoding (`--prompt-lookup`) runs only at temperature
   0: with a default above 0 it is off for requests that omit `temperature`, and
   a single-stage worker warns at startup. Pass `--default-temperature 0` to keep it on.
