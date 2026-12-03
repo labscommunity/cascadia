@@ -2055,6 +2055,8 @@ fn api_chat_template(engine: EngineKind, model: &str) -> cascadia_api::ChatTempl
 /// it for both the API and the engines' stop check: with a dialect the
 /// engine's text isn't the text the API matches stops against, so the engine
 /// must not end an answer at a `stop` match itself (a cancel still works).
+/// ov-genai hands out text only, so with a dialect it also keeps the special
+/// tokens in its decode, for the API to read the markers off the text.
 fn model_marker_dialect(engine: EngineKind, model: &str) -> Option<cascadia_api::MarkerDialect> {
     let template = api_chat_template(engine, model).template;
     cascadia_api::MarkerDialect::load(std::path::Path::new(model), template.as_deref())
@@ -2246,7 +2248,8 @@ fn preflight_model_path(args: &WorkerArgs) -> Result<()> {
 /// [`cmd_worker`]); only the qwen35 arm has anywhere to put it.
 /// The ov-genai builder for `args` (the `--engine ov-genai` arm of
 /// [`build_builder`]).
-fn ov_genai_builder(args: &WorkerArgs, engine_stop_check: bool) -> Result<OvGenaiBuilder> {
+/// `marker_dialect`: the model has one ([`model_marker_dialect`]).
+fn ov_genai_builder(args: &WorkerArgs, marker_dialect: bool) -> Result<OvGenaiBuilder> {
     if args.total != 1 {
         return Err(anyhow!("ov-genai is single-stage only; use --total 1"));
     }
@@ -2300,7 +2303,9 @@ fn ov_genai_builder(args: &WorkerArgs, engine_stop_check: bool) -> Result<OvGena
     // engine cuts its limit to what the prompt leaves of the window.
     let info = cascadia_api::read_model_generation_info(std::path::Path::new(&args.model));
     b = b.with_context_window(resolve_generation_defaults(args, &info).0.context_window);
-    b = b.with_engine_stop_check(engine_stop_check);
+    b = b.with_engine_stop_check(!marker_dialect);
+    // The API reads the dialect's markers off the text, so they must stay in it.
+    b = b.with_keep_special_tokens(marker_dialect);
     // The default (stateful) path streams each write's text as it is
     // generated; `--cb` streams on its own.
     b = b.stream_writes(true);
@@ -2364,18 +2369,18 @@ fn sparse_moe_config(args: &WorkerArgs, engine_stop_check: bool) -> Result<Spars
     Ok(cfg.with_engine_stop_check(engine_stop_check))
 }
 
-/// `engine_stop_check`: whether a one-shot engine may end a generation at a
-/// `stop` match itself (off for a marker-dialect model; see
-/// [`model_marker_dialect`]).
+/// `marker_dialect`: the model has one ([`model_marker_dialect`]). Then a
+/// one-shot engine may not end a generation at a `stop` match itself, and
+/// ov-genai keeps special tokens in its text.
 fn build_builder(
     args: &WorkerArgs,
     prefix_cache_bytes: usize,
-    engine_stop_check: bool,
+    marker_dialect: bool,
 ) -> Result<Box<dyn Builder>> {
     warn_ignored_ov_perf_flags(args);
     match args.engine {
         EngineKind::Mock => Ok(Box::new(MockBuilder::new())),
-        EngineKind::OvGenai => Ok(Box::new(ov_genai_builder(args, engine_stop_check)?)),
+        EngineKind::OvGenai => Ok(Box::new(ov_genai_builder(args, marker_dialect)?)),
         EngineKind::OvRuntime => {
             let mut b = OvRuntimeBuilder::new(&args.model, args.rank, args.total, &args.device);
             if let Some(dev) = &args.prefill_device {
@@ -2452,7 +2457,7 @@ fn build_builder(
         }
         EngineKind::SparseMoe => Ok(Box::new(SparseMoEBuilder::new(sparse_moe_config(
             args,
-            engine_stop_check,
+            !marker_dialect,
         )?))),
         EngineKind::SyclLlama => {
             if args.total != 1 {
@@ -3120,7 +3125,7 @@ async fn cmd_worker(args: WorkerArgs) -> Result<()> {
     // Loaded once, for the API (marker translation) and for the engines'
     // in-engine stop check, which is off with a dialect.
     let marker_dialect = model_marker_dialect(args.engine, &args.model);
-    let builder = build_builder(&args, prefix_cache_bytes, marker_dialect.is_none())?;
+    let builder = build_builder(&args, prefix_cache_bytes, marker_dialect.is_some())?;
     let runner = Arc::new(Runner::new(builder));
     let listen = if !is_first {
         Some((listen_host.as_str(), listen_port))
@@ -5045,10 +5050,20 @@ mod tests {
                 panic!("expected worker subcommand");
             };
             assert_eq!(args.engine, engine);
-            let check = model_marker_dialect(args.engine, &args.model).is_none();
+            let dialect = model_marker_dialect(args.engine, &args.model).is_some();
             match engine {
-                EngineKind::OvGenai => ov_genai_builder(&args, check).unwrap().engine_stop_check,
-                EngineKind::SparseMoe => sparse_moe_config(&args, check).unwrap().engine_stop_check,
+                EngineKind::OvGenai => {
+                    let b = ov_genai_builder(&args, dialect).unwrap();
+                    // ov-genai keeps special tokens exactly when the stop
+                    // check is off: with the dialect.
+                    assert_eq!(b.keep_special_tokens, !b.engine_stop_check, "{model}");
+                    b.engine_stop_check
+                }
+                EngineKind::SparseMoe => {
+                    sparse_moe_config(&args, !dialect)
+                        .unwrap()
+                        .engine_stop_check
+                }
                 _ => unreachable!(),
             }
         };
@@ -5094,7 +5109,7 @@ mod tests {
         else {
             panic!("expected worker subcommand");
         };
-        assert!(ov_genai_builder(&args, true).unwrap().stream_writes);
+        assert!(ov_genai_builder(&args, false).unwrap().stream_writes);
         assert!(!OvGenaiBuilder::new("/m", "GPU").stream_writes);
     }
 

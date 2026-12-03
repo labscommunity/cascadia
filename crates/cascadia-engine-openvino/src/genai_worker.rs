@@ -43,6 +43,8 @@ pub(crate) struct GenParams {
     pub engine_stop_check: bool,
     /// Hand out the answer's text as it is written, one write late ([`Event::Delta`]).
     pub stream_text: bool,
+    /// Keep special tokens in the answer's text ([`GenConfig::keep_special_tokens`]).
+    pub keep_special_tokens: bool,
 }
 
 impl GenParams {
@@ -60,7 +62,7 @@ impl GenParams {
         enable_thinking: bool,
         sampling: &SamplingParams,
     ) -> GenConfig {
-        build_gen_config(
+        let mut cfg = build_gen_config(
             self.speculative_k,
             self.prompt_lookup_ngram,
             self.prompt_pretemplated,
@@ -68,7 +70,9 @@ impl GenParams {
             temperature,
             enable_thinking,
             sampling,
-        )
+        );
+        cfg.keep_special_tokens = self.keep_special_tokens;
+        cfg
     }
 }
 

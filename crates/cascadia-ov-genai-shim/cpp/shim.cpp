@@ -216,6 +216,8 @@ struct cascadia_pipeline_t {
 };
 struct cascadia_genconfig_t {
     ov::genai::GenerationConfig cfg;
+    // cascadia_genconfig_set_skip_special_tokens (shim.h).
+    bool skip_special_tokens = true;
 };
 struct cascadia_tokenizer_t {
     ov::genai::Tokenizer tok;
@@ -467,6 +469,9 @@ void cascadia_genconfig_set_presence_penalty(cascadia_genconfig_t* cfg, float v)
 void cascadia_genconfig_set_rng_seed(cascadia_genconfig_t* cfg, uint64_t v) {
     if (cfg) cfg->cfg.rng_seed = static_cast<size_t>(v);
 }
+void cascadia_genconfig_set_skip_special_tokens(cascadia_genconfig_t* cfg, int32_t skip) {
+    if (cfg) cfg->skip_special_tokens = skip != 0;
+}
 
 }  // extern "C" (reopened below: the streamer is C++ and internal)
 
@@ -505,6 +510,14 @@ namespace {
 // is 0, else the buffer is cut back to the last `tail_tokens` ids once it
 // passes twice that. The stream_text ids are a separate buffer.
 //
+// With `skip_special` false (cascadia_genconfig_set_skip_special_tokens) every
+// decode passes ov::genai::skip_special_tokens(false), and every id written is
+// kept (also the ones a threaded wrapper drains after a STOP, which ov-genai's
+// own result holds too): the shim returns decode_all() as the answer, so the
+// windows and the answer are decodes of the same ids with the same params.
+// `poll` may then be NULL (no poll, RUNNING throughout). With it true (the
+// default) nothing differs from before.
+//
 // Every entry point holds `m_mu`, and close() (called by the shim when
 // generate returns or throws) sets `m_closed` under it: after close() no call
 // reaches `m_poll`, so the Rust `ctx` may live on the caller's stack even if
@@ -513,9 +526,9 @@ namespace {
 class PolledStreamer final : public ov::genai::StreamerBase {
 public:
     PolledStreamer(const ov::genai::Tokenizer& tokenizer, size_t tail_tokens,
-                   bool stream_text, cascadia_poll_fn poll, void* ctx)
+                   bool stream_text, bool skip_special, cascadia_poll_fn poll, void* ctx)
         : m_tokenizer(tokenizer), m_tail_tokens(tail_tokens), m_stream_text(stream_text),
-          m_poll(poll), m_ctx(ctx) {}
+          m_skip_special(skip_special), m_poll(poll), m_ctx(ctx) {}
 
     ov::genai::StreamingStatus write(int64_t token) override {
         return feed_and_poll([&] { keep_ids(&token, &token + 1); }, 1);
@@ -546,11 +559,18 @@ public:
         return m_error;
     }
 
+    // The decode of every id written, special tokens kept (only kept with
+    // `skip_special` false). Read after close(); may throw.
+    std::string decode_all() {
+        std::lock_guard<std::mutex> lock(m_mu);
+        return decode(m_all_ids);
+    }
+
 private:
     // Appends ids for the tail decode and, with stream_text, for the window
     // decode; with m_mu held.
     void keep_ids(const int64_t* first, const int64_t* last) {
-        if (m_stream_text) m_all_ids.insert(m_all_ids.end(), first, last);
+        if (m_stream_text || !m_skip_special) m_all_ids.insert(m_all_ids.end(), first, last);
         if (m_tail_tokens == 0) return;
         m_ids.insert(m_ids.end(), first, last);
         if (m_ids.size() > 2 * m_tail_tokens) {
@@ -559,13 +579,30 @@ private:
         }
     }
 
+    // The tokenizer's decode: as before (no params) when skipping special
+    // tokens, else with skip_special_tokens(false).
+    std::string decode(const std::vector<int64_t>& ids) {
+        if (m_skip_special) return m_tokenizer.decode(ids);
+        return m_tokenizer.decode(ids, ov::genai::skip_special_tokens(false));
+    }
+
     template <typename Feed>
     ov::genai::StreamingStatus feed_and_poll(Feed&& feed, size_t n_tokens) {
         std::lock_guard<std::mutex> lock(m_mu);
         if (m_closed || m_poisoned) return ov::genai::StreamingStatus::CANCEL;
         // Once Rust said STOP / CANCEL, keep saying it without polling again
-        // (a threaded wrapper may still drain queued tokens).
-        if (m_status != ov::genai::StreamingStatus::RUNNING) return m_status;
+        // (a threaded wrapper may still drain queued tokens; decode_all()
+        // keeps them, as ov-genai's result does).
+        if (m_status != ov::genai::StreamingStatus::RUNNING) {
+            if (!m_skip_special) {
+                try {
+                    feed();
+                } catch (...) {
+                    record_error_locked("unknown C++ exception keeping the streamer's ids");
+                }
+            }
+            return m_status;
+        }
         std::string tail;
         std::string window;
         try {
@@ -574,16 +611,16 @@ private:
                 const size_t n = std::min(m_tail_tokens, m_ids.size());
                 const std::vector<int64_t> tail_ids(m_ids.end() - static_cast<std::ptrdiff_t>(n),
                                                     m_ids.end());
-                tail = m_tokenizer.decode(tail_ids);
+                tail = decode(tail_ids);
             }
             if (m_stream_text && n_tokens > 0 && m_prefix_off == 0) {
                 // Nothing confirmed: the window is every id, decoded in place.
-                window = m_tokenizer.decode(m_all_ids);
+                window = decode(m_all_ids);
             } else if (m_stream_text && n_tokens > 0 && m_prefix_off < m_all_ids.size()) {
                 const std::vector<int64_t> window_ids(
                     m_all_ids.begin() + static_cast<std::ptrdiff_t>(m_prefix_off),
                     m_all_ids.end());
-                window = m_tokenizer.decode(window_ids);
+                window = decode(window_ids);
             }
         } catch (const std::exception& e) {
             record_error_locked(e.what());
@@ -600,8 +637,10 @@ private:
                                                 const char* window, size_t window_len,
                                                 size_t n_tokens) {
         const size_t window_from = m_stream_text ? m_prefix_off : 0;
-        const int32_t rc = m_poll(m_ctx, tail, tail_len, window, window_len, window_from,
-                                  n_tokens);
+        // No poll (only with skip_special false): the streamer just keeps ids.
+        const int32_t rc = m_poll ? m_poll(m_ctx, tail, tail_len, window, window_len,
+                                           window_from, n_tokens)
+                                  : CASCADIA_POLL_RUNNING;
         int32_t action = rc;
         if (m_stream_text) {
             if (rc < 0) {
@@ -635,11 +674,12 @@ private:
     ov::genai::Tokenizer m_tokenizer;
     const size_t m_tail_tokens;
     const bool m_stream_text;
+    const bool m_skip_special;
     cascadia_poll_fn m_poll;
     void* m_ctx;
     std::vector<int64_t> m_ids;
-    // stream_text: every generated id, and the first one the window decode
-    // starts at (moved forward only by a confirm from Rust).
+    // stream_text (or !skip_special): every generated id, and the first one
+    // the window decode starts at (moved forward only by a confirm from Rust).
     std::vector<int64_t> m_all_ids;
     size_t m_prefix_off = 0;
     ov::genai::StreamingStatus m_status = ov::genai::StreamingStatus::RUNNING;
@@ -673,10 +713,13 @@ int32_t pipeline_generate_impl(
         // empty std::function — which fast-fails (0xc0000409) when invoked.
         // Pass monostate explicitly: "no streamer".
         ov::genai::StreamerVariant streamer{std::monostate{}};
-        if (poll) {
+        // Keeping special tokens, the answer is the streamer's decode of the
+        // ids (the pipeline's own decode skips them), so it always runs.
+        const bool skip_special = !cfg || cfg->skip_special_tokens;
+        if (poll || !skip_special) {
             polled = std::make_shared<PolledStreamer>(
                 handle->vlm ? handle->vlm->get_tokenizer() : handle->pipe->get_tokenizer(),
-                tail_tokens, stream_text, poll, ctx);
+                tail_tokens, stream_text, skip_special, poll, ctx);
             streamer = std::static_pointer_cast<ov::genai::StreamerBase>(polled);
         }
         std::string text;
@@ -717,6 +760,7 @@ int32_t pipeline_generate_impl(
                 set_last_error(("streamer failed: " + streamer_error).c_str());
                 return 1;
             }
+            if (!skip_special) text = polled->decode_all();
         }
         if (text.size() > MAX_GENERATED_TEXT_BYTES) {
             set_last_error(
@@ -787,6 +831,9 @@ struct cascadia_cb_handle_t {
     // it appears rather than looked for at the end.
     ov::genai::GenerationFinishReason finish_reason =
         ov::genai::GenerationFinishReason::NONE;
+    // The request's cascadia_genconfig_set_skip_special_tokens: false keeps
+    // special tokens in every read's decode.
+    bool skip_special_tokens = true;
 };
 
 int32_t cascadia_cb_pipeline_create(
@@ -836,6 +883,7 @@ int32_t cascadia_cb_add_request(
     }
     try {
         auto h = std::make_unique<cascadia_cb_handle_t>();
+        h->skip_special_tokens = cfg->skip_special_tokens;
         // ContinuousBatchingPipeline's string add_request() overload does NOT
         // honour GenerationConfig::apply_chat_template — verified on OV GenAI
         // 2026.2 by an A/B against LLMPipeline, where the same flag through the
@@ -955,7 +1003,10 @@ int32_t cascadia_cb_handle_read(
         // Return the whole decode, not a delta. The caller diffs it against
         // what it has already emitted, which lets it notice a non-monotonic
         // re-decode instead of silently slicing at a stale offset.
-        std::string full = pipeline->tok->decode(handle->acc_ids);
+        std::string full =
+            handle->skip_special_tokens
+                ? pipeline->tok->decode(handle->acc_ids)
+                : pipeline->tok->decode(handle->acc_ids, ov::genai::skip_special_tokens(false));
         if (full.size() > MAX_GENERATED_TEXT_BYTES) {
             set_last_error("cb decoded text exceeds MAX_GENERATED_TEXT_BYTES");
             return 1;

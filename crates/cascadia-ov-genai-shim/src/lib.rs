@@ -357,6 +357,10 @@ mod sys {
         pub fn cascadia_genconfig_set_frequency_penalty(cfg: *mut cascadia_genconfig_t, v: f32);
         pub fn cascadia_genconfig_set_presence_penalty(cfg: *mut cascadia_genconfig_t, v: f32);
         pub fn cascadia_genconfig_set_rng_seed(cfg: *mut cascadia_genconfig_t, v: u64);
+        pub fn cascadia_genconfig_set_skip_special_tokens(
+            cfg: *mut cascadia_genconfig_t,
+            skip: i32,
+        );
 
         pub fn cascadia_pipeline_generate(
             handle: *mut cascadia_pipeline_t,
@@ -647,6 +651,10 @@ unsafe fn native_genconfig(cfg: &GenConfig) -> Result<*mut sys::cascadia_genconf
     if let Some(seed) = cfg.seed {
         sys::cascadia_genconfig_set_rng_seed(raw_cfg, seed);
     }
+    // Only when asked: unset, every decode is exactly as before.
+    if cfg.keep_special_tokens {
+        sys::cascadia_genconfig_set_skip_special_tokens(raw_cfg, 0);
+    }
     Ok(raw_cfg)
 }
 
@@ -697,6 +705,12 @@ pub struct GenConfig {
     pub frequency_penalty: f32,
     pub presence_penalty: f32,
     pub seed: Option<u64>,
+    /// Keep special tokens in the shim's decodes of the generated ids (the
+    /// returned text, the polled streamer's windows and tails, CB reads):
+    /// `cascadia_genconfig_set_skip_special_tokens(cfg, 0)`. For a model
+    /// that frames its answer with special tokens (Inkling), so the API can
+    /// read the framing off the text. Default false: decodes as before.
+    pub keep_special_tokens: bool,
 }
 
 /// Optional plugin-config knob (CACHE_DIR, KV_CACHE_PRECISION, etc.).

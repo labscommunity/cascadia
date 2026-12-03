@@ -71,6 +71,9 @@ pub struct OvGenaiBuilder {
     /// Stream the stateful path: hand out each streamer write's text as it
     /// is generated (see the `stream_writes` method). Off by default.
     pub stream_writes: bool,
+    /// Keep special tokens in the text (see `with_keep_special_tokens`).
+    /// Off by default.
+    pub keep_special_tokens: bool,
     pipe: Option<Box<dyn StatefulPipe>>,
     /// The stateful engine's [`PromptCounter`] tokenizer, loaded beside
     /// `pipe` (`None`: it failed to load, and `submit` counts through the pipe).
@@ -106,6 +109,7 @@ impl OvGenaiBuilder {
             context_window: None,
             engine_stop_check: true,
             stream_writes: false,
+            keep_special_tokens: false,
             pipe: None,
             prompt_tok: None,
             cb_pipe: None,
@@ -134,6 +138,16 @@ impl OvGenaiBuilder {
     /// progress chunks while it waits).
     pub fn stream_writes(mut self, on: bool) -> Self {
         self.stream_writes = on;
+        self
+    }
+
+    /// Keep special tokens in every decode of the answer (streamed deltas,
+    /// the final text, `--cb` reads; [`GenConfig::keep_special_tokens`]), so
+    /// a model that frames its answer with them (the server's marker
+    /// dialect, Inkling) keeps the framing for the API to translate. Off,
+    /// the text is as before.
+    pub fn with_keep_special_tokens(mut self, on: bool) -> Self {
+        self.keep_special_tokens = on;
         self
     }
 
@@ -428,6 +442,7 @@ impl Builder for OvGenaiBuilder {
                 max_tokens_default: 256,
                 idle_steps: 0,
                 step_failures: 0,
+                keep_special_tokens: self.keep_special_tokens,
             }));
         }
         let pipe = self.pipe.ok_or(EngineError::NotLoaded)?;
@@ -439,6 +454,7 @@ impl Builder for OvGenaiBuilder {
             context_window: self.context_window,
             engine_stop_check: self.engine_stop_check,
             stream_text: self.stream_writes,
+            keep_special_tokens: self.keep_special_tokens,
         };
         let mut engine = OvGenaiEngine::new(pipe, self.prompt_tok, params, self.model_id)?;
         engine.prompt_token_limit = prompt_token_limit;
@@ -1267,6 +1283,8 @@ pub struct OvGenaiCbEngine {
     /// Consecutive `pipe.step()` failures. Past MAX_STEP_FAILURES the pipeline
     /// is treated as unusable and `submit()` stops admitting work.
     step_failures: u32,
+    /// [`OvGenaiBuilder::with_keep_special_tokens`].
+    keep_special_tokens: bool,
 }
 
 impl Engine for OvGenaiCbEngine {
@@ -1362,7 +1380,7 @@ impl Engine for OvGenaiCbEngine {
         } else {
             self.max_tokens_default
         };
-        let cfg = build_gen_config(
+        let mut cfg = build_gen_config(
             0,
             0,
             self.prompt_pretemplated,
@@ -1371,6 +1389,7 @@ impl Engine for OvGenaiCbEngine {
             task.enable_thinking,
             &task.sampling,
         );
+        cfg.keep_special_tokens = self.keep_special_tokens;
         let request_id = self.next_request_id;
         self.next_request_id = self.next_request_id.wrapping_add(1);
         let handle = self
@@ -1677,6 +1696,8 @@ pub(crate) fn build_gen_config(
             None if do_sample => Some(fresh_seed()),
             seed => seed,
         },
+        // The caller's (the engine's) to set.
+        keep_special_tokens: false,
     };
     if speculative_k > 0 {
         cfg.num_assistant_tokens = speculative_k;
@@ -1761,6 +1782,8 @@ mod tests {
         prompt_tokens: Option<u32>,
         steps: usize,
         added: Vec<u64>,
+        /// Each enrolled request's `keep_special_tokens`.
+        keep_special: Vec<bool>,
         cancelled: Vec<u64>,
     }
 
@@ -1778,10 +1801,11 @@ mod tests {
             &self,
             request_id: u64,
             _prompt: &str,
-            _cfg: &GenConfig,
+            cfg: &GenConfig,
         ) -> Result<Box<dyn CbReq>, OvError> {
             let mut st = self.st.lock().unwrap();
             st.added.push(request_id);
+            st.keep_special.push(cfg.keep_special_tokens);
             let idx = st.added.len() - 1;
             while st.reads.len() <= idx {
                 st.reads.push(VecDeque::new());
@@ -1849,6 +1873,7 @@ mod tests {
             max_tokens_default: 256,
             idle_steps: 0,
             step_failures: 0,
+            keep_special_tokens: false,
         }
     }
 
@@ -4027,6 +4052,86 @@ mod tests {
         assert_eq!(usage(&out), 3);
     }
 
+    /// With a marker dialect the CLI asks the engine to keep special tokens:
+    /// every generation's config says so, streamed or not, and only then.
+    #[test]
+    fn stateful_keep_special_tokens_reaches_every_generation() {
+        for stream in MODES {
+            for keep in [false, true] {
+                let st = Arc::new(Mutex::new(StatefulState::default()));
+                st.lock().unwrap().pieces = pieces(&["a", " b"]);
+                let mut e = stateful_engine_with(&st, |b| {
+                    b.stream_writes(stream).with_keep_special_tokens(keep)
+                });
+                e.submit(task("t1", 64)).unwrap();
+                until_final(&mut e);
+                let s = st.lock().unwrap();
+                assert_eq!(
+                    s.last_cfg.as_ref().unwrap().keep_special_tokens,
+                    keep,
+                    "stream={stream}"
+                );
+            }
+        }
+        assert!(
+            !OvGenaiBuilder::new("/x", "CPU").keep_special_tokens,
+            "off by default"
+        );
+    }
+
+    /// The decode that keeps Inkling's framing goes out as written: the
+    /// deltas and the final, joined, are the whole decode (the API reads the
+    /// markers off it), and no delta cuts a marker.
+    #[test]
+    fn stateful_marker_text_goes_out_whole() {
+        let toks = [
+            "<|message_model|>",
+            "<|content_thinking|>",
+            "The user asks",
+            " a question.",
+            "<|end_message|>",
+            "<|message_model|>",
+            "<|content_text|>",
+            "Paris.",
+            "<|end_message|>",
+            "<|content_model_end_sampling|>",
+        ];
+        for stream in MODES {
+            let st = Arc::new(Mutex::new(StatefulState::default()));
+            st.lock().unwrap().pieces = pieces(&toks);
+            let mut e = stateful_engine_with(&st, |b| {
+                b.stream_writes(stream)
+                    .with_keep_special_tokens(true)
+                    .with_engine_stop_check(false)
+            });
+            e.submit(task("t1", 64)).unwrap();
+            let out = until_final(&mut e);
+            assert_eq!(joined(&out), toks.concat(), "stream={stream}");
+            if stream {
+                for c in &out {
+                    assert_eq!(
+                        c.text.matches("<|").count(),
+                        c.text.matches("|>").count(),
+                        "a cut marker: {:?}",
+                        c.text
+                    );
+                }
+            }
+        }
+    }
+
+    /// `--cb` asks for the same decode per request.
+    #[test]
+    fn cb_keep_special_tokens_reaches_every_request() {
+        for keep in [false, true] {
+            let st = Arc::new(Mutex::new(MockState::default()));
+            let mut e = mock_engine(&st);
+            e.keep_special_tokens = keep;
+            e.submit(task("a", 4)).unwrap();
+            assert_eq!(st.lock().unwrap().keep_special, [keep]);
+        }
+    }
+
     /// The default stays one final chunk with the whole answer and its count,
     /// exactly what the non-streamed path always returned.
     #[test]
@@ -4243,6 +4348,7 @@ mod tests {
             context_window: None,
             engine_stop_check: true,
             stream_text: true,
+            keep_special_tokens: false,
         };
         OvGenaiEngine::new(
             Box::new(MockStatefulPipe { st: st.clone() }),
@@ -4606,6 +4712,7 @@ mod tests {
             context_window: None,
             engine_stop_check: true,
             stream_text: true,
+            keep_special_tokens: false,
         };
         let inflight = InflightCancel::new();
         let id = TaskId::from("t1");
