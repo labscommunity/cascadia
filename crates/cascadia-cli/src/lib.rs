@@ -455,7 +455,9 @@ pub struct WorkerArgs {
     /// model's `generation_config.json`, else 1.0. `0` restores the old
     /// greedy default (and keeps sparse-moe speculative decoding on).
     /// ov-runtime, ov-dist-spec, gemma4 and qwen35 decode greedily and read
-    /// no temperature or top_p.
+    /// no temperature or top_p. sycl-llama finds no `generation_config.json`
+    /// next to a GGUF file, so without this flag an unset temperature is left
+    /// to llama-server's own default.
     #[arg(long, value_name = "T")]
     pub default_temperature: Option<f32>,
 
