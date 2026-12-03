@@ -677,6 +677,16 @@ int32_t cascadia_cb_handle_read(
         }
 
         const auto status = handle->handle->get_status();
+#if OPENVINO_GENAI_VERSION_MAJOR > 2026 || \
+    (OPENVINO_GENAI_VERSION_MAJOR == 2026 && OPENVINO_GENAI_VERSION_MINOR >= 5)
+        // FAILED (GenAI 2026.5+) is a request error, not KV-cache exhaustion.
+        // read() rethrows the stored failure when one is queued; this covers
+        // the case where none was, and has no CB status of its own.
+        if (status == ov::genai::GenerationStatus::FAILED) {
+            set_last_error("ov-genai continuous-batching request failed");
+            return 1;
+        }
+#endif
         const bool running = status == ov::genai::GenerationStatus::RUNNING;
         // IGNORED is kept distinct from a normal finish: it means the request
         // ran out of KV cache and could not be continued, which the caller must
