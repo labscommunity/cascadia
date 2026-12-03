@@ -70,11 +70,14 @@ Verified 2026-09-14 on tate-09 (Panther Lake, Arc B390, OpenVINO
   path's output (30/30 greedy tokens equal to HF at 1,514 prompt
   tokens); `cascadia worker --help` already recommends f32 on
   Xe2/Battlemage.
-* **Thinking channel** — `/v1/chat/completions` renders Gemma 4 with
-  the thinking channel on by default, so replies open with
-  `thought\nThinking Process:`. Send `chat_template_kwargs:
-  {"enable_thinking": false}` (or `reasoning_effort: "none"`) for a
-  direct answer. For HF-parity checks use `/v1/completions` with the
+* **Thinking channel** — off by default on `/v1/chat/completions`: a
+  request with no thinking switch leaves `enable_thinking` unset, and
+  Gemma 4's template defaults it to false, so the reply is the direct
+  answer. Send `chat_template_kwargs: {"enable_thinking": true}` to turn
+  it on; the reply then opens with `thought\nThinking Process:` and the
+  reasoning stays in `content` (Gemma 4 marks it with its own channel
+  tokens, not `<think>`, so it is not split into `reasoning_content`).
+  For HF-parity checks use `/v1/completions` with the
   prompt from `tokenizer.apply_chat_template(..., tokenize=False)`
   unchanged — it starts with `<bos>`, and the engine does not add one
   on that route, so `usage.prompt_tokens` then matches HF's count.
