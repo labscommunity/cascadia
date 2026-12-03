@@ -155,6 +155,11 @@ pub struct AppState {
     /// Special-token message framing to translate back into text delimiters
     /// (Inkling). See [`MarkerDialect`].
     pub marker_dialect: Option<MarkerDialect>,
+    /// The chat template writes a `<think>` block (Qwen3, GLM, R1-distill):
+    /// a thinking-on reply may reason, so its `stop` strings are kept from the
+    /// engine's own early stop and matched by the API on the answer only (see
+    /// `chat_completions`).
+    pub reasoning_template: bool,
     /// Pipeline readiness for `/health`. Starts `true`; a completion that fails
     /// with a 5xx (e.g. the distributed pipeline dropped a peer link) flips it
     /// `false`, a success flips it back `true` — so `/health` reflects the real
@@ -937,6 +942,11 @@ fn make_router_inner(
         engine_applies_template: cfg.engine_applies_template,
         effort_words: false,
         marker_dialect: cfg.marker_dialect.clone(),
+        reasoning_template: cfg
+            .chat_template
+            .template
+            .as_deref()
+            .is_some_and(|t| t.contains(THINK_OPEN)),
         ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         decisions: cfg.decisions.clone(),
         decision_dump,
@@ -3324,6 +3334,24 @@ async fn chat_completions(
         )
             .into_response();
     }
+    // `stop` matches the answer only, never the reasoning (see `StopMatcher`).
+    // A reply that may reason keeps its stops from the engine: an engine's own
+    // early stop (the one-shot engines' `OneShotStop`, llama-server's stop
+    // words) sees reasoning and answer as one text and would end the reply
+    // inside the reasoning. The API's matcher still ends it at the answer's
+    // stop. sycl-llama's template is not seen here, so any thinking-on reply
+    // may reason; llama-server sends that reasoning as `reasoning_content`,
+    // which never reaches the text, so the matcher sees the answer only.
+    // A marker-dialect model (Inkling) reasons even thinking off: its engine
+    // runs no stop check of its own (the CLI's `engine_stop_check`).
+    let opens_in_reasoning = reply_opens_in_reasoning(&state, &req, enable_thinking, &prompt);
+    let mut sampling = req.sampling_params(&state.generation_defaults);
+    let reply_stops = sampling.stop.clone();
+    if opens_in_reasoning
+        || (enable_thinking && (state.reasoning_template || state.engine_applies_template))
+    {
+        sampling.stop.clear();
+    }
     let task = GenerationTask {
         task_id: task_id.clone(),
         prompt,
@@ -3345,7 +3373,7 @@ async fn chat_completions(
             .temperature
             .unwrap_or(state.generation_defaults.temperature),
         logprobs: req.logprobs_count(),
-        sampling: req.sampling_params(&state.generation_defaults),
+        sampling,
         enable_thinking,
         trust_remote_code: false,
         // H.1b: hardcoded, never read from the request. The tenant is a KV-namespace boundary; a
@@ -3401,6 +3429,7 @@ async fn chat_completions(
             state,
             req.model,
             task,
+            StopMatcher::for_reply(&reply_stops, opens_in_reasoning),
             permit,
             inflight,
             include_usage,
@@ -3442,8 +3471,8 @@ async fn chat_completions(
     // `stop`. Engines that don't distinguish leave it None → "stop".
     let mut finish_reason: &'static str = "stop";
     let mut logprobs_content: Vec<cascadia_types::TokenLogprobs> = Vec::new();
-    let stops = req.sampling_params(&state.generation_defaults).stop;
-    let mut stop = StopMatcher::new(&stops);
+    let stops = reply_stops;
+    let mut stop = StopMatcher::for_reply(&stops, opens_in_reasoning);
     let mut early = None;
     while let Some(chunk) = chunks.recv().await {
         // A failed task carries `error` on its final chunk. Without this
@@ -3504,15 +3533,16 @@ async fn chat_completions(
 
     // Final guard on `stop`: the matcher above already ended the generation
     // at the earliest match; trimming the assembled text again keeps the
-    // OpenAI output contract whatever reached `buf`.
-    if !stops.is_empty() {
+    // OpenAI output contract whatever reached `buf`. Only the answer is
+    // searched, as the matcher does.
+    if let Some(from) = reply_answer_start(&buf, opens_in_reasoning).filter(|_| !stops.is_empty()) {
         if let Some(cut) = stops
             .iter()
             .filter(|s| !s.is_empty())
-            .filter_map(|s| buf.find(s.as_str()))
+            .filter_map(|s| buf[from..].find(s.as_str()))
             .min()
         {
-            buf.truncate(cut);
+            buf.truncate(from + cut);
             finish_reason = "stop";
         }
     }
@@ -3847,6 +3877,8 @@ async fn stream_completion(
     state: AppState,
     model: String,
     task: GenerationTask,
+    // The reply's stops: the task's own may be withheld from the engine.
+    stop: StopMatcher,
     permit: tokio::sync::OwnedSemaphorePermit,
     inflight: InFlightGuard,
     include_usage: bool,
@@ -3858,7 +3890,6 @@ async fn stream_completion(
     // Captured before `task` moves into `generate` below — arms the tool-call
     // scan the same way the non-streaming path does (see `tool_call_scan_text`).
     let enable_thinking = task.enable_thinking;
-    let stop = StopMatcher::new(&task.sampling.stop);
 
     let chunk_stream = match generate_in_window(&state, task).await {
         Ok(s) => s,
@@ -4131,6 +4162,19 @@ async fn generate_in_window(
 /// any length, so the work is linear: each stop is a KMP automaton fed byte
 /// by byte (O(stops) per byte, amortized), and the held tail is an offset
 /// into a buffer compacted as it is released, never rescanned.
+///
+/// A chat reply ([`Self::for_reply`]) matches stops in its answer only, never
+/// in the model's reasoning: text of a reply that opens in reasoning (the
+/// rendered prompt ends inside `<think>`, or the reply starts with `<think>`,
+/// which [`MarkerFilter`] also writes for a marker dialect's thinking block)
+/// passes through untouched, unheld and unmatched, up to and including the
+/// first `</think>`; matching starts right after it. A reply that never closes
+/// its reasoning ignores its stop strings: `max_tokens` (or the model's own
+/// end) ends it. Only the leading reasoning block is exempt; a later
+/// `<think>` is answer text. A reply with no reasoning is matched from its
+/// first byte as before; only a start that is still a prefix of `<think>`
+/// waits for the next text to decide. Raw-prompt completions
+/// ([`Self::new`]) have no reasoning and match everything.
 #[derive(Debug, Default)]
 struct StopMatcher {
     stops: Vec<StopAutomaton>,
@@ -4138,6 +4182,76 @@ struct StopMatcher {
     buf: String,
     start: usize,
     stopped: bool,
+    phase: ReplyPhase,
+    /// [`ReplyPhase::Start`]: the reply so far, a proper prefix of `<think>`.
+    /// [`ReplyPhase::Reasoning`]: the last reasoning bytes (already released),
+    /// kept to find a `</think>` split across pushes.
+    lead: String,
+}
+
+/// Where a reply's text is relative to its reasoning (see [`StopMatcher`]).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum ReplyPhase {
+    /// Stops are matched: no reasoning, or it has closed.
+    #[default]
+    Answer,
+    /// Nothing decided yet: the reply so far may still become `<think>`.
+    Start,
+    /// Inside the leading reasoning: passed through until `</think>`.
+    Reasoning,
+}
+
+/// Opening delimiter of the reasoning block (see [`THINK_CLOSE`]).
+const THINK_OPEN: &str = "<think>";
+
+/// The rendered prompt leaves the model inside a reasoning block (templates
+/// that end the generation prompt with `<think>`), so the reply starts in
+/// reasoning without writing `<think>` itself.
+fn prompt_opens_reasoning(prompt: &str) -> bool {
+    prompt.trim_end().ends_with(THINK_OPEN)
+}
+
+/// Whether a chat reply starts inside reasoning because its prompt opened it.
+/// The prompt the engine gets is `prompt`, except where the engine renders the
+/// template itself: for ov-genai's thinking-on render (same template, effort
+/// left undefined as ov-genai leaves it, no tools) the ending is rendered here
+/// to be looked at; llama-server's render is not seen, and its reasoning never
+/// reaches the text (it streams it as `reasoning_content`).
+fn reply_opens_in_reasoning(
+    state: &AppState,
+    req: &ChatCompletionRequest,
+    enable_thinking: bool,
+    prompt: &str,
+) -> bool {
+    if state.engine_applies_template {
+        return false;
+    }
+    if state.defer_template_on_thinking && enable_thinking {
+        return state.chat_env.as_deref().is_some_and(|env| {
+            render_with_chat_env(
+                env,
+                &req.messages,
+                &state.bos_token,
+                &state.eos_token,
+                true,
+                None,
+                None,
+            )
+            .is_ok_and(|p| prompt_opens_reasoning(&p))
+        });
+    }
+    prompt_opens_reasoning(prompt)
+}
+
+/// Byte offset where the answer of a whole `reply` starts, by the rule
+/// [`StopMatcher::for_reply`] applies while streaming; `None` when the reply
+/// opened reasoning and never closed it (it has no answer to match).
+fn reply_answer_start(reply: &str, opens_in_reasoning: bool) -> Option<usize> {
+    if opens_in_reasoning || reply.starts_with(THINK_OPEN) {
+        reply.find(THINK_CLOSE).map(|i| i + THINK_CLOSE.len())
+    } else {
+        Some(0)
+    }
 }
 
 /// One stop string as a Knuth-Morris-Pratt automaton over its bytes.
@@ -4201,6 +4315,20 @@ impl StopMatcher {
         }
     }
 
+    /// For a chat reply: stops match only its answer (see the type docs).
+    /// `opens_in_reasoning`: the rendered prompt already opened the reasoning
+    /// ([`prompt_opens_reasoning`]).
+    fn for_reply(stops: &[String], opens_in_reasoning: bool) -> Self {
+        Self {
+            phase: if opens_in_reasoning {
+                ReplyPhase::Reasoning
+            } else {
+                ReplyPhase::Start
+            },
+            ..Self::new(stops)
+        }
+    }
+
     fn is_active(&self) -> bool {
         !self.stops.is_empty()
     }
@@ -4220,6 +4348,52 @@ impl StopMatcher {
         if self.stops.is_empty() {
             return text.to_owned();
         }
+        match self.phase {
+            ReplyPhase::Answer => self.push_answer(text),
+            ReplyPhase::Start => {
+                self.lead.push_str(text);
+                if self.lead.starts_with(THINK_OPEN) {
+                    self.phase = ReplyPhase::Reasoning;
+                    let lead = std::mem::take(&mut self.lead);
+                    self.push_reasoning(&lead)
+                } else if THINK_OPEN.starts_with(self.lead.as_str()) {
+                    String::new()
+                } else {
+                    self.phase = ReplyPhase::Answer;
+                    let lead = std::mem::take(&mut self.lead);
+                    self.push_answer(&lead)
+                }
+            }
+            ReplyPhase::Reasoning => self.push_reasoning(text),
+        }
+    }
+
+    /// Reasoning text: released as is, never matched. At the first
+    /// `</think>` (also one split across pushes) the rest is the answer.
+    fn push_reasoning(&mut self, text: &str) -> String {
+        // `lead` holds fewer bytes than `</think>`, so a close found in it
+        // ends inside `text`.
+        let seen = self.lead.len();
+        self.lead.push_str(text);
+        if let Some(i) = self.lead.find(THINK_CLOSE) {
+            let end = i + THINK_CLOSE.len();
+            let mut out = self.lead[seen..end].to_owned();
+            let answer = self.lead[end..].to_owned();
+            self.lead = String::new();
+            self.phase = ReplyPhase::Answer;
+            out.push_str(&self.push_answer(&answer));
+            return out;
+        }
+        let mut keep = self.lead.len().saturating_sub(THINK_CLOSE.len() - 1);
+        while !self.lead.is_char_boundary(keep) {
+            keep -= 1;
+        }
+        self.lead.drain(..keep);
+        text.to_owned()
+    }
+
+    /// Answer text: matched against the stops, a possible stop start held.
+    fn push_answer(&mut self, text: &str) -> String {
         let base = self.buf.len();
         self.buf.push_str(text);
         for (j, &b) in text.as_bytes().iter().enumerate() {
@@ -4259,9 +4433,18 @@ impl StopMatcher {
         out
     }
 
-    /// Releases whatever is held (the generation ended without a match).
+    /// Releases whatever is held (the generation ended without a match). A
+    /// reply that ended on a prefix of `<think>` is answer text: it is matched
+    /// first, so a stop in it still cuts.
     fn finish(&mut self) -> String {
-        let out = self.buf[self.start..].to_owned();
+        let mut out = String::new();
+        if self.phase == ReplyPhase::Start {
+            self.phase = ReplyPhase::Answer;
+            let lead = std::mem::take(&mut self.lead);
+            out = self.push(&lead);
+        }
+        self.lead = String::new();
+        out.push_str(&self.buf[self.start..]);
         self.buf = String::new();
         self.start = 0;
         out
@@ -12276,6 +12459,36 @@ level={{ effort_map[eff] }}";
         chat: bool,
         extra: serde_json::Value,
     ) -> GenerationTask {
+        captured_task_full(defaults, chat, extra, None, false).await
+    }
+
+    /// [`captured_task`] with the server's chat template set to `template`
+    /// and the engine applying the template itself or not (sycl-llama).
+    async fn captured_task_templated(
+        chat: bool,
+        extra: serde_json::Value,
+        template: Option<&str>,
+        engine_applies_template: bool,
+    ) -> GenerationTask {
+        captured_task_full(
+            TEST_DEFAULTS,
+            chat,
+            extra,
+            template,
+            engine_applies_template,
+        )
+        .await
+    }
+
+    /// [`captured_task`] with server defaults, chat template and template
+    /// ownership all given.
+    async fn captured_task_full(
+        defaults: GenerationDefaults,
+        chat: bool,
+        extra: serde_json::Value,
+        template: Option<&str>,
+        engine_applies_template: bool,
+    ) -> GenerationTask {
         let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let runner = Runner::new(Box::new(CaptureBuilder { seen: seen.clone() }));
         runner
@@ -12287,6 +12500,12 @@ level={{ effort_map[eff] }}";
             .unwrap();
         let cfg = Config {
             generation_defaults: defaults,
+            chat_template: ChatTemplateConfig {
+                template: template.map(str::to_owned),
+                bos_token: None,
+                eos_token: None,
+            },
+            engine_applies_template,
             ..Config::default()
         };
         let app = make_router_with_config(Arc::new(runner), "mock-model", cfg);
@@ -13559,6 +13778,256 @@ level={{ effort_map[eff] }}";
             let (content, _) = chat_content(app, stream, None).await;
             assert_eq!(content, qwen.concat(), "stream={stream}");
         }
+    }
+
+    /// The bug seen on Inkling: `stop: "5"` while it counts in its reasoning
+    /// ended the reply there (`<think>…` unclosed, no answer). A stop that
+    /// only the reasoning holds now leaves the reply whole, streamed and not.
+    #[tokio::test]
+    async fn a_stop_only_in_the_marker_reasoning_does_not_cut() {
+        for stream in [false, true] {
+            let (content, finish) =
+                chat_content(inkling_app(true).await, stream, Some("simple")).await;
+            assert_eq!(
+                content,
+                "<think>The user asks a simple factual question.</think>The capital of France \
+                 is Paris.",
+                "stream={stream}"
+            );
+            assert_eq!(finish, "length", "stream={stream}");
+        }
+    }
+
+    /// Qwen-style `<think>` text: the "5" in the reasoning is passed, the
+    /// answer is cut at its own "5", streamed (with and without tools) and
+    /// not.
+    #[tokio::test]
+    async fn a_stop_in_think_text_is_ignored_and_the_answer_is_cut() {
+        const PARTS: [&str; 3] = ["<think>\ncount 1..5", "</think>\n\n1, 2, 3, 4, ", "5, 6"];
+        for (stream, tools) in [(false, false), (true, false), (true, true)] {
+            let app = script_app_full(
+                &PARTS,
+                "",
+                true,
+                false,
+                SSE_KEEPALIVE_INTERVAL,
+                Duration::ZERO,
+            )
+            .await
+            .0;
+            let mut body = serde_json::json!({"model": "mock-model",
+                "messages": [{"role": "user", "content": "count"}],
+                "stop": "5", "stream": stream});
+            if tools {
+                body["tools"] =
+                    serde_json::json!([{"type": "function", "function": {"name": "f"}}]);
+            }
+            let (status, text) = post_text(app, "/v1/chat/completions", &body).await;
+            assert_eq!(status, StatusCode::OK, "{text}");
+            let (content, finish) = if stream {
+                let events = sse_events(&text);
+                let content: String = events
+                    .iter()
+                    .filter_map(|e| e["choices"][0]["delta"]["content"].as_str())
+                    .collect();
+                let finish = events
+                    .iter()
+                    .find_map(|e| e["choices"][0]["finish_reason"].as_str())
+                    .unwrap_or_else(|| panic!("no finish: {text}"))
+                    .to_owned();
+                (content, finish)
+            } else {
+                let v: Value = serde_json::from_str(&text).unwrap();
+                (
+                    v["choices"][0]["message"]["content"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned(),
+                    v["choices"][0]["finish_reason"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned(),
+                )
+            };
+            assert_eq!(
+                content, "<think>\ncount 1..5</think>\n\n1, 2, 3, 4, ",
+                "stream={stream} tools={tools}"
+            );
+            assert_eq!(finish, "stop", "stream={stream} tools={tools}");
+        }
+    }
+
+    /// `/v1/completions` has no reasoning: the same text is cut at the first
+    /// "5", inside the `<think>`, as before.
+    #[tokio::test]
+    async fn legacy_completions_still_match_stops_everywhere() {
+        const PARTS: [&str; 3] = ["<think>\ncount 1..5", "</think>\n\n1, 2, 3, 4, ", "5, 6"];
+        for stream in [false, true] {
+            let app = script_app_full(
+                &PARTS,
+                "",
+                true,
+                false,
+                SSE_KEEPALIVE_INTERVAL,
+                Duration::ZERO,
+            )
+            .await
+            .0;
+            let body = serde_json::json!({"model": "mock-model", "prompt": "count",
+                "stop": "5", "stream": stream});
+            let (status, text) = post_text(app, "/v1/completions", &body).await;
+            assert_eq!(status, StatusCode::OK, "{text}");
+            let out: String = if stream {
+                sse_events(&text)
+                    .iter()
+                    .filter_map(|e| e["choices"][0]["text"].as_str())
+                    .collect()
+            } else {
+                let v: Value = serde_json::from_str(&text).unwrap();
+                v["choices"][0]["text"].as_str().unwrap().to_owned()
+            };
+            assert_eq!(out, "<think>\ncount 1..", "stream={stream}");
+        }
+    }
+
+    /// A reply that may reason keeps its stops from the engine (whose own
+    /// early stop can't tell reasoning from answer); every other request
+    /// hands them over as before.
+    #[tokio::test]
+    async fn stops_reach_the_engine_only_when_the_reply_cannot_reason() {
+        // Writes `<think>`: thinking on may reason, thinking off renders the
+        // closed empty block.
+        const THINKING: &str = "{{ messages[0].content }}\
+            {% if not enable_thinking %}<think></think>{% endif %}";
+        // Ends the prompt inside `<think>` whatever the toggle.
+        const OPENS: &str = "{{ messages[0].content }}<think>\n";
+        const PLAIN: &str = "{{ messages[0].content }}";
+        let stop = serde_json::json!({"stop": ["5"]});
+        let off = serde_json::json!({"stop": ["5"], "enable_thinking": false});
+        // The last field: the engine renders the template (sycl-llama), so
+        // any thinking-on reply may reason.
+        for (chat, extra, template, kept, engine_renders) in [
+            (true, &stop, Some(THINKING), false, false),
+            (true, &off, Some(THINKING), true, false),
+            (true, &off, Some(OPENS), false, false),
+            (true, &stop, Some(PLAIN), true, false),
+            (true, &stop, None, true, false),
+            (false, &stop, Some(THINKING), true, false),
+            (true, &stop, Some(PLAIN), false, true),
+            (true, &off, Some(PLAIN), true, true),
+            (false, &stop, Some(PLAIN), true, true),
+        ] {
+            let t = captured_task_templated(chat, extra.clone(), template, engine_renders).await;
+            let want: Vec<String> = if kept { vec!["5".into()] } else { vec![] };
+            assert_eq!(
+                t.sampling.stop, want,
+                "chat={chat} {extra} {template:?} engine_renders={engine_renders}"
+            );
+        }
+    }
+
+    fn reply_run(stops: &[&str], opens: bool, pieces: &[&str]) -> (Vec<String>, bool, String) {
+        let stops: Vec<String> = stops.iter().map(|s| (*s).to_owned()).collect();
+        let mut m = StopMatcher::for_reply(&stops, opens);
+        let out = pieces.iter().map(|p| m.push(p)).collect();
+        let stopped = m.stopped();
+        (out, stopped, m.finish())
+    }
+
+    #[test]
+    fn reply_stop_inside_think_is_ignored_and_the_answer_cut() {
+        let (out, stopped, rest) = reply_run(
+            &["5"],
+            false,
+            &["<think>1,2,3,4,5", " ok</think>1, 2, 3, 4, ", "5, 6"],
+        );
+        // Reasoning is released as it arrives, nothing held.
+        assert_eq!(out, ["<think>1,2,3,4,5", " ok</think>1, 2, 3, 4, ", ""]);
+        assert!(stopped);
+        assert_eq!(rest, "");
+    }
+
+    #[test]
+    fn reply_without_reasoning_matches_as_new_does() {
+        for (stops, pieces) in [
+            (
+                &["\nObservation:"][..],
+                &["Thought: x\nObs", "ervation: y", "z"][..],
+            ),
+            (&["5"], &["1, 2, 3, 4, ", "5, 6"]),
+            (&["ab", "b"], &["xa", "b", "c"]),
+            (&["zz"], &["no stop here", " at all"]),
+            (&["5"], &["  <think>5</think>"]),
+        ] {
+            let plain = stop_matcher_run(stops, pieces);
+            assert_eq!(
+                reply_run(stops, false, pieces),
+                plain,
+                "{stops:?} {pieces:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn reply_stop_split_across_pieces_right_after_think_close() {
+        let (out, stopped, _) = reply_run(
+            &["STOP"],
+            false,
+            &["<think>a STOP b</th", "ink>ST", "OP tail"],
+        );
+        assert_eq!(out, ["<think>a STOP b</th", "ink>", ""]);
+        assert!(stopped);
+        // The close itself split across three pieces.
+        let (out, stopped, _) = reply_run(&["5"], false, &["<think>5<", "/thi", "nk>4", "5"]);
+        assert_eq!(out.concat(), "<think>5</think>4");
+        assert!(stopped);
+    }
+
+    #[test]
+    fn reply_opened_by_the_prompt_starts_in_reasoning() {
+        let (out, stopped, _) = reply_run(&["5"], true, &["1,5", "</think>", "x5y"]);
+        assert_eq!(out, ["1,5", "</think>", "x"]);
+        assert!(stopped);
+        assert!(prompt_opens_reasoning("<|im_start|>assistant\n<think>\n"));
+        assert!(!prompt_opens_reasoning(
+            "assistant\n<think>\n\n</think>\n\n"
+        ));
+        assert!(!prompt_opens_reasoning("assistant\n"));
+    }
+
+    #[test]
+    fn reply_that_never_closes_its_reasoning_ignores_stops() {
+        let (out, stopped, rest) = reply_run(&["5"], false, &["<think>5 5", " 5"]);
+        assert_eq!(out, ["<think>5 5", " 5"]);
+        assert!(!stopped);
+        assert_eq!(rest, "");
+        let (out, stopped, _) = reply_run(&["5"], true, &["5 5"]);
+        assert_eq!(out, ["5 5"]);
+        assert!(!stopped);
+    }
+
+    #[test]
+    fn reply_start_that_may_become_think_waits_for_the_next_text() {
+        // `<` could open `<think>`: decided by the next piece, then matched.
+        let (out, stopped, _) = reply_run(&["5"], false, &["<", "b>5"]);
+        assert_eq!(out, ["", "<b>"]);
+        assert!(stopped);
+        // Ended while still undecided: it is answer text, matched at finish.
+        let (out, stopped, rest) = reply_run(&["h"], false, &["<t", "h"]);
+        assert_eq!(out, ["", ""]);
+        assert!(!stopped);
+        assert_eq!(rest, "<t");
+        let (_, _, rest) = reply_run(&["zz"], false, &["<thi"]);
+        assert_eq!(rest, "<thi");
+    }
+
+    #[test]
+    fn reply_answer_start_follows_the_matcher() {
+        assert_eq!(reply_answer_start("plain 5", false), Some(0));
+        assert_eq!(reply_answer_start("<think>5</think>x", false), Some(16));
+        assert_eq!(reply_answer_start("5</think>x", true), Some(9));
+        assert_eq!(reply_answer_start("<think>5", false), None);
+        assert_eq!(reply_answer_start(" <think>5", false), Some(0));
     }
 
     /// Twenty filler parts after `head`: an engine that ran to its end would
