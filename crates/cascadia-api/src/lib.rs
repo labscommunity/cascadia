@@ -358,6 +358,11 @@ pub const DEFAULT_MAX_TOKENS: u32 = 4096;
 pub struct GenerationDefaults {
     pub max_tokens: u32,
     pub temperature: f32,
+    /// `temperature` is only the OpenAI default 1: no flag or model file
+    /// gave one. Requests that set none are marked
+    /// ([`cascadia_types::SamplingParams::temperature_unset`]) so an engine
+    /// with its own default applies that.
+    pub temperature_unset: bool,
     pub top_p: f32,
     /// The model's context window when a real source gives it (the engine's
     /// own limit or `config.json`), never the [`DEFAULT_MAX_TOKENS`] fallback
@@ -373,6 +378,7 @@ impl Default for GenerationDefaults {
         Self {
             max_tokens: DEFAULT_MAX_TOKENS,
             temperature: 1.0,
+            temperature_unset: true,
             top_p: 1.0,
             context_window: None,
         }
@@ -1313,6 +1319,7 @@ impl ChatCompletionRequest {
                     StopSpec::Multiple(v) => v.clone(),
                 })
                 .unwrap_or_default(),
+            temperature_unset: self.temperature.is_none() && defaults.temperature_unset,
         }
     }
 
@@ -1539,6 +1546,7 @@ impl CompletionRequest {
                     StopSpec::Multiple(v) => v.clone(),
                 })
                 .unwrap_or_default(),
+            temperature_unset: self.temperature.is_none() && defaults.temperature_unset,
         }
     }
 
@@ -3220,7 +3228,8 @@ async fn chat_completions(
         tool_choice: req.tool_choice.clone(),
         // Unset limit = one context window, an explicit one
         // at most the window when it is known; unset temperature/top_p
-        // = the model's generation_config.json, else 1.
+        // = the model's generation_config.json, else 1 (an unset
+        // temperature with no source is marked in `sampling`).
         max_tokens: state
             .generation_defaults
             .max_tokens_for(req.requested_max_tokens()),
@@ -11873,6 +11882,7 @@ level={{ effort_map[eff] }}";
     const TEST_DEFAULTS: GenerationDefaults = GenerationDefaults {
         max_tokens: 777,
         temperature: 0.7,
+        temperature_unset: false,
         top_p: 0.9,
         context_window: Some(777),
     };
@@ -11882,6 +11892,15 @@ level={{ effort_map[eff] }}";
     /// whose server defaults are [`TEST_DEFAULTS`]; returns the task the
     /// engine received.
     async fn captured_task(chat: bool, extra: serde_json::Value) -> GenerationTask {
+        captured_task_with(TEST_DEFAULTS, chat, extra).await
+    }
+
+    /// [`captured_task`] with server defaults `defaults`.
+    async fn captured_task_with(
+        defaults: GenerationDefaults,
+        chat: bool,
+        extra: serde_json::Value,
+    ) -> GenerationTask {
         let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let runner = Runner::new(Box::new(CaptureBuilder { seen: seen.clone() }));
         runner
@@ -11892,7 +11911,7 @@ level={{ effort_map[eff] }}";
             .await
             .unwrap();
         let cfg = Config {
-            generation_defaults: TEST_DEFAULTS,
+            generation_defaults: defaults,
             ..Config::default()
         };
         let app = make_router_with_config(Arc::new(runner), "mock-model", cfg);
@@ -11988,6 +12007,25 @@ level={{ effort_map[eff] }}";
         assert_null_fields_are_unset(false).await;
     }
 
+    /// A temperature the request leaves unset, with no flag or model file to
+    /// fill it, is marked as such, so an engine with its own default
+    /// (llama-server) applies that instead of the bare OpenAI 1. An explicit
+    /// value, even 1, or a known server default is never marked.
+    #[tokio::test]
+    async fn an_unset_temperature_without_a_known_default_is_marked() {
+        for chat in [true, false] {
+            let none = GenerationDefaults::default();
+            let t = captured_task_with(none, chat, serde_json::json!({})).await;
+            assert_eq!(t.temperature, 1.0);
+            assert!(t.sampling.temperature_unset, "chat={chat}");
+            let t = captured_task_with(none, chat, serde_json::json!({"temperature": 1})).await;
+            assert!(!t.sampling.temperature_unset, "chat={chat}");
+            let t = captured_task(chat, serde_json::json!({})).await;
+            assert_eq!(t.temperature, TEST_DEFAULTS.temperature);
+            assert!(!t.sampling.temperature_unset, "chat={chat}");
+        }
+    }
+
     #[test]
     fn generation_defaults_default_is_one_window_fallback_and_spec_sampling() {
         assert_eq!(
@@ -11995,6 +12033,7 @@ level={{ effort_map[eff] }}";
             GenerationDefaults {
                 max_tokens: 4096,
                 temperature: 1.0,
+                temperature_unset: true,
                 top_p: 1.0,
                 context_window: None,
             }

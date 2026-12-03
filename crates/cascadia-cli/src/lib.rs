@@ -1756,6 +1756,7 @@ fn resolve_generation_defaults(
         cascadia_api::GenerationDefaults {
             max_tokens,
             temperature,
+            temperature_unset: temperature_src == DefaultSource::Fallback,
             top_p,
             context_window: window.map(|(_, w, _)| w),
         },
@@ -1781,6 +1782,10 @@ fn sampling_log_label(engine: EngineKind, src: DefaultSource) -> &'static str {
         | EngineKind::OvDistSpec
         | EngineKind::Gemma4
         | EngineKind::Qwen36Moe => GREEDY_SAMPLING_LABEL,
+        // Nothing sets it, so nothing is sent: llama-server's own default.
+        EngineKind::SyclLlama if src == DefaultSource::Fallback => {
+            "unset: llama-server's own default"
+        }
         EngineKind::Mock | EngineKind::OvGenai | EngineKind::SparseMoe | EngineKind::SyclLlama => {
             src.label()
         }
@@ -6109,6 +6114,7 @@ mod generation_defaults_tests {
             GenerationDefaults {
                 max_tokens: 4096,
                 temperature: 1.0,
+                temperature_unset: true,
                 top_p: 1.0,
                 // The 4096 fallback is not a known window.
                 context_window: None,
@@ -6204,6 +6210,15 @@ mod generation_defaults_tests {
                 "{engine:?}"
             );
         }
+        // sycl-llama sends no value nobody set (see the engine).
+        assert_eq!(
+            sampling_log_label(EngineKind::SyclLlama, DefaultSource::Fallback),
+            "unset: llama-server's own default"
+        );
+        assert_eq!(
+            sampling_log_label(EngineKind::OvGenai, DefaultSource::Fallback),
+            "fallback"
+        );
     }
 
     #[test]

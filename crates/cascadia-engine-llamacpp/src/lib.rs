@@ -1252,6 +1252,13 @@ impl LlamaCppEngine {
             }
             ("/v1/chat/completions", body)
         };
+        // A temperature nobody set (a GGUF has no generation_config.json)
+        // is left to llama-server's own default, not the OpenAI 1.
+        if task.sampling.temperature_unset {
+            if let Some(o) = body.as_object_mut() {
+                o.remove("temperature");
+            }
+        }
         apply_sampling(&mut body, &task.sampling);
         let body = body.to_string();
         let mut s = match TcpStream::connect(("127.0.0.1", port)) {
@@ -2251,6 +2258,7 @@ mod tests {
             frequency_penalty: 0.5,
             presence_penalty: -0.5,
             stop: vec!["###".into()],
+            temperature_unset: false,
         };
         apply_sampling(&mut body, &sp);
         assert_eq!(body["top_p"].as_f64().unwrap(), 0.9f32 as f64);
@@ -2839,6 +2847,44 @@ mod unix_tests {
         last.accumulate_tokens(&mut count);
         assert_eq!(count, 6, "the final total replaces, never adds");
         server.join().unwrap();
+    }
+
+    /// A temperature nobody set (no request value, flag or model file; a
+    /// GGUF model has no generation_config.json) is left out of the request,
+    /// so llama-server applies its own default instead of the OpenAI 1; a
+    /// set one, 1 included, is sent.
+    #[test]
+    fn engine_leaves_an_unset_temperature_to_llama_server() {
+        for unset in [true, false] {
+            let (port, server) = mock_server(move |req, s| {
+                let req = String::from_utf8_lossy(req);
+                let body: serde_json::Value =
+                    serde_json::from_str(req.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+                if unset {
+                    assert!(body.get("temperature").is_none(), "{req}");
+                } else {
+                    assert_eq!(body["temperature"], 1.0, "{req}");
+                }
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+                s.write_all(head.as_bytes()).unwrap();
+                for p in [
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n",
+                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n",
+                    "data: [DONE]\n",
+                ] {
+                    s.write_all(chunked(p).as_bytes()).unwrap();
+                }
+                s.write_all(b"0\r\n\r\n").unwrap();
+            });
+            let mut engine = test_engine(port);
+            let mut task = chat_task();
+            task.temperature = 1.0;
+            task.sampling.temperature_unset = unset;
+            engine.submit(task).unwrap();
+            let chunks = drain(&mut engine);
+            assert_eq!(chunks[0].1.text, "ok", "unset={unset}");
+            server.join().unwrap();
+        }
     }
 
     #[test]
