@@ -3089,6 +3089,7 @@ async fn cmd_worker(args: WorkerArgs) -> Result<()> {
             decision: None,
             reasoning_as_text: false,
             preserve_thinking: None,
+            template_default_thinking: false,
             prompt_pretemplated: None,
         };
         // `generate_async`, not `generate`: this loop runs on the tokio

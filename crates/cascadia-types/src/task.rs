@@ -168,6 +168,16 @@ pub struct GenerationTask {
     /// reasoning on earlier turns when it is set. Off the wire when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preserve_thinking: Option<bool>,
+    /// True when `enable_thinking` is on only because the request sent no
+    /// thinking switch (and no `reasoning_effort: "none"`). An engine that
+    /// renders the chat template itself (llama-server's
+    /// `chat_template_kwargs`) then leaves `enable_thinking` out, so the
+    /// template's own default applies, as the API's own render does.
+    /// `enable_thinking` keeps its value for every other reader. Off the
+    /// wire when false, so older peers see the same bytes and a payload
+    /// without it decodes to false (the switch is sent, as before).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub template_default_thinking: bool,
     /// Whether `prompt` was rendered through the model's chat template for
     /// this request. An engine that can apply the template itself (ov-genai)
     /// skips its own apply when `Some(true)` and applies it when
@@ -255,6 +265,7 @@ impl GenerationTask {
             decision: None,
             reasoning_as_text: false,
             preserve_thinking: None,
+            template_default_thinking: false,
             prompt_pretemplated: None,
         }
     }
@@ -303,6 +314,25 @@ mod tests {
         assert_eq!(back.preserve_thinking, Some(true));
     }
 
+    /// `template_default_thinking` is off the wire when false (older peers
+    /// see the same bytes, and a payload without it decodes to false) and
+    /// round-trips when true.
+    #[test]
+    fn template_default_thinking_is_off_the_wire_when_false() {
+        let t = GenerationTask::new("t1", "hello");
+        let json = serde_json::to_value(&t).unwrap();
+        assert!(json.get("template_default_thinking").is_none(), "{json}");
+        let back: GenerationTask = serde_json::from_value(json).unwrap();
+        assert!(!back.template_default_thinking);
+        let mut t = GenerationTask::new("t1", "hello");
+        t.enable_thinking = true;
+        t.template_default_thinking = true;
+        let json = serde_json::to_value(&t).unwrap();
+        assert_eq!(json["template_default_thinking"], true);
+        let back: GenerationTask = serde_json::from_value(json).unwrap();
+        assert!(back.template_default_thinking && back.enable_thinking);
+    }
+
     /// `prompt_pretemplated` is off the wire when unset (older peers see the
     /// same bytes and a payload without it decodes to `None`) and
     /// round-trips when set.
@@ -344,6 +374,7 @@ mod tests {
             decision: None,
             reasoning_as_text: false,
             preserve_thinking: None,
+            template_default_thinking: false,
             prompt_pretemplated: None,
         };
         let json = serde_json::to_string(&t).unwrap();

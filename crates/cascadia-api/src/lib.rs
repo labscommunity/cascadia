@@ -3214,6 +3214,10 @@ async fn chat_completions(
         // For an engine that renders the template itself (llama-server's
         // `chat_template_kwargs`).
         preserve_thinking: req.preserve_thinking(),
+        // On only by omission: an engine rendering the template itself
+        // (sycl-llama) then leaves enable_thinking to the template's default,
+        // as render_or_fallback_templated does for the API's own render.
+        template_default_thinking: enable_thinking && req.thinking_switch().is_none(),
         // Whether the chat template rendered this prompt: false for the
         // legacy text (no template, one that failed to build, or a render
         // error), so an engine that can apply the template (ov-genai) does.
@@ -3496,6 +3500,7 @@ async fn completions(
         decision: None,
         reasoning_as_text: false,
         preserve_thinking: None,
+        template_default_thinking: false,
         // A raw prompt: the engine keeps its own setting.
         prompt_pretemplated: None,
     };
@@ -10178,6 +10183,71 @@ level={{ effort_map[eff] }}";
             assert_eq!(status, StatusCode::OK, "{body}");
             let seen = seen.lock().unwrap();
             assert_eq!(seen[0].preserve_thinking, want, "{kwargs}");
+        }
+    }
+
+    /// The task says whether thinking is on only because no switch was sent
+    /// (`template_default_thinking`), so an engine rendering the template
+    /// itself (sycl-llama) can leave `enable_thinking` to the template.
+    /// `enable_thinking` itself is unchanged: on by omission, as before.
+    #[tokio::test]
+    async fn chat_task_marks_thinking_left_to_the_template() {
+        for (extra, thinking, by_default) in [
+            (serde_json::json!({}), true, true),
+            (serde_json::json!({"reasoning_effort": "high"}), true, true),
+            (
+                serde_json::json!({"reasoning_effort": "none"}),
+                false,
+                false,
+            ),
+            (
+                serde_json::json!({"chat_template_kwargs": {"enable_thinking": true}}),
+                true,
+                false,
+            ),
+            (
+                serde_json::json!({"chat_template_kwargs": {"enable_thinking": false}}),
+                false,
+                false,
+            ),
+            (
+                serde_json::json!({"thinking": {"type": "disabled"}}),
+                false,
+                false,
+            ),
+            (
+                serde_json::json!({"enable_thinking": true, "reasoning_effort": "none"}),
+                true,
+                false,
+            ),
+        ] {
+            let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let runner = Runner::new(Box::new(TaskCaptureBuilder(seen.clone())));
+            runner
+                .start(
+                    PeerLayout::single_stage(),
+                    ShardSpec::single_stage("mock-model", "CPU"),
+                )
+                .await
+                .unwrap();
+            let cfg = Config {
+                engine_applies_template: true,
+                ..Config::default()
+            };
+            let app = make_router_with_config(Arc::new(runner), "mock-model", cfg);
+            let mut payload = serde_json::json!({"model":"mock-model",
+                "messages":[{"role":"user","content":"hi"}]});
+            for (k, v) in extra.as_object().unwrap() {
+                payload[k] = v.clone();
+            }
+            let (status, body) = post_chat(app, payload).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let seen = seen.lock().unwrap();
+            assert_eq!(
+                (seen[0].enable_thinking, seen[0].template_default_thinking),
+                (thinking, by_default),
+                "{extra}"
+            );
         }
     }
 

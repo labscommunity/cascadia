@@ -371,6 +371,7 @@ mod tests {
             resume_token_ids: None,
             reasoning_as_text: false,
             preserve_thinking: None,
+            template_default_thinking: false,
             prompt_pretemplated: None,
             decision: None,
         };
@@ -412,6 +413,7 @@ mod tests {
             resume_token_ids: None,
             reasoning_as_text: false,
             preserve_thinking: None,
+            template_default_thinking: false,
             prompt_pretemplated: None,
             decision: Some(cascadia_types::DecisionReadout {
                 prompt_ids: vec![5, DECISION_FAIL_ID],
@@ -452,6 +454,7 @@ mod tests {
             resume_token_ids: None,
             reasoning_as_text: false,
             preserve_thinking: None,
+            template_default_thinking: false,
             prompt_pretemplated: None,
             decision: Some(cascadia_types::DecisionReadout {
                 prompt_ids: vec![5, DECISION_NON_FINITE_ID],

@@ -1231,15 +1231,26 @@ impl LlamaCppEngine {
                 "temperature": task.temperature,
                 "stream": true,
                 "stream_options": {"include_usage": true},
-                // Relay the API-resolved thinking toggle to the child's own
-                // template (Qwen-style templates read enable_thinking;
-                // others ignore the unused kwarg).
-                "chat_template_kwargs": {"enable_thinking": task.enable_thinking},
             });
+            let mut kwargs = serde_json::Map::new();
+            // Relay the API-resolved thinking toggle to the child's own
+            // template (Qwen-style templates read enable_thinking; others
+            // ignore the unused kwarg). With no switch on the request it is
+            // left out, so the GGUF's template applies its own default (on
+            // for Qwen3, off for Gemma 4), as the API's own render does.
+            if !task.template_default_thinking {
+                kwargs.insert(
+                    "enable_thinking".into(),
+                    serde_json::json!(task.enable_thinking),
+                );
+            }
             // The caller's own choice, only when sent: Qwen3.6-style
             // templates keep replayed reasoning on earlier turns with it.
             if let Some(preserve) = task.preserve_thinking {
-                body["chat_template_kwargs"]["preserve_thinking"] = serde_json::json!(preserve);
+                kwargs.insert("preserve_thinking".into(), serde_json::json!(preserve));
+            }
+            if !kwargs.is_empty() {
+                body["chat_template_kwargs"] = serde_json::Value::Object(kwargs);
             }
             if let Some(tools) = &task.tools {
                 body["tools"] = tools.clone();
@@ -3181,6 +3192,61 @@ mod unix_tests {
                 s.write_all(b"0\r\n\r\n").unwrap();
             });
             let mut task = chat_task();
+            task.preserve_thinking = preserve;
+            let mut engine = test_engine(port);
+            engine.submit(task).unwrap();
+            assert!(drain(&mut engine).last().unwrap().1.is_final);
+            server.join().unwrap();
+        }
+    }
+
+    /// With no thinking switch on the request (`template_default_thinking`),
+    /// `enable_thinking` is left out so the GGUF's template applies its own
+    /// default, as the API's own render does; `chat_template_kwargs` is then
+    /// sent only when `preserve_thinking` is set. An explicit switch, or
+    /// `reasoning_effort: "none"` (thinking off), is still sent.
+    #[test]
+    fn engine_leaves_enable_thinking_to_the_template_without_a_switch() {
+        // (enable_thinking, template_default_thinking, preserve_thinking,
+        //  expected enable_thinking in chat_template_kwargs)
+        for (thinking, by_default, preserve, want) in [
+            (true, true, None, None),
+            (true, true, Some(true), None),
+            (true, false, None, Some(true)),
+            (false, false, None, Some(false)),
+        ] {
+            let (port, server) = mock_server(move |req, s| {
+                let req = String::from_utf8_lossy(req);
+                let body: serde_json::Value =
+                    serde_json::from_str(req.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+                match (want, preserve) {
+                    (None, None) => {
+                        assert!(body.get("chat_template_kwargs").is_none(), "{body}")
+                    }
+                    _ => {
+                        let kwargs = &body["chat_template_kwargs"];
+                        match want {
+                            Some(w) => assert_eq!(kwargs["enable_thinking"], w, "{body}"),
+                            None => assert!(kwargs.get("enable_thinking").is_none(), "{body}"),
+                        }
+                        if let Some(p) = preserve {
+                            assert_eq!(kwargs["preserve_thinking"], p, "{body}");
+                        }
+                    }
+                }
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+                s.write_all(head.as_bytes()).unwrap();
+                for p in [
+                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n",
+                    "data: [DONE]\n",
+                ] {
+                    s.write_all(chunked(p).as_bytes()).unwrap();
+                }
+                s.write_all(b"0\r\n\r\n").unwrap();
+            });
+            let mut task = chat_task();
+            task.enable_thinking = thinking;
+            task.template_default_thinking = by_default;
             task.preserve_thinking = preserve;
             let mut engine = test_engine(port);
             engine.submit(task).unwrap();
