@@ -77,6 +77,9 @@ cascadia run [OPTIONS] <MODEL>
 | `--decision-dump <FILE>` | — | Append every decision pass (`/v1/decisions` and `/v1/systemone`; codec token ids + head layout) as JSONL to FILE, mode 0600; FILE must be absent or a regular file with one link, owned by the server user. Parity checks only: the file holds request-derived data. See [DECISIONS.md](DECISIONS.md). |
 | `--decision-dump-max-bytes <BYTES>` | unlimited | Close `--decision-dump` for good once a request's lines would take the file past BYTES: neither that request nor any later one is written, so the file stays a prefix of the run, in whole lines. A failed write closes it too. |
 | `--max-decision-requests <N>` | `16` | Decision requests (`/v1/decisions` and `/v1/systemone`) admitted at once, in a pool separate from chat's: they never take each other's permits, so up to 16 chat + N decision requests are admitted in all. One more decision is a 503 `engine at capacity`. Sets queue depth, not parallelism: the engine still runs one pass at a time. More admitted Kev requests, and chat, evict more prefix-cache snapshots. 1 to 240, so that chat's 16 plus N fits the engine's 256-task pending queue; other values are refused at startup. See [DECISIONS.md](DECISIONS.md#limits). |
+| `--default-max-tokens <N>` | one context window | Output-token limit for a request that sets none. `256` restores the old cap. See [Request defaults](#request-defaults). |
+| `--default-temperature <T>` | `generation_config.json`, else `1` (sycl-llama: llama-server's own; ov-runtime, dist-spec, `gemma4`, `qwen35`: greedy) | Temperature (0–2) for a request that sets none. `0` restores the old greedy default. See [Request defaults](#request-defaults). |
+| `--default-top-p <P>` | `generation_config.json`, else `1` | top_p (above 0, at most 1) for a request that sets none. See [Request defaults](#request-defaults). |
 
 Note the defaults differ from `worker` (`GPU`/`ov-genai` here, `CPU`/`mock`
 there): `run` assumes you want real inference on the accelerator.
@@ -204,12 +207,168 @@ a few each. MiniMax-M2 `sparse-moe` only.
 | `--decision-dump <FILE>` | — | Append every decision pass (`/v1/decisions` and `/v1/systemone`; codec token ids + head layout) as JSONL to FILE, mode 0600; FILE must be absent or a regular file with one link, owned by the server user. Parity checks only: the file holds request-derived data. See [DECISIONS.md](DECISIONS.md). |
 | `--decision-dump-max-bytes <BYTES>` | unlimited | Close `--decision-dump` for good once a request's lines would take the file past BYTES: neither that request nor any later one is written, so the file stays a prefix of the run, in whole lines. A failed write closes it too. |
 | `--max-decision-requests <N>` | `16` | Decision requests (`/v1/decisions` and `/v1/systemone`) admitted at once, in a pool separate from chat's: they never take each other's permits, so up to 16 chat + N decision requests are admitted in all. One more decision is a 503 `engine at capacity`. Sets queue depth, not parallelism: the engine still runs one pass at a time. More admitted Kev requests, and chat, evict more prefix-cache snapshots. 1 to 240, so that chat's 16 plus N fits the engine's 256-task pending queue; other values are refused at startup. See [DECISIONS.md](DECISIONS.md#limits). |
+| `--default-max-tokens <N>` | one context window | Output-token limit for a `/v1/chat/completions` or `/v1/completions` request that sets none (`max_tokens` / `max_completion_tokens` absent or `null`). `256` restores the old cap. See [Request defaults](#request-defaults). `0` is rejected. |
+| `--default-temperature <T>` | `generation_config.json`, else `1` (sycl-llama: llama-server's own; ov-runtime, dist-spec, `gemma4`, `qwen35`: greedy) | Temperature for a request that sets none. `0` restores the old greedy default. Must be in 0–2. See [Request defaults](#request-defaults). |
+| `--default-top-p <P>` | `generation_config.json`, else `1` | top_p for a request that sets none. `1` restores the old default. Must be above 0 and at most 1. See [Request defaults](#request-defaults). |
 | `--ep-workers <host:port,...>` | — | `sparse-moe` (Inkling) expert-parallel **driver**: dispatch each MoE layer's selected experts to these running workers (each entry may also be a [unix socket](#unix-domain-sockets) `unix:/path.sock`); this rank runs every layer's attention/router locally and holds no expert weights. Implies `--total 1`. Start the workers first. |
 | `--ep-worker-index <N>` / `--ep-worker-count <W>` | — | `sparse-moe` (Inkling) expert-parallel **worker**: serve expert shard N of W (experts with `id % W == N`, shared experts included) for every MoE layer on `--listen`; no API, no attention, no sequence state. |
 | `--ov-config <KEY=VALUE>` | — | Raw OV plugin property passthrough, repeatable. See below. |
 | `--elastic` | off | Elastic memory posture (Linux; file-backed big allocations). On `--engine sycl-llama` it instead enables `GGML_STREAM_WEIGHTS=1` on the spawned `llama-server` (device-side weight streaming; with the default `--elastic-vram auto` a model that fits runs at stock speed) — see below and [engines/sycl-llama.md](engines/sycl-llama.md). |
 | `--elastic-min-mb <MB>` | 1 | Elastic threshold; 16 = weights-only, zero speed cost. |
 | `--elastic-pool-mb <MB>` | 8192 | Elastic retained-mapping pool cap (0 = off). |
+
+<a id="request-defaults"></a>
+**Request defaults.** A request that leaves a sampling field unset (absent or
+`null`) gets the server's value, on `/v1/chat/completions` and `/v1/completions`
+alike. The worker logs the three values, where each came from, and the known
+context window at startup. Only the API head uses these flags: on a pipeline
+that is rank 0 (`run-placement` forwards them there); on any other rank they
+are accepted and unused.
+
+To restore the old behaviour:
+`--default-max-tokens 256 --default-temperature 0 --default-top-p 1`. A known
+context window still ends an answer where the prompt plus the answer fill it
+(see below); these flags do not turn that off.
+
+- **Output limit** (`max_tokens` / `max_completion_tokens`): an unset limit
+  runs until the model stops, capped at one context window, taken from the
+  first of these that applies: `--default-max-tokens`; sycl-llama
+  `--llama-ctx`; ov-genai on NPU `MAX_PROMPT_LEN` + `MIN_RESPONSE_LEN` as the
+  engine gets them (`--npu-max-prompt-len` / `--npu-min-response-len`, or a
+  later `--ov-config MAX_PROMPT_LEN=…` / `MIN_RESPONSE_LEN=…`, the last write
+  winning and the key matched without regard to case; an unset one counts as
+  ov-genai's default, 1024 / 128, so 1152 with neither); an ov-runtime NPU
+  export's `static_context` (`stage_<r>/stage_config.json`); the model's
+  `config.json` window (`max_position_embeddings` and similar, `text_config`
+  first, then the top level; model root, then `tokenizer/`; with that
+  object's `rope_scaling` (or `rope_parameters`) applied as vLLM does: a
+  numeric `factor` of 1 or more multiplies the window, except for the types
+  whose window already counts the scaling (`su`, `longrope`, `llama3`, and a
+  YaRN type — `yarn`, `deepseek_yarn`, `deepseek_llama_scaling` — without
+  `original_max_position_embeddings`) and for Gemma 3. A YaRN entry that
+  states both `factor` and `original_max_position_embeddings` spans
+  `original × factor` when that is larger (Qwen3 with YaRN: 131072). The
+  ov-genai prompt check (413) reads the same window); else 4096. With `--packed-slots N` the ov-runtime limit is one slot's region,
+  `(static_context - 1 - packed_prefix) / N`, and so is its context window:
+  the packed engine slides a full region rather than ending the request, and
+  a slot that doesn't reuse the shared prefix fills its region first. An
+  answer whose prompt reuses k shared-prefix tokens therefore ends up to k
+  tokens early, with `length`. Before this change an unset limit silently
+  stopped at 256 tokens.
+- **Explicit limits are capped at a known window.** When the window comes from
+  one of the real sources above (an engine limit or `config.json`, not the 4096
+  fallback and not `--default-max-tokens`), a request's own `max_tokens` /
+  `max_completion_tokens` above it is sent as the window, so the answer ends
+  with `finish_reason: "length"` there. `--default-max-tokens 256` does not cap
+  a request that asks for 1000.
+- **A generation ends at a known window.** With the window known from one of
+  those real sources, the API ends a generation with `finish_reason: "length"`
+  once the prompt plus the answer fill it, on engines that report per-token
+  counts, whether or not the engine stops there itself; `usage` counts the
+  prompt and the answer up to that point. Some details:
+  - An engine that sends several tokens in one chunk (speculative decoding,
+    dist-spec, continuous batching) ends at or just past the window: the
+    chunk that reaches it is the last.
+  - sycl-llama asks `llama-server` for its running token count on every
+    stream event (`timings_per_token`), so each chunk counts the tokens
+    generated since the last one and the first carries the prompt count
+    (`prompt_n` + `cache_n`, so a prompt-cache hit counts the whole prompt). A
+    `llama-server` that does not send those timings gives no counts, so the
+    API cannot cut there: the answer is bounded by the default limit (the
+    `--llama-ctx` window) and by `llama-server`, which bounds the KV itself
+    (it rounds `--llama-ctx` up, e.g. 400 to a 512-token slot).
+  - A prompt that alone reaches the window is not cut: the engine took it, so
+    the window read is not its real limit, and the engine bounds the answer.
+  - The window includes `rope_scaling` (above); with `--packed-slots` it is
+    one slot's region.
+  - ov-genai without `--cb` makes the whole answer in one call, so the engine
+    itself cuts that call's limit to what the prompt leaves of the window and
+    reports `length` there. When ov-genai applies the chat template itself
+    (no template found for the API to apply), the prompt is counted without
+    the template's wrapping, so the answer can end a few tokens past the
+    window.
+  - An ov-genai continuous-batching request whose KV cache runs out after it
+    produced output ends with `length`, keeping its text; it is an error only
+    if nothing was produced. It used to be an HTTP 503 (or an SSE error
+    event), so a client that retried those will not retry it now. Watch
+    `cascadia_kv_cache_exhausted_total` ([METRICS.md](METRICS.md)).
+  - In the metrics, an answer the API ends at the window books
+    `finish_reason="length"` and one it ends at a `stop` match books `stop`;
+    neither counts as a cancel. A `stop` match inside the very chunk that
+    fills the window answers `stop` but books `length`.
+- **`temperature` / `top_p`**: `--default-temperature` / `--default-top-p`,
+  else the model's `generation_config.json` (root, then `tokenizer/`;
+  `do_sample` is not applied), else `1`. A file value outside the OpenAI range
+  (temperature 0–2, top_p above 0 and at most 1) is ignored, so the default is
+  `1`, with a startup warning naming it. Before this change an unset
+  temperature was `0` (greedy) and an unset top_p `1`.
+- ov-runtime, dist-spec, `gemma4` and `qwen35` decode greedily whatever the
+  temperature (until those engines implement sampling), so only their limit changes.
+  sycl-llama's model is a GGUF file, which has no `generation_config.json`
+  beside it, so for requests that omit them only the flags apply: without
+  `--default-temperature` no temperature is sent and `llama-server` applies
+  its own default (it used to get `0`); `--default-top-p` is sent
+  whenever it is not 1.
+- sparse-moe speculative decoding (`--prompt-lookup`) runs only at temperature
+  0: with a default above 0 it is off for requests that omit `temperature`, and
+  a single-stage worker warns at startup. Pass `--default-temperature 0` to keep it on.
+- ov-genai `--draft-model` / `--prompt-lookup` now sample for requests that
+  omit `temperature` (they were greedy, so lossless against plain decoding);
+  the worker warns at startup. `--default-temperature 0` keeps them greedy.
+- **`stop` ends the generation.** The API watches the text as it arrives for
+  the first `stop` sequence to complete (of several completing on the same
+  character, the one that starts earliest), cuts the answer there with
+  `finish_reason: "stop"`, and cancels the engine task, streaming or not. A
+  stream holds back only a tail that could begin a stop sequence, so without
+  `stop` nothing is delayed. `usage` after a cut counts the completion tokens
+  received up to the cut, and the prompt: the token-streaming engines
+  (ov-runtime, gemma4, qwen35, dist-spec, ov-genai `--cb`, sparse-moe,
+  sycl-llama) report it on their first token, and the one-shot ones (default
+  ov-genai, single-stage sparse-moe) put everything on one final chunk. A cut
+  on sycl-llama is rare, because `llama-server` applies `stop` itself.
+- **What still runs to the window.** Two engines run a generation as one call
+  that cannot be cancelled: the default (non-`--cb`) ov-genai path and
+  single-stage sparse-moe. There an answer that never reaches end-of-sequence
+  (or a `stop` match, which can only be applied once the call returns) holds
+  the engine for up to one context window instead of 256 tokens, and a client
+  disconnect does not stop it. ov-runtime (CPU/GPU and NPU), dist-spec,
+  `gemma4` and multi-stage `qwen35` have no window stop of their own; with a
+  known window such an answer now runs until the prompt plus the answer fill
+  it (above), not to the full limit, unless `stop` matches or the client
+  disconnects first. `--default-max-tokens` bounds it per server.
+- **Keep-alive.** A stream that has sent nothing for 15 s sends the SSE comment
+  line `: keep-alive` (not a `data:` event; OpenAI clients skip it), so a proxy
+  with an idle timeout does not cut a long silent generation. It keeps going
+  during a long one-shot step (the two engines above): the engine runs on its
+  own task, and the stream sends the comment from another worker.
+- `null` on `stream` and `logprobs` (and on `/v1/completions`' `stream` and
+  `echo`) means unset, i.e. `false`, as for the fields above.
+- Responses now always carry `choices[].logprobs` (`null` unless logprobs were
+  requested and returned), as the OpenAI schema requires.
+- The dashboard's chat panel sends its own `max_tokens: 256` and
+  `temperature: 0` when you leave them empty, so it keeps the old values.
+
+**Accepted and ignored.** These OpenAI request fields are accepted (no 422)
+and change nothing on a local server: `user`, `safety_identifier`,
+`prompt_cache_key`, `prompt_cache_options`, `prompt_cache_retention`,
+`metadata`, `store`, `service_tier`, `verbosity`, `moderation`, `prediction`,
+and `stream_options.include_obfuscation`. `store: true` is accepted; nothing is
+stored. `/v1/completions` accepts `user` and `metadata` the same way.
+
+**Deprecated function calling.** `functions` is treated as `tools` and
+`function_call` (`"none"`, `"auto"` or `{"name": ...}`) as `tool_choice`. An
+assistant message's `function_call` becomes a tool call, and the `function`-role
+message after it becomes the `tool` reply to it. A request that used
+`functions` gets the old answer shape: `message.function_call` (or
+`delta.function_call` when streaming) with `finish_reason: "function_call"`,
+and only the first call, since that field holds one. Sending `functions` with
+`tools`, or `function_call` with `tool_choice`, is a 400, as is a
+`function_call` that is not `"none"`, `"auto"` or `{"name": ...}`, or that
+names a function not in `functions` (or `tools`). A malformed message
+`function_call` (e.g. a non-string `name`) is a 422 naming its path.
+Synthesised call ids look like `call_fn_0`. An assistant message with both
+`tool_calls` and `function_call` keeps `tool_calls`; the `function` reply after
+it answers the first of them.
 
 **`--ov-config KEY=VALUE`** forwards any plugin property to OpenVINO verbatim,
 alongside the typed `--ov-*` flags — the escape hatch for knobs without a
@@ -503,6 +662,9 @@ cascadia run-placement --shard <DIR> --placement <FILE> [OPTIONS]
 | `--relay-base <PORT>` | `9100` | Base relay port. Stage `r` (r≥1) listens on `relay_base + r`. Concurrent runs on one host must not overlap. |
 | `--ov-cache-dir <DIR>` | — | Forwarded to every worker. |
 | `--dry-run` | off | Print the worker command lines and exit without spawning. |
+| `--default-max-tokens <N>` | one context window | Forwarded to the pipeline head (rank 0). See [Request defaults](#request-defaults). |
+| `--default-temperature <T>` | `generation_config.json`, else `1` (sycl-llama: llama-server's own; ov-runtime, dist-spec, `gemma4`, `qwen35`: greedy) | Forwarded to the pipeline head (rank 0). See [Request defaults](#request-defaults). |
+| `--default-top-p <P>` | `generation_config.json`, else `1` | Forwarded to the pipeline head (rank 0). See [Request defaults](#request-defaults). |
 
 This launcher spawns all stages as **local** child processes. To span machines,
 run `cascadia worker` per box by hand.

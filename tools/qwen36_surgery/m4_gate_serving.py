@@ -35,6 +35,9 @@ def chat(content, max_tokens, thinking):
         "model": "default",
         "messages": [{"role": "user", "content": content}],
         "max_tokens": max_tokens,
+        # Greedy: parity compares against a greedy reference, and an unset
+        # temperature now takes the server default, which is no longer 0.
+        "temperature": 0,
         "enable_thinking": thinking,
     }
     req = urllib.request.Request(

@@ -2187,6 +2187,7 @@ impl SparseMoEEngine {
         );
         let mut chunk = Chunk::final_marker(task.task_id.clone(), text);
         chunk.n_tokens = Some(n_tokens);
+        chunk.prompt_tokens = Some(prompt_ids.len() as u32);
         chunk.token_ids = generated;
         chunk.finish_reason = Some(finish_reason_for(n_tokens as usize, max_new));
         vec![(task.task_id.clone(), chunk)]
@@ -2463,6 +2464,7 @@ impl SparseMoEEngine {
             );
             let mut chunk = Chunk::final_marker(task.task_id.clone(), text);
             chunk.n_tokens = Some(n_tokens);
+            chunk.prompt_tokens = Some(prompt_ids.len() as u32);
             chunk.token_ids = result_tokens;
             chunk.finish_reason = Some(finish_reason_for(n_tokens as usize, max_new));
             return Some(vec![(task.task_id.clone(), chunk)]);
@@ -2655,6 +2657,13 @@ impl SparseMoEEngine {
         // Splicer poison bypass (id-less chunks read as resume-ineligible): token_id==0 with empty token_ids
         // reads as id-less; stamp the single id explicitly.
         token_chunk.token_ids = vec![next];
+        {
+            // First new token: the prompt count rides it too.
+            let a = self.active.as_ref().unwrap();
+            if a.generated.len() == a.resume_seed_len + 1 {
+                token_chunk.prompt_tokens = Some(a.prompt_ids.len() as u32);
+            }
+        }
         let (gen_new, max_new) = {
             let a = self.active.as_ref().unwrap();
             (a.generated.len() - a.resume_seed_len, a.max_new)
@@ -2833,6 +2842,8 @@ impl SparseMoEEngine {
             rank = self.rank, total = self.total, "task done (rank-0 driver, streamed)");
         let mut chunk = Chunk::final_marker(a.id.clone(), "");
         chunk.n_tokens = Some(0);
+        // Prompt as fed (resume ids included), as the first token reports it.
+        chunk.prompt_tokens = Some(a.prompt_ids.len() as u32);
         chunk.finish_reason = Some(finish_reason_for(n_new as usize, a.max_new));
         vec![(a.id, chunk)]
     }
@@ -4300,6 +4311,7 @@ impl OvMoeEngine {
         );
         let mut chunk = Chunk::final_marker(task.task_id.clone(), text);
         chunk.n_tokens = Some(n_tokens);
+        chunk.prompt_tokens = Some(prompt_ids.len() as u32);
         chunk.finish_reason = Some(finish_reason_for(n_tokens as usize, max_new));
         vec![(task.task_id.clone(), chunk)]
     }
@@ -4635,6 +4647,13 @@ impl OvMoeEngine {
         // Splicer poison bypass (id-less chunks read as resume-ineligible): token_id==0 with empty token_ids
         // reads as id-less; stamp the single id explicitly.
         token_chunk.token_ids = vec![next];
+        {
+            // First new token: the prompt count rides it too.
+            let a = self.active_ov.as_ref().unwrap();
+            if a.generated.len() == a.resume_seed_len + 1 {
+                token_chunk.prompt_tokens = Some(a.prompt_ids.len() as u32);
+            }
+        }
         let (gen_new, max_new, is_eos, pos) = {
             let a = self.active_ov.as_ref().unwrap();
             (
@@ -4795,6 +4814,8 @@ impl OvMoeEngine {
         );
         let mut chunk = Chunk::final_marker(a.id.clone(), "");
         chunk.n_tokens = Some(0);
+        // Prompt as fed (resume ids included), as the first token reports it.
+        chunk.prompt_tokens = Some(a.prompt_ids.len() as u32);
         chunk.finish_reason = Some(finish_reason_for(n_new as usize, a.max_new));
         vec![(a.id, chunk)]
     }
@@ -6288,6 +6309,11 @@ impl<R: StagedRunner> PipelineEngine<R> {
             let mut c = Chunk::token(st.id.clone(), st.next, delta);
             c.n_tokens = Some(1);
             c.token_ids = vec![st.next];
+            // The prompt count rides the first token too, so a consumer that
+            // stops early still has it; the final chunk repeats it.
+            if st.generated.len() == 1 {
+                c.prompt_tokens = Some(st.prompt_len as u32);
+            }
             out.push((st.id.clone(), c));
             let n = st.generated.len();
             let natural_stop = n >= st.max_new || eos.contains(&t);
@@ -6871,6 +6897,11 @@ impl<R: StagedRunner> PipelineEngine<R> {
             let mut c = Chunk::token(st.id.clone(), st.next, delta);
             c.n_tokens = Some(1);
             c.token_ids = vec![st.next];
+            // The prompt count rides the first token too, so a consumer that
+            // stops early still has it; the final chunk repeats it.
+            if st.generated.len() == 1 {
+                c.prompt_tokens = Some(st.prompt_len as u32);
+            }
             out.push((st.id.clone(), c));
             let n = st.generated.len();
             let natural_stop = n >= st.max_new || eos.contains(&t);
@@ -7202,6 +7233,10 @@ impl<R: StagedRunner> PipelineEngine<R> {
             let mut c = Chunk::token(task.task_id.clone(), generated[i] as i64, delta);
             c.n_tokens = Some(1);
             c.token_ids = vec![generated[i] as i64];
+            if i == 0 {
+                // First chunk carries the prompt count too.
+                c.prompt_tokens = Some(prompt_ids.len() as u32);
+            }
             out.push((task.task_id.clone(), c));
         }
         let mut chunk = Chunk::final_marker(task.task_id.clone(), String::new());
@@ -7574,6 +7609,13 @@ impl<R: StagedRunner> PipelineEngine<R> {
         // decode paths): token_id==0 with empty token_ids reads as id-less and
         // makes the stream resume-ineligible; token 0 is a legal sample.
         token_chunk.token_ids = vec![next];
+        {
+            // First token: the prompt count rides it too.
+            let a = self.active.as_ref().unwrap();
+            if a.generated.len() == 1 {
+                token_chunk.prompt_tokens = Some(a.n_prefill as u32);
+            }
+        }
 
         let (gen_len, max_new, is_eos, pos, max_seq) = {
             let a = self.active.as_ref().unwrap();
