@@ -13624,6 +13624,45 @@ level={{ effort_map[eff] }}";
         assert_eq!(out[1].prompt_tokens, Some(4));
     }
 
+    /// sycl-llama's chunks, as its engine builds them from llama-server's
+    /// per-token timings: the prompt count on the first token, each chunk the
+    /// tokens generated since the last one (a reasoning token lands on the
+    /// next content chunk). Shaped the old way (every count 0, no prompt) the
+    /// stream ran past the window uncut.
+    #[tokio::test]
+    async fn window_guard_ends_a_sycl_llama_stream_at_the_window() {
+        let llama = |counts: [u32; 3], prompt: Option<u32>| {
+            let mut chunks = vec![Chunk::progress("t".into())];
+            for (i, (text, n)) in ["Hel", "lo wor", "ld"].iter().zip(counts).enumerate() {
+                chunks.push(Chunk::token("t", i as i64, *text).with_n_tokens(n));
+            }
+            chunks[1].prompt_tokens = prompt;
+            chunks.push(
+                Chunk::final_marker("t", "")
+                    .with_finish_reason(FinishReason::Stop)
+                    .with_prompt_tokens(4)
+                    .with_completion_tokens(6),
+            );
+            chunks
+        };
+        // 4 prompt + 1 + 4 = 9 >= 8: "lo wor" is the last chunk.
+        let (out, dropped, _) = run_guard(llama([1, 4, 1], Some(4)), Some(8)).await;
+        assert_eq!(out.len(), 3, "{out:?}");
+        assert_eq!(out[2].text, "lo wor");
+        assert!(out[2].is_final);
+        assert_eq!(out[2].finish_reason, Some(FinishReason::Length));
+        assert_eq!(out[2].prompt_tokens, Some(4));
+        assert!(dropped);
+        let mut total = 0;
+        out.iter().for_each(|c| c.accumulate_tokens(&mut total));
+        assert_eq!(total, 5);
+        // The old shape is never cut: only the engine's own stop ends it.
+        let old = llama([0, 0, 0], None);
+        let (out, dropped, _) = run_guard(old.clone(), Some(8)).await;
+        assert_eq!(out, old);
+        assert!(!dropped);
+    }
+
     #[tokio::test]
     async fn window_guard_without_a_prompt_count_ends_when_the_answer_fills_the_window() {
         let (out, dropped, _) = run_guard(tokens(10), Some(4)).await;

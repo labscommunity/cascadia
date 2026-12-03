@@ -269,10 +269,13 @@ context window still ends an answer where the prompt plus the answer fill it
   - An engine that sends several tokens in one chunk (speculative decoding,
     dist-spec, continuous batching) ends at or just past the window: the
     chunk that reaches it is the last.
-  - An engine that reports no prompt count until the end (sycl-llama) is
-    measured on the answer alone, so it ends when the answer reaches the
-    window; `llama-server` bounds the KV itself (it rounds `--llama-ctx` up,
-    e.g. 400 to a 512-token slot).
+  - sycl-llama asks `llama-server` for its running token count on every
+    stream event (`timings_per_token`), so each chunk counts the tokens
+    generated since the last one and the first carries the prompt count. A
+    `llama-server` that does not send those timings gives no counts, so the
+    API cannot cut there: the answer is bounded by the default limit (the
+    `--llama-ctx` window) and by `llama-server`, which bounds the KV itself
+    (it rounds `--llama-ctx` up, e.g. 400 to a 512-token slot).
   - A prompt that alone reaches the window is not cut: the engine took it, so
     the window read is not its real limit, and the engine bounds the answer.
   - The window includes `rope_scaling` (above); with `--packed-slots` it is
@@ -316,11 +319,10 @@ context window still ends an answer where the prompt plus the answer fill it
   stream holds back only a tail that could begin a stop sequence, so without
   `stop` nothing is delayed. `usage` after a cut counts the completion tokens
   received up to the cut, and the prompt: the token-streaming engines
-  (ov-runtime, gemma4, qwen35, dist-spec, ov-genai `--cb`, sparse-moe) report
-  it on their first token, and the one-shot ones (default ov-genai,
-  single-stage sparse-moe) put everything on one final chunk. sycl-llama
-  learns the count only at the end, so a cut there reports a prompt of 0; that
-  is rare, because `llama-server` applies `stop` itself.
+  (ov-runtime, gemma4, qwen35, dist-spec, ov-genai `--cb`, sparse-moe,
+  sycl-llama) report it on their first token, and the one-shot ones (default
+  ov-genai, single-stage sparse-moe) put everything on one final chunk. A cut
+  on sycl-llama is rare, because `llama-server` applies `stop` itself.
 - **What still runs to the window.** Two engines run a generation as one call
   that cannot be cancelled: the default (non-`--cb`) ov-genai path and
   single-stage sparse-moe. There an answer that never reaches end-of-sequence

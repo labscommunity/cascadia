@@ -72,10 +72,13 @@ TTFT sample equal to the full generation and no inter-token samples. Read
 time-to-first-token. Per-token producers (`ov-genai --cb`, `ov-runtime`,
 sparse-moe, mock) populate both histograms as named.
 
-`sycl-llama` SSE fragments are not necessarily individual model tokens. Its
-completion count is finalized from the child's usage; the first visible fragment
-records TTFT, but fragments with unknown token counts do not create inter-token
-samples. The generated-token counter updates at completion.
+`sycl-llama` SSE fragments are not necessarily individual model tokens. Each
+fragment carries the tokens the child generated since the previous one (from
+`llama-server`'s per-token `timings.predicted_n`), so a fragment is one
+inter-token sample however many tokens it holds, and its completion count is
+finalized from the child's usage. The first visible fragment records TTFT. A
+child that sends no timings gives fragments with unknown counts, which create
+no inter-token samples. The generated-token counter updates at completion.
 
 Timing caveats: chunks carry no engine-side timestamps, so TTFT and
 inter-token gaps are measured when a chunk is **delivered** to the consumer.

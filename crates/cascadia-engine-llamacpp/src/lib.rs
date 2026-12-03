@@ -1198,6 +1198,8 @@ impl LlamaCppEngine {
                 "temperature": task.temperature,
                 "stream": true,
                 "stream_options": {"include_usage": true},
+                // the running token count on every event (see SseState)
+                "timings_per_token": true,
             });
             ("/v1/completions", body)
         } else {
@@ -1228,6 +1230,8 @@ impl LlamaCppEngine {
                 "temperature": task.temperature,
                 "stream": true,
                 "stream_options": {"include_usage": true},
+                // the running token count on every event (see SseState)
+                "timings_per_token": true,
                 // Relay the API-resolved thinking toggle to the child's own
                 // template (Qwen-style templates read enable_thinking;
                 // others ignore the unused kwarg).
@@ -1352,9 +1356,10 @@ impl LlamaCppEngine {
             // Clean EOF without a [DONE] line: deliver a pending final so
             // finish_reason/usage still reach the caller.
             for block in st.tool_call_blocks() {
+                let n = st.take_uncounted();
                 send(Ok((
                     tid.clone(),
-                    Chunk::token(tid.clone(), st.token_id, block).with_n_tokens(0),
+                    Chunk::token(tid.clone(), st.token_id, block).with_n_tokens(n),
                 )));
             }
             if !st.sent_final && st.finish_reason.is_some() {
@@ -1492,6 +1497,18 @@ struct SseState {
     completion_tokens: Option<u32>,
     predicted_tokens: Option<u32>,
     sent_final: bool,
+    /// The highest `timings.predicted_n` seen: llama-server's running count
+    /// of generated tokens, on every event's last delta when the request
+    /// sets `timings_per_token` (it sends one partial result per token, but
+    /// a partial becomes zero or more SSE events, so events are not tokens).
+    predicted_seen: u32,
+    /// Tokens `predicted_n` has counted that no emitted chunk carries yet
+    /// (reasoning or tool-call events, which emit no token chunk); the next
+    /// token chunk carries them. Without timings it stays 0: no count is
+    /// invented.
+    uncounted: u32,
+    /// Whether a token chunk has carried the prompt count yet.
+    prompt_reported: bool,
     /// OpenAI `delta.tool_calls` fragments accumulated by call index.
     tool_calls: std::collections::BTreeMap<u64, ToolCallParts>,
 }
@@ -1504,6 +1521,11 @@ struct ToolCallParts {
 }
 
 impl SseState {
+    /// The tokens the next emitted token chunk carries (see `uncounted`).
+    fn take_uncounted(&mut self) -> u32 {
+        std::mem::take(&mut self.uncounted)
+    }
+
     /// The accumulated calls re-encoded as `<tool_call>` text — the Hermes
     /// form the API's parse_tool_calls already understands — in call order.
     /// Drains the map: the stream-end paths ([DONE] and clean EOF) can both
@@ -1542,9 +1564,10 @@ fn handle_sse_line(
         // Emit any assembled tool calls as text just before the final
         // chunk so the API's tool-call machinery sees them in-order.
         for block in st.tool_call_blocks() {
+            let n = st.take_uncounted();
             send(Ok((
                 tid.clone(),
-                Chunk::token(tid.clone(), st.token_id, block).with_n_tokens(0),
+                Chunk::token(tid.clone(), st.token_id, block).with_n_tokens(n),
             )));
         }
         let mut c = Chunk::final_marker(tid.clone(), "").with_n_tokens(0);
@@ -1587,7 +1610,8 @@ fn handle_sse_line(
         st.timings_prompt_tokens = Some(n);
     }
     // A content event can represent several tokens, or no visible content
-    // at all (thinking/tools). Never count SSE events as model tokens.
+    // at all (thinking/tools). Never count SSE events as model tokens: the
+    // per-chunk count comes from the running `timings.predicted_n`.
     // Keep the primary usage separate so later timings cannot overwrite it.
     if let Some(n) = v["usage"]["completion_tokens"]
         .as_u64()
@@ -1600,6 +1624,8 @@ fn handle_sse_line(
         .and_then(|n| u32::try_from(n).ok())
     {
         st.predicted_tokens = Some(n);
+        st.uncounted += n.saturating_sub(st.predicted_seen);
+        st.predicted_seen = st.predicted_seen.max(n);
     }
     let text = v["choices"][0]["delta"]["content"]
         .as_str()
@@ -1653,7 +1679,13 @@ fn handle_sse_line(
         }
         return true;
     }
-    let c = Chunk::token(tid.clone(), st.token_id, text.to_string()).with_n_tokens(0);
+    let n = st.take_uncounted();
+    let mut c = Chunk::token(tid.clone(), st.token_id, text.to_string()).with_n_tokens(n);
+    // the prompt count on the first token, as the token-streaming engines
+    // send it, so the API's window cut counts the prompt too
+    if let Some(p) = st.prompt_tokens.or(st.timings_prompt_tokens) {
+        c = c.with_first_prompt_tokens(&mut st.prompt_reported, p);
+    }
     st.token_id += 1;
     send(Ok((tid.clone(), c)));
     true
@@ -2748,6 +2780,64 @@ mod unix_tests {
             chunk.accumulate_tokens(&mut count);
         }
         assert_eq!(count, 2);
+        server.join().unwrap();
+    }
+
+    /// llama-server sends one partial result per generated token, but its
+    /// chat stream turns each into zero or more SSE events (a held stop
+    /// prefix or a split UTF-8 character sends none; the first token sends
+    /// the role delta too), so events are not tokens. With
+    /// `timings_per_token` every partial's last event carries the running
+    /// `timings.predicted_n`: each content chunk counts the tokens generated
+    /// since the previous one (reasoning-only events included), and the
+    /// first one carries the prompt count, so the API's window cut sees the
+    /// real totals as the answer streams.
+    #[test]
+    fn engine_counts_tokens_from_per_token_timings() {
+        let (port, server) = mock_server(|req, s| {
+            let req = String::from_utf8_lossy(req);
+            assert!(req.contains("\"timings_per_token\":true"), "{req}");
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+            s.write_all(head.as_bytes()).unwrap();
+            for p in [
+                "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":null}}]}\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}],\"timings\":{\"prompt_n\":4,\"predicted_n\":1}}\n",
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"hm\"}}],\"timings\":{\"prompt_n\":4,\"predicted_n\":2}}\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"lo wor\"}}],\"timings\":{\"prompt_n\":4,\"predicted_n\":5}}\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ld\"}}],\"timings\":{\"prompt_n\":4,\"predicted_n\":6}}\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"timings\":{\"prompt_n\":4,\"predicted_n\":6}}\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":6}}\n",
+                "data: [DONE]\n",
+            ] {
+                s.write_all(chunked(p).as_bytes()).unwrap();
+            }
+            s.write_all(b"0\r\n\r\n").unwrap();
+        });
+        let mut engine = test_engine(port);
+        engine.submit(chat_task()).unwrap();
+        let chunks = drain(&mut engine);
+        let tokens: Vec<(&str, u32, Option<u32>)> = chunks
+            .iter()
+            .map(|(_, c)| c)
+            .filter(|c| !c.is_final && !c.is_progress())
+            .map(|c| (c.text.as_str(), c.token_count(), c.prompt_tokens))
+            .collect();
+        assert_eq!(
+            tokens,
+            [("Hel", 1, Some(4)), ("lo wor", 4, None), ("ld", 1, None)],
+            "the reasoning token lands on the next content chunk"
+        );
+        // Running total before the final chunk = what llama-server reports.
+        let mut count = 0;
+        for (_, chunk) in chunks.iter().filter(|(_, c)| !c.is_final) {
+            chunk.accumulate_tokens(&mut count);
+        }
+        assert_eq!(count, 6);
+        let last = &chunks.last().unwrap().1;
+        assert!(last.is_final);
+        assert_eq!(last.completion_tokens, Some(6));
+        last.accumulate_tokens(&mut count);
+        assert_eq!(count, 6, "the final total replaces, never adds");
         server.join().unwrap();
     }
 
