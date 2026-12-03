@@ -2085,6 +2085,13 @@ pub struct EffortArgs<'a> {
     /// template's `preserve_thinking` when set. Rides with the effort, the
     /// other per-request template input.
     pub preserve_thinking: Option<bool>,
+    /// Thinking is on only because the caller sent no switch (no
+    /// `explicit_thinking`, no `reasoning_effort: "none"`): the template then
+    /// sees `enable_thinking` undefined and applies its own default, as an
+    /// engine's own apply of the template does. Gemma 4's defaults off;
+    /// Qwen3, Qwen3.5/3.6, GLM-5 and MiniMax-M2 think when it is undefined.
+    /// `false` (the default, and every embedded caller's) passes the value.
+    pub template_default_thinking: bool,
 }
 
 /// Does `env` treat OpenAI's `reasoning_effort` words as distinct levels?
@@ -2310,7 +2317,12 @@ fn render_or_fallback_templated(
         explicit_thinking,
         template_words,
         preserve_thinking,
+        template_default_thinking,
     } = effort;
+    // Undefined only while thinking is on by omission: an off (a switch or
+    // `reasoning_effort: "none"`) always reaches the template.
+    let template_thinking =
+        (!(template_default_thinking && enable_thinking)).then_some(enable_thinking);
     fn push<'a>(order: &mut Vec<Option<&'a str>>, w: Option<&'a str>) {
         if !order.contains(&w) {
             order.push(w);
@@ -2341,7 +2353,7 @@ fn render_or_fallback_templated(
             messages,
             bos_token,
             eos_token,
-            Some(enable_thinking),
+            template_thinking,
             *candidate,
             preserve_thinking,
             tools,
@@ -3079,6 +3091,7 @@ async fn chat_completions(
             explicit_thinking: req.thinking_switch().is_some(),
             template_words: state.effort_words,
             preserve_thinking: req.preserve_thinking(),
+            template_default_thinking: req.thinking_switch().is_none(),
         },
         req.tools.as_deref(),
     ) {
@@ -9734,7 +9747,8 @@ mod tests {
     #[tokio::test]
     async fn http_vendor_reasoning_and_thinking_objects_reach_the_template() {
         const T: &str = "effort={{ reasoning_effort | default('unset') }} \
-{%- if enable_thinking %} thinking=on{% else %} thinking=off{% endif %}";
+{%- if enable_thinking is not defined %} thinking=default\
+{%- elif enable_thinking %} thinking=on{% else %} thinking=off{% endif %}";
         let runner = Runner::new(Box::new(MockBuilder::new()));
         runner
             .start(
@@ -9765,7 +9779,8 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "body: {v}");
         let content = v["choices"][0]["message"]["content"].as_str().unwrap();
-        assert_eq!(content.trim(), "effort=max thinking=on");
+        // No switch: `enable_thinking` stays undefined (the template's default).
+        assert_eq!(content.trim(), "effort=max thinking=default");
 
         let (status, v) = post_chat(
             app.clone(),
@@ -10325,6 +10340,95 @@ level={{ effort_map[eff] }}";
             );
             assert_eq!(task.prompt_pretemplated, Some(true), "thinking: {thinking}");
         }
+    }
+
+    /// A Gemma-4-style template (written for this test): thinking defaults
+    /// off when `enable_thinking` is undefined, and turning it on writes a
+    /// marker into the prompt.
+    const DEFAULT_OFF_TEMPLATE: &str =
+        "{%- set enable_thinking = enable_thinking | default(false) -%}\
+        {%- if enable_thinking %}THINKING-ON\n{% endif -%}\
+        {%- for m in messages %}{{ m.role }}: {{ m.content }}\n{% endfor %}model:";
+
+    /// A request with no thinking switch leaves `enable_thinking` undefined,
+    /// so a template whose own default is off (Gemma 4) renders thinking off,
+    /// on ov-genai and on an engine that only takes the API's prompt. An
+    /// explicit switch still reaches the template, and `reasoning_effort:
+    /// "none"` still turns it off.
+    #[tokio::test]
+    async fn a_request_without_a_thinking_switch_keeps_the_templates_default() {
+        let msgs = serde_json::json!([{"role":"user","content":"hi"}]);
+        for (engine, cfg) in [
+            ("ov-genai", ov_genai_config(Some(DEFAULT_OFF_TEMPLATE))),
+            (
+                "api-rendered",
+                Config {
+                    chat_template: ChatTemplateConfig {
+                        template: Some(DEFAULT_OFF_TEMPLATE.to_owned()),
+                        bos_token: None,
+                        eos_token: None,
+                    },
+                    ..Config::default()
+                },
+            ),
+        ] {
+            for (case, extra, marker) in [
+                ("no switch", serde_json::json!({}), false),
+                (
+                    "effort none",
+                    serde_json::json!({"reasoning_effort":"none"}),
+                    false,
+                ),
+                (
+                    "effort high",
+                    serde_json::json!({"reasoning_effort":"high"}),
+                    false,
+                ),
+                (
+                    "kwargs on",
+                    serde_json::json!({"chat_template_kwargs":{"enable_thinking":true}}),
+                    true,
+                ),
+                (
+                    "top-level on",
+                    serde_json::json!({"enable_thinking":true}),
+                    true,
+                ),
+                (
+                    "kwargs off",
+                    serde_json::json!({"chat_template_kwargs":{"enable_thinking":false}}),
+                    false,
+                ),
+            ] {
+                let mut body = serde_json::json!({"model":"mock-model","messages": msgs});
+                body.as_object_mut()
+                    .unwrap()
+                    .extend(extra.as_object().unwrap().clone());
+                let (status, resp, prompt) = submitted_prompt(cfg.clone(), body).await;
+                assert_eq!(status, StatusCode::OK, "{engine} {case}: {resp}");
+                assert_eq!(
+                    prompt.contains("THINKING-ON"),
+                    marker,
+                    "{engine} {case}: {prompt}"
+                );
+                assert!(prompt.ends_with("model:"), "{engine} {case}: {prompt}");
+            }
+        }
+    }
+
+    /// Qwen3's template treats an undefined `enable_thinking` as on, so a
+    /// request with no switch still opens `<think>`.
+    #[tokio::test]
+    async fn a_request_without_a_thinking_switch_still_thinks_on_qwen3() {
+        let (status, body, prompt) = submitted_prompt(
+            ov_genai_config(Some(QWEN3_TEMPLATE)),
+            serde_json::json!({"model":"mock-model",
+                "messages":[{"role":"user","content":"hi"}]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(prompt.ends_with("<|im_start|>assistant\n"), "{prompt}");
+        assert!(!prompt.contains("</think>"), "{prompt}");
     }
 
     /// The legacy last-user text is flagged as not templated: with no
@@ -12141,6 +12245,8 @@ level={{ effort_map[eff] }}";
     /// ov-genai applies its own template with `enable_thinking` undefined, so
     /// after a render-error fallback a template that opens `<think>` only on
     /// that switch does not open it: the reply is all answer, not reasoning.
+    /// The API's own render of a request with no switch leaves it undefined
+    /// too, so it agrees; only an explicit switch opens `<think>`.
     #[tokio::test]
     async fn render_error_on_ov_genai_probes_without_the_thinking_switch() {
         let cfg = ov_genai_config(Some(SWITCHED_THINK_TEMPLATE));
@@ -12156,13 +12262,28 @@ level={{ effort_map[eff] }}";
         let m = &body["choices"][0]["message"];
         assert!(m.get("reasoning_content").is_none(), "{body}");
 
-        // Rendered by the API with thinking on, the same template opens it.
+        // Rendered by the API with no switch, the template keeps its own
+        // default as well: it does not open `<think>`.
         let cfg = ov_genai_config(Some(SWITCHED_THINK_TEMPLATE));
         let (app, release) = gated_app_with_config(&["plan</think>", "answer"], false, cfg).await;
         release.store(true, Ordering::SeqCst);
         let (status, body) = post_chat(
             app,
             serde_json::json!({"model":"mock-model","messages":[{"role":"user","content":"hi"}]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let m = &body["choices"][0]["message"];
+        assert!(m.get("reasoning_content").is_none(), "no switch: {body}");
+
+        // Rendered by the API with thinking switched on, the same template opens it.
+        let cfg = ov_genai_config(Some(SWITCHED_THINK_TEMPLATE));
+        let (app, release) = gated_app_with_config(&["plan</think>", "answer"], false, cfg).await;
+        release.store(true, Ordering::SeqCst);
+        let (status, body) = post_chat(
+            app,
+            serde_json::json!({"model":"mock-model","messages":[{"role":"user","content":"hi"}],
+                "chat_template_kwargs":{"enable_thinking":true}}),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
