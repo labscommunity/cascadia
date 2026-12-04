@@ -1002,31 +1002,36 @@ impl LinkReading {
 #[cfg(feature = "kv_coord")]
 type LinkRate = std::sync::Mutex<LinkReading>;
 
-/// The head's smoothed cold prefill cost (ms per prompt token) and the prompt length of the latest
-/// sample. Per-token cost is not flat in prompt length, so the estimate is only applied to a prefix
-/// of comparable length: within [half, double] the latest sample's prompt length. Keeping only the
-/// latest length (not a per-length table) is deliberate: conversations on one chain tend to grow
-/// gradually, so the latest cold turn is the best guide, and outside the window the head simply
-/// stays warm, as it did before this choice existed.
+/// The head's smoothed cold prefill cost (ms per prompt token) and the smoothed prompt length of
+/// the samples behind it. Per-token cost is not flat in prompt length, so the estimate is only
+/// applied to a prefix of comparable length: within [half, double] the averaged prompt length.
+/// Both are EWMAs with the same α, updated together in `record`, so the length stays paired with
+/// the cost it describes. Averaging the length (rather than keeping the latest one) stops a single
+/// short cold turn from another conversation from switching the estimate off for long prefixes;
+/// it takes a run of them. Outside the window the head stays warm, as before this choice existed.
 #[cfg(feature = "kv_coord")]
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 struct ColdCost {
     ms_per_token: Ewma,
-    last_prompt_tokens: usize,
+    prompt_tokens: Ewma,
 }
 
 #[cfg(feature = "kv_coord")]
 impl ColdCost {
     fn record(&mut self, ms_per_token: f64, prompt_tokens: usize) {
-        if self.ms_per_token.update(ms_per_token) {
-            self.last_prompt_tokens = prompt_tokens;
+        // A zero length is never recorded (`cold_cost_sample` needs a long prompt); checked here
+        // too so the cost is never blended without its length.
+        if prompt_tokens > 0 && self.ms_per_token.update(ms_per_token) {
+            self.prompt_tokens.update(prompt_tokens as f64);
         }
     }
 
-    /// The per-token cost, if measured on a prompt within [`prefix_tokens`/2, 2·`prefix_tokens`].
+    /// The per-token cost, if the averaged prompt length is within
+    /// [`prefix_tokens`/2, 2·`prefix_tokens`].
     fn for_prefix(&self, prefix_tokens: usize) -> Option<f64> {
-        let n = self.last_prompt_tokens;
-        (n.saturating_mul(2) >= prefix_tokens && n <= prefix_tokens.saturating_mul(2))
+        let n = self.prompt_tokens.value()?;
+        let len = prefix_tokens as f64;
+        (2.0 * n >= len && n <= 2.0 * len)
             .then_some(())
             .and(self.ms_per_token.value())
     }
@@ -8120,10 +8125,30 @@ mod tests {
             None,
             "sample less than half the prefix"
         );
-        // The latest sample's length is the reference.
+        // The averaged length is the reference: (1,000 + 4,000) / 2 = 2,500, cost 4.35.
         c.record(5.0, 4_000);
-        assert_eq!(c.for_prefix(1_000), None);
-        assert!((c.for_prefix(4_000).unwrap() - 4.35).abs() < 1e-9);
+        assert_eq!(c.for_prefix(1_249), None, "2,500 > 2 x 1,249");
+        assert!((c.for_prefix(1_250).unwrap() - 4.35).abs() < 1e-9);
+        assert!(c.for_prefix(5_000).is_some(), "2 x 2,500 >= 5,000");
+        assert_eq!(c.for_prefix(5_001), None);
+    }
+
+    /// One short cold turn does not switch the estimate off for long prefixes; a run of them does.
+    #[cfg(feature = "kv_coord")]
+    #[test]
+    fn one_short_cold_turn_keeps_the_estimate_for_long_prefixes() {
+        let mut c = ColdCost::default();
+        c.record(3.7, 1_480);
+        // One 70-token turn: length 1,480 + 0.5 x (70 - 1,480) = 775; 2 x 775 = 1,550 >= 1,481.
+        c.record(3.7, 70);
+        assert_eq!(c.for_prefix(1_481), Some(3.7));
+        // A second: 775 + 0.5 x (70 - 775) = 422.5; 2 x 422.5 = 845 < 1,481.
+        c.record(3.7, 70);
+        assert_eq!(c.for_prefix(1_481), None);
+        // A zero length is never recorded.
+        let mut z = ColdCost::default();
+        z.record(3.7, 0);
+        assert_eq!(z, ColdCost::default());
     }
 
     /// A cache with one downstream slice of `bytes` stashed for `epoch` (rank 1).
