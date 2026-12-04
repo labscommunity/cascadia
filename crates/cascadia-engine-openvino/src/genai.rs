@@ -13,13 +13,16 @@
 //! short greedy decodes, which inflates reported tok/s).
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
 use async_trait::async_trait;
-use cascadia_engine::{Builder, Engine, EngineError, EngineResult, LoadStream};
+use cascadia_engine::{
+    Builder, Engine, EngineError, EngineResult, InflightCancel, LoadStream, OneShotStop, VisibleArm,
+};
 use cascadia_ov_genai_shim::{
     CbFinish, CbHandle, CbPipeline, CbRead, CbSchedulerConfig, CbStatus, Error as OvError,
-    GenConfig, LlmPipeline, PluginConfig,
+    GenConfig, GenResult, LlmPipeline, PluginConfig, PollAction,
 };
 use cascadia_types::{
     Chunk, FinishReason, GenerationTask, LoadProgress, PeerLayout, SamplingParams, ShardSpec,
@@ -28,7 +31,6 @@ use cascadia_types::{
 use futures::stream;
 use tracing::{info, warn};
 
-#[derive(Default)]
 pub struct OvGenaiBuilder {
     pub model_path: String,
     pub device: String,
@@ -55,8 +57,18 @@ pub struct OvGenaiBuilder {
     /// call makes the whole answer, so its limit is cut to what the prompt
     /// leaves of this window.
     pub context_window: Option<u32>,
-    pipe: Option<LlmPipeline>,
+    /// End a running stateful generation at a `stop` match. Default
+    /// true; off when the server has a marker dialect, whose filtered text is
+    /// not what the engine sees (the CLI decides).
+    pub engine_stop_check: bool,
+    pipe: Option<Box<dyn StatefulPipe>>,
     cb_pipe: Option<CbPipeline>,
+}
+
+impl Default for OvGenaiBuilder {
+    fn default() -> Self {
+        Self::new(String::new(), String::new())
+    }
 }
 
 impl OvGenaiBuilder {
@@ -76,9 +88,17 @@ impl OvGenaiBuilder {
             continuous_batching: None,
             prompt_token_limit: 0,
             context_window: None,
+            engine_stop_check: true,
             pipe: None,
             cb_pipe: None,
         }
+    }
+
+    /// Whether the stateful engine ends a running generation at a `stop`
+    /// match (see [`Self::engine_stop_check`]).
+    pub fn with_engine_stop_check(mut self, on: bool) -> Self {
+        self.engine_stop_check = on;
+        self
     }
 
     /// The server's known context window (see [`Self::context_window`]).
@@ -342,7 +362,7 @@ impl Builder for OvGenaiBuilder {
         };
         progress.push(LoadProgress::ready());
 
-        self.pipe = Some(pipe);
+        self.pipe = Some(Box::new(pipe));
         Ok(Box::pin(stream::iter(progress)))
     }
 
@@ -373,6 +393,9 @@ impl Builder for OvGenaiBuilder {
             pending: Vec::new(),
             max_tokens_default: 256,
             context_window: self.context_window,
+            inflight: Arc::new(InflightCancel::new()),
+            engine_stop_check: self.engine_stop_check,
+            streamer_thread_logged: false,
         }))
     }
 }
@@ -445,8 +468,60 @@ fn stateful_max_new(max_new: u32, prompt_tokens: Option<u32>, window: Option<u32
     }
 }
 
+/// The slice of [`LlmPipeline`] the stateful engine uses: a test seam like
+/// [`CbPipe`], so `step()`'s cancel and stop handling runs without OpenVINO.
+trait StatefulPipe: Send {
+    fn count_tokens(&self, text: &str) -> Option<u32>;
+    fn generate(&self, prompt: &str, cfg: &GenConfig) -> Result<GenResult, OvError>;
+    fn generate_polled(
+        &self,
+        prompt: &str,
+        cfg: &GenConfig,
+        tail_tokens: usize,
+        poll: &mut (dyn FnMut(&str, usize) -> PollAction + Send),
+    ) -> Result<GenResult, OvError>;
+}
+
+impl StatefulPipe for LlmPipeline {
+    fn count_tokens(&self, text: &str) -> Option<u32> {
+        LlmPipeline::count_tokens(self, text)
+    }
+    fn generate(&self, prompt: &str, cfg: &GenConfig) -> Result<GenResult, OvError> {
+        LlmPipeline::generate(self, prompt, cfg)
+    }
+    fn generate_polled(
+        &self,
+        prompt: &str,
+        cfg: &GenConfig,
+        tail_tokens: usize,
+        poll: &mut (dyn FnMut(&str, usize) -> PollAction + Send),
+    ) -> Result<GenResult, OvError> {
+        LlmPipeline::generate_polled(self, prompt, cfg, tail_tokens, poll)
+    }
+}
+
+/// Calls [`InflightCancel::end`] when dropped, so every path out of a begun
+/// task (success, error, a panic unwinding through `step`) frees the handle.
+struct EndInflight(Arc<InflightCancel>);
+
+impl Drop for EndInflight {
+    fn drop(&mut self) {
+        self.0.end();
+    }
+}
+
+/// The final chunk for a cancelled task: empty, `Cancelled`, with
+/// the prompt's token count when it is known, so the runner books the prompt.
+/// No text and no `n_tokens`: no TTFT sample, 0 generated tokens.
+fn cancelled_chunk(task_id: &TaskId, prompt_tokens: Option<u32>) -> Chunk {
+    let mut chunk =
+        Chunk::final_marker(task_id.clone(), "").with_finish_reason(FinishReason::Cancelled);
+    chunk.prompt_tokens = prompt_tokens;
+    chunk
+}
+
 pub struct OvGenaiEngine {
-    pipe: LlmPipeline,
+    pipe: Box<dyn StatefulPipe>,
     speculative_k: u32,
     prompt_lookup_ngram: u32,
     prompt_pretemplated: bool,
@@ -456,6 +531,14 @@ pub struct OvGenaiEngine {
     /// The server's known context window: one `generate()` call makes the
     /// whole answer, so its limit is cut to what the prompt leaves of it.
     context_window: Option<u32>,
+    /// The runner signals a cancel here while `step()` holds the engine
+    /// lock; the poll closure reads it once per streamer write.
+    inflight: Arc<InflightCancel>,
+    /// End a running generation at a `stop` match.
+    engine_stop_check: bool,
+    /// Set once the first poll of the engine's life has told which thread
+    /// runs ov-genai's streamer (logged once, for the hardware check).
+    streamer_thread_logged: bool,
 }
 
 impl Engine for OvGenaiEngine {
@@ -510,12 +593,17 @@ impl Engine for OvGenaiEngine {
     }
 
     fn cancel(&mut self, task_id: &TaskId) {
-        // Monolithic step(): a generation already running holds the engine
-        // mutex for its whole duration, so cancel() (also &mut self) can only
-        // run between tasks — it drops queued tasks before they start.
-        // Interrupting an in-flight ov-genai generation needs a StreamerBase
-        // callback returning CANCEL (C++ shim work) — tracked as a follow-up.
+        // A running generation holds the engine mutex for its whole step(), so
+        // this (&mut self) only runs between tasks and drops a queued one. A
+        // running one is ended through `inflight` instead, which the runner
+        // signals without the lock. The runner signalled it for this id too;
+        // the task will now never begin, so drop that early entry.
         self.pending.retain(|t| &t.task_id != task_id);
+        self.inflight.forget(task_id);
+    }
+
+    fn inflight_cancel(&self) -> Option<Arc<InflightCancel>> {
+        Some(self.inflight.clone())
     }
 
     fn step(&mut self) -> EngineResult<Vec<(TaskId, Chunk)>> {
@@ -523,6 +611,18 @@ impl Engine for OvGenaiEngine {
             return Ok(Vec::new());
         }
         let task = self.pending.remove(0);
+        let _end = EndInflight(self.inflight.clone());
+        if self.inflight.begin(&task.task_id) {
+            info!(
+                task = %task.task_id,
+                tokens = 0u64,
+                tokens_at_signal = 0u64,
+                elapsed_s = 0.0,
+                "task cancelled"
+            );
+            let chunk = cancelled_chunk(&task.task_id, None);
+            return Ok(vec![(task.task_id, chunk)]);
+        }
         let max_new = if task.max_tokens > 0 {
             task.max_tokens
         } else {
@@ -540,9 +640,106 @@ impl Engine for OvGenaiEngine {
         );
 
         let started = Instant::now();
-        let result = match self.pipe.generate(&task.prompt, &cfg) {
+        // Always the polled generate, so a cancel always works (the A/B in the
+        // hardware check prices the per-token callback).
+        let inflight = self.inflight.clone();
+        let stop = if self.engine_stop_check {
+            OneShotStop::new(&task.sampling.stop)
+        } else {
+            OneShotStop::new(&[])
+        };
+        // The shim decodes the last `tail_tokens` generated ids per write and
+        // the check runs on that suffix decode: it is a substring of
+        // the returned text (OneShotStop's input contract), unlike streamer
+        // pieces. The +16 covers a run of 0-byte (special) tokens. A draft
+        // model or prompt-lookup writes a whole speculative round at once
+        // (up to `num_assistant_tokens` + 1 ids), so the window grows by that
+        // round too, as sparse-moe's `extra_slack` does. 0 = no decode at all
+        // when nothing is checked.
+        let round_slack = if cfg.num_assistant_tokens > 0 {
+            cfg.num_assistant_tokens as usize + 1
+        } else {
+            0
+        };
+        let tail_tokens = if stop.is_active() {
+            stop.max_stop_bytes() + 16 + round_slack
+        } else {
+            0
+        };
+        // Arm the check only on text the visible answer keeps: an
+        // engine stop inside a stripped prompt echo or leading whitespace
+        // would give a different answer than a run with the check off.
+        let mut arm = VisibleArm::new(&task.prompt, tail_tokens);
+        let mut polled_tokens: u64 = 0;
+        // The count when the poll first saw the cancel (this poll's tokens
+        // included): `tokens - tokens_at_signal` is what ran past the signal.
+        let mut tokens_at_signal: Option<u64> = None;
+        let mut stopped_on_match = false;
+        // Which thread ov-genai calls the streamer on, probed on the first
+        // poll of the engine's life only: inline (the stateful backend) or its
+        // own worker thread (the paged-attention / CB adapter, speculative
+        // pipelines). Logged after generate, on this thread.
+        let step_thread = std::thread::current().id();
+        let mut probe_thread = !self.streamer_thread_logged;
+        let mut threaded_streamer: Option<bool> = None;
+        let generated = {
+            // The answer the closure has given once it ended the generation:
+            // the shim polls once more at the end (n_tokens 0), and that call
+            // must not decide again.
+            let mut ended: Option<PollAction> = None;
+            let mut poll = |tail: &str, n_tokens: usize| -> PollAction {
+                if probe_thread {
+                    probe_thread = false;
+                    threaded_streamer = Some(std::thread::current().id() != step_thread);
+                }
+                polled_tokens += n_tokens as u64;
+                if let Some(action) = ended {
+                    return action;
+                }
+                if inflight.cancelled() {
+                    tokens_at_signal = Some(polled_tokens);
+                    ended = Some(PollAction::Cancel);
+                    return PollAction::Cancel;
+                }
+                if tail_tokens > 0
+                    && n_tokens > 0
+                    && arm.armed(polled_tokens as usize, tail)
+                    && stop.matches_tail(tail)
+                {
+                    stopped_on_match = true;
+                    ended = Some(PollAction::Stop);
+                    return PollAction::Stop;
+                }
+                PollAction::Running
+            };
+            self.pipe
+                .generate_polled(&task.prompt, &cfg, tail_tokens, &mut poll)
+        };
+        if let Some(threaded_streamer) = threaded_streamer {
+            self.streamer_thread_logged = true;
+            info!(threaded_streamer, "ov-genai streamer thread");
+        }
+        if self.inflight.cancelled() {
+            // Also when generate failed after the CANCEL: the task ends as
+            // cancelled, never as an error or a partial success.
+            // No poll saw the signal (it came after the last one): nothing ran
+            // past it.
+            info!(
+                task = %task.task_id,
+                tokens = polled_tokens,
+                tokens_at_signal = tokens_at_signal.unwrap_or(polled_tokens),
+                elapsed_s = started.elapsed().as_secs_f64(),
+                "task cancelled"
+            );
+            let chunk = cancelled_chunk(&task.task_id, prompt_tokens);
+            return Ok(vec![(task.task_id, chunk)]);
+        }
+        let result = match generated {
             Ok(r) => r,
             Err(err) => {
+                // A panic in the poll closure lands here too
+                // (`err.is_poll_panic()`): it cancelled the generation, and
+                // its partial text must not read as a success.
                 warn!(task = %task.task_id, error = %err, "generate failed");
                 // Chunk::error, not an empty final_marker: the latter reads as
                 // a SUCCESSFUL empty completion, so the client got a 200 with
@@ -557,9 +754,22 @@ impl Engine for OvGenaiEngine {
         };
         let elapsed = started.elapsed().as_secs_f64();
 
-        let mut text = result.text;
-        if let Some(stripped) = text.strip_prefix(&task.prompt) {
-            text = stripped.trim_start().to_string();
+        let raw = result.text;
+        let text = match raw.strip_prefix(&task.prompt) {
+            Some(stripped) => stripped.trim_start().to_string(),
+            None => raw,
+        };
+        // The check armed only on text this visible answer keeps,
+        // so it holds the stop. If it doesn't, the stop-text invariant (a window
+        // decode is a substring of the final decode) broke. That can rarely
+        // happen when a detokenizer cleanup rule (`clean_up_tokenization_spaces`)
+        // rewrites text based on later tokens. Keep the text and warn: the
+        // hardware check fails on that line.
+        if stopped_on_match && !OneShotStop::new(&task.sampling.stop).push(&text) {
+            warn!(
+                task = %task.task_id,
+                "engine stopped on a stop the returned text lacks (stop-text invariant)"
+            );
         }
         // Prefer tokenizer-based count; fall back to perf_metrics value.
         let tokens = self
@@ -571,13 +781,22 @@ impl Engine for OvGenaiEngine {
         } else {
             0.0
         };
-        info!(
-            task = %task.task_id,
-            tokens,
-            elapsed_s = elapsed,
-            tok_s,
-            "task done"
-        );
+        if stopped_on_match {
+            info!(
+                task = %task.task_id,
+                tokens,
+                elapsed_s = elapsed,
+                "task stopped at stop string"
+            );
+        } else {
+            info!(
+                task = %task.task_id,
+                tokens,
+                elapsed_s = elapsed,
+                tok_s,
+                "task done"
+            );
+        }
 
         // Carry the real token counts on the final chunk so the API's
         // `usage` block is populated (issue #55 — previously always 0 for
@@ -591,7 +810,9 @@ impl Engine for OvGenaiEngine {
         // so infer — reaching the token cap is `length`, anything short of it
         // (EOS / stop) is `stop`. Exact for the common case; an EOS landing
         // exactly at the cap reports `length` (OpenAI is also ambiguous here).
-        let finish = if tokens >= max_new {
+        // A stop match ended it: `stop`, whatever the count. The text keeps
+        // the match; the API's StopMatcher makes the cut.
+        let finish = if !stopped_on_match && tokens >= max_new {
             FinishReason::Length
         } else {
             FinishReason::Stop
@@ -848,8 +1069,8 @@ impl Engine for OvGenaiCbEngine {
     fn cancel(&mut self, task_id: &TaskId) {
         // Per-request abort — the CB scheduler frees the request's KV blocks
         // on the next iteration; every other in-flight request is untouched.
-        // (The monolithic engine can only drop queued tasks; see
-        // OvGenaiEngine::cancel.)
+        // (The stateful engine drops queued tasks here and ends its running
+        // one through the in-flight handle; see OvGenaiEngine::cancel.)
         if let Some(idx) = self.active.iter().position(|t| &t.task_id == task_id) {
             let t = self.active.swap_remove(idx);
             if let Err(err) = t.handle.cancel() {
@@ -2046,6 +2267,897 @@ mod tests {
                 .to_string();
             assert!(err.contains("staged tree"), "{err}");
             assert!(err.contains(&format!("--engine {engine}")), "{err}");
+        }
+    }
+
+    // ---- stateful engine: polled generate ---------------------
+    //
+    // Driven through the StatefulPipe seam: the mock feeds the engine's poll
+    // closure one scripted piece at a time, as the shim's streamer does.
+
+    use cascadia_engine::InflightCancel;
+    use cascadia_ov_genai_shim::{GenResult, PollAction, POLL_PANICKED};
+
+    #[derive(Default)]
+    struct StatefulState {
+        /// (token text, n_tokens) per streamer write. Each entry is one
+        /// "token" for the tail decode (the shim decodes ids, not writes).
+        pieces: Vec<(String, usize)>,
+        /// The `tail_tokens` of every generate_polled call.
+        tail_tokens: Vec<usize>,
+        /// Panic in count_tokens (a panic inside step, after begin).
+        count_panics: bool,
+        /// Before piece i is polled, cancel the running task through this
+        /// handle (what the runner does on a disconnect).
+        cancel_before: Option<(usize, Arc<InflightCancel>, TaskId)>,
+        /// After a CANCEL answer, return Err (as a native generate may).
+        err_after_cancel: bool,
+        /// At piece i, fail the way the shim does after the poll panicked.
+        poll_panic_at: Option<usize>,
+        /// At piece i, pass this tail instead of the decode (a detokenizer
+        /// whose window decode disagrees with the final decode).
+        tail_override: Option<(usize, String)>,
+        /// Call the poll closure from a spawned thread, as ov-genai does when
+        /// it runs the streamer on its worker thread (the CB adapter).
+        poll_from_thread: bool,
+        /// Instead of `pieces`: one entry per streamer write, each the token
+        /// texts it carries (a speculative round writes several ids at once).
+        writes: Vec<Vec<String>>,
+        /// Pieces polled (the end flush not included).
+        consumed: usize,
+        /// Every poll call: (text, n_tokens, answer).
+        polls: Vec<(String, usize, PollAction)>,
+        plain_calls: usize,
+        polled_calls: usize,
+        last_cfg: Option<GenConfig>,
+    }
+
+    struct MockStatefulPipe {
+        st: Arc<Mutex<StatefulState>>,
+    }
+
+    impl StatefulPipe for MockStatefulPipe {
+        fn count_tokens(&self, text: &str) -> Option<u32> {
+            if self.st.lock().unwrap().count_panics {
+                panic!("mock: count_tokens panicked");
+            }
+            Some(text.split_whitespace().count() as u32)
+        }
+        fn generate(&self, _prompt: &str, cfg: &GenConfig) -> Result<GenResult, OvError> {
+            let mut st = self.st.lock().unwrap();
+            st.plain_calls += 1;
+            st.last_cfg = Some(cfg.clone());
+            Ok(GenResult {
+                text: "warm".into(),
+                generated_tokens: 1,
+            })
+        }
+        fn generate_polled(
+            &self,
+            prompt: &str,
+            cfg: &GenConfig,
+            tail_tokens: usize,
+            poll: &mut (dyn FnMut(&str, usize) -> PollAction + Send),
+        ) -> Result<GenResult, OvError> {
+            if self.st.lock().unwrap().poll_from_thread {
+                return std::thread::scope(|sc| {
+                    sc.spawn(|| self.run_polled(prompt, cfg, tail_tokens, poll))
+                        .join()
+                        .expect("mock streamer thread")
+                });
+            }
+            self.run_polled(prompt, cfg, tail_tokens, poll)
+        }
+    }
+
+    impl MockStatefulPipe {
+        fn run_polled(
+            &self,
+            _prompt: &str,
+            cfg: &GenConfig,
+            tail_tokens: usize,
+            poll: &mut (dyn FnMut(&str, usize) -> PollAction + Send),
+        ) -> Result<GenResult, OvError> {
+            let tail_override = self.st.lock().unwrap().tail_override.clone();
+            let (pieces, tokens, ends, cancel_before, err_after_cancel, poll_panic_at) = {
+                let mut st = self.st.lock().unwrap();
+                // Per write: (text, n_tokens); per token: its text; per write:
+                // the token count after it.
+                let (pieces, tokens): (Vec<(String, usize)>, Vec<String>) = if st.writes.is_empty()
+                {
+                    let toks = st.pieces.iter().map(|(t, _)| t.clone()).collect();
+                    (st.pieces.clone(), toks)
+                } else {
+                    let pieces = st.writes.iter().map(|w| (w.concat(), w.len())).collect();
+                    (pieces, st.writes.concat())
+                };
+                let ends: Vec<usize> = if st.writes.is_empty() {
+                    (1..=pieces.len()).collect()
+                } else {
+                    st.writes
+                        .iter()
+                        .scan(0, |acc, w| {
+                            *acc += w.len();
+                            Some(*acc)
+                        })
+                        .collect()
+                };
+                st.polled_calls += 1;
+                st.tail_tokens.push(tail_tokens);
+                st.last_cfg = Some(cfg.clone());
+                (
+                    pieces,
+                    tokens,
+                    ends,
+                    st.cancel_before.clone(),
+                    st.err_after_cancel,
+                    st.poll_panic_at,
+                )
+            };
+            let mut text = String::new();
+            let mut n_total = 0usize;
+            for (i, (piece, n)) in pieces.iter().enumerate() {
+                if poll_panic_at == Some(i) {
+                    return Err(OvError::Native(POLL_PANICKED.into()));
+                }
+                if let Some((at, h, id)) = &cancel_before {
+                    if *at == i {
+                        h.cancel(id);
+                    }
+                }
+                text.push_str(piece);
+                n_total += n;
+                // What the shim passes: a decode of the last `tail_tokens`
+                // tokens, or nothing.
+                let tail: String =
+                    if let Some((_, t)) = tail_override.as_ref().filter(|(at, _)| *at == i) {
+                        t.clone()
+                    } else if tail_tokens > 0 && *n > 0 {
+                        let end = ends[i];
+                        tokens[end.saturating_sub(tail_tokens)..end].concat()
+                    } else {
+                        String::new()
+                    };
+                let action = poll(&tail, *n);
+                {
+                    let mut st = self.st.lock().unwrap();
+                    st.consumed += 1;
+                    st.polls.push((tail, *n, action));
+                }
+                if action != PollAction::Running {
+                    // The end flush comes after a STOP/CANCEL too.
+                    let flush = poll("", 0);
+                    self.st
+                        .lock()
+                        .unwrap()
+                        .polls
+                        .push((String::new(), 0, flush));
+                    if action == PollAction::Cancel && err_after_cancel {
+                        return Err(OvError::Native("mock: generate failed after cancel".into()));
+                    }
+                    return Ok(GenResult {
+                        text,
+                        generated_tokens: n_total as u32,
+                    });
+                }
+            }
+            let flush = poll("", 0);
+            self.st
+                .lock()
+                .unwrap()
+                .polls
+                .push((String::new(), 0, flush));
+            Ok(GenResult {
+                text,
+                generated_tokens: n_total as u32,
+            })
+        }
+    }
+
+    fn pieces(texts: &[&str]) -> Vec<(String, usize)> {
+        texts.iter().map(|t| (t.to_string(), 1)).collect()
+    }
+
+    /// The stateful engine as `build()` makes it, over the mock pipe.
+    fn stateful_engine_with(
+        st: &Arc<Mutex<StatefulState>>,
+        configure: impl FnOnce(OvGenaiBuilder) -> OvGenaiBuilder,
+    ) -> Box<dyn Engine> {
+        let mut b = configure(OvGenaiBuilder::new("/x", "CPU"));
+        b.pipe = Some(Box::new(MockStatefulPipe { st: st.clone() }));
+        Box::new(b).build().expect("build")
+    }
+
+    fn stateful_engine(st: &Arc<Mutex<StatefulState>>) -> Box<dyn Engine> {
+        stateful_engine_with(st, |b| b)
+    }
+
+    fn stop_task(id: &str, max_tokens: u32, stops: &[&str]) -> GenerationTask {
+        task(id, max_tokens).with_sampling(SamplingParams {
+            stop: stops.iter().map(|s| s.to_string()).collect(),
+            ..SamplingParams::default()
+        })
+    }
+
+    std::thread_local! {
+        /// Where the test subscriber writes this thread's log lines, if anywhere.
+        static LOG_BUF: std::cell::RefCell<Option<Arc<Mutex<Vec<u8>>>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Writes into the current thread's [`LOG_BUF`], else nowhere.
+    struct ThreadLogBuf;
+
+    impl std::io::Write for ThreadLogBuf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            LOG_BUF.with(|cell| {
+                if let Some(buf) = cell.borrow().as_ref() {
+                    buf.lock().unwrap().extend_from_slice(b);
+                }
+            });
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Run `f` and return the INFO log lines it wrote on this thread.
+    ///
+    /// One global INFO subscriber for the whole test binary, writing per
+    /// thread. A scoped subscriber (`with_default`) per test raced with
+    /// parallel tests that hit the same log callsites with no subscriber:
+    /// tracing could cache such a callsite as never enabled and drop the
+    /// line the test reads.
+    fn capture_logs<R>(f: impl FnOnce() -> R) -> (R, String) {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| {
+            let sub = tracing_subscriber::fmt()
+                .with_writer(|| ThreadLogBuf)
+                .with_ansi(false)
+                .with_max_level(tracing::Level::INFO)
+                .finish();
+            tracing::subscriber::set_global_default(sub).expect("one test subscriber");
+        });
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        LOG_BUF.with(|cell| *cell.borrow_mut() = Some(buf.clone()));
+        let r = f();
+        LOG_BUF.with(|cell| *cell.borrow_mut() = None);
+        let out = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        (r, out)
+    }
+
+    fn is_empty_cancelled(c: &Chunk) -> bool {
+        c.is_final
+            && c.error.is_none()
+            && c.text.is_empty()
+            && c.finish_reason == Some(FinishReason::Cancelled)
+    }
+
+    /// The first poll of the engine's life logs whether ov-genai runs the
+    /// streamer inline (the stateful backend) or on its own worker thread
+    /// (the CB adapter, speculative pipelines); later polls and steps don't.
+    #[test]
+    fn stateful_engine_logs_the_streamer_thread_once() {
+        for (threaded, want) in [
+            (false, "threaded_streamer=false"),
+            (true, "threaded_streamer=true"),
+        ] {
+            let st = Arc::new(Mutex::new(StatefulState::default()));
+            {
+                let mut s = st.lock().unwrap();
+                s.pieces = pieces(&["one", " two", " three"]);
+                s.poll_from_thread = threaded;
+            }
+            let mut e = stateful_engine(&st);
+            e.submit(task("t1", 64)).unwrap();
+            e.submit(task("t2", 64)).unwrap();
+            let (_, logs) = capture_logs(|| {
+                e.step().unwrap();
+                e.step().unwrap();
+            });
+            assert!(logs.contains(want), "{threaded}: {logs}");
+            assert_eq!(
+                logs.matches("ov-genai streamer thread").count(),
+                1,
+                "{threaded}: logged once for the engine's life: {logs}"
+            );
+        }
+    }
+
+    #[test]
+    fn stateful_engine_exposes_its_inflight_handle() {
+        let st = Arc::new(Mutex::new(StatefulState::default()));
+        let e = stateful_engine(&st);
+        let a = e.inflight_cancel().expect("stateful engine has a handle");
+        let b = e.inflight_cancel().expect("same handle again");
+        assert!(Arc::ptr_eq(&a, &b));
+    }
+
+    #[test]
+    fn stateful_cancel_mid_generate_ends_within_one_piece_and_is_empty_cancelled() {
+        let st = Arc::new(Mutex::new(StatefulState::default()));
+        let mut e = stateful_engine(&st);
+        let h = e.inflight_cancel().unwrap();
+        {
+            let mut s = st.lock().unwrap();
+            s.pieces = pieces(&["one", " two", " three", " four", " five", " six"]);
+            s.cancel_before = Some((2, h.clone(), TaskId::from("t1")));
+        }
+        e.submit(task("t1", 64)).unwrap();
+        let (out, logs) = capture_logs(|| e.step().unwrap());
+        assert_eq!(out.len(), 1);
+        assert!(is_empty_cancelled(&out[0].1), "{:?}", out[0].1);
+        let s = st.lock().unwrap();
+        // The cancel landed before piece 2's poll: that poll answers Cancel.
+        assert_eq!(s.consumed, 3, "at most one more piece after the cancel");
+        assert_eq!(s.polls[2].2, PollAction::Cancel);
+        // Idempotent: the end flush after the Cancel also says Cancel.
+        assert_eq!(
+            s.polls.last().unwrap(),
+            &(String::new(), 0, PollAction::Cancel)
+        );
+        assert!(logs.contains("task cancelled"), "{logs}");
+        assert!(logs.contains("tokens=3"), "{logs}");
+        // end() ran: the handle is free for the next task.
+        assert!(!h.cancelled());
+    }
+
+    /// `key=value` of the first log line holding `line`, as the hardware
+    /// check reads it.
+    fn log_field(logs: &str, line: &str, key: &str) -> Option<u64> {
+        let l = logs.lines().find(|l| l.contains(line))?;
+        let at = l.find(&format!(" {key}="))? + key.len() + 2;
+        l[at..]
+            .split(|c: char| !c.is_ascii_digit())
+            .next()?
+            .parse()
+            .ok()
+    }
+
+    /// The cancelled task's line carries the count at the moment the poll saw
+    /// the signal (this poll's tokens included), never above the final count;
+    /// the hardware check takes `tokens - tokens_at_signal` as the overrun.
+    #[test]
+    fn stateful_cancel_logs_the_tokens_at_the_signal() {
+        let st = Arc::new(Mutex::new(StatefulState::default()));
+        let mut e = stateful_engine(&st);
+        let h = e.inflight_cancel().unwrap();
+        {
+            let mut s = st.lock().unwrap();
+            // A speculative round writes several ids at once: the signal lands
+            // before the third write (2 ids), which the poll still counts.
+            s.writes = vec![
+                vec!["one".into()],
+                vec![" two".into(), " three".into()],
+                vec![" four".into(), " five".into()],
+                vec![" six".into()],
+            ];
+            s.cancel_before = Some((2, h.clone(), TaskId::from("t1")));
+        }
+        e.submit(task("t1", 64)).unwrap();
+        let (_, logs) = capture_logs(|| e.step().unwrap());
+        let at = log_field(&logs, "task cancelled", "tokens_at_signal");
+        let n = log_field(&logs, "task cancelled", "tokens");
+        assert_eq!(at, Some(5), "{logs}");
+        assert_eq!(n, Some(5), "{logs}");
+        assert!(at <= n, "{logs}");
+    }
+
+    /// The at-signal count exists only for a cancelled task: 0 for one
+    /// cancelled before it began, absent from `task done` and the stop line.
+    #[test]
+    fn stateful_tokens_at_signal_only_on_a_cancel() {
+        let st = Arc::new(Mutex::new(StatefulState::default()));
+        st.lock().unwrap().pieces = pieces(&["a"]);
+        let mut e = stateful_engine(&st);
+        let h = e.inflight_cancel().unwrap();
+        e.submit(task("t1", 64)).unwrap();
+        h.cancel(&TaskId::from("t1"));
+        let (_, logs) = capture_logs(|| e.step().unwrap());
+        assert_eq!(
+            log_field(&logs, "task cancelled", "tokens_at_signal"),
+            Some(0),
+            "{logs}"
+        );
+
+        let (_, logs) = {
+            e.submit(task("t2", 64)).unwrap();
+            capture_logs(|| e.step().unwrap())
+        };
+        assert!(logs.contains("task done"), "{logs}");
+        assert!(!logs.contains("tokens_at_signal"), "{logs}");
+
+        st.lock().unwrap().pieces = pieces(&["one", " two", " tw", "enty", " more"]);
+        e.submit(stop_task("t3", 64, &["twenty"])).unwrap();
+        let (_, logs) = capture_logs(|| e.step().unwrap());
+        assert!(logs.contains("task stopped at stop string"), "{logs}");
+        assert!(!logs.contains("tokens_at_signal"), "{logs}");
+    }
+
+    /// An interrupted generation still books its prompt: the cancelled final
+    /// carries `prompt_tokens` (counted before generate), with no text and no
+    /// `n_tokens`, so no TTFT sample and 0 generated tokens.
+    #[tokio::test]
+    async fn stateful_interrupt_books_the_prompt_tokens() {
+        use cascadia_types::{PeerLayout, ShardSpec};
+        use futures::StreamExt;
+        const MODEL: &str = "ov-genai-interrupt-prompt-model";
+
+        struct Prebuilt(Option<Box<dyn Engine>>);
+        #[async_trait::async_trait]
+        impl Builder for Prebuilt {
+            async fn connect(&mut self, _peers: PeerLayout) -> EngineResult<()> {
+                Ok(())
+            }
+            async fn load(&mut self, _shard: ShardSpec) -> EngineResult<LoadStream> {
+                Ok(Box::pin(futures::stream::empty()))
+            }
+            fn build(mut self: Box<Self>) -> EngineResult<Box<dyn Engine>> {
+                Ok(self.0.take().unwrap())
+            }
+        }
+
+        let st = Arc::new(Mutex::new(StatefulState::default()));
+        let e = stateful_engine(&st);
+        let h = e.inflight_cancel().unwrap();
+        {
+            let mut s = st.lock().unwrap();
+            s.pieces = pieces(&["one", " two", " three"]);
+            // What Runner::interrupt does: signal the handle, nothing else.
+            s.cancel_before = Some((1, h, TaskId::from("t-intr")));
+        }
+        let runner = Arc::new(cascadia_runner::Runner::new(Box::new(Prebuilt(Some(e)))));
+        runner
+            .start(
+                PeerLayout::single_stage(),
+                ShardSpec::single_stage(MODEL, "CPU"),
+            )
+            .await
+            .unwrap();
+        let prompt = || {
+            cascadia_metrics::TOKENS_PROMPT_TOTAL
+                .with_label_values(&[MODEL])
+                .get()
+        };
+        let generated = || {
+            cascadia_metrics::TOKENS_GENERATED_TOTAL
+                .with_label_values(&[MODEL])
+                .get()
+        };
+        let ttft = || {
+            cascadia_metrics::GENERATION_TTFT_SECONDS
+                .with_label_values(&[MODEL])
+                .get_sample_count()
+        };
+        let (p0, g0, t0) = (prompt(), generated(), ttft());
+        let mut stream = runner.generate_async(task("t-intr", 64)).await.unwrap();
+        let mut last = None;
+        while let Some(c) = stream.next().await {
+            last = Some(c);
+        }
+        let last = last.expect("a final chunk");
+        assert!(is_empty_cancelled(&last), "{last:?}");
+        assert_eq!(last.n_tokens, None);
+        // The mock counts the prompt "hello" as 1 token.
+        assert_eq!(prompt() - p0, 1, "the prompt is booked");
+        assert_eq!(generated() - g0, 0);
+        assert_eq!(ttft() - t0, 0, "no TTFT sample");
+    }
+
+    #[test]
+    fn stateful_cancel_before_begin_never_generates() {
+        let st = Arc::new(Mutex::new(StatefulState::default()));
+        st.lock().unwrap().pieces = pieces(&["a"]);
+        let mut e = stateful_engine(&st);
+        let h = e.inflight_cancel().unwrap();
+        e.submit(task("t1", 64)).unwrap();
+        // The runner signals the handle while the task is still queued.
+        h.cancel(&TaskId::from("t1"));
+        let out = e.step().unwrap();
+        assert!(is_empty_cancelled(&out[0].1), "{:?}", out[0].1);
+        let s = st.lock().unwrap();
+        assert_eq!((s.polled_calls, s.plain_calls), (0, 0));
+        drop(s);
+        // end() ran: a next task begins clean.
+        assert!(!h.begin(&TaskId::from("t2")));
+        h.end();
+    }
+
+    #[test]
+    fn stateful_engine_cancel_forgets_a_queued_task() {
+        let st = Arc::new(Mutex::new(StatefulState::default()));
+        st.lock().unwrap().pieces = pieces(&["a"]);
+        let mut e = stateful_engine(&st);
+        let h = e.inflight_cancel().unwrap();
+        e.submit(task("t1", 64)).unwrap();
+        // Runner order: signal the handle (an early entry), then Engine::cancel.
+        h.cancel(&TaskId::from("t1"));
+        e.cancel(&TaskId::from("t1"));
+        // The early entry is gone: a resubmit of the same id runs.
+        e.submit(task("t1", 64)).unwrap();
+        let out = e.step().unwrap();
+        assert_eq!(out[0].1.text, "a");
+        assert_eq!(out[0].1.finish_reason, Some(FinishReason::Stop));
+    }
+
+    #[test]
+    fn stateful_stop_match_stops_keeps_the_match_and_logs() {
+        let st = Arc::new(Mutex::new(StatefulState::default()));
+        st.lock().unwrap().pieces = pieces(&["one", " two", " tw", "enty", " more", " more"]);
+        let mut e = stateful_engine(&st);
+        e.submit(stop_task("t1", 64, &["twenty"])).unwrap();
+        let (out, logs) = capture_logs(|| e.step().unwrap());
+        let c = &out[0].1;
+        assert!(c.error.is_none(), "{c:?}");
+        assert_eq!(c.text, "one two twenty");
+        assert_eq!(c.finish_reason, Some(FinishReason::Stop));
+        let s = st.lock().unwrap();
+        assert_eq!(s.consumed, 4);
+        assert_eq!(s.polls[3].2, PollAction::Stop);
+        // Idempotent at the end flush.
+        assert_eq!(s.polls.last().unwrap().2, PollAction::Stop);
+        assert!(logs.contains("task stopped at stop string"), "{logs}");
+        assert!(logs.contains("tokens=3"), "{logs}");
+    }
+
+    #[test]
+    fn stateful_stop_check_off_runs_to_the_end() {
+        let st = Arc::new(Mutex::new(StatefulState::default()));
+        st.lock().unwrap().pieces = pieces(&["one", " twenty", " more"]);
+        let mut e = stateful_engine_with(&st, |b| b.with_engine_stop_check(false));
+        e.submit(stop_task("t1", 64, &["twenty"])).unwrap();
+        let out = e.step().unwrap();
+        assert_eq!(out[0].1.text, "one twenty more");
+        let s = st.lock().unwrap();
+        assert_eq!(s.consumed, 3);
+        assert!(s.polls.iter().all(|p| p.2 == PollAction::Running));
+    }
+
+    #[test]
+    fn stateful_poll_panic_is_a_chunk_error() {
+        let st = Arc::new(Mutex::new(StatefulState::default()));
+        {
+            let mut s = st.lock().unwrap();
+            s.pieces = pieces(&["a", " b", " c"]);
+            s.poll_panic_at = Some(1);
+        }
+        let mut e = stateful_engine(&st);
+        let h = e.inflight_cancel().unwrap();
+        e.submit(task("t1", 64)).unwrap();
+        let out = e.step().unwrap();
+        let c = &out[0].1;
+        assert!(c.is_final);
+        assert!(c.error.is_some(), "a poll panic must fail the task: {c:?}");
+        assert!(c.text.is_empty());
+        // end() ran on the error path too.
+        assert!(!h.begin(&TaskId::from("t2")));
+        h.end();
+    }
+
+    #[test]
+    fn stateful_err_after_cancel_is_cancelled_not_an_error() {
+        let st = Arc::new(Mutex::new(StatefulState::default()));
+        let mut e = stateful_engine(&st);
+        let h = e.inflight_cancel().unwrap();
+        {
+            let mut s = st.lock().unwrap();
+            s.pieces = pieces(&["a", " b", " c"]);
+            s.cancel_before = Some((1, h.clone(), TaskId::from("t1")));
+            s.err_after_cancel = true;
+        }
+        e.submit(task("t1", 64)).unwrap();
+        let out = e.step().unwrap();
+        assert!(is_empty_cancelled(&out[0].1), "{:?}", out[0].1);
+        assert!(!h.cancelled());
+    }
+
+    #[test]
+    fn stateful_without_stop_keeps_text_finish_and_counts() {
+        for (max_tokens, want) in [(64u32, FinishReason::Stop), (3, FinishReason::Length)] {
+            let st = Arc::new(Mutex::new(StatefulState::default()));
+            st.lock().unwrap().pieces = pieces(&["alpha", " beta", " gamma"]);
+            let mut e = stateful_engine(&st);
+            e.submit(task("t1", max_tokens)).unwrap();
+            let (out, logs) = capture_logs(|| e.step().unwrap());
+            let c = &out[0].1;
+            assert!(c.is_final && c.error.is_none(), "{c:?}");
+            assert_eq!(c.text, "alpha beta gamma");
+            assert_eq!(c.n_tokens, Some(3));
+            // The mock's count of the prompt "hello".
+            assert_eq!(c.prompt_tokens, Some(1));
+            assert_eq!(c.finish_reason, Some(want), "max_tokens {max_tokens}");
+            assert!(logs.contains("task done"), "{logs}");
+            let s = st.lock().unwrap();
+            assert_eq!((s.polled_calls, s.plain_calls), (1, 0));
+            assert_eq!(s.last_cfg.as_ref().unwrap().max_new_tokens, max_tokens);
+        }
+    }
+
+    /// A stop split over two tokens is found: the tail decode spans them.
+    #[test]
+    fn stateful_stop_across_a_token_boundary() {
+        let st = Arc::new(Mutex::new(StatefulState::default()));
+        st.lock().unwrap().pieces = pieces(&["a", " sto", "p!", " more"]);
+        let mut e = stateful_engine(&st);
+        e.submit(stop_task("t1", 64, &["stop"])).unwrap();
+        let out = e.step().unwrap();
+        assert_eq!(out[0].1.text, "a stop!");
+        assert_eq!(out[0].1.finish_reason, Some(FinishReason::Stop));
+        let s = st.lock().unwrap();
+        assert_eq!(s.consumed, 3);
+        // The window covers the longest stop plus slack.
+        assert_eq!(s.tail_tokens, [4 + 16]);
+    }
+
+    /// With nothing to match, the shim decodes nothing per token.
+    #[test]
+    fn stateful_tail_tokens_is_zero_without_an_active_stop_check() {
+        let cases: [(&str, bool, Vec<&str>); 3] = [
+            ("no stops", true, vec![]),
+            ("only empty stops", true, vec![""]),
+            ("check off", false, vec!["x"]),
+        ];
+        for (name, check, stops) in cases {
+            let st = Arc::new(Mutex::new(StatefulState::default()));
+            st.lock().unwrap().pieces = pieces(&["a", " x", " b"]);
+            let mut e = stateful_engine_with(&st, |b| b.with_engine_stop_check(check));
+            e.submit(stop_task("t1", 64, &stops)).unwrap();
+            let out = e.step().unwrap();
+            assert_eq!(out[0].1.text, "a x b", "{name}");
+            let s = st.lock().unwrap();
+            assert_eq!(s.tail_tokens, [0], "{name}");
+            assert!(s.polls.iter().all(|p| p.0.is_empty()), "{name}");
+        }
+    }
+
+    /// One stateful step over `toks` (one token per write) with `stops`, with the
+    /// engine stop check on or off: (final chunk, writes consumed).
+    fn run_stateful(prompt: &str, toks: &[&str], stops: &[&str], check: bool) -> (Chunk, usize) {
+        let st = Arc::new(Mutex::new(StatefulState::default()));
+        st.lock().unwrap().pieces = pieces(toks);
+        let mut e = stateful_engine_with(&st, |b| b.with_engine_stop_check(check));
+        let mut t = stop_task("t1", 64, stops);
+        t.prompt = prompt.into();
+        e.submit(t).unwrap();
+        let out = e.step().unwrap();
+        let consumed = st.lock().unwrap().consumed;
+        (out[0].1.clone(), consumed)
+    }
+
+    /// An empty prompt: step's strip_prefix + trim_start apply, and the
+    /// leading "\n"s are not part of the answer. The engine must not stop on
+    /// them: it returns the visible text, so the API cut gives "Hi",
+    /// the same as with the check off.
+    #[test]
+    fn stateful_empty_prompt_does_not_stop_in_leading_whitespace() {
+        let toks = ["\n", "\n", "Hi", "\n", "There"];
+        let (on, consumed) = run_stateful("", &toks, &["\n"], true);
+        let (off, _) = run_stateful("", &toks, &["\n"], false);
+        assert_eq!(on.text, "Hi\nThere");
+        assert_eq!(on.text, off.text);
+        assert_eq!(on.finish_reason, off.finish_reason);
+        assert_eq!(
+            consumed,
+            toks.len(),
+            "not armed inside the window: no engine stop"
+        );
+    }
+
+    /// The model repeats the prompt: the strip removes it, so a stop inside
+    /// the echo must not end the generation. The answer is built on
+    /// "There", the same as with the check off.
+    #[test]
+    fn stateful_stop_in_a_prompt_echo_keeps_the_visible_answer() {
+        let toks = ["Hi", "\n", "There", "\n"];
+        let (on, _) = run_stateful("Hi", &toks, &["\n"], true);
+        let (off, _) = run_stateful("Hi", &toks, &["\n"], false);
+        assert_eq!(on.text, "There\n");
+        assert_eq!(on.text, off.text);
+    }
+
+    /// A chat-style prompt the output doesn't start with: no strip, so the
+    /// check is armed from the first token.
+    #[test]
+    fn stateful_chat_prompt_arms_the_stop_at_once() {
+        let (c, consumed) = run_stateful(
+            "<|user|>count<|assistant|>",
+            &["one", "\n", "two", "\n"],
+            &["\n"],
+            true,
+        );
+        assert_eq!(consumed, 2);
+        assert_eq!(c.text, "one\n");
+        assert_eq!(c.finish_reason, Some(FinishReason::Stop));
+    }
+
+    /// An echo longer than the window: the visible text starts after the
+    /// window decode stopped being the whole text, so the check never arms
+    /// (latency only; the answer equals the check-off run).
+    #[test]
+    fn stateful_a_long_echo_never_arms() {
+        // Stop "x": window 1 + 16 = 17 tokens; the echo is 20.
+        let echo: Vec<String> = (0..20).map(|i| format!("w{i} ")).collect();
+        let prompt = echo.concat();
+        let mut toks: Vec<&str> = echo.iter().map(String::as_str).collect();
+        toks.extend(["x", " y", " x", " z"]);
+        let (on, consumed) = run_stateful(&prompt, &toks, &["x"], true);
+        let (off, _) = run_stateful(&prompt, &toks, &["x"], false);
+        assert_eq!(consumed, toks.len());
+        assert_eq!(on.text, "x y x z");
+        assert_eq!(on.text, off.text);
+    }
+
+    /// The window is the last `tail_tokens` tokens, not the whole history:
+    /// stop "x" asks for 1 + 16 = 17.
+    #[test]
+    fn stateful_tail_window_is_the_last_tail_tokens() {
+        let st = Arc::new(Mutex::new(StatefulState::default()));
+        let names: Vec<String> = (0..30).map(|i| format!(" p{i}")).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        st.lock().unwrap().pieces = pieces(&refs);
+        let mut e = stateful_engine(&st);
+        e.submit(stop_task("t1", 64, &["x"])).unwrap();
+        e.step().unwrap();
+        let s = st.lock().unwrap();
+        assert_eq!(s.tail_tokens, [17]);
+        assert_eq!(s.consumed, 30);
+        let want: String = names[30 - 17..].concat();
+        // The last write's tail (the end call after it is empty).
+        assert_eq!(s.polls[29].0, want);
+        assert_eq!(s.polls[29].1, 1);
+        assert_eq!(s.polls[30], (String::new(), 0, PollAction::Running));
+    }
+
+    /// The stop-text invariant broken (a window decode that matched while the visible
+    /// text doesn't hold the stop): keep the visible text,
+    /// and say so in a warn the hardware check fails on.
+    #[test]
+    fn stateful_stop_missing_from_both_texts_keeps_visible_and_warns() {
+        let st = Arc::new(Mutex::new(StatefulState::default()));
+        {
+            let mut s = st.lock().unwrap();
+            s.pieces = pieces(&["  alpha", " beta", " gamma"]);
+            s.tail_override = Some((1, "STOP".into()));
+        }
+        let mut e = stateful_engine(&st);
+        // The default chat-style prompt: armed at once, no strip.
+        e.submit(stop_task("t1", 64, &["STOP"])).unwrap();
+        let (out, logs) = capture_logs(|| e.step().unwrap());
+        assert_eq!(st.lock().unwrap().consumed, 2);
+        assert_eq!(out[0].1.text, "  alpha beta");
+        assert_eq!(out[0].1.finish_reason, Some(FinishReason::Stop));
+        assert!(
+            logs.contains("engine stopped on a stop the returned text lacks (stop-text invariant)"),
+            "{logs}"
+        );
+    }
+
+    /// A speculative round writes up to `num_assistant_tokens` + 1 ids at
+    /// once, so the window grows by that much with a draft model or
+    /// prompt-lookup on.
+    #[test]
+    fn stateful_tail_tokens_adds_the_round_with_draft_or_prompt_lookup() {
+        type Configure = fn(OvGenaiBuilder) -> OvGenaiBuilder;
+        let cases: [(&str, Configure, usize); 3] = [
+            ("plain", |b| b, 4 + 16),
+            ("draft k=7", |b| b.with_draft("/d", "CPU", 7), 4 + 16 + 8),
+            // prompt-lookup proposes max(k, 5) candidates per round.
+            ("prompt-lookup", |b| b.with_prompt_lookup(3), 4 + 16 + 6),
+        ];
+        for (name, configure, want) in cases {
+            let st = Arc::new(Mutex::new(StatefulState::default()));
+            st.lock().unwrap().pieces = pieces(&["a", " b"]);
+            let mut e = stateful_engine_with(&st, configure);
+            e.submit(stop_task("t1", 64, &["stop"])).unwrap();
+            e.step().unwrap();
+            assert_eq!(st.lock().unwrap().tail_tokens, [want], "{name}");
+        }
+    }
+
+    /// One write carries a whole speculative round of 23 ids, with the stop
+    /// at its start: the window without the round slack (6 + 16 = 22 ids)
+    /// misses it, with the slack the engine stops on that write.
+    #[test]
+    fn stateful_stop_at_the_start_of_a_long_round_is_found() {
+        let st = Arc::new(Mutex::new(StatefulState::default()));
+        {
+            let mut round = vec!["twenty".to_string()];
+            round.extend(std::iter::repeat_n(" a".to_string(), 22));
+            let mut s = st.lock().unwrap();
+            s.writes = vec![vec!["one ".into()], round, vec![" more".into()]];
+        }
+        let mut e = stateful_engine_with(&st, |b| b.with_draft("/d", "CPU", 22));
+        e.submit(stop_task("t1", 64, &["twenty"])).unwrap();
+        let out = e.step().unwrap();
+        let s = st.lock().unwrap();
+        assert_eq!(s.polls[1].1, 23, "one write of 23 ids");
+        assert_eq!(s.consumed, 2, "stopped on the long write");
+        assert_eq!(s.polls[1].2, PollAction::Stop);
+        assert_eq!(out[0].1.finish_reason, Some(FinishReason::Stop));
+        assert!(out[0].1.text.starts_with("one twenty"));
+    }
+
+    /// A match on the last allowed token is `stop`, not `length`.
+    #[test]
+    fn stateful_stop_beats_length() {
+        let st = Arc::new(Mutex::new(StatefulState::default()));
+        st.lock().unwrap().pieces = pieces(&["a", " b", " stop", " x"]);
+        let mut e = stateful_engine(&st);
+        e.submit(stop_task("t1", 3, &["stop"])).unwrap();
+        let out = e.step().unwrap();
+        let c = &out[0].1;
+        assert_eq!(c.text, "a b stop");
+        assert_eq!(c.n_tokens, Some(3));
+        assert_eq!(c.finish_reason, Some(FinishReason::Stop));
+    }
+
+    /// A panic inside step after begin still ends the handle's task.
+    #[test]
+    fn stateful_panic_in_step_still_ends_the_inflight_task() {
+        let st = Arc::new(Mutex::new(StatefulState::default()));
+        st.lock().unwrap().count_panics = true;
+        let mut e = stateful_engine(&st);
+        let h = e.inflight_cancel().unwrap();
+        e.submit(task("t1", 64)).unwrap();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| e.step()));
+        assert!(r.is_err(), "count_tokens panicked inside step");
+        // t1 is not current: its cancel doesn't set the flag.
+        h.cancel(&TaskId::from("t1"));
+        assert!(!h.cancelled());
+        // A new task begins clean and becomes current.
+        assert!(!h.begin(&TaskId::from("t2")));
+        h.cancel(&TaskId::from("t2"));
+        assert!(h.cancelled());
+        h.end();
+    }
+
+    #[test]
+    fn stateful_warmup_uses_plain_generate() {
+        let st = Arc::new(Mutex::new(StatefulState::default()));
+        let mut e = stateful_engine(&st);
+        e.warmup();
+        let s = st.lock().unwrap();
+        assert_eq!((s.plain_calls, s.polled_calls), (1, 0));
+        assert_eq!(s.last_cfg.as_ref().unwrap().max_new_tokens, 4);
+    }
+
+    #[test]
+    fn stateful_window_still_caps_max_new() {
+        let st = Arc::new(Mutex::new(StatefulState::default()));
+        st.lock().unwrap().pieces = pieces(&["x"]);
+        let mut e = stateful_engine_with(&st, |b| b.with_context_window(Some(10)));
+        // The mock counts 3 prompt tokens: 10 - 3 = 7 left.
+        let mut t = task("t1", 4096);
+        t.prompt = "a b c".into();
+        e.submit(t).unwrap();
+        e.step().unwrap();
+        let s = st.lock().unwrap();
+        assert_eq!(s.last_cfg.as_ref().unwrap().max_new_tokens, 7);
+    }
+
+    #[test]
+    fn stateful_draft_and_prompt_lookup_builds_use_the_polled_seam() {
+        type Configure = fn(OvGenaiBuilder) -> OvGenaiBuilder;
+        let cases: [(&str, Configure); 2] = [
+            ("draft", |b| b.with_draft("/d", "CPU", 5)),
+            ("prompt-lookup", |b| b.with_prompt_lookup(3)),
+        ];
+        for (name, configure) in cases {
+            let st = Arc::new(Mutex::new(StatefulState::default()));
+            st.lock().unwrap().pieces = pieces(&["a", " stop", " b"]);
+            let mut e = stateful_engine_with(&st, configure);
+            assert!(e.inflight_cancel().is_some(), "{name}");
+            e.submit(stop_task("t1", 64, &["stop"])).unwrap();
+            let out = e.step().unwrap();
+            assert_eq!(out[0].1.text, "a stop", "{name}");
+            let s = st.lock().unwrap();
+            assert_eq!(s.polled_calls, 1, "{name}");
+            let cfg = s.last_cfg.as_ref().unwrap();
+            match name {
+                "draft" => assert_eq!(cfg.num_assistant_tokens, 5),
+                _ => assert_eq!(cfg.max_ngram_size, 3),
+            }
         }
     }
 }

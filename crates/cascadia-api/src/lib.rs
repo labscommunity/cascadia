@@ -3168,12 +3168,26 @@ async fn chat_completions(
         .into_response();
     }
 
-    // Non-streaming: collect full output. Hold the permit + in-flight guard
-    // until the task completes; drop frees the slot.
-    let _permit = permit;
-    let _inflight = inflight;
-    let mut chunk_stream = match generate_in_window(&state, task.clone()).await {
-        Ok(s) => s,
+    // Non-streaming: collect full output. The engine stream runs on a
+    // forwarder task, so a client that goes away drops this handler (and
+    // interrupts a running step) even while a step blocks. The handler holds
+    // the permit + in-flight guard itself: they are released when it returns
+    // (or is dropped), not when the forwarder ends, so a stop match answers
+    // without waiting for the step the forwarder may be in. The cost: after a
+    // stop the engine may still hold that stopped task for up to one step
+    // while the freed permit already admits the next request, so the engine
+    // can briefly carry one step's worth of stopped tasks beyond the permit
+    // count.
+    let _slot = RequestSlot {
+        _permit: permit,
+        _inflight: inflight,
+    };
+    let mut chunks = match generate_in_window(&state, task.clone()).await {
+        Ok(s) => spawn_engine_forwarder(
+            task_id.clone(),
+            state.runner.clone(),
+            StreamWithPermit::without_slot(s),
+        ),
         Err(err) => return engine_error_response(err),
     };
     let mut marker = state.marker_dialect.clone().map(MarkerFilter::new);
@@ -3186,7 +3200,8 @@ async fn chat_completions(
     let mut logprobs_content: Vec<cascadia_types::TokenLogprobs> = Vec::new();
     let stops = req.sampling_params(&state.generation_defaults).stop;
     let mut stop = StopMatcher::new(&stops);
-    while let Some(chunk) = chunk_stream.next().await {
+    let mut early = None;
+    while let Some(chunk) = chunks.recv().await {
         // A failed task carries `error` on its final chunk. Without this
         // branch the empty text below would build a normal 200 with empty
         // content — indistinguishable from "the model said nothing". Fail
@@ -3194,6 +3209,7 @@ async fn chat_completions(
         // handshake/manifest mismatch).
         if let Some(reason) = &chunk.error {
             warn!(task = %task_id, reason = %reason, "engine failed task; returning 503");
+            chunks.close(None).await;
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(serde_json::json!({ "error": reason })),
@@ -3231,11 +3247,11 @@ async fn chat_completions(
         // cancels the engine task; usage counts the tokens received so far.
         if stop.stopped() {
             finish_reason = "stop";
-            chunk_stream.finish_early(cascadia_types::FinishReason::Stop);
+            early = Some(cascadia_types::FinishReason::Stop);
             break;
         }
     }
-    drop(chunk_stream);
+    chunks.close(early).await;
     buf.push_str(&stop.finish());
     state
         .stats
@@ -3411,10 +3427,17 @@ async fn completions(
         .into_response();
     }
 
-    let _permit = permit;
-    let _inflight = inflight;
-    let mut chunk_stream = match generate_in_window(&state, task).await {
-        Ok(s) => s,
+    // On a forwarder task, the slot held here, as the chat path (see there).
+    let _slot = RequestSlot {
+        _permit: permit,
+        _inflight: inflight,
+    };
+    let mut chunks = match generate_in_window(&state, task).await {
+        Ok(s) => spawn_engine_forwarder(
+            task_id.clone(),
+            state.runner.clone(),
+            StreamWithPermit::without_slot(s),
+        ),
         Err(err) => return engine_error_response(err),
     };
     let mut marker = state.marker_dialect.clone().map(MarkerFilter::new);
@@ -3425,9 +3448,11 @@ async fn completions(
     let mut logprobs_content: Vec<cascadia_types::TokenLogprobs> = Vec::new();
     let stops = req.sampling_params(&state.generation_defaults).stop;
     let mut stop = StopMatcher::new(&stops);
-    while let Some(chunk) = chunk_stream.next().await {
+    let mut early = None;
+    while let Some(chunk) = chunks.recv().await {
         if let Some(reason) = &chunk.error {
             warn!(task = %task_id, reason = %reason, "engine failed task; returning 503");
+            chunks.close(None).await;
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(serde_json::json!({ "error": reason })),
@@ -3463,11 +3488,11 @@ async fn completions(
         // cancels the engine task; usage counts the tokens received so far.
         if stop.stopped() {
             finish_reason = "stop";
-            chunk_stream.finish_early(cascadia_types::FinishReason::Stop);
+            early = Some(cascadia_types::FinishReason::Stop);
             break;
         }
     }
-    drop(chunk_stream);
+    chunks.close(early).await;
     buf.push_str(&stop.finish());
     state
         .stats
@@ -3544,11 +3569,8 @@ async fn stream_text_completion(
     let text_stream = TextStream {
         chunks: Some(spawn_engine_forwarder(
             task_id.clone(),
-            StreamWithPermit {
-                inner: chunk_stream,
-                _permit: permit,
-                _inflight: inflight,
-            },
+            state.runner.clone(),
+            StreamWithPermit::with_slot(chunk_stream, permit, inflight),
         )),
         keepalive: KeepAlive::new(state.sse_keepalive),
         kind: TextStreamKind::Completion { echo: echo_prefix },
@@ -3605,11 +3627,8 @@ async fn stream_completion(
     // disconnect or a stop match).
     let chunks = Some(spawn_engine_forwarder(
         task_id.clone(),
-        StreamWithPermit {
-            inner: chunk_stream,
-            _permit: permit,
-            _inflight: inflight,
-        },
+        state.runner.clone(),
+        StreamWithPermit::with_slot(chunk_stream, permit, inflight),
     ));
     // Tools present and not disabled: content streams as the splitter
     // releases it; whether the reply is a tool call is decided at the final
@@ -3688,19 +3707,50 @@ async fn stream_completion(
     }))
 }
 
-/// Wraps a [`cascadia_runner::ChunkStream`] so it carries its concurrency
-/// permit and the permit is released when the stream is dropped (which
-/// happens on client disconnect — axum drops the SSE response).
-struct StreamWithPermit {
-    inner: WindowGuard<cascadia_runner::ChunkStream>,
+/// A request's concurrency permit and its `requests_in_flight` entry, both
+/// released on drop.
+struct RequestSlot {
     _permit: tokio::sync::OwnedSemaphorePermit,
-    /// Decrements `requests_in_flight` when the stream body is dropped.
+    /// Decrements `requests_in_flight` when dropped.
     _inflight: InFlightGuard,
 }
 
+/// Wraps a [`cascadia_runner::ChunkStream`], optionally with the request's
+/// [`RequestSlot`], released when the stream is dropped. A streamed request
+/// moves its slot in here, so the forwarder that owns the stream frees it
+/// when it ends (the stream finished, or the SSE body went away). A
+/// non-streaming handler keeps its slot itself, so the slot is free when the
+/// handler returns, without waiting for a forwarder still blocked in a step.
+/// So after a non-streaming stop the engine can hold up to one step's worth of
+/// stopped tasks beyond the permit count, until their forwarders' steps return.
+struct StreamWithPermit {
+    inner: WindowGuard<cascadia_runner::ChunkStream>,
+    _slot: Option<RequestSlot>,
+}
+
 impl StreamWithPermit {
+    /// A streamed request's stream: it owns the slot.
+    fn with_slot(
+        inner: WindowGuard<cascadia_runner::ChunkStream>,
+        permit: tokio::sync::OwnedSemaphorePermit,
+        inflight: InFlightGuard,
+    ) -> Self {
+        Self {
+            inner,
+            _slot: Some(RequestSlot {
+                _permit: permit,
+                _inflight: inflight,
+            }),
+        }
+    }
+
+    /// A non-streaming request's stream: the handler holds the slot.
+    fn without_slot(inner: WindowGuard<cascadia_runner::ChunkStream>) -> Self {
+        Self { inner, _slot: None }
+    }
+
     /// Ends the engine stream with `reason` (see [`FinishEarly`]), then
-    /// releases the permit and the in-flight guard.
+    /// releases the slot, if it holds one.
     fn finish_early(mut self, reason: cascadia_types::FinishReason) {
         self.inner.finish_early(reason);
     }
@@ -4028,24 +4078,77 @@ impl KeepAlive {
 }
 
 /// The receiving end of an engine stream run by [`spawn_engine_forwarder`].
-/// Dropping it ends the engine stream as a client cancel;
+/// Dropping it ends the engine stream as a client cancel, and also
+/// interrupts a step already running for the task (see [`Runner::interrupt`]);
 /// [`EngineChunks::finish_early`] ends it with a reason instead.
 struct EngineChunks {
     rx: tokio::sync::mpsc::Receiver<cascadia_types::Chunk>,
     /// Set before `rx` drops when the body ended the answer itself; the
     /// forwarder reads it once the channel closes.
     early: Arc<std::sync::OnceLock<cascadia_types::FinishReason>>,
+    runner: Arc<Runner>,
+    task_id: cascadia_types::TaskId,
+    /// A final chunk arrived, or the forwarder ended: nothing to interrupt.
+    ended: bool,
+    /// Set by the forwarder once the engine stream has ended for it: it took
+    /// a final chunk, or it is about to drop or finish the stream. A drop
+    /// after that interrupts nothing, even while the forwarder still runs
+    /// its tail (`JoinHandle::is_finished` is false until it returns).
+    stream_ended: Arc<std::sync::atomic::AtomicBool>,
+    forwarder: tokio::task::JoinHandle<()>,
 }
 
 impl EngineChunks {
     async fn recv(&mut self) -> Option<cascadia_types::Chunk> {
-        self.rx.recv().await
+        let chunk = self.rx.recv().await;
+        if chunk.as_ref().is_none_or(|c| c.is_final) {
+            self.ended = true;
+        }
+        chunk
     }
 
     /// The body has the whole answer (a stop match): the forwarder ends the
     /// engine stream with `reason` rather than as a client cancel.
     fn finish_early(self, reason: cascadia_types::FinishReason) {
         let _ = self.early.set(reason);
+    }
+
+    /// Ends the engine stream. For the non-streaming handlers, which hold
+    /// the request's slot themselves.
+    ///
+    /// With `reason` (the answer ended early, a stop match) it returns at
+    /// once: the forwarder may be blocked in the engine's next step, and the
+    /// answer is whole already. The forwarder finishes the engine stream with
+    /// that reason (as [`EngineChunks::finish_early`]) once the step returns.
+    /// With `None` (a final chunk or an error came in) the forwarder is about
+    /// to end, and this waits for it, so the runner has booked the task
+    /// before the answer goes out.
+    async fn close(mut self, reason: Option<cascadia_types::FinishReason>) {
+        // The reason first: the forwarder reads it once it sees the close.
+        if let Some(reason) = reason {
+            let _ = self.early.set(reason);
+        }
+        self.rx.close();
+        if reason.is_none() {
+            let _ = (&mut self.forwarder).await;
+        }
+    }
+}
+
+impl Drop for EngineChunks {
+    /// A body or handler dropped before the answer ended (a client
+    /// disconnect): the forwarder, blocked inside the task's step, can't drop
+    /// its stream until the step returns, so ask the engine to end the step.
+    /// Not once the engine stream has ended for the forwarder (the task is
+    /// over, its final perhaps still unread in the channel or not yet sent):
+    /// that would only park a finished id in the engine's early-cancel set.
+    fn drop(&mut self) {
+        if !self.ended
+            && self.early.get().is_none()
+            && !self.stream_ended.load(std::sync::atomic::Ordering::Acquire)
+        {
+            self.runner.interrupt(&self.task_id);
+        }
     }
 }
 
@@ -4060,13 +4163,22 @@ const FORWARD_BUFFER: usize = 1;
 /// task's worker, and the SSE body, reading the channel on another worker,
 /// still sends keep-alive comments.
 ///
-/// Disconnect and cancel are unchanged: dropping the receiver (the body
-/// dropped on a client disconnect) ends the forwarder at its next poll,
-/// which drops the engine stream — that cancels the task and releases the
-/// permit and in-flight guard, as dropping the body did. A receiver ended
-/// with [`EngineChunks::finish_early`] (a stop match) finishes the engine
-/// stream with that reason instead, which cancels and releases the same
-/// way. A step already running cannot be interrupted either way.
+/// Dropping the receiver (the body or the non-streaming handler, dropped on
+/// a client disconnect) ends the forwarder at its next poll, which drops the
+/// engine stream — that cancels the task and releases the permit and
+/// in-flight guard. A step already running is interrupted too: the drop
+/// signals the engine's in-flight handle ([`Runner::interrupt`]), so an
+/// engine that polls it ends the step early with a `Cancelled` final; one
+/// that doesn't runs the step out first. A receiver ended with
+/// [`EngineChunks::finish_early`] (a stop match) finishes the engine stream
+/// with that reason instead, which cancels and releases the same way, and
+/// interrupts nothing.
+///
+/// The forwarder reads one step ahead of its receiver. So when a stop match
+/// ends the answer (streamed or not) and the engine's very next chunk is its
+/// final, the forwarder may already have taken that final: the runner then
+/// books the final's reason (e.g. `length`) and its tokens while the response
+/// says `stop`. Metrics only; the response is cut at the match either way.
 ///
 /// A panic inside `step()` is caught here and forwarded as an error chunk,
 /// so the client sees an SSE error event rather than a clean `[DONE]` after
@@ -4074,19 +4186,28 @@ const FORWARD_BUFFER: usize = 1;
 /// guard) as on every other exit.
 fn spawn_engine_forwarder(
     task_id: cascadia_types::TaskId,
+    runner: Arc<Runner>,
     mut chunks: StreamWithPermit,
 ) -> EngineChunks {
     use futures::FutureExt;
     let (tx, rx) = tokio::sync::mpsc::channel(FORWARD_BUFFER);
     let early = Arc::new(std::sync::OnceLock::new());
     let finished = early.clone();
-    tokio::spawn(async move {
+    let stream_ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ended_flag = stream_ended.clone();
+    let forwarded_id = task_id.clone();
+    let forwarder = tokio::spawn(async move {
+        let task_id = forwarded_id;
+        let end_stream = || ended_flag.store(true, std::sync::atomic::Ordering::Release);
         loop {
             tokio::select! {
                 biased;
                 () = tx.closed() => break,
                 chunk = std::panic::AssertUnwindSafe(chunks.next()).catch_unwind() => match chunk {
                     Ok(Some(chunk)) => {
+                        if chunk.is_final {
+                            end_stream();
+                        }
                         if tx.send(chunk).await.is_err() {
                             break;
                         }
@@ -4115,12 +4236,21 @@ fn spawn_engine_forwarder(
                 },
             }
         }
+        end_stream();
         match finished.get() {
             Some(&reason) => chunks.finish_early(reason),
             None => drop(chunks),
         }
     });
-    EngineChunks { rx, early }
+    EngineChunks {
+        rx,
+        early,
+        runner,
+        task_id,
+        ended: false,
+        stream_ended,
+        forwarder,
+    }
 }
 
 /// The OpenAI `include_usage` frame (successful completions only) + `[DONE]`.
@@ -12326,6 +12456,12 @@ level={{ effort_map[eff] }}";
         gate: Option<Arc<std::sync::atomic::AtomicBool>>,
         log: Arc<ScriptLog>,
         pending: Option<(cascadia_types::TaskId, usize)>,
+        /// One-shot mode: each task is one step of up to `max_tokens`
+        /// `step_delay` slices, polling this handle between slices; a
+        /// cancelled task ends at once with an empty `Cancelled` final.
+        inflight: Option<Arc<cascadia_engine::InflightCancel>>,
+        /// The pending task's slice count (its `max_tokens`).
+        slices: u32,
     }
 
     #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -12345,6 +12481,11 @@ level={{ effort_map[eff] }}";
         emitted: std::sync::atomic::AtomicUsize,
         /// The router's counters.
         stats: Arc<ApiStats>,
+        /// One-shot mode: when each task's step started.
+        step_starts: std::sync::Mutex<Vec<std::time::Instant>>,
+        /// One-shot mode: when each task's step ended, and whether it ended
+        /// on a cancel.
+        step_ends: std::sync::Mutex<Vec<(std::time::Instant, bool)>>,
     }
 
     impl cascadia_engine::Engine for ScriptEngine {
@@ -12354,15 +12495,25 @@ level={{ effort_map[eff] }}";
             if self.pending.as_ref().is_some_and(|(id, _)| id == task_id) {
                 self.pending = None;
             }
+            if let Some(handle) = &self.inflight {
+                handle.forget(task_id);
+            }
         }
         fn submit(&mut self, task: GenerationTask) -> cascadia_engine::EngineResult<()> {
+            self.slices = task.max_tokens;
             self.pending = Some((task.task_id, 0));
             Ok(())
+        }
+        fn inflight_cancel(&self) -> Option<Arc<cascadia_engine::InflightCancel>> {
+            self.inflight.clone()
         }
         fn step(&mut self) -> cascadia_engine::EngineResult<Vec<(cascadia_types::TaskId, Chunk)>> {
             let Some((id, i)) = self.pending.take() else {
                 return Ok(Vec::new());
             };
+            if let Some(handle) = self.inflight.clone() {
+                return Ok(self.one_shot_step(&handle, id));
+            }
             if !self.step_delay.is_zero() {
                 std::thread::sleep(self.step_delay);
             }
@@ -12395,6 +12546,51 @@ level={{ effort_map[eff] }}";
                 ScriptEnd::Panic => panic!("script engine panic"),
             };
             Ok(vec![(id, last)])
+        }
+    }
+
+    impl ScriptEngine {
+        /// The whole task in one step, as a one-shot engine runs it: `parts`
+        /// as token chunks, then the final, all from this one step.
+        fn one_shot_step(
+            &mut self,
+            handle: &cascadia_engine::InflightCancel,
+            id: cascadia_types::TaskId,
+        ) -> Vec<(cascadia_types::TaskId, Chunk)> {
+            let mut cancelled = handle.begin(&id);
+            self.log
+                .step_starts
+                .lock()
+                .unwrap()
+                .push(std::time::Instant::now());
+            let mut slice = 0;
+            while !cancelled && slice < self.slices {
+                std::thread::sleep(self.step_delay);
+                slice += 1;
+                cancelled = handle.cancelled();
+            }
+            handle.end();
+            self.log
+                .step_ends
+                .lock()
+                .unwrap()
+                .push((std::time::Instant::now(), cancelled));
+            if cancelled {
+                let last = Chunk::final_marker(&id, "")
+                    .with_finish_reason(cascadia_types::FinishReason::Cancelled);
+                return vec![(id, last)];
+            }
+            let mut out: Vec<_> = self
+                .parts
+                .iter()
+                .enumerate()
+                .map(|(i, part)| (id.clone(), Chunk::token(&id, i as i64, part.clone())))
+                .collect();
+            let last = Chunk::final_marker(&id, self.final_text.clone())
+                .with_finish_reason(cascadia_types::FinishReason::Length)
+                .with_prompt_tokens(5);
+            out.push((id, last));
+            out
         }
     }
 
@@ -12464,6 +12660,8 @@ level={{ effort_map[eff] }}";
         window: Option<u32>,
         /// The runner's model label on the generation metrics.
         metrics_model: &'static str,
+        /// One-shot mode (see [`ScriptEngine::inflight`]).
+        inflight: bool,
     }
 
     impl Default for ScriptOpts<'_> {
@@ -12478,6 +12676,7 @@ level={{ effort_map[eff] }}";
                 max_concurrent: DEFAULT_MAX_CONCURRENT,
                 window: None,
                 metrics_model: "mock-model",
+                inflight: false,
             }
         }
     }
@@ -12496,6 +12695,7 @@ level={{ effort_map[eff] }}";
             max_concurrent,
             window,
             metrics_model,
+            inflight,
         } = opts;
         let log = Arc::new(ScriptLog::default());
         let gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -12508,6 +12708,8 @@ level={{ effort_map[eff] }}";
             gate: gated.then(|| gate.clone()),
             log: log.clone(),
             pending: None,
+            inflight: inflight.then(|| Arc::new(cascadia_engine::InflightCancel::new())),
+            slices: 0,
         }))));
         runner
             .start(
@@ -12715,6 +12917,45 @@ level={{ effort_map[eff] }}";
         assert_eq!(v["usage"]["prompt_tokens"], 5, "{v}");
         crate::spec_schema::assert_spec("CreateCompletionResponse", &v);
         assert_cancelled(&log).await;
+    }
+
+    /// A non-streaming stop match answers at once: it doesn't wait for the
+    /// engine step the forwarder has already started (one token time on a
+    /// per-token engine whose step blocks).
+    #[tokio::test]
+    async fn a_non_streaming_stop_answers_without_waiting_for_the_next_step() {
+        const STEP: Duration = Duration::from_millis(300);
+        for path in ["/v1/chat/completions", "/v1/completions"] {
+            let (app, log, _) = script_app_full(
+                &["alpha ", "STOP x", "more", "more"],
+                "",
+                true,
+                false,
+                SSE_KEEPALIVE_INTERVAL,
+                STEP,
+            )
+            .await;
+            let body = if path == "/v1/completions" {
+                serde_json::json!({"model": "mock-model", "prompt": "hi", "stop": "STOP"})
+            } else {
+                serde_json::json!({"model": "mock-model", "stop": "STOP",
+                    "messages": [{"role": "user", "content": "hi"}]})
+            };
+            let started = std::time::Instant::now();
+            let (status, text) = post_text(app.clone(), path, &body).await;
+            let took = started.elapsed();
+            assert_eq!(status, StatusCode::OK, "{path}: {text}");
+            assert!(text.contains("alpha"), "{path}: {text}");
+            // The matching chunk is the second step's: 2 * STEP. The next
+            // step would end at 3 * STEP.
+            assert!(
+                took < STEP * 2 + STEP * 3 / 4,
+                "{path}: answered {took:?} after the start, past the next step"
+            );
+            assert_released(&log).await;
+            let (status, _) = post_text(app, path, &body).await;
+            assert_eq!(status, StatusCode::OK, "{path}: the slot is free again");
+        }
     }
 
     #[tokio::test]
@@ -13466,6 +13707,36 @@ level={{ effort_map[eff] }}";
                 Some(serde_json::json!("error")),
                 "{uri}: {body}"
             );
+            assert_released(&log).await;
+        }
+    }
+
+    /// A panicking engine step fails a non-streaming request with a 503
+    /// naming the panic (the forwarder catches it), and frees its slot.
+    #[tokio::test]
+    async fn engine_panic_without_stream_is_a_503() {
+        for (uri, payload) in [
+            (
+                "/v1/chat/completions",
+                serde_json::json!({"model": "mock-model",
+                    "messages": [{"role": "user", "content": "hi"}]}),
+            ),
+            (
+                "/v1/completions",
+                serde_json::json!({"model": "mock-model", "prompt": "hi"}),
+            ),
+        ] {
+            let (app, log, _) = script_app_opts(
+                &["partial "],
+                ScriptOpts {
+                    end: ScriptEnd::Panic,
+                    ..ScriptOpts::default()
+                },
+            )
+            .await;
+            let (status, body) = post_text(app, uri, &payload).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{uri}: {body}");
+            assert!(body.contains("engine panicked"), "{uri}: {body}");
             assert_released(&log).await;
         }
     }
@@ -14243,5 +14514,446 @@ level={{ effort_map[eff] }}";
                 .get(),
             1
         );
+    }
+
+    // --- A client disconnect ends a running one-shot step ------------------
+
+    /// One poll slice of the one-shot [`ScriptEngine`].
+    const SLICE: Duration = Duration::from_millis(25);
+
+    /// Serves `app` on a local port, as the node does.
+    async fn serve_local(app: Router) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        addr
+    }
+
+    /// Opens a raw TCP connection and sends `payload` as a POST to `uri`.
+    async fn raw_post(
+        addr: std::net::SocketAddr,
+        uri: &str,
+        payload: &serde_json::Value,
+    ) -> tokio::net::TcpStream {
+        use tokio::io::AsyncWriteExt;
+        let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let body = payload.to_string();
+        let head = format!(
+            "POST {uri} HTTP/1.1\r\nhost: localhost\r\ncontent-type: application/json\r\n\
+             connection: close\r\ncontent-length: {}\r\n\r\n",
+            body.len()
+        );
+        sock.write_all(head.as_bytes()).await.unwrap();
+        sock.write_all(body.as_bytes()).await.unwrap();
+        sock
+    }
+
+    /// Waits up to `limit` for `log` to hold `n` entries; returns the `n`th.
+    async fn wait_for<T: Clone>(
+        log: &std::sync::Mutex<Vec<T>>,
+        n: usize,
+        limit: Duration,
+    ) -> Option<T> {
+        let until = std::time::Instant::now() + limit;
+        loop {
+            if let Some(v) = log.lock().unwrap().get(n - 1) {
+                return Some(v.clone());
+            }
+            if std::time::Instant::now() >= until {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    /// A client that closes its socket while a one-shot step runs ends that
+    /// step within a few slices (not the whole generation), books exactly one
+    /// cancel, and the next request's step starts right after.
+    async fn disconnect_ends_the_running_step(uri: &str, stream: bool, model: &'static str) {
+        let (app, log, _) = script_app_opts(
+            &[],
+            ScriptOpts {
+                final_text: "done",
+                step_delay: SLICE,
+                inflight: true,
+                metrics_model: model,
+                ..ScriptOpts::default()
+            },
+        )
+        .await;
+        let addr = serve_local(app).await;
+        let payload = |max_tokens: u32| {
+            let mut v = if uri == "/v1/completions" {
+                serde_json::json!({"model": "mock-model", "prompt": "hi"})
+            } else {
+                serde_json::json!({"model": "mock-model",
+                    "messages": [{"role": "user", "content": "hi"}]})
+            };
+            v["stream"] = serde_json::json!(stream);
+            v["max_tokens"] = serde_json::json!(max_tokens);
+            v
+        };
+        // 400 slices: 10 s, if nothing ends the step.
+        let sock = raw_post(addr, uri, &payload(400)).await;
+        wait_for(&log.step_starts, 1, Duration::from_secs(5))
+            .await
+            .unwrap_or_else(|| panic!("{model}: the step never started"));
+        tokio::time::sleep(SLICE * 2).await;
+        let closed = std::time::Instant::now();
+        drop(sock);
+        let (ended, cancelled) = wait_for(&log.step_ends, 1, Duration::from_secs(15))
+            .await
+            .unwrap_or_else(|| panic!("{model}: the step never ended"));
+        let took = ended.saturating_duration_since(closed);
+        assert!(cancelled, "{model}: the step ran to its end ({took:?})");
+        assert!(
+            took < SLICE * 6,
+            "{model}: the step ended {took:?} after the disconnect"
+        );
+        // Exactly one cancel, from the engine's `Cancelled` final or the drop.
+        assert_eq!(outcome_samples(model, "cancelled", 1).await, 1, "{model}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            cascadia_metrics::TASKS_CANCELLED_TOTAL
+                .with_label_values(&[model])
+                .get(),
+            1,
+            "{model}"
+        );
+        // The next request is served at once.
+        let sent = std::time::Instant::now();
+        let mut next = raw_post(addr, uri, &payload(2)).await;
+        let mut reply = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::io::AsyncReadExt::read_to_end(&mut next, &mut reply),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{model}: no reply to the next request"))
+        .unwrap();
+        let started = wait_for(&log.step_starts, 2, Duration::from_secs(1))
+            .await
+            .unwrap_or_else(|| panic!("{model}: the next step never started"));
+        let wait = started.saturating_duration_since(sent);
+        assert!(
+            wait < SLICE * 6,
+            "{model}: the next step started {wait:?} after its request"
+        );
+        let reply = String::from_utf8_lossy(&reply);
+        assert!(reply.starts_with("HTTP/1.1 200"), "{model}: {reply}");
+        assert!(reply.contains("done"), "{model}: {reply}");
+        assert_eq!(
+            log.step_ends.lock().unwrap().get(1).map(|e| e.1),
+            Some(false),
+            "{model}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn disconnect_ends_the_running_step_streamed_chat() {
+        disconnect_ends_the_running_step("/v1/chat/completions", true, "api-inflight-sse-chat")
+            .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn disconnect_ends_the_running_step_streamed_completions() {
+        disconnect_ends_the_running_step("/v1/completions", true, "api-inflight-sse-cmpl").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn disconnect_ends_the_running_step_non_streamed_chat() {
+        disconnect_ends_the_running_step("/v1/chat/completions", false, "api-inflight-chat").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn disconnect_ends_the_running_step_non_streamed_completions() {
+        disconnect_ends_the_running_step("/v1/completions", false, "api-inflight-cmpl").await;
+    }
+
+    /// A non-streamed client that shuts only its write half after the request
+    /// (`shutdown(SHUT_WR)`, as raw sockets and `nc -N` do) and keeps reading
+    /// counts as a disconnect: the server sees the read side end mid-request,
+    /// so the running step is interrupted and exactly one cancel is booked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_non_streamed_client_that_half_closes_is_cancelled() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const MODEL: &str = "api-inflight-half-close";
+        let (app, log, _) = script_app_opts(
+            &[],
+            ScriptOpts {
+                final_text: "done",
+                step_delay: SLICE,
+                inflight: true,
+                metrics_model: MODEL,
+                ..ScriptOpts::default()
+            },
+        )
+        .await;
+        let addr = serve_local(app).await;
+        // 400 slices: 10 s, if nothing ends the step.
+        let payload = serde_json::json!({"model": "mock-model", "stream": false,
+            "max_tokens": 400, "messages": [{"role": "user", "content": "hi"}]});
+        let mut sock = raw_post(addr, "/v1/chat/completions", &payload).await;
+        wait_for(&log.step_starts, 1, Duration::from_secs(5))
+            .await
+            .expect("the step never started");
+        tokio::time::sleep(SLICE * 2).await;
+        let closed = std::time::Instant::now();
+        // Shut the write half only; the read half stays open.
+        sock.shutdown().await.unwrap();
+        let (ended, cancelled) = wait_for(&log.step_ends, 1, Duration::from_secs(15))
+            .await
+            .expect("the step never ended");
+        let took = ended.saturating_duration_since(closed);
+        assert!(cancelled, "the step ran to its end ({took:?})");
+        assert!(
+            took < SLICE * 6,
+            "the step ended {took:?} after the half-close"
+        );
+        assert_eq!(outcome_samples(MODEL, "cancelled", 1).await, 1);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            cascadia_metrics::TASKS_CANCELLED_TOTAL
+                .with_label_values(&[MODEL])
+                .get(),
+            1
+        );
+        // The server ends the connection without an answer: the still-open
+        // read half sees end-of-file, not a 200.
+        let mut reply = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), sock.read_to_end(&mut reply))
+            .await
+            .expect("the server kept the half-closed connection open")
+            .unwrap();
+        let reply = String::from_utf8_lossy(&reply);
+        assert!(!reply.contains("HTTP/1.1 200"), "{reply}");
+    }
+
+    /// A request queued behind a running one-shot step starts as soon as the
+    /// running request's client goes away, not when its step would end.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_request_queued_behind_a_disconnected_step_starts_at_once() {
+        for stream in [false, true] {
+            let (app, log, _) = script_app_opts(
+                &[],
+                ScriptOpts {
+                    final_text: "done",
+                    step_delay: SLICE,
+                    inflight: true,
+                    ..ScriptOpts::default()
+                },
+            )
+            .await;
+            let addr = serve_local(app).await;
+            let payload = |max_tokens: u32| {
+                serde_json::json!({"model": "mock-model", "stream": stream,
+                    "max_tokens": max_tokens,
+                    "messages": [{"role": "user", "content": "hi"}]})
+            };
+            let first = raw_post(addr, "/v1/chat/completions", &payload(400)).await;
+            wait_for(&log.step_starts, 1, Duration::from_secs(5))
+                .await
+                .unwrap_or_else(|| panic!("stream={stream}: the first step never started"));
+            let mut second = raw_post(addr, "/v1/chat/completions", &payload(2)).await;
+            // Request 2 is queued behind the running step.
+            tokio::time::sleep(SLICE * 4).await;
+            assert_eq!(log.step_starts.lock().unwrap().len(), 1, "stream={stream}");
+            let closed = std::time::Instant::now();
+            drop(first);
+            let started = wait_for(&log.step_starts, 2, Duration::from_secs(15))
+                .await
+                .unwrap_or_else(|| panic!("stream={stream}: the second step never started"));
+            let wait = started.saturating_duration_since(closed);
+            assert!(
+                wait < SLICE * 6,
+                "stream={stream}: the queued step started {wait:?} after the disconnect"
+            );
+            let mut reply = Vec::new();
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                tokio::io::AsyncReadExt::read_to_end(&mut second, &mut reply),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("stream={stream}: no reply to the queued request"))
+            .unwrap();
+            let reply = String::from_utf8_lossy(&reply);
+            assert!(
+                reply.starts_with("HTTP/1.1 200"),
+                "stream={stream}: {reply}"
+            );
+            assert!(reply.contains("done"), "stream={stream}: {reply}");
+        }
+    }
+
+    /// A receiver dropped while its forwarder still runs its tail, after it
+    /// already took the engine's final (here: blocked sending the final into
+    /// a full channel), interrupts nothing: the stream had ended, so the
+    /// finished id is not parked in the engine's early-cancel set.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_drop_while_the_forwarder_holds_the_final_interrupts_nothing() {
+        let log = Arc::new(ScriptLog::default());
+        let handle = Arc::new(cascadia_engine::InflightCancel::new());
+        let runner = Arc::new(Runner::new(Box::new(ScriptBuilder(Some(ScriptEngine {
+            parts: vec!["a ".into()],
+            final_text: "done".into(),
+            prompt_first: true,
+            step_delay: SLICE,
+            end: ScriptEnd::Final,
+            gate: None,
+            log: log.clone(),
+            pending: None,
+            inflight: Some(handle.clone()),
+            slices: 0,
+        })))));
+        runner
+            .start(
+                PeerLayout::single_stage(),
+                ShardSpec::single_stage("api-inflight-tail", "CPU"),
+            )
+            .await
+            .unwrap();
+        let task = GenerationTask::new("t-tail", "hi").with_max_tokens(1);
+        let id = task.task_id.clone();
+        let stream = runner.generate_async(task).await.unwrap();
+        let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+        let chunks = spawn_engine_forwarder(
+            id.clone(),
+            runner.clone(),
+            StreamWithPermit::with_slot(
+                guard_window(stream, None),
+                permit,
+                InFlightGuard::new(log.stats.clone()),
+            ),
+        );
+        for _ in 0..1000 {
+            if !log.step_ends.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert!(
+            !log.step_ends.lock().unwrap().is_empty(),
+            "the step never ran"
+        );
+        // The part fills the one-slot channel; the forwarder then takes the
+        // final and blocks sending it.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !chunks.forwarder.is_finished(),
+            "the forwarder should be blocked sending the final"
+        );
+        drop(chunks);
+        assert!(
+            !handle.begin(&id),
+            "the finished task's id was parked in the early-cancel set"
+        );
+        handle.end();
+    }
+
+    /// A stop match closes the channel with a reason and returns at once,
+    /// while the forwarder is still blocked in the engine's next step: the
+    /// non-streaming answer doesn't wait one step for it. The forwarder then
+    /// finishes the stream with that reason (a stop, not a cancel).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_close_returns_while_the_forwarder_is_in_a_step() {
+        const STEP: Duration = Duration::from_millis(300);
+        let log = Arc::new(ScriptLog::default());
+        let runner = Arc::new(Runner::new(Box::new(ScriptBuilder(Some(ScriptEngine {
+            parts: vec!["a ".into(), "b ".into(), "c ".into()],
+            final_text: String::new(),
+            prompt_first: true,
+            step_delay: STEP,
+            end: ScriptEnd::Final,
+            gate: None,
+            log: log.clone(),
+            pending: None,
+            inflight: None,
+            slices: 0,
+        })))));
+        runner
+            .start(
+                PeerLayout::single_stage(),
+                ShardSpec::single_stage("api-stop-close", "CPU"),
+            )
+            .await
+            .unwrap();
+        let task = GenerationTask::new("t-stop-close", "hi").with_max_tokens(8);
+        let id = task.task_id.clone();
+        let stream = runner.generate_async(task).await.unwrap();
+        let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+        let mut chunks = spawn_engine_forwarder(
+            id.clone(),
+            runner.clone(),
+            StreamWithPermit::with_slot(
+                guard_window(stream, None),
+                permit,
+                InFlightGuard::new(log.stats.clone()),
+            ),
+        );
+        let first = chunks.recv().await.expect("the first part");
+        assert_eq!(first.text, "a ");
+        // The forwarder is now inside the second step.
+        tokio::time::sleep(STEP / 4).await;
+        let started = std::time::Instant::now();
+        chunks.close(Some(cascadia_types::FinishReason::Stop)).await;
+        let took = started.elapsed();
+        assert!(
+            took < STEP / 4,
+            "close waited {took:?} for the forwarder's step"
+        );
+    }
+
+    /// A receiver dropped once its forwarder has ended (the final chunk still
+    /// unread in the channel) interrupts nothing: the finished task's id is
+    /// not parked in the engine's early-cancel set.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_drop_after_the_forwarder_ended_interrupts_nothing() {
+        let log = Arc::new(ScriptLog::default());
+        let handle = Arc::new(cascadia_engine::InflightCancel::new());
+        let runner = Arc::new(Runner::new(Box::new(ScriptBuilder(Some(ScriptEngine {
+            parts: Vec::new(),
+            final_text: "done".into(),
+            prompt_first: true,
+            step_delay: SLICE,
+            end: ScriptEnd::Final,
+            gate: None,
+            log: log.clone(),
+            pending: None,
+            inflight: Some(handle.clone()),
+            slices: 0,
+        })))));
+        runner
+            .start(
+                PeerLayout::single_stage(),
+                ShardSpec::single_stage("api-inflight-ended", "CPU"),
+            )
+            .await
+            .unwrap();
+        let task = GenerationTask::new("t-ended", "hi").with_max_tokens(1);
+        let id = task.task_id.clone();
+        let stream = runner.generate_async(task).await.unwrap();
+        let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+        let chunks = spawn_engine_forwarder(
+            id.clone(),
+            runner.clone(),
+            StreamWithPermit::with_slot(
+                guard_window(stream, None),
+                permit,
+                InFlightGuard::new(log.stats.clone()),
+            ),
+        );
+        for _ in 0..1000 {
+            if chunks.forwarder.is_finished() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert!(chunks.forwarder.is_finished(), "the forwarder never ended");
+        drop(chunks);
+        assert!(
+            !handle.begin(&id),
+            "the finished task's id was parked in the early-cancel set"
+        );
+        handle.end();
     }
 }

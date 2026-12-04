@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use cascadia_engine::{Builder, Engine, EngineError, EngineFailure};
+use cascadia_engine::{Builder, Engine, EngineError, EngineFailure, InflightCancel};
 use cascadia_types::{Chunk, FinishReason, GenerationTask, PeerLayout, ShardSpec, TaskId};
 use futures::Stream;
 use parking_lot::Mutex;
@@ -142,8 +142,9 @@ struct Buffers {
     /// worker thread (#122). Applied by the next holder to ACQUIRE the
     /// engine lock — `submit`, `poll_next`, another `cancel`, or a relay
     /// round — before it does anything else with the engine. That is the
-    /// same effective timing a blocking cancel had, since a running step
-    /// can't be interrupted anyway.
+    /// same effective timing a blocking cancel had: a running step can't be
+    /// reached through `Engine::cancel` (an engine that ends a running step
+    /// early does it through its in-flight handle, signalled without the lock).
     ///
     /// Draining only from `poll_next` was not enough: cancelling the one
     /// in-flight request leaves nobody polling, so its engine-side slot and
@@ -180,6 +181,11 @@ struct EngineSlot {
     /// failed `try_lock` rather than block a tokio worker here (#122).
     engine: Mutex<Option<Box<dyn Engine>>>,
     buffers: Mutex<Buffers>,
+    /// The engine's [`InflightCancel`] handle, if it hands one out. Taken from the engine
+    /// before the engine is installed, and kept outside the engine lock so a cancel can reach an
+    /// engine parked in `step()` with that lock held. Its own short lock is a leaf: nothing else is
+    /// taken while it is held.
+    inflight: Mutex<Option<Arc<InflightCancel>>>,
 }
 
 /// An engine lock that cannot be released without paying what the release
@@ -219,8 +225,17 @@ impl EngineGuard<'_> {
     /// Fill the slot (`start`) or empty it (`close`). An emptied slot makes
     /// every later lock holder fail cleanly with [`EngineError::NotLoaded`];
     /// the outgoing engine is dropped under the lock.
+    ///
+    /// The engine's [`InflightCancel`] handle is stored first, so a cancel that arrives the moment
+    /// the engine is in place already finds it.
     fn set(&mut self, engine: Option<Box<dyn Engine>>) {
         if let Some(g) = self.guard.as_mut() {
+            let handle = engine.as_ref().and_then(|e| e.inflight_cancel());
+            // An engine going into service: a handle shut by an earlier close() runs tasks again.
+            if let Some(h) = &handle {
+                h.reopen();
+            }
+            *self.slot.inflight.lock() = handle;
             **g = engine;
         }
     }
@@ -257,8 +272,28 @@ impl Drop for EngineGuard<'_> {
 impl EngineSlot {
     fn new(engine: Option<Box<dyn Engine>>) -> Self {
         Self {
+            inflight: Mutex::new(engine.as_ref().and_then(|e| e.inflight_cancel())),
             engine: Mutex::new(engine),
             buffers: Mutex::new(Buffers::default()),
+        }
+    }
+
+    /// Signal the engine's [`InflightCancel`] handle, if it has one. Never touches the engine lock.
+    fn signal_inflight(&self, task_id: &TaskId) {
+        // Clone out, then signal: the handle's own lock is never taken under this one.
+        let handle = self.inflight.lock().clone();
+        if let Some(handle) = handle {
+            handle.cancel(task_id);
+        }
+    }
+
+    /// Shut the engine's [`InflightCancel`] handle (a server shutdown): the task running inside
+    /// `step()` ends, and any task that begins later is cancelled at once. Never touches the
+    /// engine lock.
+    fn shutdown_inflight(&self) {
+        let handle = self.inflight.lock().clone();
+        if let Some(handle) = handle {
+            handle.shutdown();
         }
     }
 
@@ -306,10 +341,17 @@ impl EngineSlot {
     /// the same constraint: both run on whatever (often tokio worker)
     /// thread calls them, and a hard `lock()` during another stream's step
     /// counts toward the worker starvation that wedges the pipeline (#122).
-    /// Deferring costs nothing — a running step can't be interrupted
-    /// anyway, so the next holder applies it at the same effective time a
-    /// blocking cancel would have.
+    /// Deferring costs nothing: the engine's [`InflightCancel`] handle is
+    /// signalled first, in both arms, so an engine that polls it ends a
+    /// running step early, and the next holder still applies the engine
+    /// cancel at the same effective time a blocking cancel would have.
     fn cancel_or_defer(&self, task_id: &TaskId) {
+        self.signal_inflight(task_id);
+        self.engine_cancel_or_defer(task_id);
+    }
+
+    /// [`cancel_or_defer`](Self::cancel_or_defer) without the handle signal.
+    fn engine_cancel_or_defer(&self, task_id: &TaskId) {
         match self.try_lock_applying_cancels() {
             Some(mut guard) => {
                 if let Some(engine) = guard.engine() {
@@ -616,6 +658,7 @@ impl Runner {
             last_errored_task: None,
             consecutive_foreign_err: 0,
             done: false,
+            ended: false,
             model: self.model_label(),
             submitted_at: Instant::now(),
             last_chunk_at: None,
@@ -695,12 +738,30 @@ impl Runner {
         }
     }
 
+    /// Ask the engine to end `task_id` now, through its [`InflightCancel`]
+    /// handle, and do nothing else: no tombstone, no metrics, no engine
+    /// lock. A no-op for engines that hand out no handle.
+    ///
+    /// For a caller that can't use [`Runner::cancel`] or a stream drop: the
+    /// API's forwarder owns the task's [`ChunkStream`] and is itself blocked
+    /// inside that stream's `step()`, so the stream can't be dropped until
+    /// the step returns. The step then ends and the forwarder's stream
+    /// winds down and books the outcome as it always does.
+    pub fn interrupt(&self, task_id: &TaskId) {
+        self.slot.signal_inflight(task_id);
+    }
+
     pub fn close(&self) {
         // BEFORE the slot empties, so no in-flight stream can observe a gone
         // engine without also seeing that this is a shutdown. Ordering is the
         // whole point: set it after, and a stream that polls in between books
         // a client cancellation for a server restart.
         self.closing.store(true, Ordering::SeqCst);
+        // A one-shot engine runs a whole generation in one step with the engine lock held: end
+        // that generation first, or the lock below waits it out. Latched, so a queued task that
+        // wins the lock before this call does, or one popped but not yet begun, doesn't run its
+        // whole generation either.
+        self.slot.shutdown_inflight();
         {
             // Tear down and empty the slot under ONE guard, where this used
             // to take the lock twice. Releasing in between now means waking,
@@ -779,6 +840,13 @@ pub struct ChunkStream {
     last_errored_task: Option<TaskId>,
     consecutive_foreign_err: usize,
     done: bool,
+    /// This stream's task is over on the engine side: its final chunk was
+    /// delivered, its tombstone was seen, or the engine slot emptied. Narrower
+    /// than `done`, which `fail_stream` also sets for endings about the stream
+    /// alone (a foreign-task wedge, a task-less engine error, no progress),
+    /// where the task may still be queued. Drop skips the in-flight handle
+    /// signal only when this is set.
+    ended: bool,
     /// `model` label for the generation metrics below (#16).
     model: Arc<str>,
     /// When the task was submitted — the zero point for TTFT and duration.
@@ -928,6 +996,31 @@ impl ChunkStream {
         Poll::Ready(Some(chunk))
     }
 
+    /// `close()` ended this one-shot task through the engine's in-flight handle, and the engine
+    /// answered with its `Cancelled` final. Ends the stream with the same teardown error as
+    /// [`Self::fail_teardown`] and books teardown, plus the prompt the final reported.
+    fn end_by_shutdown(&mut self, chunk: &Chunk) -> Poll<Option<Chunk>> {
+        self.done = true;
+        self.ended = true;
+        self.slot.buffers.lock().chunks.remove(&self.task_id);
+        warn!(
+            task = %self.task_id,
+            "one-shot generation ended by the server shutdown; failing the request rather \
+             than returning a truncated success"
+        );
+        if !self.metrics_finalized {
+            if chunk.prompt_tokens.is_some() {
+                self.prompt_tokens = chunk.prompt_tokens;
+            }
+            self.record_prompt_tokens();
+        }
+        self.record_teardown_metrics();
+        Poll::Ready(Some(Chunk::error(
+            self.task_id.clone(),
+            "server is shutting down".to_string(),
+        )))
+    }
+
     /// The engine slot emptied under us: the server is shutting down.
     ///
     /// Ends the stream with an ERROR chunk, not a bare `None`. A bare
@@ -941,6 +1034,7 @@ impl ChunkStream {
     /// a planned restart must not land on the primary failure SLO.
     fn fail_teardown(&mut self) -> Poll<Option<Chunk>> {
         self.done = true;
+        self.ended = true;
         self.slot.buffers.lock().chunks.remove(&self.task_id);
         warn!(
             task = %self.task_id,
@@ -1019,6 +1113,7 @@ impl Stream for ChunkStream {
                 let mut bufs = this.slot.buffers.lock();
                 if bufs.cancelled.contains(&this.task_id) {
                     this.done = true;
+                    this.ended = true;
                     bufs.chunks.remove(&this.task_id);
                     bufs.cancelled.remove(&this.task_id);
                     drop(bufs);
@@ -1030,9 +1125,18 @@ impl Stream for ChunkStream {
                         let is_final = chunk.is_final;
                         if is_final {
                             this.done = true;
+                            this.ended = true;
                             bufs.chunks.remove(&this.task_id);
                         }
                         drop(bufs);
+                        if is_final
+                            && chunk.finish_reason == Some(FinishReason::Cancelled)
+                            && this.closing.load(Ordering::SeqCst)
+                        {
+                            // `close()` ended this task through the in-flight handle: a
+                            // shutdown, not a client cancel (see `record_cancelled_metrics`).
+                            return this.end_by_shutdown(&chunk);
+                        }
                         this.record_chunk_metrics(&chunk);
                         return Poll::Ready(Some(chunk));
                     }
@@ -1280,7 +1384,18 @@ impl Drop for ChunkStream {
         // engine-lock holder applies it before stepping. Same helper
         // `Runner::cancel` uses, and the guard inside it handles the
         // release-then-wake ordering for both.
-        self.slot.cancel_or_defer(&self.task_id);
+        //
+        // An ended stream (its final chunk was delivered, its cancel
+        // tombstone was seen, or the server tore down) skips the in-flight
+        // handle signal: its task isn't running, so the signal would only
+        // park its id in the handle's bounded early-cancel set. A
+        // stream `fail_stream` ended still signals: that ending is about the
+        // stream, and its task may still be queued.
+        if self.ended {
+            self.slot.engine_cancel_or_defer(&self.task_id);
+        } else {
+            self.slot.cancel_or_defer(&self.task_id);
+        }
         let mut bufs = self.slot.buffers.lock();
         bufs.chunks.remove(&self.task_id);
         // Tombstone rather than remove: an engine that defers its final
@@ -2215,6 +2330,527 @@ mod tests {
 
         let _ = hold_tx.send(());
         assert!(poll.await.unwrap(), "the gated poll should have produced");
+    }
+
+    /// One task per `step()`, run to the end inside that step the way stateful ov-genai and
+    /// single-stage sparse-moe run theirs. A task whose prompt is `spin` keeps going until its
+    /// [`InflightCancel`] says stop (2 s safety cap, so a broken test fails instead of hanging); any
+    /// other prompt finishes at once with `done`. Logs each step's start and end per task.
+    /// `(task, "start" | "end", when)` per step, shared with the test.
+    type StepLog = Arc<Mutex<Vec<(TaskId, &'static str, Instant)>>>;
+
+    struct PollingCancelEngine {
+        ic: Arc<cascadia_engine::InflightCancel>,
+        queue: VecDeque<GenerationTask>,
+        log: StepLog,
+        cancels: Arc<Mutex<Vec<TaskId>>>,
+    }
+
+    impl Engine for PollingCancelEngine {
+        fn warmup(&mut self) {}
+        fn submit(&mut self, task: GenerationTask) -> Result<(), EngineError> {
+            if task.prompt == "too-long" {
+                // The submit-time refusal an engine with a known window gives an over-window
+                // prompt: nothing is queued.
+                return Err(EngineError::PromptTooLong("over the window".into()));
+            }
+            self.queue.push_back(task);
+            Ok(())
+        }
+        fn cancel(&mut self, task_id: &TaskId) {
+            self.cancels.lock().push(task_id.clone());
+            self.queue.retain(|t| &t.task_id != task_id);
+        }
+        fn inflight_cancel(&self) -> Option<Arc<cascadia_engine::InflightCancel>> {
+            Some(self.ic.clone())
+        }
+        fn step(&mut self) -> Result<Vec<(TaskId, Chunk)>, EngineError> {
+            let Some(task) = self.queue.pop_front() else {
+                return Ok(vec![]);
+            };
+            if task.prompt == "stall" {
+                // Never starts: stays queued, and the step makes no progress.
+                self.queue.push_front(task);
+                return Ok(vec![]);
+            }
+            let id = task.task_id.clone();
+            // A one-shot engine's cancelled final reports the prompt it counted (3 here).
+            let cancelled_chunk = |id: &TaskId| {
+                Chunk::final_marker(id.clone(), "")
+                    .with_finish_reason(FinishReason::Cancelled)
+                    .with_prompt_tokens(3)
+            };
+            if task.prompt == "slow-begin" {
+                // Popped, then held before `begin` until close() has shut the handle (bounded):
+                // the pop->begin window, made deterministic.
+                self.log.lock().push((id.clone(), "popped", Instant::now()));
+                let start = Instant::now();
+                while !self.ic.is_shut() && start.elapsed() < Duration::from_secs(2) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            if self.ic.begin(&id) {
+                self.ic.end();
+                return Ok(vec![(id.clone(), cancelled_chunk(&id))]);
+            }
+            self.log.lock().push((id.clone(), "start", Instant::now()));
+            let mut cancelled = false;
+            if task.prompt == "spin" || task.prompt == "slow-begin" {
+                let start = Instant::now();
+                while start.elapsed() < Duration::from_secs(2) {
+                    if self.ic.cancelled() {
+                        cancelled = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            self.ic.end();
+            self.log.lock().push((id.clone(), "end", Instant::now()));
+            let chunk = if cancelled {
+                cancelled_chunk(&id)
+            } else if task.prompt == "spin" || task.prompt == "slow-begin" {
+                Chunk::final_marker(id.clone(), "timeout")
+            } else {
+                Chunk::final_marker(id.clone(), "done")
+            };
+            Ok(vec![(id, chunk)])
+        }
+    }
+
+    struct PollingCancelBuilder {
+        ic: Arc<cascadia_engine::InflightCancel>,
+        log: StepLog,
+        cancels: Arc<Mutex<Vec<TaskId>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Builder for PollingCancelBuilder {
+        async fn connect(&mut self, _peers: PeerLayout) -> Result<(), EngineError> {
+            Ok(())
+        }
+        async fn load(
+            &mut self,
+            _shard: ShardSpec,
+        ) -> Result<cascadia_engine::LoadStream, EngineError> {
+            Ok(Box::pin(futures::stream::empty()))
+        }
+        fn build(self: Box<Self>) -> Result<Box<dyn Engine>, EngineError> {
+            Ok(Box::new(PollingCancelEngine {
+                ic: self.ic,
+                queue: VecDeque::new(),
+                log: self.log,
+                cancels: self.cancels,
+            }))
+        }
+    }
+
+    struct PollingCancelRig {
+        runner: Arc<Runner>,
+        ic: Arc<cascadia_engine::InflightCancel>,
+        log: StepLog,
+        cancels: Arc<Mutex<Vec<TaskId>>>,
+    }
+
+    async fn polling_cancel_rig(model: &str) -> PollingCancelRig {
+        let ic = Arc::new(cascadia_engine::InflightCancel::new());
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let cancels = Arc::new(Mutex::new(Vec::new()));
+        let runner = Arc::new(Runner::new(Box::new(PollingCancelBuilder {
+            ic: ic.clone(),
+            log: log.clone(),
+            cancels: cancels.clone(),
+        })));
+        runner
+            .start(
+                PeerLayout::single_stage(),
+                ShardSpec::single_stage(model, "CPU"),
+            )
+            .await
+            .unwrap();
+        PollingCancelRig {
+            runner,
+            ic,
+            log,
+            cancels,
+        }
+    }
+
+    fn logged_at(
+        log: &Mutex<Vec<(TaskId, &'static str, Instant)>>,
+        task: &str,
+        what: &str,
+    ) -> Option<Instant> {
+        log.lock()
+            .iter()
+            .find(|(t, w, _)| t == task && *w == what)
+            .map(|(_, _, at)| *at)
+    }
+
+    /// `Runner::cancel` reaches a task running inside one long `step()` through the engine's
+    /// `InflightCancel` handle. The deferred engine cancel alone waits for the step to return,
+    /// which for a one-shot engine is the whole generation. The step ends within 50 ms and the
+    /// next queued task's step starts right after.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_cancel_ends_a_running_step_through_the_inflight_handle() {
+        let rig = polling_cancel_rig("runner-inflight-cancel-model").await;
+        let a = rig
+            .runner
+            .generate_async(GenerationTask::new("spin-a", "spin"))
+            .await
+            .unwrap();
+        let b = rig
+            .runner
+            .generate_async(GenerationTask::new("next-b", "quick"))
+            .await
+            .unwrap();
+        let a_task = tokio::spawn(async move {
+            let mut a = a;
+            while a.next().await.is_some() {}
+        });
+        let start = Instant::now();
+        while logged_at(&rig.log, "spin-a", "start").is_none() {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "A's step never started"
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let b_task = tokio::spawn(async move {
+            let mut b = b;
+            let mut last = None;
+            while let Some(c) = b.next().await {
+                last = Some(c);
+            }
+            last
+        });
+
+        let cancelled_at = Instant::now();
+        rig.runner.cancel(&"spin-a".to_string());
+        tokio::time::timeout(Duration::from_secs(5), a_task)
+            .await
+            .expect("A's stream never ended")
+            .unwrap();
+        let b_last = tokio::time::timeout(Duration::from_secs(5), b_task)
+            .await
+            .expect("B's stream never ended")
+            .unwrap()
+            .expect("B's stream yielded nothing");
+
+        let a_end = logged_at(&rig.log, "spin-a", "end").expect("A's step never ended");
+        let b_start = logged_at(&rig.log, "next-b", "start").expect("B's step never started");
+        assert!(
+            a_end.duration_since(cancelled_at) < Duration::from_millis(50),
+            "A's step ran {:?} past its cancel",
+            a_end.duration_since(cancelled_at)
+        );
+        assert!(
+            b_start.duration_since(a_end) < Duration::from_millis(50),
+            "B's step started {:?} after A's ended",
+            b_start.duration_since(a_end)
+        );
+        assert!(b_last.is_final && b_last.error.is_none(), "{b_last:?}");
+        assert_eq!(b_last.text, "done");
+    }
+
+    /// `Runner::close` doesn't wait out a running one-shot generation: it ends the current
+    /// task through the in-flight handle before it takes the engine lock.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn close_ends_a_running_step_through_the_inflight_handle() {
+        let rig = polling_cancel_rig("runner-inflight-close-model").await;
+        let a = rig
+            .runner
+            .generate_async(GenerationTask::new("spin-close", "spin"))
+            .await
+            .unwrap();
+        // Queued behind it, and polled: it must not win the engine after the cancel and run a
+        // whole generation while close() waits for the lock. Best-effort: whether it reaches the
+        // lock before close() is a race; `close_between_pop_and_begin_runs_no_generation` covers
+        // that window deterministically.
+        let b = rig
+            .runner
+            .generate_async(GenerationTask::new("spin-queued", "spin"))
+            .await
+            .unwrap();
+        let a_task = tokio::spawn(async move {
+            let mut a = a;
+            let mut last = None;
+            while let Some(c) = a.next().await {
+                last = Some(c);
+            }
+            last
+        });
+        let b_task = tokio::spawn(async move {
+            let mut b = b;
+            while b.next().await.is_some() {}
+        });
+        let start = Instant::now();
+        while logged_at(&rig.log, "spin-close", "start").is_none() {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "the step never started"
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let prompt_before = cascadia_metrics::TOKENS_PROMPT_TOTAL
+            .with_label_values(&["runner-inflight-close-model"])
+            .get();
+        let runner = rig.runner.clone();
+        let closed_at = Instant::now();
+        tokio::task::spawn_blocking(move || runner.close())
+            .await
+            .unwrap();
+        let took = closed_at.elapsed();
+        assert!(
+            took < Duration::from_millis(100),
+            "close() waited {took:?} for the running step"
+        );
+        let last = tokio::time::timeout(Duration::from_secs(5), a_task)
+            .await
+            .expect("the stream never ended")
+            .unwrap()
+            .expect("the stream yielded nothing");
+        // A shutdown, not a client cancel: the teardown error, as when the slot empties.
+        assert!(
+            last.error
+                .as_deref()
+                .is_some_and(|e| e.contains("shutting down")),
+            "{last:?}"
+        );
+        tokio::time::timeout(Duration::from_secs(5), b_task)
+            .await
+            .expect("the queued stream never ended")
+            .unwrap();
+        assert!(
+            logged_at(&rig.log, "spin-queued", "start").is_none(),
+            "the queued task ran a generation during the shutdown"
+        );
+        // The cancelled final's prompt is booked (teardown, not a client cancel), at least for
+        // the running task.
+        let prompt = cascadia_metrics::TOKENS_PROMPT_TOTAL
+            .with_label_values(&["runner-inflight-close-model"])
+            .get();
+        assert!(
+            prompt - prompt_before >= 3,
+            "prompt not booked: {}",
+            prompt - prompt_before
+        );
+    }
+
+    /// A `close()` that lands after a task was popped but before it began still ends it:
+    /// the shutdown is latched in the in-flight handle, so the late `begin` reports a cancel and
+    /// the task never runs its generation while `close()` waits for the engine lock.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn close_between_pop_and_begin_runs_no_generation() {
+        let rig = polling_cancel_rig("runner-inflight-close-popped-model").await;
+        let a = rig
+            .runner
+            .generate_async(GenerationTask::new("slow-a", "slow-begin"))
+            .await
+            .unwrap();
+        let a_task = tokio::spawn(async move {
+            let mut a = a;
+            while a.next().await.is_some() {}
+        });
+        let start = Instant::now();
+        while logged_at(&rig.log, "slow-a", "popped").is_none() {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "the task was never popped"
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let runner = rig.runner.clone();
+        let closed_at = Instant::now();
+        tokio::task::spawn_blocking(move || runner.close())
+            .await
+            .unwrap();
+        let took = closed_at.elapsed();
+        tokio::time::timeout(Duration::from_secs(5), a_task)
+            .await
+            .expect("the stream never ended")
+            .unwrap();
+        assert!(
+            logged_at(&rig.log, "slow-a", "start").is_none(),
+            "the task popped before close() ran its generation"
+        );
+        assert!(
+            took < Duration::from_millis(500),
+            "close() waited {took:?} for a generation"
+        );
+    }
+
+    /// `Runner::interrupt` only signals the handle. It books no metric, writes no tombstone,
+    /// defers no engine cancel and never touches the engine lock: the API calls it from a stream
+    /// owner's drop while that owner is itself blocked in `step()` holding the lock.
+    #[tokio::test]
+    async fn interrupt_only_signals_the_inflight_handle() {
+        const MODEL: &str = "runner-inflight-interrupt-model";
+        let rig = polling_cancel_rig(MODEL).await;
+        let id = "intr-1".to_string();
+        let cancelled_before = cascadia_metrics::TASKS_CANCELLED_TOTAL
+            .with_label_values(&[MODEL])
+            .get();
+        {
+            // Hold the engine lock across the call, made from another thread: an interrupt that
+            // took the lock would block there (and fail the timeout below), and one that
+            // try-locked would defer a cancel.
+            let _held = rig.runner.slot.lock();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let runner = rig.runner.clone();
+            let caller = id.clone();
+            std::thread::spawn(move || {
+                runner.interrupt(&caller);
+                let _ = done_tx.send(());
+            });
+            done_rx
+                .recv_timeout(Duration::from_secs(1))
+                .expect("interrupt blocked on the engine lock");
+        }
+        let bufs = rig.runner.slot.buffers.lock();
+        assert!(!bufs.cancelled.contains(&id), "interrupt wrote a tombstone");
+        assert!(
+            bufs.deferred_cancels.is_empty(),
+            "interrupt deferred an engine cancel"
+        );
+        drop(bufs);
+        assert!(
+            rig.cancels.lock().is_empty(),
+            "interrupt reached Engine::cancel"
+        );
+        assert_eq!(
+            cascadia_metrics::TASKS_CANCELLED_TOTAL
+                .with_label_values(&[MODEL])
+                .get(),
+            cancelled_before,
+            "interrupt booked a cancel"
+        );
+        assert!(rig.ic.begin(&id), "interrupt never signalled the handle");
+        rig.ic.end();
+    }
+
+    /// A prompt the engine refuses at submit (over its window) never reaches the in-flight
+    /// handle: `generate_async` returns the refusal, nothing signals the handle (no early-cancel
+    /// entry left behind for an id that will never begin), no tombstone, no engine cancel, and the
+    /// next task runs normally.
+    #[tokio::test]
+    async fn a_prompt_refused_at_submit_leaves_no_inflight_entry() {
+        let rig = polling_cancel_rig("runner-inflight-refused-model").await;
+        let id = "refused-1".to_string();
+        match rig
+            .runner
+            .generate_async(GenerationTask::new(id.clone(), "too-long"))
+            .await
+        {
+            Err(EngineError::PromptTooLong(_)) => {}
+            Err(e) => panic!("expected PromptTooLong, got {e:?}"),
+            Ok(_) => panic!("expected PromptTooLong, got a stream"),
+        }
+        assert!(
+            !rig.runner.slot.buffers.lock().cancelled.contains(&id),
+            "a refused submit wrote a tombstone"
+        );
+        assert!(
+            rig.cancels.lock().is_empty(),
+            "a refused submit reached Engine::cancel"
+        );
+        assert!(rig.log.lock().is_empty(), "a refused prompt began a step");
+        assert!(
+            !rig.ic.begin(&id),
+            "a refused submit left an early-cancel entry in the handle"
+        );
+        rig.ic.end();
+        let mut next = rig
+            .runner
+            .generate_async(GenerationTask::new("after-refused", "quick"))
+            .await
+            .expect("the next task is admitted");
+        let mut last = None;
+        while let Some(c) = next.next().await {
+            last = Some(c);
+        }
+        let last = last.expect("the next task yielded nothing");
+        assert!(
+            last.is_final && last.finish_reason != Some(FinishReason::Cancelled),
+            "the task after a refusal must run, not be cancelled: {last:?}"
+        );
+    }
+
+    /// A stream that `fail_stream` ended (here: no progress) while its task is still queued
+    /// signals the handle on drop. That ending is about the stream, not the task: the task can
+    /// still be begun later, with no consumer left.
+    #[tokio::test]
+    async fn a_failed_streams_drop_still_signals_the_inflight_handle() {
+        let rig = polling_cancel_rig("runner-inflight-failed-drop-model").await;
+        let mut s = rig
+            .runner
+            .generate(GenerationTask::new("stall-1", "stall"))
+            .unwrap();
+        let mut last = None;
+        while let Some(c) = s.next().await {
+            last = Some(c);
+        }
+        let last = last.expect("the stalled stream yielded nothing");
+        assert!(
+            last.is_final && last.error.is_some(),
+            "expected the no-progress failure: {last:?}"
+        );
+        drop(s);
+        assert!(
+            rig.ic.begin(&"stall-1".to_string()),
+            "a stream ended by fail_stream didn't signal the handle for its still-queued task"
+        );
+        rig.ic.end();
+    }
+
+    /// The slot holds the engine's handle once the runner has started, and lets it go on
+    /// close.
+    #[tokio::test]
+    async fn the_slots_inflight_handle_is_set_on_start_and_cleared_on_close() {
+        let rig = polling_cancel_rig("runner-inflight-slot-model").await;
+        let held = rig.runner.slot.inflight.lock().clone();
+        assert!(
+            held.is_some_and(|h| Arc::ptr_eq(&h, &rig.ic)),
+            "start didn't store the engine's handle"
+        );
+        rig.runner.close();
+        assert!(
+            rig.runner.slot.inflight.lock().is_none(),
+            "close kept the handle"
+        );
+    }
+
+    /// A stream that saw its final chunk doesn't signal the handle on drop, so finished ids
+    /// don't fill its bounded early-cancel set. A stream dropped before its end still does.
+    #[tokio::test]
+    async fn a_done_streams_drop_does_not_signal_the_inflight_handle() {
+        let rig = polling_cancel_rig("runner-inflight-done-drop-model").await;
+        let mut done = rig
+            .runner
+            .generate(GenerationTask::new("done-1", "quick"))
+            .unwrap();
+        let mut last = None;
+        while let Some(c) = done.next().await {
+            last = Some(c);
+        }
+        assert!(last.is_some_and(|c| c.is_final));
+        drop(done);
+        assert!(
+            !rig.ic.begin(&"done-1".to_string()),
+            "a finished stream's drop signalled the handle"
+        );
+        rig.ic.end();
+
+        let open = rig
+            .runner
+            .generate(GenerationTask::new("open-2", "quick"))
+            .unwrap();
+        drop(open);
+        assert!(
+            rig.ic.begin(&"open-2".to_string()),
+            "an unfinished stream's drop must signal the handle"
+        );
+        rig.ic.end();
     }
 
     /// The deferred-cancel queue is a bounded to-do list. A runner whose
@@ -3422,6 +4058,10 @@ mod tests {
     struct Gate {
         open: AtomicBool,
         entered: std::sync::atomic::AtomicUsize,
+        /// While set, `submit()` parks after logging the task, still inside
+        /// the engine lock: the window between "the engine has the task" and
+        /// "the submit has returned and released the lock".
+        hold_submit: AtomicBool,
     }
 
     impl Gate {
@@ -3435,6 +4075,12 @@ mod tests {
         }
         fn release(&self) {
             self.open.store(true, Ordering::SeqCst);
+        }
+        fn hold_submits(&self) {
+            self.hold_submit.store(true, Ordering::SeqCst);
+        }
+        fn release_submits(&self) {
+            self.hold_submit.store(false, Ordering::SeqCst);
         }
         fn steps_entered(&self) -> usize {
             self.entered.load(Ordering::SeqCst)
@@ -3455,6 +4101,9 @@ mod tests {
         fn submit(&mut self, task: GenerationTask) -> Result<(), EngineError> {
             self.log.lock().submitted.push(task.task_id.clone());
             self.active.push((task, 0));
+            while self.gate.hold_submit.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
             Ok(())
         }
 
@@ -3632,6 +4281,11 @@ mod tests {
     /// The other half of (a): the submit LANDS, and only then is the caller's
     /// future dropped. Nothing refuses it, so the drop guard is the only
     /// thing that can retire the task — it must cancel it at the engine.
+    ///
+    /// "Landed" means the submit has returned and released the engine lock,
+    /// not merely that the engine has logged the task: the engine logs it
+    /// from inside the lock, and a drop in that gap finds the lock busy and
+    /// defers the engine cancel instead (the next test covers that order).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn generate_async_dropped_after_submit_landed_cancels_the_task() {
         let (runner, log) = recording_runner(Gate::opened()).await;
@@ -3643,6 +4297,12 @@ mod tests {
             assert!(futures::poll!(fut.as_mut()).is_pending());
             await_until("the detached submit to reach the engine", || {
                 log.lock().submitted.iter().any(|t| t == "ghost")
+            })
+            .await;
+            // Nothing else takes the engine lock here, so a free lock means
+            // the submit closure has returned and dropped its guard.
+            await_until("the detached submit to release the engine lock", || {
+                !runner.slot.engine.is_locked()
             })
             .await;
             // Dropped without ever being polled again — no stream is built.
@@ -3663,6 +4323,59 @@ mod tests {
             !log.lock().produced.iter().any(|t| t == "ghost"),
             "cancelled ghost still generated: {:?}",
             log.lock()
+        );
+    }
+
+    /// The gap the test above waits out: the engine has admitted the task,
+    /// but the submit still holds the engine lock when the caller's future is
+    /// dropped. The guard's cancel cannot take the lock, so it defers the
+    /// engine cancel; the next lock holder must apply it before the ghost
+    /// ever steps.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn generate_async_dropped_while_submit_holds_the_lock_defers_the_cancel() {
+        let gate = Gate::opened();
+        gate.hold_submits();
+        let (runner, log) = recording_runner(gate.clone()).await;
+
+        {
+            let fut = runner.generate_async(GenerationTask::new("ghost", "x").with_max_tokens(64));
+            futures::pin_mut!(fut);
+            assert!(futures::poll!(fut.as_mut()).is_pending());
+            await_until("the detached submit to reach the engine", || {
+                log.lock().submitted.iter().any(|t| t == "ghost")
+            })
+            .await;
+            // Dropped while the submit is parked inside the engine lock.
+        }
+        // Release BEFORE asserting: the held submit is on a blocking thread
+        // the runtime's teardown would wait on.
+        gate.release_submits();
+        {
+            let bufs = runner.slot.buffers.lock();
+            assert!(
+                bufs.cancelled.contains("ghost"),
+                "the drop guard must have tombstoned the abandoned task"
+            );
+            assert!(
+                bufs.deferred_cancels.iter().any(|t| t == "ghost"),
+                "a cancel that found the engine busy must be queued for the next holder"
+            );
+        }
+
+        // The next lock holder applies the queued cancel before its own work.
+        let mut s = runner
+            .generate_async(GenerationTask::new("after", "x").with_max_tokens(2))
+            .await
+            .unwrap();
+        while s.next().await.is_some() {}
+        let log = log.lock();
+        assert!(
+            log.cancelled.iter().any(|t| t == "ghost"),
+            "the deferred cancel never reached the engine: {log:?}"
+        );
+        assert!(
+            !log.produced.iter().any(|t| t == "ghost"),
+            "cancelled ghost still generated: {log:?}"
         );
     }
 

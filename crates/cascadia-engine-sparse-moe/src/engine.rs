@@ -185,6 +185,12 @@ pub struct SparseMoEBuilderConfig {
     /// Only meaningful while the AXPY-form path is active — the
     /// non-AXPY (bf16 boundary) path doesn't surface `silu(gate)`.
     pub ffn_sparsity_capture_dir: Option<PathBuf>,
+    /// A single-stage one-shot generation ends at a `stop` match
+    /// (checked in-engine on a suffix decode of the generated ids) instead of
+    /// running to `max_tokens`. Default `true`; off when the server has a
+    /// marker dialect, whose engine text isn't what the API matches. A cancel
+    /// ends the generation either way.
+    pub engine_stop_check: bool,
 }
 
 impl SparseMoEBuilderConfig {
@@ -223,7 +229,15 @@ impl SparseMoEBuilderConfig {
             ffn_axpy_prebuild: false,
             ffn_sparsity_thresholds_file: None,
             ffn_sparsity_capture_dir: None,
+            engine_stop_check: true,
         }
+    }
+
+    /// Whether a single-stage one-shot generation ends at a `stop`
+    /// match (see [`Self::engine_stop_check`]).
+    pub fn with_engine_stop_check(mut self, on: bool) -> Self {
+        self.engine_stop_check = on;
+        self
     }
 
     pub fn with_rank(mut self, rank: u32, total: u32) -> Self {
@@ -938,17 +952,20 @@ impl Builder for SparseMoEBuilder {
             let runtime_handle = tokio::runtime::Handle::try_current()
                 .map_err(|_| EngineError::Backend("Builder::build outside tokio context".into()))?;
             info!(rank, total, "built DeepSeek-V4 dsv4 engine");
-            return Ok(Box::new(Dsv4Engine::new(
-                runner,
-                self.tokenizer,
-                self.transport,
-                runtime_handle,
-                rank,
-                total,
-                // dsv4 has no config-threaded prefix cache; `None` keeps its
-                // existing env-only behaviour byte-for-byte.
-                None,
-            )));
+            return Ok(Box::new(
+                Dsv4Engine::new(
+                    runner,
+                    self.tokenizer,
+                    self.transport,
+                    runtime_handle,
+                    rank,
+                    total,
+                    // dsv4 has no config-threaded prefix cache; `None` keeps its
+                    // existing env-only behaviour byte-for-byte.
+                    None,
+                )
+                .with_engine_stop_check(self.config.engine_stop_check),
+            ));
         }
         if let Some(runner) = self.inkling_runner {
             let total = self.config.total.max(1);
@@ -970,7 +987,8 @@ impl Builder for SparseMoEBuilder {
                 total,
                 // No per-rank KV-prefix cache on this family yet (follow-up).
                 None,
-            );
+            )
+            .with_engine_stop_check(self.config.engine_stop_check);
             // `CASCADIA_STREAMS=N`: decode up to N requests together, on a
             // single stage or across the pipeline. Every rank must set the
             // same N. Off by default.
@@ -1004,17 +1022,20 @@ impl Builder for SparseMoEBuilder {
             let runtime_handle = tokio::runtime::Handle::try_current()
                 .map_err(|_| EngineError::Backend("Builder::build outside tokio context".into()))?;
             info!(rank, total, "built glm5 engine");
-            return Ok(Box::new(PipelineEngine::new(
-                runner,
-                self.tokenizer,
-                self.transport,
-                runtime_handle,
-                rank,
-                total,
-                // Same value the per-rank SliceKvCache got, so the rank-0 index
-                // and the per-rank caches stay in lockstep.
-                self.config.prefix_cache_depth.map(|d| d as usize),
-            )));
+            return Ok(Box::new(
+                PipelineEngine::new(
+                    runner,
+                    self.tokenizer,
+                    self.transport,
+                    runtime_handle,
+                    rank,
+                    total,
+                    // Same value the per-rank SliceKvCache got, so the rank-0 index
+                    // and the per-rank caches stay in lockstep.
+                    self.config.prefix_cache_depth.map(|d| d as usize),
+                )
+                .with_engine_stop_check(self.config.engine_stop_check),
+            ));
         }
         if let Some(ov) = self.ov_runner {
             let total = self.config.total.max(1);
@@ -1060,7 +1081,7 @@ impl Builder for SparseMoEBuilder {
                     rank, total, "OvMoe kv-prefix-cache enabled (warm-resume)"
                 );
             }
-            return Ok(Box::new(OvMoeEngine::new(
+            let mut engine = OvMoeEngine::new(
                 ov,
                 self.tokenizer,
                 self.transport,
@@ -1068,7 +1089,9 @@ impl Builder for SparseMoEBuilder {
                 rank,
                 total,
                 ov_kv_cache,
-            )));
+            );
+            engine.engine_stop_check = self.config.engine_stop_check;
+            return Ok(Box::new(engine));
         }
         let runner = self.runner.ok_or(EngineError::NotLoaded)?;
         let total = self.config.total.max(1);
@@ -1197,6 +1220,8 @@ impl Builder for SparseMoEBuilder {
                 cascadia_engine::kv_handoff::KvHandoffMailbox::new(),
             ),
             active: None,
+            inflight: Arc::new(cascadia_engine::InflightCancel::new()),
+            engine_stop_check: self.config.engine_stop_check,
         }))
     }
 }
@@ -1765,6 +1790,11 @@ pub struct SparseMoEEngine {
     pub(crate) kv_handoff_mailbox: std::sync::Arc<cascadia_engine::kv_handoff::KvHandoffMailbox>,
     /// In-flight multi-stage generation, streamed one token per `step()`.
     active: Option<SparseActive>,
+    /// The runner signals a cancel here while the single-stage `step()`
+    /// holds the engine lock; the runner's `should_stop` reads it per token.
+    inflight: Arc<cascadia_engine::InflightCancel>,
+    /// End a running single-stage generation at a `stop` match.
+    engine_stop_check: bool,
 }
 
 impl SparseMoEEngine {
@@ -1891,6 +1921,17 @@ impl Engine for SparseMoEEngine {
                                 // cancelled task-ids)
         }
         self.pending.retain(|t| &t.task_id != task_id);
+        // A running single-stage task is ended through `inflight`, which the
+        // runner signalled for this id too; a queued one will now never
+        // begin, so drop that early entry.
+        self.inflight.forget(task_id);
+    }
+
+    /// Single-stage only: there one blocking runner call makes the whole
+    /// answer. The multi-stage driver already ends at the next token through
+    /// [`Engine::cancel`], so it keeps no handle (unchanged).
+    fn inflight_cancel(&self) -> Option<Arc<cascadia_engine::InflightCancel>> {
+        (self.total == 1).then(|| Arc::clone(&self.inflight))
     }
 
     fn step(&mut self) -> EngineResult<Vec<(TaskId, Chunk)>> {
@@ -1989,6 +2030,13 @@ impl SparseMoEEngine {
             Some(t) => t,
             None => return Vec::new(),
         };
+        let inflight = Arc::clone(&self.inflight);
+        let _end = crate::one_shot::EndInflight(Arc::clone(&inflight));
+        if inflight.begin(&task.task_id) {
+            info!(task = %task.task_id, tokens = 0u64, elapsed_s = 0.0, "task cancelled");
+            let chunk = crate::one_shot::cancelled_chunk(&task.task_id, None);
+            return vec![(task.task_id, chunk)];
+        }
         #[cfg(feature = "kv_coord")]
         self.kv_set_turn_tenant(&task.tenant);
         let tokenizer = match self.tokenizer.as_ref() {
@@ -2069,7 +2117,36 @@ impl SparseMoEEngine {
         // KV-cache state internally, so wiring prefix-cache replay into
         // it would need extra plumbing — deferred.
         let use_spec = self.spec_decode_k.is_some() && sampling_cfg.temperature <= 0.0;
-        let generated = if use_spec {
+        // The runner polls this before each prefill token, decode token
+        // and speculative round. The stop check decodes the newest ids with
+        // the final decode's tokenizer and options (skip_special_tokens), so
+        // its text is a substring of the decode below.
+        // A speculative round accepts up to draft K + the bonus id per poll.
+        let round_slack = if use_spec {
+            self.spec_decode_k.unwrap_or(0) as usize + 1
+        } else {
+            0
+        };
+        let poll = crate::one_shot::OneShotPoll::new(
+            &inflight,
+            &task.sampling.stop,
+            self.engine_stop_check,
+            round_slack,
+            |ids: &[i64]| {
+                let ids: Vec<u32> = ids.iter().map(|&i| i as u32).collect();
+                tokenizer.decode(&ids, true).ok()
+            },
+        );
+        // A fresh turn returns the decode with the prompt echo stripped and
+        // leading whitespace trimmed: arm the stop only on what it keeps.
+        // A resumed turn returns its tail as decoded.
+        let mut poll = if resume.is_none() {
+            poll.with_visible_arm(&task.prompt)
+        } else {
+            poll
+        };
+        // Err = (log line, error-chunk text).
+        let generated: Result<Vec<i64>, (String, String)> = if use_spec {
             let k = self.spec_decode_k.unwrap();
             let mut draft = crate::ngram_draft::Draft::new().with_draft_k(k as usize);
             info!(
@@ -2077,35 +2154,57 @@ impl SparseMoEEngine {
                 draft_k = k,
                 "using n-gram speculative decode"
             );
-            match self
-                .runner
-                .generate_speculative(&prompt_ids, max_new, &sampling_cfg, &mut draft)
-            {
-                Ok(g) => g,
-                Err(e) => {
-                    warn!(task = %task.task_id, "runner spec-decode failed: {e}");
-                    let final_chunk =
-                        Chunk::error(task.task_id.clone(), format!("spec-decode failed: {e}"));
-                    return vec![(task.task_id, final_chunk)];
-                }
-            }
+            self.runner
+                .generate_speculative_polled(
+                    &prompt_ids,
+                    max_new,
+                    &sampling_cfg,
+                    &mut draft,
+                    &mut |ids| poll.should_stop(ids),
+                )
+                .map_err(|e| {
+                    (
+                        format!("runner spec-decode failed: {e}"),
+                        format!("spec-decode failed: {e}"),
+                    )
+                })
         } else {
             let cache_opt: Option<&mut KvPrefixCache> = if self.kv_prefix_cache.enabled() {
                 Some(&mut self.kv_prefix_cache)
             } else {
                 None
             };
-            match self
-                .runner
-                .generate_with_cache(&prompt_ids, max_new, &sampling_cfg, cache_opt)
-            {
-                Ok(g) => g,
-                Err(e) => {
-                    warn!(task = %task.task_id, "runner failed: {e}");
-                    let final_chunk =
-                        Chunk::error(task.task_id.clone(), format!("runner failed: {e}"));
-                    return vec![(task.task_id, final_chunk)];
-                }
+            self.runner
+                .generate_with_cache_polled(
+                    &prompt_ids,
+                    max_new,
+                    &sampling_cfg,
+                    cache_opt,
+                    &mut |ids| poll.should_stop(ids),
+                )
+                .map_err(|e| (format!("runner failed: {e}"), format!("runner failed: {e}")))
+        };
+        let stopped_on_match = poll.stopped_on_match();
+        drop(poll);
+        if inflight.cancelled() {
+            // Also when generate failed after the cancel: the task ends as
+            // cancelled, never as an error or a partial success.
+            info!(
+                task = %task.task_id,
+                tokens = generated.as_ref().map_or(0, Vec::len),
+                elapsed_s = started.elapsed().as_secs_f64(),
+                "task cancelled"
+            );
+            let chunk =
+                crate::one_shot::cancelled_chunk(&task.task_id, Some(prompt_ids.len() as u32));
+            return vec![(task.task_id, chunk)];
+        }
+        let generated = match generated {
+            Ok(g) => g,
+            Err((log, msg)) => {
+                warn!(task = %task.task_id, "{log}");
+                let final_chunk = Chunk::error(task.task_id.clone(), msg);
+                return vec![(task.task_id, final_chunk)];
             }
         };
         let n_tokens = generated.len() as u32;
@@ -2152,7 +2251,8 @@ impl SparseMoEEngine {
             // re-emits prefix bytes or drops seam text. Re-anchor instead —
             // emit only what provably follows the prefix (same contract as the
             // shim's `advance_emitted`).
-            if full_text.as_bytes().starts_with(prefix_text.as_bytes()) {
+            let seam_ok = full_text.as_bytes().starts_with(prefix_text.as_bytes());
+            let tail = if seam_ok {
                 full_text.get(prefix_text.len()..).unwrap_or("").to_string()
             } else {
                 // Whole-turn path: re-anchoring here withholds the ENTIRE
@@ -2166,30 +2266,56 @@ impl SparseMoEEngine {
                     full_len = full_text.len(), prefix_len = prefix_text.len(),
                     "resume seam diverged; whole-turn tail TEXT withheld, ids still surfaced");
                 String::new()
+            };
+            // A withheld tail lacks the stop on purpose; only a tail we emit can break the invariant.
+            if stopped_on_match && seam_ok {
+                crate::one_shot::check_text_after_stop(&task.task_id, &task.sampling.stop, &tail);
             }
+            tail
         } else {
             let ids_u32: Vec<u32> = generated.iter().map(|&i| i as u32).collect();
-            let mut t = tokenizer
+            let raw = tokenizer
                 .decode(&ids_u32, true)
                 .unwrap_or_else(|_| String::new());
-            if let Some(stripped) = t.strip_prefix(&task.prompt) {
-                t = stripped.trim_start().to_string();
+            let visible = match raw.strip_prefix(&task.prompt) {
+                Some(stripped) => stripped.trim_start().to_string(),
+                None => raw,
+            };
+            if stopped_on_match {
+                crate::one_shot::check_text_after_stop(
+                    &task.task_id,
+                    &task.sampling.stop,
+                    &visible,
+                );
             }
-            t
+            visible
         };
         let elapsed = started.elapsed().as_secs_f64();
-        info!(
-            task = %task.task_id,
-            tokens = n_tokens,
-            elapsed_s = elapsed,
-            tok_s = if elapsed > 0.0 { n_tokens as f64 / elapsed } else { 0.0 },
-            "task done (single-stage)"
-        );
+        if stopped_on_match {
+            info!(
+                task = %task.task_id,
+                tokens = n_tokens,
+                elapsed_s = elapsed,
+                "task stopped at stop string"
+            );
+        } else {
+            info!(
+                task = %task.task_id,
+                tokens = n_tokens,
+                elapsed_s = elapsed,
+                tok_s = if elapsed > 0.0 { n_tokens as f64 / elapsed } else { 0.0 },
+                "task done (single-stage)"
+            );
+        }
         let mut chunk = Chunk::final_marker(task.task_id.clone(), text);
         chunk.n_tokens = Some(n_tokens);
         chunk.prompt_tokens = Some(prompt_ids.len() as u32);
         chunk.token_ids = generated;
-        chunk.finish_reason = Some(finish_reason_for(n_tokens as usize, max_new));
+        chunk.finish_reason = Some(if stopped_on_match {
+            FinishReason::Stop
+        } else {
+            finish_reason_for(n_tokens as usize, max_new)
+        });
         vec![(task.task_id.clone(), chunk)]
     }
 
@@ -4123,6 +4249,12 @@ pub struct OvMoeEngine {
     kv_handoff_mailbox: std::sync::Arc<cascadia_engine::kv_handoff::KvHandoffMailbox>,
     /// In-flight multi-stage generation, streamed one token per `step()`.
     active_ov: Option<OvMoeActive>,
+    /// The runner signals a cancel here while the single-stage `step()`
+    /// holds the engine lock; the runner's `should_stop` reads it per token.
+    inflight: Arc<cascadia_engine::InflightCancel>,
+    /// End a running single-stage generation at a `stop` match.
+    /// Set by the builder after `new` (default `true`).
+    engine_stop_check: bool,
 }
 
 impl OvMoeEngine {
@@ -4175,6 +4307,8 @@ impl OvMoeEngine {
                 cascadia_engine::kv_handoff::KvHandoffMailbox::new(),
             ),
             active_ov: None,
+            inflight: Arc::new(cascadia_engine::InflightCancel::new()),
+            engine_stop_check: true,
         }
     }
 
@@ -4231,6 +4365,13 @@ impl OvMoeEngine {
             Some(t) => t,
             None => return Vec::new(),
         };
+        let inflight = Arc::clone(&self.inflight);
+        let _end = crate::one_shot::EndInflight(Arc::clone(&inflight));
+        if inflight.begin(&task.task_id) {
+            info!(task = %task.task_id, tokens = 0u64, elapsed_s = 0.0, "task cancelled");
+            let chunk = crate::one_shot::cancelled_chunk(&task.task_id, None);
+            return vec![(task.task_id, chunk)];
+        }
         #[cfg(feature = "kv_coord")]
         self.kv_set_turn_tenant(&task.tenant);
         let Some(tok) = self.tokenizer.as_ref() else {
@@ -4267,52 +4408,102 @@ impl OvMoeEngine {
         let max_new = task.max_tokens.max(1) as usize;
         let sampling_cfg = sampling_from_task(&task);
         // Warm-resume + capture via the prefix cache (Issue-34 Phase 2). Disabled cache ⇒
-        // byte-identical to a plain `generate`. On a fresh prompt, `_cached` is the prompt's KV
-        // snapshot — mirror it into the lock-free holder so a cross-chain GET can serve this prefix.
+        // byte-identical to a plain `generate`. On a fresh prompt the runner returns the prompt's KV
+        // snapshot, mirrored below into the lock-free holder.
         let cache_opt: Option<&mut crate::ov_kv_cache::OvMoeKvPrefixCache> =
             if self.kv_prefix_cache.enabled() {
                 Some(&mut self.kv_prefix_cache)
             } else {
                 None
             };
-        let (generated, _cached) =
-            match self
-                .runner
-                .generate_with_cache(&prompt_ids, max_new, &sampling_cfg, cache_opt)
-            {
-                Ok(pair) => pair,
-                Err(e) => {
-                    warn!(task = %task.task_id, "MiniMax-M2 generate failed: {e}");
-                    return vec![(
-                        task.task_id.clone(),
-                        Chunk::error(task.task_id, format!("MiniMax-M2 generate failed: {e}")),
-                    )];
-                }
-            };
-        #[cfg(feature = "kv_coord")]
-        if let Some(snap) = _cached {
-            let fp = self.runner.fingerprint();
-            let prompt64: Vec<i64> = prompt_ids.iter().map(|&t| i64::from(t)).collect();
-            self.kv_share
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .prefix
-                .insert(prompt64, &fp, snap);
+        // Polled before each prefill and decode token. The stop check
+        // decodes the newest tokens exactly as the final decode below does
+        // (same tokenizer, skip_special_tokens), so its text is a substring of
+        // the returned text.
+        let mut poll = crate::one_shot::OneShotPoll::new(
+            &inflight,
+            &task.sampling.stop,
+            self.engine_stop_check,
+            0,
+            |ids: &[u32]| tok.decode(ids, true).ok(),
+        );
+        let generated = self.runner.generate_with_cache_polled(
+            &prompt_ids,
+            max_new,
+            &sampling_cfg,
+            cache_opt,
+            &mut |ids| poll.should_stop(ids),
+        );
+        let stopped_on_match = poll.stopped_on_match();
+        drop(poll);
+        // On a fresh prompt the runner hands back the snapshot it inserted;
+        // mirror it into the lock-free holder so a cross-chain GET can serve
+        // this prefix. It is a complete prefill even when the task was then
+        // cancelled or stopped in decode (a prefill stop returns none).
+        let generated = generated.map(|(g, _cached)| {
+            #[cfg(feature = "kv_coord")]
+            if let Some(snap) = _cached {
+                let fp = self.runner.fingerprint();
+                let prompt64: Vec<i64> = prompt_ids.iter().map(|&t| i64::from(t)).collect();
+                self.kv_share
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .prefix
+                    .insert(prompt64, &fp, snap);
+            }
+            g
+        });
+        if inflight.cancelled() {
+            // Also when generate failed after the cancel.
+            info!(
+                task = %task.task_id,
+                tokens = generated.as_ref().map_or(0, Vec::len),
+                elapsed_s = started.elapsed().as_secs_f64(),
+                "task cancelled"
+            );
+            let chunk =
+                crate::one_shot::cancelled_chunk(&task.task_id, Some(prompt_ids.len() as u32));
+            return vec![(task.task_id, chunk)];
         }
+        let generated = match generated {
+            Ok(g) => g,
+            Err(e) => {
+                warn!(task = %task.task_id, "MiniMax-M2 generate failed: {e}");
+                return vec![(
+                    task.task_id.clone(),
+                    Chunk::error(task.task_id, format!("MiniMax-M2 generate failed: {e}")),
+                )];
+            }
+        };
         let n_tokens = generated.len() as u32;
+        // The returned text is this decode, unprocessed: no raw/visible
+        // fallback is needed after a stop.
         let text = tok.decode(&generated, true).unwrap_or_default();
         let elapsed = started.elapsed().as_secs_f64();
-        info!(
-            task = %task.task_id,
-            tokens = n_tokens,
-            elapsed_s = elapsed,
-            tok_s = if elapsed > 0.0 { n_tokens as f64 / elapsed } else { 0.0 },
-            "task done (MiniMax-M2 single-stage)"
-        );
+        if stopped_on_match {
+            info!(
+                task = %task.task_id,
+                tokens = n_tokens,
+                elapsed_s = elapsed,
+                "task stopped at stop string"
+            );
+        } else {
+            info!(
+                task = %task.task_id,
+                tokens = n_tokens,
+                elapsed_s = elapsed,
+                tok_s = if elapsed > 0.0 { n_tokens as f64 / elapsed } else { 0.0 },
+                "task done (MiniMax-M2 single-stage)"
+            );
+        }
         let mut chunk = Chunk::final_marker(task.task_id.clone(), text);
         chunk.n_tokens = Some(n_tokens);
         chunk.prompt_tokens = Some(prompt_ids.len() as u32);
-        chunk.finish_reason = Some(finish_reason_for(n_tokens as usize, max_new));
+        chunk.finish_reason = Some(if stopped_on_match {
+            FinishReason::Stop
+        } else {
+            finish_reason_for(n_tokens as usize, max_new)
+        });
         vec![(task.task_id.clone(), chunk)]
     }
 
@@ -5324,6 +5515,15 @@ impl Engine for OvMoeEngine {
             self.active_ov = None;
         }
         self.pending.retain(|t| &t.task_id != task_id);
+        // A running single-stage task is ended through `inflight` (signalled
+        // by the runner for this id too); a queued one will now never begin.
+        self.inflight.forget(task_id);
+    }
+
+    /// Single-stage only, as for `SparseMoEEngine`: the multi-stage
+    /// driver already ends at the next token through [`Engine::cancel`].
+    fn inflight_cancel(&self) -> Option<Arc<cascadia_engine::InflightCancel>> {
+        (self.total == 1).then(|| Arc::clone(&self.inflight))
     }
 
     fn step(&mut self) -> EngineResult<Vec<(TaskId, Chunk)>> {
@@ -5642,6 +5842,13 @@ pub struct PipelineEngine<R: StagedRunner> {
     stream_log: (u64, Duration, u64),
     /// Per-window time account of this rank (`CASCADIA_STAGE_PROFILE_SECS`).
     stage_profile: Option<StageProfile>,
+    /// The runner signals a cancel here while the single-stage one-shot
+    /// `step()` holds the engine lock; the runner's `should_stop` reads it per
+    /// token.
+    inflight: Arc<cascadia_engine::InflightCancel>,
+    /// End a running single-stage one-shot generation at a `stop` match.
+    /// Default `true`; see [`Self::with_engine_stop_check`].
+    engine_stop_check: bool,
 }
 
 /// Per-slot sampling state on the last rank (the driver keeps the tokens).
@@ -5998,7 +6205,17 @@ impl<R: StagedRunner> PipelineEngine<R> {
             stream_admit_per_step: 1,
             stream_log: (0, Duration::ZERO, 0),
             stage_profile: None,
+            inflight: Arc::new(cascadia_engine::InflightCancel::new()),
+            engine_stop_check: true,
         }
+    }
+
+    /// Whether a single-stage one-shot generation ends at a `stop`
+    /// match (checked in-engine on a suffix decode of the generated ids).
+    /// Off when the server has a marker dialect. A cancel ends it either way.
+    pub fn with_engine_stop_check(mut self, on: bool) -> Self {
+        self.engine_stop_check = on;
+        self
     }
 
     /// Enable multi-stream decode with up to `n` concurrent tasks, on a single
@@ -7149,6 +7366,13 @@ impl<R: StagedRunner> PipelineEngine<R> {
             Some(t) => t,
             None => return Vec::new(),
         };
+        let inflight = Arc::clone(&self.inflight);
+        let _end = crate::one_shot::EndInflight(Arc::clone(&inflight));
+        if inflight.begin(&task.task_id) {
+            info!(task = %task.task_id, tokens = 0u64, elapsed_s = 0.0, "task cancelled");
+            let chunk = crate::one_shot::cancelled_chunk(&task.task_id, None);
+            return vec![(task.task_id, chunk)];
+        }
         let Some(tok) = self.tokenizer.as_ref() else {
             warn!(task = %task.task_id, "dsv4 engine has no tokenizer");
             let e = Chunk::error(task.task_id.clone(), "engine has no tokenizer".to_string());
@@ -7188,10 +7412,44 @@ impl<R: StagedRunner> PipelineEngine<R> {
         // has no error channel: catch it here, reset the sequence state the
         // half-finished turn left behind, and fail THIS task instead of the
         // process. The panic message carries the worker/layer diagnostics.
+        // Polled before each prefill token (or around a batched prefill)
+        // and each decode token. The stop check decodes the newest ids with
+        // the tokenizer and options of the per-token decode below, so its text
+        // is a substring of the streamed text.
+        let mut poll = crate::one_shot::OneShotPoll::new(
+            &inflight,
+            &task.sampling.stop,
+            self.engine_stop_check,
+            0,
+            |ids: &[u32]| tok.decode(ids, true).ok(),
+        );
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.runner
-                .generate_reason_timed(&prompt_ids, max_new, &sampling_cfg)
+            self.runner.generate_reason_timed_polled(
+                &prompt_ids,
+                max_new,
+                &sampling_cfg,
+                &mut |ids| poll.should_stop(ids),
+            )
         }));
+        let stopped_on_match = poll.stopped_on_match();
+        drop(poll);
+        if outcome.is_err() {
+            // Reset the sequence state the half-finished turn left behind.
+            self.runner.reset();
+        }
+        if inflight.cancelled() {
+            // Also when the forward failed after the cancel: the task ends as
+            // cancelled, never as an error or a partial success.
+            info!(
+                task = %task.task_id,
+                tokens = outcome.as_ref().map_or(0, |(g, _, _)| g.len()),
+                elapsed_s = started.elapsed().as_secs_f64(),
+                "task cancelled"
+            );
+            let chunk =
+                crate::one_shot::cancelled_chunk(&task.task_id, Some(prompt_ids.len() as u32));
+            return vec![(task.task_id, chunk)];
+        }
         let (generated, hit_context_cap, timing) = match outcome {
             Ok(r) => r,
             Err(payload) => {
@@ -7201,24 +7459,34 @@ impl<R: StagedRunner> PipelineEngine<R> {
                     .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
                     .unwrap_or_else(|| "forward panicked".to_string());
                 warn!(task = %task.task_id, error = %msg, "single-stage forward failed; task aborted");
-                self.runner.reset();
                 return vec![(task.task_id.clone(), Chunk::error(task.task_id, msg))];
             }
         };
         let n_tokens = generated.len() as u32;
         let elapsed = started.elapsed().as_secs_f64();
-        info!(
-            task = %task.task_id,
-            tokens = n_tokens,
-            elapsed_s = elapsed,
-            tok_s = if elapsed > 0.0 { n_tokens as f64 / elapsed } else { 0.0 },
-            prefill_s = timing.prefill_s,
-            decode_s = timing.decode_s,
-            decode_steps = timing.decode_steps,
-            decode_tok_s = timing.decode_tok_s(),
-            "task done ({} single-stage)",
-            self.runner.arch_name()
-        );
+        if stopped_on_match {
+            info!(
+                task = %task.task_id,
+                tokens = n_tokens,
+                elapsed_s = elapsed,
+                prefill_s = timing.prefill_s,
+                decode_s = timing.decode_s,
+                "task stopped at stop string"
+            );
+        } else {
+            info!(
+                task = %task.task_id,
+                tokens = n_tokens,
+                elapsed_s = elapsed,
+                tok_s = if elapsed > 0.0 { n_tokens as f64 / elapsed } else { 0.0 },
+                prefill_s = timing.prefill_s,
+                decode_s = timing.decode_s,
+                decode_steps = timing.decode_steps,
+                decode_tok_s = timing.decode_tok_s(),
+                "task done ({} single-stage)",
+                self.runner.arch_name()
+            );
+        }
         // One chunk per token (id + UTF-8-safe text delta), exactly what the
         // pipeline path streams, then an empty final marker — not one
         // whole-turn text: the API's marker translation (Inkling's
@@ -7246,7 +7514,9 @@ impl<R: StagedRunner> PipelineEngine<R> {
         // `prompt_ids` is already truncated to the context budget above, so its
         // length is the count actually processed.
         chunk.prompt_tokens = Some(prompt_ids.len() as u32);
-        chunk.finish_reason = Some(if hit_context_cap {
+        chunk.finish_reason = Some(if stopped_on_match {
+            FinishReason::Stop
+        } else if hit_context_cap {
             FinishReason::Length
         } else {
             finish_reason_for(n_tokens as usize, max_new)
@@ -8596,7 +8866,19 @@ impl<R: StagedRunner> Engine for PipelineEngine<R> {
                 self.runner.close_stream(st.slot);
             }
         }
+        // A running single-stage one-shot task is ended through `inflight`
+        // (signalled by the runner for this id too); a queued one will now
+        // never begin, so drop that early entry.
+        self.inflight.forget(task_id);
         self.note_link_busy();
+    }
+
+    /// Only for the single-stage one-shot path, where one blocking
+    /// runner call makes the whole answer. The multi-stage driver and the
+    /// multi-stream path (`CASCADIA_STREAMS`) already end at the next token
+    /// through [`Engine::cancel`], so they keep no handle (unchanged).
+    fn inflight_cancel(&self) -> Option<Arc<cascadia_engine::InflightCancel>> {
+        (self.total <= 1 && self.stream_cap == 0).then(|| Arc::clone(&self.inflight))
     }
 
     fn step(&mut self) -> EngineResult<Vec<(TaskId, Chunk)>> {
@@ -8823,6 +9105,412 @@ mod tests {
             reason.starts_with("resume_unsupported:"),
             "sentinel must PREFIX the reason (callers match with starts_with): {reason}"
         );
+    }
+
+    // -------- PipelineEngine single-stage in-flight cancel/stop --------
+
+    /// A `StagedRunner` that "generates" a fixed script of ids: the head's
+    /// logits are one-hot at `script[n]` for the n-th generated token. It
+    /// records the positions it forwarded, and can cancel a task (or panic)
+    /// from inside the forward at a given position, the way a cancel lands
+    /// while the engine holds its lock in `step()`.
+    struct ScriptRunner {
+        prompt_len: usize,
+        script: Vec<u32>,
+        last_pos: usize,
+        forwarded: Vec<usize>,
+        batches: usize,
+        batched: bool,
+        cancel_at: Option<(usize, Arc<cascadia_engine::InflightCancel>, TaskId)>,
+        panic_at: Option<usize>,
+    }
+
+    /// Vocabulary of the script tokenizer: `w0`..`w9` are ids 0..9, `stop` 10.
+    const SCRIPT_VOCAB: usize = 11;
+    const STOP_ID: u32 = 10;
+
+    impl ScriptRunner {
+        fn new(prompt_len: usize, script: Vec<u32>) -> Self {
+            Self {
+                prompt_len,
+                script,
+                last_pos: 0,
+                forwarded: Vec::new(),
+                batches: 0,
+                batched: false,
+                cancel_at: None,
+                panic_at: None,
+            }
+        }
+
+        fn at(&mut self, pos: usize) {
+            self.last_pos = pos;
+            if let Some((p, h, id)) = &self.cancel_at {
+                if *p == pos {
+                    h.cancel(id);
+                }
+            }
+            if self.panic_at == Some(pos) {
+                panic!("script forward failed at {pos}");
+            }
+        }
+    }
+
+    impl StagedRunner for ScriptRunner {
+        fn arch_name(&self) -> &'static str {
+            "script"
+        }
+        fn hidden_size(&self) -> usize {
+            1
+        }
+        fn max_seq(&self) -> usize {
+            64
+        }
+        fn eos_token_ids(&self) -> &[u32] {
+            &[]
+        }
+        fn reset(&mut self) {
+            self.last_pos = 0;
+        }
+        fn embed_token(&self, _token: u32) -> Vec<f32> {
+            vec![0.0]
+        }
+        fn forward_layers(
+            &mut self,
+            hidden: Vec<f32>,
+            pos: usize,
+            _token: Option<u32>,
+        ) -> Vec<f32> {
+            self.forwarded.push(pos);
+            self.at(pos);
+            hidden
+        }
+        fn forward_layers_batch(&mut self, hidden: Vec<f32>, base: usize, rows: usize) -> Vec<f32> {
+            self.batches += 1;
+            for pos in base..base + rows {
+                self.at(pos);
+            }
+            hidden
+        }
+        fn supports_batched_prefill(&self) -> bool {
+            self.batched
+        }
+        fn head_logits(&self, _hidden: &[f32]) -> Vec<f32> {
+            let n = (self.last_pos + 1).saturating_sub(self.prompt_len);
+            let id = self.script[n.min(self.script.len() - 1)] as usize;
+            let mut l = vec![0.0; SCRIPT_VOCAB];
+            l[id] = 1.0;
+            l
+        }
+    }
+
+    fn script_tokenizer() -> Tokenizer {
+        let json = r#"{"version":"1.0","truncation":null,"padding":null,
+            "added_tokens":[],"normalizer":null,
+            "pre_tokenizer":{"type":"Whitespace"},
+            "post_processor":null,"decoder":null,
+            "model":{"type":"WordLevel",
+                "vocab":{"w0":0,"w1":1,"w2":2,"w3":3,"w4":4,"w5":5,"w6":6,"w7":7,
+                    "w8":8,"w9":9,"stop":10},"unk_token":"[UNK]"}}"#;
+        Tokenizer::from_bytes(json.as_bytes()).expect("script tokenizer")
+    }
+
+    /// Four prompt ids.
+    const SCRIPT_PROMPT: &str = "w0 w1 w2 w3";
+
+    fn script_engine(
+        runner: ScriptRunner,
+        total: u32,
+    ) -> (PipelineEngine<ScriptRunner>, tokio::runtime::Runtime) {
+        script_engine_with(runner, total, script_tokenizer())
+    }
+
+    fn script_engine_with(
+        runner: ScriptRunner,
+        total: u32,
+        tok: Tokenizer,
+    ) -> (PipelineEngine<ScriptRunner>, tokio::runtime::Runtime) {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let eng = PipelineEngine::new(
+            runner,
+            Some(tok),
+            StageTransport {
+                upstream: None,
+                downstream: None,
+            },
+            rt.handle().clone(),
+            0,
+            total,
+            None,
+        );
+        (eng, rt)
+    }
+
+    fn script_task(id: &str, max_tokens: u32, stop: &[&str]) -> GenerationTask {
+        let mut t = GenerationTask::new(id, SCRIPT_PROMPT).with_max_tokens(max_tokens);
+        t.sampling.stop = stop.iter().map(|s| s.to_string()).collect();
+        t
+    }
+
+    std::thread_local! {
+        /// Where the test subscriber writes this thread's log lines, if anywhere.
+        static LOG_BUF: std::cell::RefCell<Option<Arc<std::sync::Mutex<Vec<u8>>>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Writes into the current thread's [`LOG_BUF`], else nowhere.
+    struct ThreadLogBuf;
+
+    impl std::io::Write for ThreadLogBuf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            LOG_BUF.with(|cell| {
+                if let Some(buf) = cell.borrow().as_ref() {
+                    buf.lock().unwrap().extend_from_slice(b);
+                }
+            });
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Run `f` and return the INFO log lines it wrote on this thread.
+    ///
+    /// One global INFO subscriber for the whole test binary, writing per
+    /// thread. A scoped subscriber (`with_default`) per test raced with
+    /// parallel tests that hit the same log callsites with no subscriber:
+    /// tracing could cache such a callsite as never enabled and drop the
+    /// line the test reads.
+    fn capture_logs<R>(f: impl FnOnce() -> R) -> (R, String) {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| {
+            let sub = tracing_subscriber::fmt()
+                .with_writer(|| ThreadLogBuf)
+                .with_ansi(false)
+                .with_max_level(tracing::Level::INFO)
+                .finish();
+            tracing::subscriber::set_global_default(sub).expect("one test subscriber");
+        });
+        let buf = Arc::new(std::sync::Mutex::new(Vec::new()));
+        LOG_BUF.with(|cell| *cell.borrow_mut() = Some(buf.clone()));
+        let r = f();
+        LOG_BUF.with(|cell| *cell.borrow_mut() = None);
+        let out = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        (r, out)
+    }
+
+    fn is_empty_cancelled(c: &Chunk) -> bool {
+        c.is_final
+            && c.error.is_none()
+            && c.text.is_empty()
+            && c.finish_reason == Some(FinishReason::Cancelled)
+    }
+
+    /// The streamed text of a run's token chunks.
+    fn streamed_text(out: &[(TaskId, Chunk)]) -> String {
+        out.iter()
+            .filter(|(_, c)| !c.is_final)
+            .map(|(_, c)| c.text.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn pipeline_single_stage_exposes_its_inflight_handle() {
+        let (e, _rt) = script_engine(ScriptRunner::new(4, vec![0]), 1);
+        let a = e
+            .inflight_cancel()
+            .expect("single-stage engine has a handle");
+        let b = e.inflight_cancel().expect("same handle again");
+        assert!(Arc::ptr_eq(&a, &b));
+        // Multi-stage already cancels at the next token: no handle (unchanged).
+        let (e, _rt) = script_engine(ScriptRunner::new(4, vec![0]), 2);
+        assert!(e.inflight_cancel().is_none());
+    }
+
+    #[test]
+    fn pipeline_single_stage_cancel_at_decode_token_k_ends_with_k_tokens() {
+        let (mut e, _rt) = script_engine(ScriptRunner::new(4, (0..10).collect()), 1);
+        let h = e.inflight_cancel().unwrap();
+        // The forward at pos P+k-2 makes token k; the cancel lands inside it.
+        let k = 3;
+        e.runner.cancel_at = Some((4 + k - 2, h.clone(), "t1".into()));
+        e.submit(script_task("t1", 8, &[])).unwrap();
+        let (out, logs) = capture_logs(|| e.step().unwrap());
+        assert_eq!(out.len(), 1, "only the cancelled final: {out:?}");
+        assert!(is_empty_cancelled(&out[0].1), "{:?}", out[0].1);
+        // Prefill 0..4, then the decode forwards for tokens 2..=k only.
+        assert_eq!(e.runner.forwarded, (0..4 + k - 1).collect::<Vec<_>>());
+        assert!(logs.contains("task cancelled"), "{logs}");
+        assert!(logs.contains("tokens=3"), "{logs}");
+        assert!(!h.cancelled(), "end() freed the handle");
+        // The prompt length is known: the runner books it (no text, no
+        // n_tokens, so no TTFT and 0 generated).
+        assert_eq!(out[0].1.prompt_tokens, Some(4));
+        assert_eq!(out[0].1.n_tokens, None);
+    }
+
+    #[test]
+    fn pipeline_single_stage_cancel_before_begin_runs_no_generate() {
+        let (mut e, _rt) = script_engine(ScriptRunner::new(4, (0..10).collect()), 1);
+        let h = e.inflight_cancel().unwrap();
+        h.cancel(&"t1".to_string());
+        e.submit(script_task("t1", 8, &[])).unwrap();
+        let (out, logs) = capture_logs(|| e.step().unwrap());
+        assert_eq!(out.len(), 1);
+        assert!(is_empty_cancelled(&out[0].1), "{:?}", out[0].1);
+        assert!(e.runner.forwarded.is_empty(), "no forward ran");
+        assert!(logs.contains("tokens=0"), "{logs}");
+        // The next task runs normally.
+        e.submit(script_task("t2", 2, &[])).unwrap();
+        let out = e.step().unwrap();
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[2].1.finish_reason, Some(FinishReason::Length));
+    }
+
+    #[test]
+    fn pipeline_single_stage_cancel_during_prefill_stops_before_the_next_token() {
+        let (mut e, _rt) = script_engine(ScriptRunner::new(4, (0..10).collect()), 1);
+        let h = e.inflight_cancel().unwrap();
+        e.runner.cancel_at = Some((1, h.clone(), "t1".into()));
+        e.submit(script_task("t1", 8, &[])).unwrap();
+        let (out, logs) = capture_logs(|| e.step().unwrap());
+        assert_eq!(out.len(), 1);
+        assert!(is_empty_cancelled(&out[0].1), "{:?}", out[0].1);
+        assert_eq!(
+            e.runner.forwarded,
+            vec![0, 1],
+            "stopped before prefill pos 2"
+        );
+        assert!(logs.contains("tokens=0"), "{logs}");
+    }
+
+    /// Batched prefill (glm, inkling) is polled before and after the batch
+    /// only: a cancel inside it ends the task right after the batch.
+    #[test]
+    fn pipeline_single_stage_cancel_in_a_batched_prefill_ends_after_the_batch() {
+        let mut r = ScriptRunner::new(4, (0..10).collect());
+        r.batched = true;
+        let (mut e, _rt) = script_engine(r, 1);
+        let h = e.inflight_cancel().unwrap();
+        e.runner.cancel_at = Some((2, h.clone(), "t1".into()));
+        e.submit(script_task("t1", 8, &[])).unwrap();
+        let out = e.step().unwrap();
+        assert_eq!(out.len(), 1);
+        assert!(is_empty_cancelled(&out[0].1), "{:?}", out[0].1);
+        assert_eq!(e.runner.batches, 1);
+        assert!(e.runner.forwarded.is_empty(), "no decode forward ran");
+    }
+
+    #[test]
+    fn pipeline_single_stage_error_after_a_cancel_is_cancelled() {
+        let (mut e, _rt) = script_engine(ScriptRunner::new(4, (0..10).collect()), 1);
+        let h = e.inflight_cancel().unwrap();
+        e.runner.cancel_at = Some((5, h.clone(), "t1".into()));
+        e.runner.panic_at = Some(5);
+        e.submit(script_task("t1", 8, &[])).unwrap();
+        let out = e.step().unwrap();
+        assert_eq!(out.len(), 1);
+        assert!(is_empty_cancelled(&out[0].1), "{:?}", out[0].1);
+        // Without a cancel the same failure is still an error chunk.
+        e.runner.cancel_at = None;
+        e.submit(script_task("t2", 8, &[])).unwrap();
+        let out = e.step().unwrap();
+        assert!(out[0].1.error.is_some(), "{:?}", out[0].1);
+    }
+
+    #[test]
+    fn pipeline_single_stage_stops_at_a_stop_string() {
+        let script = vec![0, 1, STOP_ID, 2, 3, 4, 5, 6, 7, 8];
+        let (mut e, _rt) = script_engine(ScriptRunner::new(4, script), 1);
+        e.submit(script_task("t1", 8, &["stop"])).unwrap();
+        let (out, logs) = capture_logs(|| e.step().unwrap());
+        assert_eq!(out.len(), 4, "three tokens, then the final: {out:?}");
+        assert_eq!(streamed_text(&out), "w0 w1 stop", "the text keeps the stop");
+        let fin = &out[3].1;
+        assert!(fin.is_final && fin.error.is_none());
+        assert_eq!(fin.finish_reason, Some(FinishReason::Stop));
+        assert_eq!(
+            e.runner.forwarded.len(),
+            4 + 2,
+            "no forward after the match"
+        );
+        assert!(logs.contains("task stopped at stop string"), "{logs}");
+        assert!(logs.contains("tokens=3"), "{logs}");
+    }
+
+    /// A byte-level tokenizer: `x` is id 0; id 1 is the bytes of `是`, id 2
+    /// the bytes of `的` plus the first byte of `你`, id 3 the rest of `你`.
+    fn byte_level_tokenizer() -> Tokenizer {
+        let json = r#"{"version":"1.0","truncation":null,"padding":null,
+            "added_tokens":[],"normalizer":null,
+            "pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,
+                "trim_offsets":true,"use_regex":true},
+            "post_processor":null,
+            "decoder":{"type":"ByteLevel","add_prefix_space":true,
+                "trim_offsets":true,"use_regex":true},
+            "model":{"type":"BPE","dropout":null,"unk_token":null,
+                "continuing_subword_prefix":null,"end_of_word_suffix":null,
+                "fuse_unk":false,"byte_fallback":false,
+                "vocab":{"x":0,"æĺ¯":1,"çļĦä":2,
+                    "½ł":3},
+                "merges":[]}}"#;
+        Tokenizer::from_bytes(json.as_bytes()).expect("byte-level tokenizer")
+    }
+
+    /// A token that completes the stop and also begins a multibyte char: its
+    /// window decode ends in U+FFFD, and the streamer withholds its text. The
+    /// stop must land one token later, so the answer still holds the stop.
+    #[test]
+    fn pipeline_single_stage_stop_waits_for_a_split_char_to_complete() {
+        let tok = byte_level_tokenizer();
+        assert_eq!(tok.decode(&[1, 2], true).unwrap(), "是的\u{FFFD}");
+        let (mut e, _rt) = script_engine_with(ScriptRunner::new(4, vec![1, 2, 3, 0, 0, 0]), 1, tok);
+        let mut t = GenerationTask::new("t1", "xxxx").with_max_tokens(6);
+        t.sampling.stop = vec!["的".to_string()];
+        e.submit(t).unwrap();
+        let out = e.step().unwrap();
+        assert_eq!(out.len(), 4, "three tokens, then the final: {out:?}");
+        assert_eq!(streamed_text(&out), "是的你", "the text holds the stop");
+        assert_eq!(out[3].1.finish_reason, Some(FinishReason::Stop));
+    }
+
+    #[test]
+    fn pipeline_single_stage_stop_check_off_runs_to_the_end() {
+        let script = vec![0, 1, STOP_ID, 2, 3, 4, 5, 6, 7, 8];
+        let (e, _rt) = script_engine(ScriptRunner::new(4, script), 1);
+        let mut e = e.with_engine_stop_check(false);
+        e.submit(script_task("t1", 8, &["stop"])).unwrap();
+        let (out, logs) = capture_logs(|| e.step().unwrap());
+        assert_eq!(out.len(), 9);
+        assert_eq!(out[8].1.finish_reason, Some(FinishReason::Length));
+        assert!(!logs.contains("task stopped at stop string"), "{logs}");
+        // A cancel still works with the check off.
+        let h = e.inflight_cancel().unwrap();
+        h.cancel(&"t2".to_string());
+        e.submit(script_task("t2", 8, &["stop"])).unwrap();
+        assert!(is_empty_cancelled(&e.step().unwrap()[0].1));
+    }
+
+    /// No stop match, no cancel: the same chunks as without the in-flight cancel.
+    #[test]
+    fn pipeline_single_stage_without_a_match_is_unchanged() {
+        let (mut e, _rt) = script_engine(ScriptRunner::new(4, (0..10).collect()), 1);
+        // "stop" in the prompt is not generated text: the window never sees it.
+        let mut t = script_task("t1", 5, &["zzz", "stop"]);
+        t.prompt = "w0 stop w1 w2".into();
+        e.submit(t).unwrap();
+        let (out, logs) = capture_logs(|| e.step().unwrap());
+        assert_eq!(out.len(), 6);
+        assert_eq!(streamed_text(&out), "w0 w1 w2 w3 w4");
+        assert!(out[..5].iter().all(|(_, c)| c.n_tokens == Some(1)));
+        assert_eq!(out[0].1.prompt_tokens, Some(4));
+        let fin = &out[5].1;
+        assert_eq!(fin.n_tokens, Some(0));
+        assert_eq!(fin.finish_reason, Some(FinishReason::Length));
+        assert!(logs.contains("task done (script single-stage)"), "{logs}");
     }
 
     #[test]
