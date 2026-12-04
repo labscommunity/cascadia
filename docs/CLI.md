@@ -370,6 +370,145 @@ Synthesised call ids look like `call_fn_0`. An assistant message with both
 `tool_calls` and `function_call` keeps `tool_calls`; the `function` reply after
 it answers the first of them.
 
+<a id="streaming"></a>
+**Response and stream shape.** `/v1/chat/completions` and `/v1/completions`
+answer in the OpenAI shape, streamed (`stream: true`, SSE `data:` events
+ending with `data: [DONE]`) or not:
+
+- Every response and every chunk carries `system_fingerprint`: `fp_` plus 10
+  hex digits, the same for every request to one server, and different when
+  the release, the engine or the served model changes.
+- `usage` (the non-streamed response, the `include_usage` chunk, and
+  continuous usage below) always has `prompt_tokens_details` and
+  `completion_tokens_details` objects. A count goes inside only when the server
+  measures it; it measures neither cached nor reasoning tokens yet, so both
+  objects are `{}` rather than a made-up `0`.
+- A chat stream sends `delta.role: "assistant"` on its first chunk only (with
+  `content: ""` when that chunk has nothing else to say). The last chunk with a
+  choice carries `finish_reason`; earlier chunks carry `finish_reason: null`.
+- `stream_options.include_usage: true` adds a closing chunk with
+  `choices: []` and the usage, and every chunk before it carries
+  `usage: null` (chat and completions alike). Without it no chunk has a
+  `usage` key. The usage chunk is sent once the choice has finished and the
+  engine has reported the prompt's token count; it is never sent after an
+  error or an unexplained end. A stream that finishes before any prompt count
+  arrived (a `/v1/cancel`, or a stop sequence matched, before an engine that
+  reports the count only on its final chunk, such as llama.cpp, sent it) ends
+  without a usage chunk rather than with `prompt_tokens: 0`. OpenAI's reference
+  allows the same: "If the stream is interrupted or cancelled, you may not
+  receive the final usage chunk".
+- `stream_options.continuous_usage_stats: true` (vLLM's extension; it needs
+  `include_usage` and is ignored without it) puts the usage so far on every
+  chunk instead of `null`: the latest prompt count (0 until the engine reports
+  one) and the running completion count. The closing usage chunk carries the
+  engine's own final count, which can be lower than the last running value.
+  Use it to measure tokens per second; on speculative engines one chunk can
+  hold several tokens, so counting chunks is wrong there.
+- `logprobs` items are OpenAI's: `{token, logprob, bytes, top_logprobs}`,
+  `bytes` being the token's UTF-8 bytes, inside
+  `logprobs: {content: [...], refusal: null}`; the engine's token ids are not
+  sent. Each item's `top_logprobs` holds the number of alternatives asked
+  for and no more: chat's `top_logprobs` (none, `[]`, when it is absent or 0),
+  completions' `logprobs` count. A logprob too small to represent is sent as
+  `-9999.0`. A streamed chunk carries the items of the tokens whose text it
+  releases, else `logprobs: null`. Items of text that is never sent (cut by a `stop` match,
+  streamed or not, or consumed as tool-call markup) are dropped with it. `/v1/completions` uses the same
+  item shape for now, not the legacy
+  `{tokens, token_logprobs, top_logprobs, text_offset}` one.
+- **Tool calls stream as they are generated.** With `tools` (or `functions`)
+  active, content goes out as it is generated, and each call goes out as a
+  header delta, `{index, id, type: "function", function: {name, arguments: ""}}`,
+  followed by `{index, function: {arguments: "..."}}` fragments to append in
+  order; each call has its own `index`, from 0. A call in the standard JSON
+  form (`<tool_call>{"name": ..., "arguments": {` ...) is sent, and committed,
+  as soon as its name and the start of its arguments arrive; its arguments are
+  then the model's own text as it writes it (same JSON as the non-streamed
+  `arguments`, not necessarily the same characters). A call in any other form
+  (XML `<function=...>`, string-valued arguments, and so on) goes out as a
+  header plus one fragment once its closing tag arrives; a bare-JSON reply is
+  decided at the end of the reply. On a model that reasons first, with thinking
+  on, calls are looked for only after `</think>`, so a call drafted while
+  reasoning is never sent, and a reply that never closes its reasoning has its
+  calls decided at the end. A model whose chat template forces reasoning (it
+  never reads `enable_thinking`, as with R1-distill, QwQ or Qwen3 Thinking-2507)
+  is treated the same even with `enable_thinking: false`; one whose template
+  honours the switch (Qwen3) writes no reasoning when it is off, so its calls
+  count from the start. On sycl-llama, llama-server renders the prompt and
+  parses the calls; the engine passes each call's arguments on as llama-server
+  streams them. By default (`--reasoning-format` `auto` or `deepseek`)
+  llama-server keeps reasoning out of the text, so nothing waits for
+  `</think>`. With `--llama-args "--reasoning-format none"` (or
+  `deepseek-legacy`, or the same in `LLAMA_ARG_THINK`) the reasoning stays in
+  the text and the rule above applies, decided from the GGUF's
+  `tokenizer.chat_template`, which the API reads at load for this alone (it
+  never renders it); a GGUF whose template cannot be read, or one the child
+  replaces (`--chat-template`, `--chat-template-file`), is treated as one that
+  may reason, whatever `enable_thinking` says. A committed call
+  cannot be taken back: if the model then breaks its JSON but closes the
+  arguments object, the stream keeps it with the model's raw arguments and ends
+  `tool_calls` (the non-streamed reply returns that text as content). A call
+  whose arguments object never closed (the reply ended, a `stop` matched,
+  `/v1/cancel` came, or the model wrote `</tool_call>` while it was being
+  written) keeps the arguments sent so far and ends `stop`, or `length` at the
+  length limit, never `tool_calls`. The result does not depend on how the engine
+  chunks its output: a reply that arrives in one piece streams exactly as it
+  would token by token. So a streamed call's arguments can be incomplete or
+  invalid JSON: check `finish_reason` and validate the arguments before parsing
+  them. A `functions` request gets the same deltas under `delta.function_call`,
+  first call only, and `function_call` in place of `tool_calls`.
+- **Errors after the stream started.** The 200 headers are already sent, so an
+  engine failure arrives as one event and then `[DONE]`, with no usage chunk:
+  `{"id": "<chunk id>", "object": "error", "error": {"message": "...",
+  "type": "server_error", "param": null, "code": null}}`.
+  A prompt over the engine's window that the engine rejects only once
+  generation started (for example openvino-genai's NPU `MAX_PROMPT_LEN` cap)
+  is the caller's to fix, so its event says so as OpenAI does:
+  `"type": "invalid_request_error"`, `"param": "messages"` (`"prompt"` on
+  `/v1/completions`), `"code": "context_length_exceeded"`, and the message
+  `This model's maximum context length is N tokens. However, your messages
+  resulted in M tokens. Please reduce the length of the messages.` (the
+  engine's own text when it gives no counts). Shorten the prompt rather than
+  retry.
+  openai-python and openai-node raise `APIError` on it.
+- **A stream whose engine ends without a final chunk** (chat, completions or
+  tools) sends the text it was still holding, then that error event (message
+  `engine stream ended without a final chunk`) and `[DONE]`: the answer may
+  be cut short, so it is not reported as complete. On a tools stream, calls
+  already streamed stay sent and no others follow. A stream ended by
+  `POST /v1/cancel/<task_id>` instead closes its choice:
+  `finish_reason: "stop"`, except on a tools stream whose calls had all
+  completed, which ends `tool_calls` (`function_call` for a `functions`
+  request). With `stream_options.include_usage` the usage chunk follows,
+  with the counts so far, before `[DONE]` — when the engine had already
+  reported the prompt count; otherwise (on llama.cpp, any cancel before its
+  final chunk) no usage chunk is sent.
+
+**Breaking for scripts that read the old stream:**
+
+- Chunks no longer carry `n_tokens` or `completion_tokens`. Use
+  `stream_options: {"include_usage": true, "continuous_usage_stats": true}`
+  and read `usage.completion_tokens` (running count) instead. The engine-side
+  `Chunk.n_tokens` between stages is unchanged.
+- `delta.role` is on the first chunk only, no longer on every delta.
+- The error event's `error.type` is `server_error` (was `engine_error`), and
+  `error` also has `param` and `code`, both `null` for an engine failure.
+- Tool calls arrive as a header delta and then argument fragments, one `index`
+  per call, instead of every call in one delta at the end; concatenate
+  `function.arguments` by `index`.
+- A stream (chat, completions or tools) whose engine ends without a final
+  chunk, and was not cancelled, ends with the error event. Chat and
+  completions streams used to send `[DONE]` with no `finish_reason` at all,
+  tools streams `finish_reason: "stop"`. A chat or completions stream ended by
+  `/v1/cancel` now closes its choice with a `finish_reason: "stop"` chunk.
+- A streamed tool call can carry incomplete arguments (the stream then ends
+  `stop` or `length`, never `tool_calls`) or the model's own invalid JSON in a
+  closed arguments object (ends `tool_calls`); validate the arguments before
+  parsing them.
+- With `include_usage`, every chunk now has a `usage` key, `null` until the
+  usage chunk: test `usage` for non-null, not for presence.
+- `top_logprobs` holds the requested number of alternatives; `logprobs: true`
+  without `top_logprobs` (or with 0) used to send one per token, now `[]`.
+
 **`--ov-config KEY=VALUE`** forwards any plugin property to OpenVINO verbatim,
 alongside the typed `--ov-*` flags — the escape hatch for knobs without a
 dedicated flag (`--ov-config KV_CACHE_PRECISION=u8`,

@@ -4,7 +4,12 @@ export type ChatStats = {
   ttftSeconds: number | null;
   /** Wall-clock elapsed since request send, in seconds. */
   elapsedSeconds: number;
-  /** Decode tokens/sec (excludes TTFT — measures decode throughput). */
+  /**
+   * Tokens/sec. Decode rate after the first chunk (tokens after the first,
+   * over elapsed − TTFT) when the stream shows per-token timing; else the
+   * whole-request rate (tokens / elapsed, TTFT included), e.g. a reply that
+   * arrives in one chunk or a server that reports only a final count.
+   */
   tokensPerSecond: number | null;
 };
 
