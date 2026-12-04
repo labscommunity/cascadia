@@ -928,7 +928,10 @@ fn is_control_ack(_: &WireTensor) -> bool {
 /// A std mutex, never held across an await.
 type OwedAcks = std::sync::Mutex<std::collections::VecDeque<u8>>;
 
-/// At most this many owed acks are remembered; past it the oldest is dropped (and warned about).
+/// At most this many owed acks are remembered. On a full queue the NEW ack is not tracked (and is
+/// warned about): the front is the ack that arrives first, so dropping it would make that ack
+/// abandon the rest. The untracked ack then arrives as a stray, which an exchange reports through
+/// `owe_unanswered_ack` and a token read through its loud decode error.
 #[cfg(feature = "kv_coord")]
 const OWED_ACKS_CAP: usize = 8;
 
@@ -941,13 +944,13 @@ fn lock_owed(owed: &OwedAcks) -> std::sync::MutexGuard<'_, std::collections::Vec
 fn owe_control_ack(owed: &OwedAcks, opcode: u8) {
     let mut q = lock_owed(owed);
     if q.len() >= OWED_ACKS_CAP {
-        let dropped = q.pop_front();
         warn!(
             event = "ov_owed_ctrl_ack_overflow",
-            dropped = ?dropped,
+            opcode,
             cap = OWED_ACKS_CAP,
-            "too many owed control acks; forgetting the oldest"
+            "too many owed control acks; this one is not tracked"
         );
+        return;
     }
     q.push_back(opcode);
 }
@@ -982,7 +985,7 @@ fn skip_late_control_ack(t: &WireTensor, owed: &OwedAcks, reader: &str) -> bool 
             );
             return true;
         }
-        info!(
+        warn!(
             event = "ov_owed_ctrl_ack_abandoned",
             opcode = front,
             got = op,
@@ -4468,7 +4471,14 @@ async fn recv_control_ack(
             Err(cascadia_transport::TransportError::FrameStartTimeout(_)) => {
                 return Err(timed_out())
             }
-            Err(e) => return Err(EngineError::Backend(e.to_string())),
+            Err(e) => {
+                // A non-fatal error leaves the link open, so this exchange's ack may still
+                // arrive: owe it. A dropped socket will never deliver it, so owe nothing.
+                if g.is_connected() {
+                    owe_control_ack(owed, own_ack);
+                }
+                return Err(EngineError::Backend(e.to_string()));
+            }
         };
         if skip_late_control_ack(&t, owed, what) {
             continue;
@@ -7001,6 +7011,22 @@ mod tests {
         assert_eq!(tok, 42);
         assert!(owed_now(&owed).is_empty());
         tail.await.unwrap();
+    }
+
+    /// A full owed queue keeps its front (the ack that arrives first) and does not track the new
+    /// ack, so the acks already owed still match in order.
+    #[cfg(feature = "kv_coord")]
+    #[test]
+    fn a_full_owed_queue_keeps_its_front_and_drops_the_new_ack() {
+        let owed = OwedAcks::default();
+        for _ in 0..OWED_ACKS_CAP {
+            owe_control_ack(&owed, OPCODE_RESTORE_ACK);
+        }
+        owe_control_ack(&owed, OPCODE_ABORT_ACK);
+        assert_eq!(owed_now(&owed), vec![OPCODE_RESTORE_ACK; OWED_ACKS_CAP]);
+        let late = WireTensor::new(WireDType::I8, [1, 1, 2], vec![OPCODE_RESTORE_ACK, 1]);
+        assert!(skip_late_control_ack(&late, &owed, "test"));
+        assert_eq!(owed_now(&owed).len(), OWED_ACKS_CAP - 1);
     }
 
     #[cfg(feature = "kv_coord")]
