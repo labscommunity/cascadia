@@ -931,6 +931,14 @@ const COLD_COST_MIN_PROMPT_TOKENS: usize = 64;
 #[cfg(feature = "kv_coord")]
 const HEAD_DOWN_RANK: u16 = 1;
 
+/// A link-rate reading older than this counts as unmeasured, so the next carried RESTORE goes warm
+/// (`warm_unmeasured`) and measures the link again. Without it a reading that chose cold would be
+/// permanent: a cold turn sends no carried RESTORE, so nothing would ever re-measure the link. One
+/// bad reading (a timed-out ack wait, see `timed_restore_exchange`) or a link that has since got
+/// faster then costs at most one slow warm move per 10 minutes per chain.
+#[cfg(feature = "kv_coord")]
+const LINK_RATE_MAX_AGE: Duration = Duration::from_secs(600);
+
 /// An exponentially weighted moving average (α = [`WARM_COST_EWMA_ALPHA`]). Empty until the first
 /// sample, which sets the value outright; each later sample moves it halfway towards itself.
 #[cfg(feature = "kv_coord")]
@@ -941,14 +949,16 @@ struct Ewma(Option<f64>);
 impl Ewma {
     /// Blend in `sample`. A non-finite or non-positive sample is ignored: neither a rate nor a
     /// per-token cost can be zero, and one bad sample must not poison the estimate.
-    fn update(&mut self, sample: f64) {
+    /// Returns whether the sample was taken.
+    fn update(&mut self, sample: f64) -> bool {
         if !sample.is_finite() || sample <= 0.0 {
-            return;
+            return false;
         }
         self.0 = Some(match self.0 {
             None => sample,
             Some(v) => v + WARM_COST_EWMA_ALPHA * (sample - v),
         });
+        true
     }
 
     fn value(&self) -> Option<f64> {
@@ -956,10 +966,71 @@ impl Ewma {
     }
 }
 
-/// The head's smoothed downstream link rate in bytes/s, written by [`timed_restore_exchange`]. A std
-/// mutex (never held across an await) because the exchange runs inside `block_on(&self)`.
+/// The head's smoothed downstream link rate in bytes/s and when it was last updated. A reading
+/// older than [`LINK_RATE_MAX_AGE`] counts as unmeasured, and the next sample after that starts a
+/// new average rather than blending with the stale one.
 #[cfg(feature = "kv_coord")]
-type LinkRate = std::sync::Mutex<Ewma>;
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+struct LinkReading {
+    rate: Ewma,
+    updated_at: Option<std::time::Instant>,
+}
+
+#[cfg(feature = "kv_coord")]
+impl LinkReading {
+    fn record(&mut self, sample: f64, now: std::time::Instant) {
+        if self.fresh(now).is_none() {
+            self.rate = Ewma::default();
+        }
+        if self.rate.update(sample) {
+            self.updated_at = Some(now);
+        }
+    }
+
+    /// The rate, unless it is unmeasured or older than [`LINK_RATE_MAX_AGE`] at `now`.
+    fn fresh(&self, now: std::time::Instant) -> Option<f64> {
+        let at = self.updated_at?;
+        if now.saturating_duration_since(at) > LINK_RATE_MAX_AGE {
+            return None;
+        }
+        self.rate.value()
+    }
+}
+
+/// The head's [`LinkReading`], written by [`timed_restore_exchange`]. A std mutex (never held
+/// across an await) because the exchange runs inside `block_on(&self)`.
+#[cfg(feature = "kv_coord")]
+type LinkRate = std::sync::Mutex<LinkReading>;
+
+/// The head's smoothed cold prefill cost (ms per prompt token) and the prompt length of the latest
+/// sample. Per-token cost is not flat in prompt length, so the estimate is only applied to a prefix
+/// of comparable length: within [half, double] the latest sample's prompt length. Keeping only the
+/// latest length (not a per-length table) is deliberate: conversations on one chain tend to grow
+/// gradually, so the latest cold turn is the best guide, and outside the window the head simply
+/// stays warm, as it did before this choice existed.
+#[cfg(feature = "kv_coord")]
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+struct ColdCost {
+    ms_per_token: Ewma,
+    last_prompt_tokens: usize,
+}
+
+#[cfg(feature = "kv_coord")]
+impl ColdCost {
+    fn record(&mut self, ms_per_token: f64, prompt_tokens: usize) {
+        if self.ms_per_token.update(ms_per_token) {
+            self.last_prompt_tokens = prompt_tokens;
+        }
+    }
+
+    /// The per-token cost, if measured on a prompt within [`prefix_tokens`/2, 2·`prefix_tokens`].
+    fn for_prefix(&self, prefix_tokens: usize) -> Option<f64> {
+        let n = self.last_prompt_tokens;
+        (n.saturating_mul(2) >= prefix_tokens && n <= prefix_tokens.saturating_mul(2))
+            .then_some(())
+            .and(self.ms_per_token.value())
+    }
+}
 
 /// One link-rate sample (bytes/s) from a RESTORE frame of `frame_bytes` whose ack came back (or
 /// whose ack wait ran out) `elapsed` after the send began. `None` for a frame under
@@ -973,12 +1044,19 @@ fn link_rate_sample(frame_bytes: usize, elapsed: Duration) -> Option<f64> {
 }
 
 /// One cold-prefill cost sample (ms per prompt token) from a finished turn. `None` unless the turn
-/// was fully cold (`warm_prefix == 0`) with at least [`COLD_COST_MIN_PROMPT_TOKENS`] prompt tokens.
+/// was fully cold (`warm_prefix == 0`) with at least [`COLD_COST_MIN_PROMPT_TOKENS`] prompt tokens,
+/// and started with no control ack still owed: a late ack means the downstream was still working
+/// through an earlier frame (e.g. a big RESTORE), which inflates this turn's prefill time.
 ///
 /// Pure, for testing.
 #[cfg(feature = "kv_coord")]
-fn cold_cost_sample(warm_prefix: usize, prompt_tokens: usize, prefill: Duration) -> Option<f64> {
-    (warm_prefix == 0 && prompt_tokens >= COLD_COST_MIN_PROMPT_TOKENS)
+fn cold_cost_sample(
+    warm_prefix: usize,
+    prompt_tokens: usize,
+    prefill: Duration,
+    acks_owed_at_start: bool,
+) -> Option<f64> {
+    (warm_prefix == 0 && prompt_tokens >= COLD_COST_MIN_PROMPT_TOKENS && !acks_owed_at_start)
         .then(|| prefill.as_secs_f64() * 1000.0 / prompt_tokens as f64)
 }
 
@@ -990,8 +1068,11 @@ enum WarmChoice {
     Warm,
     /// Both sides measured and the transfer is estimated slower: skip the warm resume.
     Cold,
-    /// The link rate or the cold cost is not measured yet: warm, as before this choice existed.
+    /// The link rate or the cold cost is not measured (or stale, or from a prompt of another
+    /// length): warm, as before this choice existed.
     WarmUnmeasured,
+    /// Plane mode is in effect for the turn: no choice is made, warm as before (logged only).
+    WarmPlane,
 }
 
 #[cfg(feature = "kv_coord")]
@@ -1001,6 +1082,7 @@ impl WarmChoice {
             Self::Warm => "warm",
             Self::Cold => "cold",
             Self::WarmUnmeasured => "warm_unmeasured",
+            Self::WarmPlane => "warm_plane",
         }
     }
 }
@@ -1042,6 +1124,48 @@ fn choose_warm_or_cold(
         transfer_est_ms: transfer_ms.unwrap_or(0.0).round() as u64,
         cold_est_ms: cold_ms.unwrap_or(0.0).round() as u64,
     }
+}
+
+/// The head's warm-or-cold step for one turn, before any state is applied: peek the downstream
+/// slice this turn's RESTORE would carry, choose (see [`choose_warm_or_cold`]) and log
+/// `ov_warm_choice`. On a cold choice the turn's stashed slice(s) are dropped, so no orphan is left
+/// to satisfy a later RESTORE's single-slot fallback. `None` (and no log) when no slice would be
+/// carried: the same-chain path sends a bare RESTORE, with no big transfer to weigh. In plane mode
+/// (`plane_turn`) nothing is decided: the choice is logged as `warm_plane` and nothing is dropped.
+#[cfg(feature = "kv_coord")]
+fn decide_carried_restore(
+    kv: &mut crate::kv_coordination::OvKvCache,
+    epoch: u64,
+    prefix_tokens: usize,
+    plane_turn: bool,
+    link: &LinkReading,
+    cold: &ColdCost,
+    now: std::time::Instant,
+) -> Option<WarmEstimate> {
+    let carried_bytes = kv.peek_downstream_len(epoch, HEAD_DOWN_RANK)?;
+    let link_bytes_per_s = link.fresh(now);
+    let mut est = choose_warm_or_cold(
+        carried_bytes,
+        link_bytes_per_s,
+        cold.for_prefix(prefix_tokens),
+        prefix_tokens,
+    );
+    if plane_turn {
+        est.choice = WarmChoice::WarmPlane;
+    }
+    info!(
+        carried_bytes,
+        link_bytes_per_s = link_bytes_per_s.unwrap_or(0.0).round() as u64,
+        transfer_est_ms = est.transfer_est_ms,
+        cold_est_ms = est.cold_est_ms,
+        prefix_tokens,
+        choice = est.choice.as_str(),
+        "ov_warm_choice"
+    );
+    if est.choice == WarmChoice::Cold {
+        kv.discard_downstream_for_restore(epoch, HEAD_DOWN_RANK);
+    }
+    Some(est)
 }
 
 /// Whether `t` is a CAPTURE/RESTORE/ABORT ack: I8 (no token or hidden frame is) with an ack opcode.
@@ -1714,6 +1838,11 @@ struct ActiveTask {
     /// and including the first generated token). TTFT proxy for the task-done
     /// log; also splits decode tok/s out of the blended rate.
     t_prefill: std::time::Duration,
+    /// Whether a control ack was still owed on the downstream link when this task became active:
+    /// the downstream was then still busy with an earlier frame, so this turn's prefill time is
+    /// not a clean cold-cost sample.
+    #[cfg(feature = "kv_coord")]
+    acks_owed_at_start: bool,
 }
 
 pub struct OvRuntimeEngine {
@@ -1820,7 +1949,7 @@ pub struct OvRuntimeEngine {
     /// Head: smoothed cold prefill cost (ms per prompt token), measured by fully cold turns of at
     /// least `COLD_COST_MIN_PROMPT_TOKENS` tokens. The other side of the warm-or-cold choice.
     #[cfg(feature = "kv_coord")]
-    cold_prefill_ms_per_token: Ewma,
+    cold_prefill_cost: ColdCost,
 }
 
 impl OvRuntimeEngine {
@@ -2452,9 +2581,9 @@ impl OvRuntimeEngine {
                     let plane_turn = self.plane_restore && plane_pulled;
                     // A RESTORE carrying the downstream slice may cost more on a slow link than a
                     // cold reprefill of the prefix: then skip the warm resume before touching state.
-                    let skip_warm = multi && !plane_turn && {
+                    let skip_warm = multi && {
                         let epoch = crate::kv_coordination::synth_epoch(&prompt_i32[..len]);
-                        self.skip_carried_warm_restore(epoch, len)
+                        self.skip_carried_warm_restore(epoch, len, plane_turn)
                     };
                     if !skip_warm {
                         match self.runtime.set_state_blob(&blob) {
@@ -2575,6 +2704,8 @@ impl OvRuntimeEngine {
                 t_alpha_compute: std::time::Duration::ZERO,
                 t_wire: std::time::Duration::ZERO,
                 t_prefill: std::time::Duration::ZERO,
+                #[cfg(feature = "kv_coord")]
+                acks_owed_at_start: !lock_owed(&self.control_acks_owed).is_empty(),
             });
         }
 
@@ -3475,8 +3606,10 @@ impl OvRuntimeEngine {
                 active.warm_prefix,
                 active.prompt_ids.len(),
                 active.t_prefill,
+                active.acks_owed_at_start,
             ) {
-                self.cold_prefill_ms_per_token.update(sample);
+                self.cold_prefill_cost
+                    .record(sample, active.prompt_ids.len());
             }
             if std::env::var("CASCADIA_PERF_DUMP").is_ok_and(|v| v == "1") {
                 dump_decode_profile(&self.runtime);
@@ -4767,11 +4900,15 @@ async fn restore_exchange(
 }
 
 /// [`restore_exchange`], timed: a frame of at least [`LINK_RATE_MIN_FRAME_BYTES`] records a
-/// link-rate sample (frame bytes ÷ time from before the send to the ack) into `link_rate`. A
-/// timed-out ack wait records bytes ÷ elapsed too: the frame may not have fully arrived by then, so
-/// that sample over-states the true rate, which can only bias the warm-or-cold choice towards warm
-/// (today's behaviour), never wrongly towards cold. Any other failure (send error, broken link, a
-/// frame that is not the ack) records nothing, since its time says nothing about throughput.
+/// link-rate sample (frame bytes ÷ time from before the send to the ack) into `link_rate`. The
+/// time covers the downstream's read and apply as well as the wire, which is what a warm move costs.
+///
+/// A timed-out ack wait records bytes ÷ elapsed too, so that a very slow link learns to go cold.
+/// That sample is always below 1 MiB/s whatever the link's speed (elapsed ≥ the budget, which
+/// allows 1 s per MiB on top of a fixed floor), so a single stall on a fast link with a slow tail
+/// can also push the reading towards cold. [`LINK_RATE_MAX_AGE`] bounds that: the reading expires
+/// and the next carried move re-measures. Any other failure (send error, broken link, a frame that
+/// is not the ack) records nothing, since its time says nothing about throughput.
 #[cfg(feature = "kv_coord")]
 async fn timed_restore_exchange(
     downstream: &Arc<tokio::sync::Mutex<ActivationClient>>,
@@ -4786,14 +4923,15 @@ async fn timed_restore_exchange(
     let timed_out = matches!(&res, Err(e) if e.to_string().contains("RESTORE ack timed out"));
     if res.is_ok() || timed_out {
         if let Some(sample) = link_rate_sample(frame.data.len(), elapsed) {
+            let now = std::time::Instant::now();
             let mut g = link_rate.lock().unwrap_or_else(|e| e.into_inner());
-            g.update(sample);
+            g.record(sample, now);
             info!(
                 frame_bytes = frame.data.len(),
                 elapsed_ms = elapsed.as_millis() as u64,
                 timed_out,
                 sample_bytes_per_s = sample.round() as u64,
-                link_bytes_per_s = g.value().unwrap_or(0.0).round() as u64,
+                link_bytes_per_s = g.fresh(now).unwrap_or(0.0).round() as u64,
                 "ov_restore_link_rate"
             );
         }
@@ -4940,45 +5078,33 @@ impl OvRuntimeEngine {
         ))
     }
 
-    /// Head, multi-stage, chain mode: decide whether to skip this turn's warm resume because its
-    /// RESTORE would carry a downstream slice that is estimated to take longer to ship than
-    /// re-prefilling the `prefix_tokens` matched prefix cold (see `choose_warm_or_cold`). Returns
-    /// `true` to skip; it has then already dropped this turn's stashed downstream slice(s), so no
-    /// orphan is left to satisfy a later RESTORE's single-slot fallback. Without a carried slice
-    /// (the same-chain path, a bare RESTORE) there is no big transfer: never skips, logs nothing.
+    /// Head, multi-stage: whether to skip this turn's warm resume because its RESTORE would carry a
+    /// downstream slice that is estimated to take longer to ship than re-prefilling the
+    /// `prefix_tokens` matched prefix cold (see [`decide_carried_restore`], which also drops the
+    /// slice on a skip). Never skips in plane mode or without a carried slice.
     ///
     /// The skip sends no RESTORE and no ABORT: a downstream rank arms warm only inside its
     /// `OPCODE_RESTORE` handler, so with no RESTORE this turn nothing below is armed by it.
-    fn skip_carried_warm_restore(&mut self, epoch: u64, prefix_tokens: usize) -> bool {
-        let Some(carried_bytes) = self.kv.peek_downstream_len(epoch, HEAD_DOWN_RANK) else {
-            return false;
-        };
-        let link = self
+    fn skip_carried_warm_restore(
+        &mut self,
+        epoch: u64,
+        prefix_tokens: usize,
+        plane_turn: bool,
+    ) -> bool {
+        let link = *self
             .restore_link_rate
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .value();
-        let est = choose_warm_or_cold(
-            carried_bytes,
-            link,
-            self.cold_prefill_ms_per_token.value(),
+            .unwrap_or_else(|e| e.into_inner());
+        decide_carried_restore(
+            &mut self.kv,
+            epoch,
             prefix_tokens,
-        );
-        info!(
-            carried_bytes,
-            link_bytes_per_s = link.unwrap_or(0.0).round() as u64,
-            transfer_est_ms = est.transfer_est_ms,
-            cold_est_ms = est.cold_est_ms,
-            prefix_tokens,
-            choice = est.choice.as_str(),
-            "ov_warm_choice"
-        );
-        if est.choice != WarmChoice::Cold {
-            return false;
-        }
-        self.kv
-            .discard_downstream_for_restore(epoch, HEAD_DOWN_RANK);
-        true
+            plane_turn,
+            &link,
+            &self.cold_prefill_cost,
+            std::time::Instant::now(),
+        )
+        .is_some_and(|est| est.choice == WarmChoice::Cold)
     }
 
     /// Head/middle → downstream: `ABORT` (reset cold + clear warm); await ACK. Best-effort.
@@ -6015,7 +6141,7 @@ impl Builder for OvRuntimeBuilder {
             #[cfg(feature = "kv_coord")]
             restore_link_rate: LinkRate::default(),
             #[cfg(feature = "kv_coord")]
-            cold_prefill_ms_per_token: Ewma::default(),
+            cold_prefill_cost: ColdCost::default(),
         }))
     }
 }
@@ -7923,16 +8049,155 @@ mod tests {
 
     #[cfg(feature = "kv_coord")]
     #[test]
-    fn cold_cost_sample_ignores_warm_turns_and_short_prompts() {
+    fn cold_cost_sample_ignores_warm_turns_short_prompts_and_owed_acks() {
         let prefill = Duration::from_millis(5_480);
-        assert_eq!(cold_cost_sample(0, 1_481, prefill), Some(5_480.0 / 1_481.0));
-        assert_eq!(cold_cost_sample(1, 1_481, prefill), None, "warm turn");
         assert_eq!(
-            cold_cost_sample(0, COLD_COST_MIN_PROMPT_TOKENS - 1, prefill),
+            cold_cost_sample(0, 1_481, prefill, false),
+            Some(5_480.0 / 1_481.0)
+        );
+        assert_eq!(
+            cold_cost_sample(1, 1_481, prefill, false),
+            None,
+            "warm turn"
+        );
+        assert_eq!(
+            cold_cost_sample(0, COLD_COST_MIN_PROMPT_TOKENS - 1, prefill, false),
             None,
             "short prompt"
         );
-        assert!(cold_cost_sample(0, COLD_COST_MIN_PROMPT_TOKENS, prefill).is_some());
+        assert!(cold_cost_sample(0, COLD_COST_MIN_PROMPT_TOKENS, prefill, false).is_some());
+        assert_eq!(
+            cold_cost_sample(0, 1_481, prefill, true),
+            None,
+            "a turn that started with a control ack owed"
+        );
+    }
+
+    /// The link-rate reading expires after `LINK_RATE_MAX_AGE`; a sample after that starts anew.
+    #[cfg(feature = "kv_coord")]
+    #[test]
+    fn link_reading_expires_after_max_age() {
+        let t0 = std::time::Instant::now();
+        let mut r = LinkReading::default();
+        assert_eq!(r.fresh(t0), None);
+        r.record(1e6, t0);
+        assert_eq!(r.fresh(t0), Some(1e6));
+        assert_eq!(
+            r.fresh(t0 + LINK_RATE_MAX_AGE),
+            Some(1e6),
+            "fresh at the limit"
+        );
+        let stale = t0 + LINK_RATE_MAX_AGE + Duration::from_secs(1);
+        assert_eq!(r.fresh(stale), None, "stale past the limit");
+        // A bad sample neither refreshes nor changes it.
+        r.record(0.0, t0 + Duration::from_secs(1));
+        assert_eq!(r.fresh(stale), None);
+        // A sample after expiry starts a new average, not a blend with the stale one.
+        r.record(8e6, stale);
+        assert_eq!(r.fresh(stale), Some(8e6));
+        // A sample within the age blends.
+        r.record(4e6, stale + Duration::from_secs(1));
+        assert_eq!(r.fresh(stale + Duration::from_secs(1)), Some(6e6));
+    }
+
+    /// The cold estimate is used only for a prefix within [half, double] the sample's prompt length.
+    #[cfg(feature = "kv_coord")]
+    #[test]
+    fn cold_cost_applies_only_to_a_comparable_prefix() {
+        let mut c = ColdCost::default();
+        assert_eq!(c.for_prefix(1_000), None);
+        c.record(3.7, 1_000);
+        assert_eq!(c.for_prefix(1_000), Some(3.7));
+        assert_eq!(c.for_prefix(500), Some(3.7), "sample at double the prefix");
+        assert_eq!(c.for_prefix(2_000), Some(3.7), "sample at half the prefix");
+        assert_eq!(
+            c.for_prefix(499),
+            None,
+            "sample more than double the prefix"
+        );
+        assert_eq!(
+            c.for_prefix(2_001),
+            None,
+            "sample less than half the prefix"
+        );
+        // The latest sample's length is the reference.
+        c.record(5.0, 4_000);
+        assert_eq!(c.for_prefix(1_000), None);
+        assert!((c.for_prefix(4_000).unwrap() - 4.35).abs() < 1e-9);
+    }
+
+    /// A cache with one downstream slice of `bytes` stashed for `epoch` (rank 1).
+    #[cfg(feature = "kv_coord")]
+    fn cache_with_slice(epoch: u64, bytes: usize) -> crate::kv_coordination::OvKvCache {
+        let mut kv = crate::kv_coordination::OvKvCache::default();
+        kv.stash_downstream(epoch, HEAD_DOWN_RANK, vec![0u8; bytes]);
+        kv
+    }
+
+    /// The head's per-turn step: a cold choice drops the stash; warm, warm_unmeasured and
+    /// warm_plane leave it; no carried slice decides nothing.
+    #[cfg(feature = "kv_coord")]
+    #[test]
+    fn decide_carried_restore_drops_the_slice_only_on_a_cold_choice() {
+        let now = std::time::Instant::now();
+        let mut slow = LinkReading::default();
+        slow.record(2.8e6, now);
+        let mut fast = LinkReading::default();
+        fast.record(100e6, now);
+        let mut cold = ColdCost::default();
+        cold.record(3.7, 1_481);
+        let bytes = 8 << 20; // 8 MiB
+
+        // Cold: 8 MiB at 2.8 MB/s (~3.0 s) vs 3.7 ms x 750 tokens (~2.8 s).
+        let mut kv = cache_with_slice(7, bytes);
+        let est = decide_carried_restore(&mut kv, 7, 750, false, &slow, &cold, now).unwrap();
+        assert_eq!(est.choice, WarmChoice::Cold);
+        assert_eq!(kv.downstream_len(), 0, "a cold choice drops the slice");
+
+        // Warm: the same slice on a fast link (~84 ms).
+        let mut kv = cache_with_slice(7, bytes);
+        let est = decide_carried_restore(&mut kv, 7, 750, false, &fast, &cold, now).unwrap();
+        assert_eq!(est.choice, WarmChoice::Warm);
+        assert_eq!(kv.peek_downstream_len(7, HEAD_DOWN_RANK), Some(bytes));
+
+        // Unmeasured link.
+        let mut kv = cache_with_slice(7, bytes);
+        let est =
+            decide_carried_restore(&mut kv, 7, 750, false, &LinkReading::default(), &cold, now)
+                .unwrap();
+        assert_eq!(est.choice, WarmChoice::WarmUnmeasured);
+        assert_eq!(kv.downstream_len(), 1);
+
+        // Expired link reading: unmeasured, so warm and the move re-measures.
+        let later = now + LINK_RATE_MAX_AGE + Duration::from_secs(1);
+        let mut kv = cache_with_slice(7, bytes);
+        let est = decide_carried_restore(&mut kv, 7, 750, false, &slow, &cold, later).unwrap();
+        assert_eq!(est.choice, WarmChoice::WarmUnmeasured);
+        assert_eq!(est.transfer_est_ms, 0);
+        assert_eq!(kv.downstream_len(), 1);
+
+        // Cold sample from a prompt outside [prefix/2, 2 x prefix]: unmeasured.
+        let mut kv = cache_with_slice(7, bytes);
+        let est = decide_carried_restore(&mut kv, 7, 100, false, &slow, &cold, now).unwrap();
+        assert_eq!(est.choice, WarmChoice::WarmUnmeasured);
+        assert_eq!(est.cold_est_ms, 0);
+        assert_eq!(kv.downstream_len(), 1);
+
+        // Plane mode: no choice, nothing dropped, even where chain mode would go cold.
+        let mut kv = cache_with_slice(7, bytes);
+        let est = decide_carried_restore(&mut kv, 7, 750, true, &slow, &cold, now).unwrap();
+        assert_eq!(est.choice, WarmChoice::WarmPlane);
+        assert_eq!(est.choice.as_str(), "warm_plane");
+        assert_eq!(kv.downstream_len(), 1);
+
+        // No carried slice (same-chain bare RESTORE): nothing decided, nothing touched.
+        let mut kv = cache_with_slice(8, bytes);
+        kv.stash_downstream(9, HEAD_DOWN_RANK, vec![0u8; bytes]);
+        assert_eq!(
+            decide_carried_restore(&mut kv, 7, 750, false, &slow, &cold, now),
+            None
+        );
+        assert_eq!(kv.downstream_len(), 2);
     }
 
     /// A RESTORE frame carrying `blob_bytes` past the opcode and epoch.
@@ -7983,18 +8248,23 @@ mod tests {
             .await
             .unwrap();
         assert!(ok);
-        let first = lock_link_rate(&rate).expect("a carried RESTORE records a rate");
-        assert!(first > 0.0);
+        assert!(lock_link_rate(&rate).expect("a carried RESTORE records a rate") > 0.0);
 
-        let err =
-            timed_restore_exchange(&downstream, &frame, Duration::from_millis(50), &owed, &rate)
-                .await
-                .unwrap_err();
+        // Timed out: the sample is bytes / elapsed, where budget <= elapsed <= the call's time.
+        let timeout_rate = LinkRate::default();
+        let short = Duration::from_millis(50);
+        let t0 = std::time::Instant::now();
+        let err = timed_restore_exchange(&downstream, &frame, short, &owed, &timeout_rate)
+            .await
+            .unwrap_err();
+        let outer = t0.elapsed();
         assert!(err.to_string().contains("RESTORE ack timed out"), "{err}");
-        let after = lock_link_rate(&rate).unwrap();
-        assert_ne!(
-            after, first,
-            "a timed-out carried RESTORE records bytes / elapsed too"
+        let got = lock_link_rate(&timeout_rate).expect("a timed-out carried RESTORE records");
+        let bytes = frame.data.len() as f64;
+        let (lo, hi) = (bytes / outer.as_secs_f64(), bytes / short.as_secs_f64());
+        assert!(
+            got >= lo * 0.999 && got <= hi * 1.001,
+            "sample {got} not bytes / elapsed in [{lo}, {hi}]"
         );
         let _ = hold.send(());
         tail.await.unwrap();
@@ -8002,6 +8272,6 @@ mod tests {
 
     #[cfg(feature = "kv_coord")]
     fn lock_link_rate(rate: &LinkRate) -> Option<f64> {
-        rate.lock().unwrap().value()
+        rate.lock().unwrap().fresh(std::time::Instant::now())
     }
 }
