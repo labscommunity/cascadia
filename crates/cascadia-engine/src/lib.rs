@@ -344,6 +344,33 @@ impl EngineFailure {
     }
 }
 
+/// The synchronous refusals of an engine's [`Engine::submit`], checked without the engine lock.
+/// See [`Engine::submit_admission`].
+pub trait SubmitAdmission: Send + Sync {
+    /// `Err` exactly when [`Engine::submit`] would refuse `task` for the task itself (not for the
+    /// engine's queue being full, which the engine reports when the task reaches it).
+    fn check(&self, task: &GenerationTask) -> EngineResult<()>;
+
+    /// The engine's own pending cap and how many tasks hold a place against it now, if it has one.
+    /// The runner refuses a submit with [`EngineError::QueueFull`] before queueing it once the
+    /// engine's pending tasks plus the runner's queued ones would reach `cap`, so a refusal the
+    /// engine would make at drain time still reaches the caller before any response starts.
+    /// Default `None`: the runner's own queue bound is the only one checked. Read without the
+    /// engine lock, so the engine keeps it current in `submit`, `step` and `cancel`.
+    fn pending_load(&self) -> Option<PendingLoad> {
+        None
+    }
+}
+
+/// See [`SubmitAdmission::pending_load`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingLoad {
+    /// Tasks the engine holds against its cap now.
+    pub pending: usize,
+    /// The engine's pending cap: its `submit` refuses a task with this many pending.
+    pub cap: usize,
+}
+
 pub trait Engine: Send {
     /// One short forward to compile kernels and warm device caches.
     fn warmup(&mut self);
@@ -434,6 +461,20 @@ pub trait Engine: Send {
     /// [`InflightCancel::begin`] / [`InflightCancel::end`] and polls [`InflightCancel::cancelled`]
     /// in between. `&self` because the handle is shared, not engine state.
     fn inflight_cancel(&self) -> Option<std::sync::Arc<InflightCancel>> {
+        None
+    }
+
+    /// The checks [`Self::submit`] would refuse a task on, runnable without the engine lock.
+    /// Default `None`: the runner hands every submit to the engine under its lock, waiting out a
+    /// running `step()`, so each refusal reaches the caller before any response starts. An engine
+    /// that holds the lock for a whole generation returns one; the runner then queues a submit
+    /// that finds the engine busy, after `check` passes, and hands it to the engine at the next
+    /// lock acquisition. Grabbed once at engine load, like [`Self::inflight_cancel`].
+    ///
+    /// An engine that returns one must keep [`Self::submit`] cheap and non-blocking (a push onto
+    /// its queue): the runner calls it under its buffers lock, so that a cap check sees each task
+    /// exactly once, and a slow submit there would stall chunk delivery to every stream.
+    fn submit_admission(&self) -> Option<std::sync::Arc<dyn SubmitAdmission>> {
         None
     }
 

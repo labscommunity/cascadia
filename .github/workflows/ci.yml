@@ -113,6 +113,7 @@ jobs:
           fi
           echo "OV_VERSION $OV_VERSION (release.yml agrees)"
           python3 -m unittest scripts/test_ov_sdk.py
+          python3 -m unittest scripts/test_ov_genai_stream_check.py
 
       - name: Elastic backing-dir guard tests
         # The conformance suite needs a model and an OpenVINO build, so CI

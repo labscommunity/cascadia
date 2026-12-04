@@ -13,16 +13,18 @@
 //! short greedy decodes, which inflates reported tok/s).
 
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use cascadia_engine::{
-    Builder, Engine, EngineError, EngineResult, InflightCancel, LoadStream, OneShotStop, VisibleArm,
+    Builder, Engine, EngineError, EngineResult, InflightCancel, LoadStream, PendingLoad,
+    SubmitAdmission,
 };
 use cascadia_ov_genai_shim::{
     CbFinish, CbHandle, CbPipeline, CbRead, CbSchedulerConfig, CbStatus, Error as OvError,
-    GenConfig, GenResult, LlmPipeline, PluginConfig, PollAction,
+    GenConfig, GenResult, LlmPipeline, PluginConfig, PollFn, StandaloneTokenizer,
 };
 use cascadia_types::{
     Chunk, FinishReason, GenerationTask, LoadProgress, PeerLayout, SamplingParams, ShardSpec,
@@ -30,6 +32,11 @@ use cascadia_types::{
 };
 use futures::stream;
 use tracing::{info, warn};
+
+use crate::genai_worker::{
+    lock_pipe, run_job, Done, Event, GenJob, GenParams, Job, Outcome, Recv, SharedPipe,
+    StatefulWorker,
+};
 
 pub struct OvGenaiBuilder {
     pub model_path: String,
@@ -61,8 +68,17 @@ pub struct OvGenaiBuilder {
     /// true; off when the server has a marker dialect, whose filtered text is
     /// not what the engine sees (the CLI decides).
     pub engine_stop_check: bool,
+    /// Stream the stateful path: hand out each streamer write's text as it
+    /// is generated (see the `stream_writes` method). Off by default.
+    pub stream_writes: bool,
     pipe: Option<Box<dyn StatefulPipe>>,
+    /// The stateful engine's [`PromptCounter`] tokenizer, loaded beside
+    /// `pipe` (`None`: it failed to load, and `submit` counts through the pipe).
+    prompt_tok: Option<Box<dyn TokenCount>>,
     cb_pipe: Option<CbPipeline>,
+    /// The shard's `model_id` from `load`: the `model` label of the engine's
+    /// own metrics.
+    model_id: String,
 }
 
 impl Default for OvGenaiBuilder {
@@ -89,8 +105,11 @@ impl OvGenaiBuilder {
             prompt_token_limit: 0,
             context_window: None,
             engine_stop_check: true,
+            stream_writes: false,
             pipe: None,
+            prompt_tok: None,
             cb_pipe: None,
+            model_id: String::new(),
         }
     }
 
@@ -98,6 +117,23 @@ impl OvGenaiBuilder {
     /// match (see [`Self::engine_stop_check`]).
     pub fn with_engine_stop_check(mut self, on: bool) -> Self {
         self.engine_stop_check = on;
+        self
+    }
+
+    /// Stream the default (stateful) path. On, `step()` returns the text as
+    /// token chunks while the generation runs, one streamer write late (only
+    /// text two consecutive decodes agree on)
+    /// (on a thread that owns the pipeline), a zero-token progress chunk
+    /// when nothing new came within [`STEP_POLL`], and a final chunk with
+    /// the rest of the answer and its `completion_tokens`. The deltas plus
+    /// the final's text are the answer the non-streamed path returns. Off,
+    /// the whole answer comes on one final chunk, as before. `--cb` streams
+    /// either way. A task whose client does not stream
+    /// ([`GenerationTask::client_streams`] false) gets that one final chunk
+    /// with the exact answer either way (it still runs on the worker, with
+    /// progress chunks while it waits).
+    pub fn stream_writes(mut self, on: bool) -> Self {
+        self.stream_writes = on;
         self
     }
 
@@ -247,6 +283,7 @@ impl Builder for OvGenaiBuilder {
                 "ov-genai requires --total 1".into(),
             ));
         }
+        self.model_id = shard.model_id.clone();
         if self.draft_model_path.is_some() && self.prompt_lookup_ngram > 0 {
             return Err(EngineError::InvalidConfig(
                 "--draft-model and --prompt-lookup are mutually exclusive (both set \
@@ -360,6 +397,16 @@ impl Builder for OvGenaiBuilder {
             )));
             LlmPipeline::new(&self.model_path, &self.device, &plugin).map_err(map_ov_err)?
         };
+        // The prompt counter's own tokenizer, loaded as the pipeline loaded
+        // its own, so a queued prompt is counted without touching the
+        // pipeline while it generates.
+        self.prompt_tok = match StandaloneTokenizer::new(&self.model_path, &plugin) {
+            Ok(tok) => Some(Box::new(tok)),
+            Err(e) => {
+                warn!(error = %e, "ov-genai: no separate prompt tokenizer; prompts are counted through the pipeline");
+                None
+            }
+        };
         progress.push(LoadProgress::ready());
 
         self.pipe = Some(Box::new(pipe));
@@ -384,19 +431,18 @@ impl Builder for OvGenaiBuilder {
             }));
         }
         let pipe = self.pipe.ok_or(EngineError::NotLoaded)?;
-        Ok(Box::new(OvGenaiEngine {
-            pipe,
+        let params = GenParams {
             speculative_k: self.speculative_k,
             prompt_lookup_ngram: self.prompt_lookup_ngram,
             prompt_pretemplated: self.prompt_pretemplated,
-            prompt_token_limit,
-            pending: Vec::new(),
             max_tokens_default: 256,
             context_window: self.context_window,
-            inflight: Arc::new(InflightCancel::new()),
             engine_stop_check: self.engine_stop_check,
-            streamer_thread_logged: false,
-        }))
+            stream_text: self.stream_writes,
+        };
+        let mut engine = OvGenaiEngine::new(pipe, self.prompt_tok, params, self.model_id)?;
+        engine.prompt_token_limit = prompt_token_limit;
+        Ok(Box::new(engine))
     }
 }
 
@@ -461,7 +507,11 @@ fn map_ov_err(err: OvError) -> EngineError {
 /// the prompt plus the answer never run past it. Unchanged when either count
 /// is unknown, or when the prompt alone reaches the window (the pipeline
 /// accepted it, so that window is not its real limit).
-fn stateful_max_new(max_new: u32, prompt_tokens: Option<u32>, window: Option<u32>) -> u32 {
+pub(crate) fn stateful_max_new(
+    max_new: u32,
+    prompt_tokens: Option<u32>,
+    window: Option<u32>,
+) -> u32 {
     match (prompt_tokens, window) {
         (Some(prompt), Some(window)) if prompt < window => max_new.min(window - prompt),
         _ => max_new,
@@ -470,7 +520,7 @@ fn stateful_max_new(max_new: u32, prompt_tokens: Option<u32>, window: Option<u32
 
 /// The slice of [`LlmPipeline`] the stateful engine uses: a test seam like
 /// [`CbPipe`], so `step()`'s cancel and stop handling runs without OpenVINO.
-trait StatefulPipe: Send {
+pub(crate) trait StatefulPipe: Send {
     fn count_tokens(&self, text: &str) -> Option<u32>;
     fn generate(&self, prompt: &str, cfg: &GenConfig) -> Result<GenResult, OvError>;
     fn generate_polled(
@@ -478,7 +528,8 @@ trait StatefulPipe: Send {
         prompt: &str,
         cfg: &GenConfig,
         tail_tokens: usize,
-        poll: &mut (dyn FnMut(&str, usize) -> PollAction + Send),
+        stream_text: bool,
+        poll: &mut PollFn<'_>,
     ) -> Result<GenResult, OvError>;
 }
 
@@ -494,9 +545,41 @@ impl StatefulPipe for LlmPipeline {
         prompt: &str,
         cfg: &GenConfig,
         tail_tokens: usize,
-        poll: &mut (dyn FnMut(&str, usize) -> PollAction + Send),
+        stream_text: bool,
+        poll: &mut PollFn<'_>,
     ) -> Result<GenResult, OvError> {
-        LlmPipeline::generate_polled(self, prompt, cfg, tail_tokens, poll)
+        LlmPipeline::generate_polled(self, prompt, cfg, tail_tokens, stream_text, poll)
+    }
+}
+
+/// Counts tokens apart from a [`StatefulPipe`]: a [`StandaloneTokenizer`]
+/// loaded from the pipe's model directory.
+pub(crate) trait TokenCount: Send {
+    fn count_tokens(&self, text: &str) -> Option<u32>;
+}
+
+impl TokenCount for StandaloneTokenizer {
+    fn count_tokens(&self, text: &str) -> Option<u32> {
+        StandaloneTokenizer::count_tokens(self, text)
+    }
+}
+
+/// The stateful engine's prompt counter, usable while a generation holds the
+/// pipe: `submit` (the streaming worker holds the pipe for a whole answer)
+/// and the lock-free [`StatefulAdmission`] count with it. Its tokenizer is
+/// its own, not the pipeline's, so counting never touches the pipeline a
+/// generation is running on.
+struct PromptCounter {
+    /// One caller at a time: a shim handle is not thread-safe.
+    tok: Mutex<Box<dyn TokenCount>>,
+}
+
+impl PromptCounter {
+    fn count(&self, text: &str) -> Option<u32> {
+        self.tok
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .count_tokens(text)
     }
 }
 
@@ -520,39 +603,488 @@ fn cancelled_chunk(task_id: &TaskId, prompt_tokens: Option<u32>) -> Chunk {
     chunk
 }
 
-pub struct OvGenaiEngine {
-    pipe: Box<dyn StatefulPipe>,
-    speculative_k: u32,
-    prompt_lookup_ngram: u32,
-    prompt_pretemplated: bool,
+/// The stateful engine's refusals in `submit` that depend on the task alone.
+///
+/// No forced-prefix path in the ov-genai pipelines: accepting a resumed task would regenerate
+/// from scratch and report success on a corrupt "resume". A host that routes resumed tasks to
+/// another engine declines these before submit; this is the engine-side backstop for any caller
+/// that does not.
+fn check_stateful_task(task: &GenerationTask) -> EngineResult<()> {
+    if task.resume_ids().is_some() {
+        return Err(EngineError::Backend(
+            "resume_unsupported: ov-genai has no forced-prefix path".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// [`check_stateful_task`] without the engine lock. A generation holds that lock for the whole
+/// answer, so the runner checks a submit that finds the engine busy with this and queues it,
+/// instead of holding the caller (and its response headers) until the generation ends.
+///
+/// It also reports the engine's pending queue against [`crate::dist_spec::MAX_PENDING_TASKS`], so
+/// the runner refuses a submit that would only be refused at drain before any response starts.
+///
+/// And it refuses a prompt over the engine's limit, as `submit` does, so an over-window prompt
+/// queued behind a running generation is still refused before any response starts. That needs
+/// the [`PromptCounter`]; without one only `submit` can count, at drain.
+struct StatefulAdmission {
+    /// [`OvGenaiEngine::pending_len`].
+    pending: Arc<AtomicUsize>,
+    /// [`OvGenaiEngine::prompt_token_limit`].
     prompt_token_limit: u32,
+    /// [`OvGenaiEngine::counter`].
+    counter: Option<Arc<PromptCounter>>,
+}
+
+impl SubmitAdmission for StatefulAdmission {
+    fn check(&self, task: &GenerationTask) -> EngineResult<()> {
+        check_stateful_task(task)?;
+        if self.prompt_token_limit > 0 {
+            if let Some(counter) = &self.counter {
+                let n = counter.count(&task.prompt);
+                refuse_over_limit(&task.task_id, n, self.prompt_token_limit)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn pending_load(&self) -> Option<PendingLoad> {
+        Some(PendingLoad {
+            pending: self.pending.load(Ordering::SeqCst),
+            cap: crate::dist_spec::MAX_PENDING_TASKS,
+        })
+    }
+}
+
+/// How long a streaming `step()` waits for the generation's next event before
+/// it returns a progress chunk, so the engine lock is free at least this
+/// often (a queued submit or a cancel gets in) and a long prefill still
+/// counts as progress for the runner.
+pub const STEP_POLL: Duration = Duration::from_millis(50);
+
+pub struct OvGenaiEngine {
+    pipe: SharedPipe,
+    params: GenParams,
+    /// Largest prompt, in tokens, `submit` accepts; 0 = no limit.
+    prompt_token_limit: u32,
+    /// Counts a prompt without the pipe (`None`: no separate tokenizer
+    /// loaded, and `submit` counts through the pipe).
+    counter: Option<Arc<PromptCounter>>,
     pending: Vec<GenerationTask>,
-    max_tokens_default: u32,
-    /// The server's known context window: one `generate()` call makes the
-    /// whole answer, so its limit is cut to what the prompt leaves of it.
-    context_window: Option<u32>,
+    /// `pending.len()`, kept current in `submit`, `step` and `cancel` for the
+    /// [`StatefulAdmission`], which reads it without the engine lock.
+    pending_len: Arc<AtomicUsize>,
     /// The runner signals a cancel here while `step()` holds the engine
-    /// lock; the poll closure reads it once per streamer write.
+    /// lock (or, streaming, while the worker runs the generation); the poll
+    /// closure reads it once per streamer write.
     inflight: Arc<InflightCancel>,
-    /// End a running generation at a `stop` match.
-    engine_stop_check: bool,
     /// Set once the first poll of the engine's life has told which thread
     /// runs ov-genai's streamer (logged once, for the hardware check).
     streamer_thread_logged: bool,
+    /// With [`OvGenaiBuilder::stream_writes`]: the worker and its task.
+    stream: Option<Streaming>,
+    /// The `model` label of the engine's own metrics.
+    model_id: String,
+}
+
+/// The streaming engine's worker and the task it runs.
+struct Streaming {
+    worker: StatefulWorker,
+    running: Option<Running>,
+}
+
+/// The task the worker is generating.
+struct Running {
+    task_id: TaskId,
+    prompt_tokens: Option<u32>,
+    prompt_reported: bool,
+    /// Ends the task on the inflight handle when the task is over.
+    _end: EndInflight,
+}
+
+impl OvGenaiEngine {
+    fn new(
+        pipe: Box<dyn StatefulPipe>,
+        prompt_tok: Option<Box<dyn TokenCount>>,
+        params: GenParams,
+        model_id: String,
+    ) -> EngineResult<Self> {
+        let pipe: SharedPipe = Arc::new(Mutex::new(pipe));
+        let counter = prompt_tok.map(|tok| {
+            Arc::new(PromptCounter {
+                tok: Mutex::new(tok),
+            })
+        });
+        let inflight = Arc::new(InflightCancel::new());
+        let stream = if params.stream_text {
+            Some(Streaming {
+                worker: spawn_worker(&pipe, &inflight)?,
+                running: None,
+            })
+        } else {
+            None
+        };
+        Ok(Self {
+            pipe,
+            params,
+            prompt_token_limit: 0,
+            counter,
+            pending: Vec::new(),
+            pending_len: Arc::new(AtomicUsize::new(0)),
+            inflight,
+            streamer_thread_logged: false,
+            stream,
+            model_id,
+        })
+    }
+
+    /// The prompt's token count for the limit check: through the
+    /// [`PromptCounter`] when there is one, so a submit never waits for the
+    /// streaming worker's generation to free the pipe.
+    fn count_prompt(&self, prompt: &str) -> Option<u32> {
+        match &self.counter {
+            Some(counter) => counter.count(prompt),
+            None => lock_pipe(&self.pipe).count_tokens(prompt),
+        }
+    }
+
+    /// Publish `pending.len()` to the [`StatefulAdmission`].
+    fn sync_pending_len(&self) {
+        self.pending_len.store(self.pending.len(), Ordering::SeqCst);
+    }
+
+    /// Take the next queued task and begin it on the inflight handle. `Err`
+    /// carries the final chunk of a task cancelled before it began.
+    #[allow(clippy::result_large_err)]
+    fn begin_next(&mut self) -> Option<Result<(GenerationTask, EndInflight), (TaskId, Chunk)>> {
+        if self.pending.is_empty() {
+            return None;
+        }
+        let task = self.pending.remove(0);
+        self.sync_pending_len();
+        let end = EndInflight(self.inflight.clone());
+        if self.inflight.begin(&task.task_id) {
+            info!(
+                task = %task.task_id,
+                tokens = 0u64,
+                tokens_at_signal = 0u64,
+                elapsed_s = 0.0,
+                "task cancelled"
+            );
+            let chunk = cancelled_chunk(&task.task_id, None);
+            return Some(Err((task.task_id, chunk)));
+        }
+        Some(Ok((task, end)))
+    }
+
+    /// The whole generation inside this call, one final chunk.
+    fn step_inline(&mut self) -> EngineResult<Vec<(TaskId, Chunk)>> {
+        let (task, _end) = match self.begin_next() {
+            None => return Ok(Vec::new()),
+            Some(Err(cancelled)) => return Ok(vec![cancelled]),
+            Some(Ok(begun)) => begun,
+        };
+        let done = {
+            let pipe = lock_pipe(&self.pipe);
+            run_job(
+                &**pipe,
+                &self.params,
+                &self.inflight,
+                &task,
+                !self.streamer_thread_logged,
+                &mut |_| {},
+            )
+        };
+        let chunk = final_chunk(
+            &self.inflight,
+            &mut self.streamer_thread_logged,
+            &self.model_id,
+            &task.task_id,
+            done,
+            None,
+        );
+        Ok(vec![(task.task_id, chunk)])
+    }
+
+    /// Start the next task on the worker if none runs, then return what it
+    /// produced within [`STEP_POLL`]: its deltas, its final, or a progress
+    /// chunk.
+    fn step_streaming(&mut self) -> EngineResult<Vec<(TaskId, Chunk)>> {
+        let idle = self.stream.as_ref().is_some_and(|s| s.running.is_none());
+        if idle {
+            let (task, end) = match self.begin_next() {
+                None => return Ok(Vec::new()),
+                Some(Err(cancelled)) => return Ok(vec![cancelled]),
+                Some(Ok(begun)) => begun,
+            };
+            let task_id = task.task_id.clone();
+            // A client that does not stream takes the one-shot route on the
+            // worker: no per-write decode, one final chunk with the exact
+            // visible text, whatever the stream would have sent.
+            let params = GenParams {
+                stream_text: task.client_streams,
+                ..self.params.clone()
+            };
+            let job = Job::Generate(Box::new(GenJob {
+                task,
+                params,
+                probe_thread: !self.streamer_thread_logged,
+            }));
+            let Some(stream) = self.stream.as_mut() else {
+                return Ok(Vec::new());
+            };
+            if let Err(job) = stream.worker.send(job) {
+                // The thread is gone: a new one takes the job.
+                warn!(task = %task_id, "ov-genai worker thread is gone; starting a new one");
+                let sent = spawn_worker(&self.pipe, &self.inflight)
+                    .map_err(|e| e.to_string())
+                    .and_then(|worker| {
+                        stream.worker = worker;
+                        stream
+                            .worker
+                            .send(job)
+                            .map_err(|_| "the new worker thread is gone too".to_string())
+                    });
+                if let Err(err) = sent {
+                    let chunk = Chunk::error(
+                        task_id.clone(),
+                        format!("ov-genai worker thread unavailable: {err}"),
+                    );
+                    return Ok(vec![(task_id, chunk)]);
+                }
+            }
+            stream.running = Some(Running {
+                task_id,
+                prompt_tokens: None,
+                prompt_reported: false,
+                _end: end,
+            });
+        }
+        let Some(stream) = self.stream.as_mut() else {
+            return Ok(Vec::new());
+        };
+        let Some(running) = stream.running.as_mut() else {
+            return Ok(Vec::new());
+        };
+        let task_id = running.task_id.clone();
+        let mut out = Vec::new();
+        let mut wait = Some(STEP_POLL);
+        loop {
+            match stream.worker.next(wait.take()) {
+                Recv::Idle => break,
+                Recv::Event(Event::Started { prompt_tokens }) => {
+                    running.prompt_tokens = prompt_tokens;
+                }
+                Recv::Event(Event::Delta { text, n_tokens }) => {
+                    let mut chunk =
+                        Chunk::token(task_id.clone(), 0, text).with_n_tokens(n_tokens as u32);
+                    if let Some(n) = running.prompt_tokens {
+                        chunk = chunk.with_first_prompt_tokens(&mut running.prompt_reported, n);
+                    }
+                    out.push((task_id.clone(), chunk));
+                }
+                Recv::Event(Event::Done(mut done)) => {
+                    done.prompt_tokens = done.prompt_tokens.or(running.prompt_tokens);
+                    let chunk = final_chunk(
+                        &self.inflight,
+                        &mut self.streamer_thread_logged,
+                        &self.model_id,
+                        &task_id,
+                        *done,
+                        Some(&*running),
+                    );
+                    out.push((task_id.clone(), chunk));
+                    // Ends the task on the inflight handle.
+                    stream.running = None;
+                    break;
+                }
+                Recv::Gone => {
+                    warn!(task = %task_id, "ov-genai worker thread exited mid-generation");
+                    out.push((
+                        task_id.clone(),
+                        Chunk::error(task_id.clone(), "ov-genai worker thread exited"),
+                    ));
+                    stream.running = None;
+                    // The next task gets a new thread.
+                    match spawn_worker(&self.pipe, &self.inflight) {
+                        Ok(worker) => stream.worker = worker,
+                        Err(err) => warn!(error = %err, "ov-genai worker thread: respawn failed"),
+                    }
+                    break;
+                }
+            }
+        }
+        if out.is_empty() {
+            out.push((task_id.clone(), Chunk::progress(task_id)));
+        }
+        Ok(out)
+    }
+}
+
+impl Drop for OvGenaiEngine {
+    fn drop(&mut self) {
+        // A streaming generation still running ends at its next write; the
+        // worker is then joined.
+        if let Some(stream) = self.stream.as_ref() {
+            if stream.running.is_some() {
+                self.inflight.shutdown();
+            }
+        }
+    }
+}
+
+fn spawn_worker(pipe: &SharedPipe, inflight: &Arc<InflightCancel>) -> EngineResult<StatefulWorker> {
+    StatefulWorker::spawn(pipe.clone(), inflight.clone())
+        .map_err(|e| EngineError::Backend(format!("ov-genai worker thread: {e}")))
+}
+
+/// The final chunk of a generation that ran to `done`: cancelled, failed, or
+/// the answer. Inline (`running` is `None`) the answer is the whole text with
+/// its token count, as the non-streamed path always returned it; streaming,
+/// it is what the deltas did not carry, the carried tokens and the answer's
+/// `completion_tokens`.
+fn final_chunk(
+    inflight: &InflightCancel,
+    streamer_thread_logged: &mut bool,
+    model_id: &str,
+    task_id: &TaskId,
+    done: Done,
+    running: Option<&Running>,
+) -> Chunk {
+    if let Some(threaded_streamer) = done.threaded_streamer {
+        *streamer_thread_logged = true;
+        info!(threaded_streamer, "ov-genai streamer thread");
+    }
+    // A generation the job finished stays finished when the flag went up
+    // after it; a failure with the flag up ends as cancelled.
+    let cancelled = |held_tokens: usize| {
+        info!(
+            task = %task_id,
+            tokens = done.polled_tokens,
+            // No poll saw the signal (it came after the last one): nothing ran
+            // past it.
+            tokens_at_signal = done.tokens_at_signal.unwrap_or(done.polled_tokens),
+            elapsed_s = done.elapsed_s,
+            "task cancelled"
+        );
+        let chunk = cancelled_chunk(task_id, done.prompt_tokens);
+        // Streaming: the held writes' tokens, so the API's running sum
+        // counts every token generated.
+        if held_tokens > 0 {
+            chunk.with_n_tokens(held_tokens as u32)
+        } else {
+            chunk
+        }
+    };
+    let f = match done.outcome {
+        Outcome::Cancelled { held_tokens } => return cancelled(held_tokens),
+        Outcome::Failed { held_tokens, .. } if inflight.cancelled() => {
+            return cancelled(held_tokens)
+        }
+        Outcome::Failed { error: err, .. } => {
+            warn!(task = %task_id, error = %err, "generate failed");
+            // Chunk::error, not an empty final_marker: the latter reads as
+            // a SUCCESSFUL empty completion, so the client got a 200 with
+            // no content and cascadia_tasks_failed_total never moved —
+            // the failure was booked as finish_reason="stop" with zero
+            // tokens. Same class as the poisoned-head bug guarded in
+            // qwen36.rs. This is the default engine, so it was the common
+            // failure that the failure metric could not see.
+            return Chunk::error(task_id.clone(), err.to_string());
+        }
+        Outcome::Finished(f) => f,
+    };
+    if f.stop_missing {
+        warn!(
+            task = %task_id,
+            "engine stopped on a stop the returned text lacks (stop-text invariant)"
+        );
+    }
+    let tokens = f.completion_tokens;
+    let elapsed = done.elapsed_s;
+    let tok_s = if elapsed > 0.0 {
+        tokens as f64 / elapsed
+    } else {
+        0.0
+    };
+    if f.stopped_on_match {
+        info!(
+            task = %task_id,
+            tokens,
+            elapsed_s = elapsed,
+            "task stopped at stop string"
+        );
+    } else {
+        info!(
+            task = %task_id,
+            tokens,
+            elapsed_s = elapsed,
+            tok_s,
+            ttft_ms = f.ttft_ms,
+            "task done"
+        );
+    }
+
+    // Carry the real token counts on the final chunk so the API's
+    // `usage` block is populated (issue #55). `prompt_tokens` is the
+    // rendered-prompt token count; it is exact when the API pre-templated
+    // the prompt (`skip_chat_template`) and a slight undercount when
+    // ov-genai applies its own template internally (the template wrapping
+    // isn't counted). None when the tokenizer is unavailable.
+    // finish_reason: ov-genai's GenResult doesn't report why it stopped,
+    // so infer — reaching the token cap is `length`, anything short of it
+    // (EOS / stop) is `stop`. Exact for the common case; an EOS landing
+    // exactly at the cap reports `length` (OpenAI is also ambiguous here).
+    // A stop match ended it: `stop`, whatever the count. The text keeps
+    // the match; the API's StopMatcher makes the cut.
+    let finish = if !f.stopped_on_match && tokens >= f.max_new {
+        FinishReason::Length
+    } else {
+        FinishReason::Stop
+    };
+    let mut chunk = match (running, f.stream) {
+        (Some(_), Some(rest)) => {
+            if rest.diverged {
+                // The text sent is not a prefix of the answer (a rewrite of
+                // text two decodes agreed on, or a final decode that
+                // disagrees). The parity check on hardware fails on this
+                // line.
+                warn!(
+                    task = %task_id,
+                    sent_bytes = rest.sent_bytes,
+                    visible_bytes = f.visible.len(),
+                    "ov_genai_stream_divergence: the streamed text is not a prefix of the answer"
+                );
+                cascadia_metrics::OV_GENAI_STREAM_DIVERGENCE_TOTAL
+                    .with_label_values(&[model_id])
+                    .inc();
+            }
+            Chunk::final_marker(task_id.clone(), rest.rest)
+                .with_n_tokens(rest.carried_tokens as u32)
+                .with_completion_tokens(tokens)
+        }
+        _ => Chunk::final_marker(task_id.clone(), f.visible).with_n_tokens(tokens),
+    };
+    chunk = chunk.with_finish_reason(finish);
+    if let Some(prompt_tokens) = done.prompt_tokens {
+        chunk = chunk.with_prompt_tokens(prompt_tokens);
+    }
+    chunk
 }
 
 impl Engine for OvGenaiEngine {
     fn warmup(&mut self) {
-        let cfg = self.gen_config(
+        let cfg = self.params.gen_config(
             /*max_tokens*/ 4,
             /*temperature*/ 0.0,
             /*enable_thinking*/ false,
             &SamplingParams::default(),
         );
-        match self.pipe.generate("Hi", &cfg) {
+        match lock_pipe(&self.pipe).generate("Hi", &cfg) {
             Ok(_) => info!(
-                spec_k = self.speculative_k,
-                prompt_lookup = self.prompt_lookup_ngram,
+                spec_k = self.params.speculative_k,
+                prompt_lookup = self.params.prompt_lookup_ngram,
                 "ov-genai warmup ok"
             ),
             Err(err) => warn!(error = %err, "ov-genai warmup failed"),
@@ -560,16 +1092,7 @@ impl Engine for OvGenaiEngine {
     }
 
     fn submit(&mut self, task: GenerationTask) -> EngineResult<()> {
-        // No forced-prefix path in the ov-genai pipelines: accepting a resumed task
-        // would regenerate from scratch and report success on a corrupt "resume".
-        // The enterprise shard backend declines these pre-submit (its
-        // shard_is_ov_genai guard); this is the engine-side backstop for any
-        // caller that misses that guard.
-        if task.resume_ids().is_some() {
-            return Err(EngineError::Backend(
-                "resume_unsupported: ov-genai has no forced-prefix path".to_string(),
-            ));
-        }
+        check_stateful_task(&task)?;
         if self.pending.iter().any(|t| t.task_id == task.task_id) {
             return Ok(());
         }
@@ -585,20 +1108,24 @@ impl Engine for OvGenaiEngine {
             });
         }
         if self.prompt_token_limit > 0 {
-            let n = self.pipe.count_tokens(&task.prompt);
+            let n = self.count_prompt(&task.prompt);
             refuse_over_limit(&task.task_id, n, self.prompt_token_limit)?;
         }
         self.pending.push(task);
+        self.sync_pending_len();
         Ok(())
     }
 
     fn cancel(&mut self, task_id: &TaskId) {
-        // A running generation holds the engine mutex for its whole step(), so
-        // this (&mut self) only runs between tasks and drops a queued one. A
-        // running one is ended through `inflight` instead, which the runner
-        // signals without the lock. The runner signalled it for this id too;
-        // the task will now never begin, so drop that early entry.
+        // Without streaming a running generation holds the engine mutex for
+        // its whole step(), so this (&mut self) only runs between tasks and
+        // drops a queued one. Streaming, it can run while the worker
+        // generates. Either way a running task is ended through `inflight`
+        // instead, which the runner signals without the lock (and has
+        // signalled for this id too); `forget` leaves a running task alone.
+        // A queued task will now never begin, so drop that early entry.
         self.pending.retain(|t| &t.task_id != task_id);
+        self.sync_pending_len();
         self.inflight.forget(task_id);
     }
 
@@ -606,224 +1133,20 @@ impl Engine for OvGenaiEngine {
         Some(self.inflight.clone())
     }
 
+    fn submit_admission(&self) -> Option<Arc<dyn SubmitAdmission>> {
+        Some(Arc::new(StatefulAdmission {
+            pending: self.pending_len.clone(),
+            prompt_token_limit: self.prompt_token_limit,
+            counter: self.counter.clone(),
+        }))
+    }
+
     fn step(&mut self) -> EngineResult<Vec<(TaskId, Chunk)>> {
-        if self.pending.is_empty() {
-            return Ok(Vec::new());
-        }
-        let task = self.pending.remove(0);
-        let _end = EndInflight(self.inflight.clone());
-        if self.inflight.begin(&task.task_id) {
-            info!(
-                task = %task.task_id,
-                tokens = 0u64,
-                tokens_at_signal = 0u64,
-                elapsed_s = 0.0,
-                "task cancelled"
-            );
-            let chunk = cancelled_chunk(&task.task_id, None);
-            return Ok(vec![(task.task_id, chunk)]);
-        }
-        let max_new = if task.max_tokens > 0 {
-            task.max_tokens
+        if self.stream.is_some() {
+            self.step_streaming()
         } else {
-            self.max_tokens_default
-        };
-        let prompt_tokens = self.pipe.count_tokens(&task.prompt);
-        // The pipeline does not stop at the window itself; capped here, the
-        // `tokens >= max_new` inference below reports `length` there.
-        let max_new = stateful_max_new(max_new, prompt_tokens, self.context_window);
-        let cfg = self.gen_config(
-            max_new,
-            task.temperature,
-            task.enable_thinking,
-            &task.sampling,
-        );
-
-        let started = Instant::now();
-        // Always the polled generate, so a cancel always works (the A/B in the
-        // hardware check prices the per-token callback).
-        let inflight = self.inflight.clone();
-        let stop = if self.engine_stop_check {
-            OneShotStop::new(&task.sampling.stop)
-        } else {
-            OneShotStop::new(&[])
-        };
-        // The shim decodes the last `tail_tokens` generated ids per write and
-        // the check runs on that suffix decode: it is a substring of
-        // the returned text (OneShotStop's input contract), unlike streamer
-        // pieces. The +16 covers a run of 0-byte (special) tokens. A draft
-        // model or prompt-lookup writes a whole speculative round at once
-        // (up to `num_assistant_tokens` + 1 ids), so the window grows by that
-        // round too, as sparse-moe's `extra_slack` does. 0 = no decode at all
-        // when nothing is checked.
-        let round_slack = if cfg.num_assistant_tokens > 0 {
-            cfg.num_assistant_tokens as usize + 1
-        } else {
-            0
-        };
-        let tail_tokens = if stop.is_active() {
-            stop.max_stop_bytes() + 16 + round_slack
-        } else {
-            0
-        };
-        // Arm the check only on text the visible answer keeps: an
-        // engine stop inside a stripped prompt echo or leading whitespace
-        // would give a different answer than a run with the check off.
-        let mut arm = VisibleArm::new(&task.prompt, tail_tokens);
-        let mut polled_tokens: u64 = 0;
-        // The count when the poll first saw the cancel (this poll's tokens
-        // included): `tokens - tokens_at_signal` is what ran past the signal.
-        let mut tokens_at_signal: Option<u64> = None;
-        let mut stopped_on_match = false;
-        // Which thread ov-genai calls the streamer on, probed on the first
-        // poll of the engine's life only: inline (the stateful backend) or its
-        // own worker thread (the paged-attention / CB adapter, speculative
-        // pipelines). Logged after generate, on this thread.
-        let step_thread = std::thread::current().id();
-        let mut probe_thread = !self.streamer_thread_logged;
-        let mut threaded_streamer: Option<bool> = None;
-        let generated = {
-            // The answer the closure has given once it ended the generation:
-            // the shim polls once more at the end (n_tokens 0), and that call
-            // must not decide again.
-            let mut ended: Option<PollAction> = None;
-            let mut poll = |tail: &str, n_tokens: usize| -> PollAction {
-                if probe_thread {
-                    probe_thread = false;
-                    threaded_streamer = Some(std::thread::current().id() != step_thread);
-                }
-                polled_tokens += n_tokens as u64;
-                if let Some(action) = ended {
-                    return action;
-                }
-                if inflight.cancelled() {
-                    tokens_at_signal = Some(polled_tokens);
-                    ended = Some(PollAction::Cancel);
-                    return PollAction::Cancel;
-                }
-                if tail_tokens > 0
-                    && n_tokens > 0
-                    && arm.armed(polled_tokens as usize, tail)
-                    && stop.matches_tail(tail)
-                {
-                    stopped_on_match = true;
-                    ended = Some(PollAction::Stop);
-                    return PollAction::Stop;
-                }
-                PollAction::Running
-            };
-            self.pipe
-                .generate_polled(&task.prompt, &cfg, tail_tokens, &mut poll)
-        };
-        if let Some(threaded_streamer) = threaded_streamer {
-            self.streamer_thread_logged = true;
-            info!(threaded_streamer, "ov-genai streamer thread");
+            self.step_inline()
         }
-        if self.inflight.cancelled() {
-            // Also when generate failed after the CANCEL: the task ends as
-            // cancelled, never as an error or a partial success.
-            // No poll saw the signal (it came after the last one): nothing ran
-            // past it.
-            info!(
-                task = %task.task_id,
-                tokens = polled_tokens,
-                tokens_at_signal = tokens_at_signal.unwrap_or(polled_tokens),
-                elapsed_s = started.elapsed().as_secs_f64(),
-                "task cancelled"
-            );
-            let chunk = cancelled_chunk(&task.task_id, prompt_tokens);
-            return Ok(vec![(task.task_id, chunk)]);
-        }
-        let result = match generated {
-            Ok(r) => r,
-            Err(err) => {
-                // A panic in the poll closure lands here too
-                // (`err.is_poll_panic()`): it cancelled the generation, and
-                // its partial text must not read as a success.
-                warn!(task = %task.task_id, error = %err, "generate failed");
-                // Chunk::error, not an empty final_marker: the latter reads as
-                // a SUCCESSFUL empty completion, so the client got a 200 with
-                // no content and cascadia_tasks_failed_total never moved —
-                // the failure was booked as finish_reason="stop" with zero
-                // tokens. Same class as the poisoned-head bug guarded in
-                // qwen36.rs. This is the default engine, so it was the common
-                // failure that the failure metric could not see.
-                let final_chunk = Chunk::error(task.task_id.clone(), err.to_string());
-                return Ok(vec![(task.task_id, final_chunk)]);
-            }
-        };
-        let elapsed = started.elapsed().as_secs_f64();
-
-        let raw = result.text;
-        let text = match raw.strip_prefix(&task.prompt) {
-            Some(stripped) => stripped.trim_start().to_string(),
-            None => raw,
-        };
-        // The check armed only on text this visible answer keeps,
-        // so it holds the stop. If it doesn't, the stop-text invariant (a window
-        // decode is a substring of the final decode) broke. That can rarely
-        // happen when a detokenizer cleanup rule (`clean_up_tokenization_spaces`)
-        // rewrites text based on later tokens. Keep the text and warn: the
-        // hardware check fails on that line.
-        if stopped_on_match && !OneShotStop::new(&task.sampling.stop).push(&text) {
-            warn!(
-                task = %task.task_id,
-                "engine stopped on a stop the returned text lacks (stop-text invariant)"
-            );
-        }
-        // Prefer tokenizer-based count; fall back to perf_metrics value.
-        let tokens = self
-            .pipe
-            .count_tokens(&text)
-            .unwrap_or(result.generated_tokens);
-        let tok_s = if elapsed > 0.0 {
-            tokens as f64 / elapsed
-        } else {
-            0.0
-        };
-        if stopped_on_match {
-            info!(
-                task = %task.task_id,
-                tokens,
-                elapsed_s = elapsed,
-                "task stopped at stop string"
-            );
-        } else {
-            info!(
-                task = %task.task_id,
-                tokens,
-                elapsed_s = elapsed,
-                tok_s,
-                "task done"
-            );
-        }
-
-        // Carry the real token counts on the final chunk so the API's
-        // `usage` block is populated (issue #55 — previously always 0 for
-        // this engine because the whole response lands on one chunk with no
-        // per-token count). `prompt_tokens` is the rendered-prompt token
-        // count; it is exact when the API pre-templated the prompt
-        // (`skip_chat_template`) and a slight undercount when ov-genai
-        // applies its own template internally (the template wrapping isn't
-        // counted). None when the tokenizer is unavailable.
-        // finish_reason: ov-genai's GenResult doesn't report why it stopped,
-        // so infer — reaching the token cap is `length`, anything short of it
-        // (EOS / stop) is `stop`. Exact for the common case; an EOS landing
-        // exactly at the cap reports `length` (OpenAI is also ambiguous here).
-        // A stop match ended it: `stop`, whatever the count. The text keeps
-        // the match; the API's StopMatcher makes the cut.
-        let finish = if !stopped_on_match && tokens >= max_new {
-            FinishReason::Length
-        } else {
-            FinishReason::Stop
-        };
-        let mut chunk = Chunk::final_marker(task.task_id.clone(), text)
-            .with_n_tokens(tokens)
-            .with_finish_reason(finish);
-        if let Some(prompt_tokens) = prompt_tokens {
-            chunk = chunk.with_prompt_tokens(prompt_tokens);
-        }
-        Ok(vec![(task.task_id, chunk)])
     }
 }
 
@@ -1298,9 +1621,22 @@ impl Engine for OvGenaiCbEngine {
     }
 }
 
+/// A seed for one unseeded sampling request: different per call and per
+/// process. std's `RandomState` keys are random per process (no workspace
+/// crate depends on a random-number crate directly), and the counter makes
+/// each call's hash differ.
+fn fresh_seed() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u64(N.fetch_add(1, Ordering::Relaxed));
+    h.finish()
+}
+
 /// Shared `GenConfig` assembly for both ov-genai engines (the CB engine
 /// passes 0 for the speculative knobs — the CB scheduler owns batching).
-fn build_gen_config(
+pub(crate) fn build_gen_config(
     speculative_k: u32,
     prompt_lookup_ngram: u32,
     prompt_pretemplated: bool,
@@ -1325,10 +1661,10 @@ fn build_gen_config(
         // sampling regime (do_sample, i.e. temperature > 0); penalties and
         // seed are forwarded regardless.
         //
-        // `seed` maps to GenerationConfig.rng_seed. What that buys you differs
-        // per pipeline, so the caveat lives on the monolithic engine's
-        // gen_config (the pipeline it applies to) rather than here — this
-        // function also builds configs for the continuous-batching path.
+        // `seed` maps to GenerationConfig.rng_seed. ov-genai seeds each
+        // request's sampler from it and defaults it to 0, so an unseeded
+        // sampling request gets a fresh seed here; else every such request
+        // drew the same answer.
         top_p: if sampling.top_p > 0.0 {
             sampling.top_p.min(1.0)
         } else {
@@ -1337,7 +1673,10 @@ fn build_gen_config(
         top_k: sampling.top_k,
         frequency_penalty: sampling.frequency_penalty,
         presence_penalty: sampling.presence_penalty,
-        seed: sampling.seed,
+        seed: match sampling.seed {
+            None if do_sample => Some(fresh_seed()),
+            seed => seed,
+        },
     };
     if speculative_k > 0 {
         cfg.num_assistant_tokens = speculative_k;
@@ -1349,47 +1688,34 @@ fn build_gen_config(
     cfg
 }
 
-impl OvGenaiEngine {
-    /// SEED CAVEAT (validated on-HW, OpenVINO GenAI 2026.1; not re-checked on
-    /// the current 2026.2 floor): `seed` is forwarded to
-    /// `GenerationConfig.rng_seed`, but it does NOT make ov-genai reproducible
-    /// across requests on this reused `LLMPipeline`. OV-GenAI's
-    /// `StatefulLLMPipeline` only re-seeds when the seed VALUE CHANGES between
-    /// consecutive `generate()` calls (`if (m_sampler.get_seed() !=
-    /// config.rng_seed) set_seed(...)`) and never calls `clear_request_info`,
-    /// so two identical seeds in a row reuse the advanced RNG and diverge.
-    /// Different seeds DO change the output, and the Rust-sampler engines
-    /// (ov-runtime/sparse-moe) honor seed fully — they re-seed per request.
-    ///
-    /// This is a property of `StatefulLLMPipeline`, so it does not describe
-    /// [`OvGenaiCbEngine`]: `ContinuousBatchingPipeline` builds a fresh request
-    /// context per request. Whether that yields per-request reproducibility in
-    /// practice is untested here.
-    fn gen_config(
-        &self,
-        max_tokens: u32,
-        temperature: f32,
-        enable_thinking: bool,
-        sampling: &SamplingParams,
-    ) -> GenConfig {
-        build_gen_config(
-            self.speculative_k,
-            self.prompt_lookup_ngram,
-            self.prompt_pretemplated,
-            max_tokens,
-            temperature,
-            enable_thinking,
-            sampling,
-        )
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
+
+    fn seed_of(temperature: f32, seed: Option<u64>) -> Option<u64> {
+        let sampling = SamplingParams {
+            seed,
+            ..SamplingParams::default()
+        };
+        build_gen_config(0, 0, false, 16, temperature, false, &sampling).seed
+    }
+
+    #[test]
+    fn unseeded_sampling_gets_a_fresh_seed_and_a_set_seed_stays() {
+        // Unseeded sampling: a seed, a different one per request.
+        let (a, b) = (seed_of(1.5, None), seed_of(1.5, None));
+        assert!(a.is_some() && b.is_some(), "{a:?} {b:?}");
+        assert_ne!(a, b, "two unseeded sampling requests drew the same seed");
+        // A request's own seed is kept, 0 included.
+        assert_eq!(seed_of(1.5, Some(1)), Some(1));
+        assert_eq!(seed_of(1.5, Some(0)), Some(0));
+        // Greedy draws nothing: no seed is invented, a set one passes through.
+        assert_eq!(seed_of(0.0, None), None);
+        assert_eq!(seed_of(0.0, Some(7)), Some(7));
+    }
 
     #[test]
     fn stateful_answers_end_where_prompt_plus_answer_fill_the_window() {
@@ -1526,8 +1852,12 @@ mod tests {
         }
     }
 
+    /// A task whose client streams: with `stream_writes` on, the streamed
+    /// route (a client that does not stream takes the one-shot route).
     fn task(id: &str, max_tokens: u32) -> GenerationTask {
-        GenerationTask::new(id, "hello").with_max_tokens(max_tokens)
+        GenerationTask::new(id, "hello")
+            .with_max_tokens(max_tokens)
+            .with_client_streams(true)
     }
 
     /// Option B: the CB engine has no forced-prefix path — a resumed submit
@@ -2276,7 +2606,7 @@ mod tests {
     // closure one scripted piece at a time, as the shim's streamer does.
 
     use cascadia_engine::InflightCancel;
-    use cascadia_ov_genai_shim::{GenResult, PollAction, POLL_PANICKED};
+    use cascadia_ov_genai_shim::{GenResult, PollAction, PollReply, PollWrite, POLL_PANICKED};
 
     #[derive(Default)]
     struct StatefulState {
@@ -2285,8 +2615,21 @@ mod tests {
         pieces: Vec<(String, usize)>,
         /// The `tail_tokens` of every generate_polled call.
         tail_tokens: Vec<usize>,
-        /// Panic in count_tokens (a panic inside step, after begin).
-        count_panics: bool,
+        /// The `stream_text` of every generate_polled call.
+        stream_text: Vec<bool>,
+        /// Every poll call's (window, window_from), as the closure received
+        /// them: with `stream_text` the decode of every token so far (the
+        /// engine never confirms), else empty.
+        windows: Vec<(Vec<u8>, usize)>,
+        /// Every reply the closure gave.
+        replies: Vec<PollReply>,
+        /// Panic in the next this-many count_tokens calls (a panic inside the
+        /// generation, after begin).
+        count_panics: usize,
+        /// Wait here before generating (the test holds the other side).
+        gate: Option<Arc<std::sync::Barrier>>,
+        /// Sleep this long before the first write (a long prefill).
+        prefill: Option<std::time::Duration>,
         /// Before piece i is polled, cancel the running task through this
         /// handle (what the runner does on a disconnect).
         cancel_before: Option<(usize, Arc<InflightCancel>, TaskId)>,
@@ -2303,6 +2646,18 @@ mod tests {
         /// Instead of `pieces`: one entry per streamer write, each the token
         /// texts it carries (a speculative round writes several ids at once).
         writes: Vec<Vec<String>>,
+        /// With `stream_text`: the window of write i instead of the decode
+        /// of the pieces so far, and the last one is the answer's decode (a
+        /// detokenizer the pieces don't predict); raw bytes, so a window can
+        /// end inside a character.
+        window_script: Vec<Vec<u8>>,
+        /// At the n-th count_tokens call (1: the prompt, 2: the answer),
+        /// cancel this task through this handle: a cancel that lands after
+        /// the generation is over.
+        cancel_at_count: Option<(usize, Arc<InflightCancel>, TaskId)>,
+        count_calls: usize,
+        /// Counts made through [`MockTokenizer`].
+        tokenizer_counts: usize,
         /// Pieces polled (the end flush not included).
         consumed: usize,
         /// Every poll call: (text, n_tokens, answer).
@@ -2316,10 +2671,34 @@ mod tests {
         st: Arc<Mutex<StatefulState>>,
     }
 
+    /// The engine's separate prompt tokenizer: counts words like the pipe,
+    /// without the pipe, and records each count in `tokenizer_counts`.
+    struct MockTokenizer {
+        st: Arc<Mutex<StatefulState>>,
+    }
+
+    impl TokenCount for MockTokenizer {
+        fn count_tokens(&self, text: &str) -> Option<u32> {
+            self.st.lock().unwrap().tokenizer_counts += 1;
+            Some(text.split_whitespace().count() as u32)
+        }
+    }
+
     impl StatefulPipe for MockStatefulPipe {
         fn count_tokens(&self, text: &str) -> Option<u32> {
-            if self.st.lock().unwrap().count_panics {
-                panic!("mock: count_tokens panicked");
+            {
+                let mut st = self.st.lock().unwrap();
+                st.count_calls += 1;
+                if let Some((at, h, id)) = &st.cancel_at_count {
+                    if *at == st.count_calls {
+                        h.cancel(id);
+                    }
+                }
+                if st.count_panics > 0 {
+                    st.count_panics -= 1;
+                    drop(st);
+                    panic!("mock: count_tokens panicked");
+                }
             }
             Some(text.split_whitespace().count() as u32)
         }
@@ -2330,6 +2709,7 @@ mod tests {
             Ok(GenResult {
                 text: "warm".into(),
                 generated_tokens: 1,
+                ttft_ms: None,
             })
         }
         fn generate_polled(
@@ -2337,16 +2717,45 @@ mod tests {
             prompt: &str,
             cfg: &GenConfig,
             tail_tokens: usize,
-            poll: &mut (dyn FnMut(&str, usize) -> PollAction + Send),
+            stream_text: bool,
+            poll: &mut PollFn<'_>,
         ) -> Result<GenResult, OvError> {
+            let (gate, prefill) = {
+                let mut st = self.st.lock().unwrap();
+                st.stream_text.push(stream_text);
+                (st.gate.clone(), st.prefill)
+            };
+            if let Some(gate) = gate {
+                gate.wait();
+            }
+            if let Some(prefill) = prefill {
+                std::thread::sleep(prefill);
+            }
+            // What the shim hands the closure, recorded as the closure got it.
+            let mut poll = |tail: &str, window: &[u8], n_tokens: usize| -> PollAction {
+                let w = PollWrite {
+                    tail,
+                    window,
+                    window_from: 0,
+                    n_tokens,
+                };
+                self.st
+                    .lock()
+                    .unwrap()
+                    .windows
+                    .push((w.window.to_vec(), w.window_from));
+                let reply = poll(w);
+                self.st.lock().unwrap().replies.push(reply);
+                reply.action
+            };
             if self.st.lock().unwrap().poll_from_thread {
                 return std::thread::scope(|sc| {
-                    sc.spawn(|| self.run_polled(prompt, cfg, tail_tokens, poll))
+                    sc.spawn(|| self.run_polled(prompt, cfg, tail_tokens, stream_text, &mut poll))
                         .join()
                         .expect("mock streamer thread")
                 });
             }
-            self.run_polled(prompt, cfg, tail_tokens, poll)
+            self.run_polled(prompt, cfg, tail_tokens, stream_text, &mut poll)
         }
     }
 
@@ -2356,9 +2765,14 @@ mod tests {
             _prompt: &str,
             cfg: &GenConfig,
             tail_tokens: usize,
-            poll: &mut (dyn FnMut(&str, usize) -> PollAction + Send),
+            stream_text: bool,
+            poll: &mut (dyn FnMut(&str, &[u8], usize) -> PollAction + Send),
         ) -> Result<GenResult, OvError> {
-            let tail_override = self.st.lock().unwrap().tail_override.clone();
+            let (tail_override, script) = {
+                let st = self.st.lock().unwrap();
+                (st.tail_override.clone(), st.window_script.clone())
+            };
+            let script = if stream_text { script } else { Vec::new() };
             let (pieces, tokens, ends, cancel_before, err_after_cancel, poll_panic_at) = {
                 let mut st = self.st.lock().unwrap();
                 // Per write: (text, n_tokens); per token: its text; per write:
@@ -2418,7 +2832,15 @@ mod tests {
                     } else {
                         String::new()
                     };
-                let action = poll(&tail, *n);
+                // With `stream_text`: the decode of every token so far.
+                let window = if let Some(w) = script.get(i) {
+                    w.clone()
+                } else if stream_text && *n > 0 {
+                    tokens[..ends[i]].concat().into_bytes()
+                } else {
+                    Vec::new()
+                };
+                let action = poll(&tail, &window, *n);
                 {
                     let mut st = self.st.lock().unwrap();
                     st.consumed += 1;
@@ -2426,7 +2848,7 @@ mod tests {
                 }
                 if action != PollAction::Running {
                     // The end flush comes after a STOP/CANCEL too.
-                    let flush = poll("", 0);
+                    let flush = poll("", &[], 0);
                     self.st
                         .lock()
                         .unwrap()
@@ -2436,20 +2858,26 @@ mod tests {
                         return Err(OvError::Native("mock: generate failed after cancel".into()));
                     }
                     return Ok(GenResult {
-                        text,
+                        text: script
+                            .get(i)
+                            .map_or(text, |w| String::from_utf8_lossy(w).into_owned()),
                         generated_tokens: n_total as u32,
+                        ttft_ms: None,
                     });
                 }
             }
-            let flush = poll("", 0);
+            let flush = poll("", &[], 0);
             self.st
                 .lock()
                 .unwrap()
                 .polls
                 .push((String::new(), 0, flush));
             Ok(GenResult {
-                text,
+                text: script
+                    .last()
+                    .map_or(text, |w| String::from_utf8_lossy(w).into_owned()),
                 generated_tokens: n_total as u32,
+                ttft_ms: None,
             })
         }
     }
@@ -2458,6 +2886,10 @@ mod tests {
         texts.iter().map(|t| (t.to_string(), 1)).collect()
     }
 
+    /// Both values of [`OvGenaiBuilder::stream_writes`]: every stateful
+    /// behaviour holds for the one-final-chunk path and the streaming one.
+    const MODES: [bool; 2] = [false, true];
+
     /// The stateful engine as `build()` makes it, over the mock pipe.
     fn stateful_engine_with(
         st: &Arc<Mutex<StatefulState>>,
@@ -2465,11 +2897,49 @@ mod tests {
     ) -> Box<dyn Engine> {
         let mut b = configure(OvGenaiBuilder::new("/x", "CPU"));
         b.pipe = Some(Box::new(MockStatefulPipe { st: st.clone() }));
+        b.prompt_tok = Some(Box::new(MockTokenizer { st: st.clone() }));
         Box::new(b).build().expect("build")
     }
 
     fn stateful_engine(st: &Arc<Mutex<StatefulState>>) -> Box<dyn Engine> {
         stateful_engine_with(st, |b| b)
+    }
+
+    /// The stateful engine, streaming or not.
+    fn stateful_engine_in(st: &Arc<Mutex<StatefulState>>, stream: bool) -> Box<dyn Engine> {
+        stateful_engine_with(st, |b| b.stream_writes(stream))
+    }
+
+    /// Step until a final chunk: every chunk but progress, the final last.
+    fn until_final(e: &mut Box<dyn Engine>) -> Vec<Chunk> {
+        let mut out = Vec::new();
+        for _ in 0..10_000 {
+            for (_, c) in e.step().unwrap() {
+                if c.is_progress() {
+                    continue;
+                }
+                let fin = c.is_final;
+                out.push(c);
+                if fin {
+                    return out;
+                }
+            }
+        }
+        panic!("no final chunk: {out:?}");
+    }
+
+    /// The answer as a client gets it: every chunk's text, joined.
+    fn joined(chunks: &[Chunk]) -> String {
+        chunks.iter().map(|c| c.text.as_str()).collect()
+    }
+
+    /// The API's completion count over `chunks` (`accumulate_tokens`).
+    fn usage(chunks: &[Chunk]) -> u32 {
+        let mut total = 0;
+        for c in chunks {
+            c.accumulate_tokens(&mut total);
+        }
+        total
     }
 
     fn stop_task(id: &str, max_tokens: u32, stops: &[&str]) -> GenerationTask {
@@ -2534,73 +3004,301 @@ mod tests {
             && c.finish_reason == Some(FinishReason::Cancelled)
     }
 
+    /// A builder that hands the runner an engine built beforehand.
+    struct Prebuilt(Option<Box<dyn Engine>>);
+
+    #[async_trait::async_trait]
+    impl Builder for Prebuilt {
+        async fn connect(&mut self, _peers: PeerLayout) -> EngineResult<()> {
+            Ok(())
+        }
+        async fn load(&mut self, _shard: ShardSpec) -> EngineResult<LoadStream> {
+            Ok(Box::pin(futures::stream::empty()))
+        }
+        fn build(mut self: Box<Self>) -> EngineResult<Box<dyn Engine>> {
+            Ok(self.0.take().unwrap())
+        }
+    }
+
     /// The first poll of the engine's life logs whether ov-genai runs the
     /// streamer inline (the stateful backend) or on its own worker thread
     /// (the CB adapter, speculative pipelines); later polls and steps don't.
+    /// Streaming, "inline" is the engine's own worker thread.
     #[test]
     fn stateful_engine_logs_the_streamer_thread_once() {
-        for (threaded, want) in [
-            (false, "threaded_streamer=false"),
-            (true, "threaded_streamer=true"),
-        ] {
-            let st = Arc::new(Mutex::new(StatefulState::default()));
-            {
-                let mut s = st.lock().unwrap();
-                s.pieces = pieces(&["one", " two", " three"]);
-                s.poll_from_thread = threaded;
+        for stream in MODES {
+            for (threaded, want) in [
+                (false, "threaded_streamer=false"),
+                (true, "threaded_streamer=true"),
+            ] {
+                let st = Arc::new(Mutex::new(StatefulState::default()));
+                {
+                    let mut s = st.lock().unwrap();
+                    s.pieces = pieces(&["one", " two", " three"]);
+                    s.poll_from_thread = threaded;
+                }
+                let mut e = stateful_engine_in(&st, stream);
+                e.submit(task("t1", 64)).unwrap();
+                e.submit(task("t2", 64)).unwrap();
+                let (_, logs) = capture_logs(|| {
+                    until_final(&mut e);
+                    until_final(&mut e);
+                });
+                assert!(logs.contains(want), "{stream} {threaded}: {logs}");
+                assert_eq!(
+                    logs.matches("ov-genai streamer thread").count(),
+                    1,
+                    "{stream} {threaded}: logged once for the engine's life: {logs}"
+                );
             }
-            let mut e = stateful_engine(&st);
-            e.submit(task("t1", 64)).unwrap();
-            e.submit(task("t2", 64)).unwrap();
-            let (_, logs) = capture_logs(|| {
-                e.step().unwrap();
-                e.step().unwrap();
-            });
-            assert!(logs.contains(want), "{threaded}: {logs}");
-            assert_eq!(
-                logs.matches("ov-genai streamer thread").count(),
-                1,
-                "{threaded}: logged once for the engine's life: {logs}"
+        }
+    }
+
+    /// The stateful engine holds its lock for a whole generation, so the
+    /// runner queues a submit that finds it busy after checking this: it must
+    /// refuse exactly what `submit` refuses on the task alone, with the same
+    /// error, and pass everything else.
+    #[test]
+    fn stateful_admission_refuses_a_resumed_task_like_submit() {
+        for stream in MODES {
+            let st = Arc::new(Mutex::new(StatefulState::default()));
+            let mut e = stateful_engine_in(&st, stream);
+            let admission = e
+                .submit_admission()
+                .expect("the stateful engine hands out an admission");
+            let mut resumed = task("t1", 8);
+            resumed.resume_token_ids = Some(vec![1, 2]);
+            let checked = admission
+                .check(&resumed)
+                .expect_err("a resumed task is refused without the engine lock");
+            let submitted = e.submit(resumed).expect_err("and by submit");
+            assert!(
+                checked.to_string().contains("resume_unsupported:"),
+                "{checked}"
             );
+            assert_eq!(checked.to_string(), submitted.to_string());
+            admission
+                .check(&task("t2", 8))
+                .expect("a plain task passes the admission");
+        }
+    }
+
+    /// #184's submit-time refusal holds for a submit the runner queues behind a running
+    /// generation: the admission refuses a prompt over the limit exactly as `submit` does, with the
+    /// same error, before any response starts, and passes one at the limit. Counted with the
+    /// pipe-free tokenizer.
+    #[test]
+    fn stateful_admission_refuses_an_over_limit_prompt_like_submit() {
+        for stream in MODES {
+            let st = Arc::new(Mutex::new(StatefulState::default()));
+            let mut e =
+                stateful_engine_with(&st, |b| b.stream_writes(stream).with_prompt_token_limit(3));
+            let admission = e.submit_admission().unwrap();
+            let over = GenerationTask::new("over", "one two three four").with_client_streams(true);
+            let checked = admission
+                .check(&over)
+                .expect_err("an over-limit prompt is refused without the engine lock");
+            assert!(
+                matches!(checked, EngineError::PromptTooLong(_)),
+                "{checked:?}"
+            );
+            let submitted = e.submit(over).expect_err("and by submit");
+            assert_eq!(checked.to_string(), submitted.to_string());
+            let fits = GenerationTask::new("fits", "one two three").with_client_streams(true);
+            admission
+                .check(&fits)
+                .expect("a prompt at the limit passes");
+            e.submit(fits).expect("and submit takes it");
+            assert_eq!(
+                st.lock().unwrap().count_calls,
+                0,
+                "the limit check never counts through the pipe"
+            );
+            assert_eq!(st.lock().unwrap().tokenizer_counts, 4);
+        }
+    }
+
+    /// The fallback when the separate prompt tokenizer did not load (`prompt_tok` is `None`):
+    /// the admission cannot count without the pipe, so it lets an over-limit prompt through
+    /// without touching the pipe, and `submit` (which the runner calls at drain for a queued
+    /// task) refuses it there, counting through the pipe, with the usual `PromptTooLong`.
+    #[test]
+    fn stateful_admission_without_a_prompt_tokenizer_leaves_the_limit_to_submit() {
+        for stream in MODES {
+            let st = Arc::new(Mutex::new(StatefulState::default()));
+            let mut b = OvGenaiBuilder::new("/x", "CPU")
+                .stream_writes(stream)
+                .with_prompt_token_limit(3);
+            b.pipe = Some(Box::new(MockStatefulPipe { st: st.clone() }));
+            assert!(b.prompt_tok.is_none());
+            let mut e = Box::new(b).build().expect("build");
+            let admission = e.submit_admission().unwrap();
+            let over = GenerationTask::new("over", "one two three four").with_client_streams(true);
+            admission
+                .check(&over)
+                .expect("without a prompt tokenizer the admission cannot apply the limit");
+            assert_eq!(
+                st.lock().unwrap().count_calls,
+                0,
+                "the admission never counts through the pipe"
+            );
+            let refused = e.submit(over).expect_err("submit refuses it at drain");
+            assert!(
+                matches!(refused, EngineError::PromptTooLong(_)),
+                "{refused:?}"
+            );
+            assert_eq!(
+                refused.to_string(),
+                "prompt too long: prompt is 4 tokens but this model accepts at most 3"
+            );
+            let s = st.lock().unwrap();
+            assert_eq!(s.count_calls, 1, "submit counted through the pipe");
+            assert_eq!(s.tokenizer_counts, 0);
+        }
+    }
+
+    /// While the streaming worker generates it holds the pipe, so the limit check of a submit
+    /// and of the admission must not count through the pipe: both answer while a generation is
+    /// parked mid-answer.
+    #[test]
+    fn stateful_limit_check_does_not_wait_for_a_running_generation() {
+        let st = Arc::new(Mutex::new(StatefulState::default()));
+        let gate = Arc::new(std::sync::Barrier::new(2));
+        {
+            let mut s = st.lock().unwrap();
+            s.pieces = pieces(&["a", " b"]);
+            s.gate = Some(gate.clone());
+        }
+        let mut e = streaming_engine(&st);
+        e.prompt_token_limit = 3;
+        let admission = e.submit_admission().unwrap();
+        e.submit(task("t1", 64)).unwrap();
+        let out = e.step().unwrap();
+        assert!(out[0].1.is_progress(), "{out:?}");
+        // The worker now holds the pipe, parked at the gate. A watchdog frees it if the checks
+        // below block, so a regression fails instead of hanging.
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let watchdog = {
+            let gate = gate.clone();
+            std::thread::spawn(move || {
+                let hung = done_rx.recv_timeout(Duration::from_secs(5)).is_err();
+                if hung {
+                    gate.wait();
+                }
+                hung
+            })
+        };
+        let over = GenerationTask::new("over", "one two three four");
+        let checked = admission.check(&over);
+        let submitted = e.submit(over);
+        let _ = done_tx.send(());
+        let hung = watchdog.join().unwrap();
+        assert!(!hung, "the limit check waited for the running generation");
+        assert!(
+            matches!(checked, Err(EngineError::PromptTooLong(_))),
+            "{checked:?}"
+        );
+        assert!(
+            matches!(submitted, Err(EngineError::PromptTooLong(_))),
+            "{submitted:?}"
+        );
+        st.lock().unwrap().gate = None;
+        gate.wait();
+        let mut boxed: Box<dyn Engine> = Box::new(e);
+        let out = until_final(&mut boxed);
+        assert_eq!(joined(&out), "a b");
+    }
+
+    /// The runner refuses a queued submit past the engine's own pending cap
+    /// before any response starts, from the admission's `pending_load`: it
+    /// must follow the engine's pending queue through submit, step and cancel.
+    #[test]
+    fn stateful_admission_tracks_the_pending_queue() {
+        for stream in MODES {
+            let st = Arc::new(Mutex::new(StatefulState::default()));
+            st.lock().unwrap().pieces = pieces(&["a"]);
+            let mut e = stateful_engine_in(&st, stream);
+            let admission = e.submit_admission().unwrap();
+            let load = |pending| {
+                Some(PendingLoad {
+                    pending,
+                    cap: crate::dist_spec::MAX_PENDING_TASKS,
+                })
+            };
+            assert_eq!(admission.pending_load(), load(0));
+            e.submit(task("t1", 8)).unwrap();
+            e.submit(task("t2", 8)).unwrap();
+            e.submit(task("t3", 8)).unwrap();
+            assert_eq!(admission.pending_load(), load(3));
+            e.submit(task("t1", 8)).unwrap();
+            assert_eq!(
+                admission.pending_load(),
+                load(3),
+                "a duplicate takes no place"
+            );
+            until_final(&mut e);
+            assert_eq!(admission.pending_load(), load(2), "a stepped task leaves");
+            e.cancel(&TaskId::from("t3"));
+            assert_eq!(admission.pending_load(), load(1), "a cancelled task leaves");
+            let mut resumed = task("t4", 8);
+            resumed.resume_token_ids = Some(vec![1]);
+            assert!(e.submit(resumed).is_err());
+            assert_eq!(
+                admission.pending_load(),
+                load(1),
+                "a refused task takes no place"
+            );
+            // An admission handed out later reads the same count.
+            assert_eq!(e.submit_admission().unwrap().pending_load(), load(1));
         }
     }
 
     #[test]
     fn stateful_engine_exposes_its_inflight_handle() {
-        let st = Arc::new(Mutex::new(StatefulState::default()));
-        let e = stateful_engine(&st);
-        let a = e.inflight_cancel().expect("stateful engine has a handle");
-        let b = e.inflight_cancel().expect("same handle again");
-        assert!(Arc::ptr_eq(&a, &b));
+        for stream in MODES {
+            let st = Arc::new(Mutex::new(StatefulState::default()));
+            let e = stateful_engine_in(&st, stream);
+            let a = e.inflight_cancel().expect("stateful engine has a handle");
+            let b = e.inflight_cancel().expect("same handle again");
+            assert!(Arc::ptr_eq(&a, &b));
+        }
     }
 
     #[test]
     fn stateful_cancel_mid_generate_ends_within_one_piece_and_is_empty_cancelled() {
-        let st = Arc::new(Mutex::new(StatefulState::default()));
-        let mut e = stateful_engine(&st);
-        let h = e.inflight_cancel().unwrap();
-        {
-            let mut s = st.lock().unwrap();
-            s.pieces = pieces(&["one", " two", " three", " four", " five", " six"]);
-            s.cancel_before = Some((2, h.clone(), TaskId::from("t1")));
+        for stream in MODES {
+            let st = Arc::new(Mutex::new(StatefulState::default()));
+            let mut e = stateful_engine_in(&st, stream);
+            let h = e.inflight_cancel().unwrap();
+            {
+                let mut s = st.lock().unwrap();
+                s.pieces = pieces(&["one", " two", " three", " four", " five", " six"]);
+                s.cancel_before = Some((2, h.clone(), TaskId::from("t1")));
+            }
+            e.submit(task("t1", 64)).unwrap();
+            let (out, logs) = capture_logs(|| until_final(&mut e));
+            let last = out.last().unwrap();
+            assert!(is_empty_cancelled(last), "{stream}: {last:?}");
+            // Streaming, one write late: the first write's text went out on
+            // the second; the second's is held, and its token is on the
+            // cancelled final, so the API counts both.
+            let want = if stream { "one" } else { "" };
+            assert_eq!(joined(&out), want, "{stream}");
+            assert_eq!(usage(&out), if stream { 2 } else { 0 }, "{stream}");
+            let s = st.lock().unwrap();
+            // The cancel landed before piece 2's poll: that poll answers Cancel.
+            assert_eq!(s.consumed, 3, "at most one more piece after the cancel");
+            assert_eq!(s.polls[2].2, PollAction::Cancel);
+            // Idempotent: the end flush after the Cancel also says Cancel.
+            assert_eq!(
+                s.polls.last().unwrap(),
+                &(String::new(), 0, PollAction::Cancel)
+            );
+            assert!(logs.contains("task cancelled"), "{logs}");
+            assert!(logs.contains("tokens=3"), "{logs}");
+            // end() ran: the handle is free for the next task.
+            assert!(!h.cancelled());
         }
-        e.submit(task("t1", 64)).unwrap();
-        let (out, logs) = capture_logs(|| e.step().unwrap());
-        assert_eq!(out.len(), 1);
-        assert!(is_empty_cancelled(&out[0].1), "{:?}", out[0].1);
-        let s = st.lock().unwrap();
-        // The cancel landed before piece 2's poll: that poll answers Cancel.
-        assert_eq!(s.consumed, 3, "at most one more piece after the cancel");
-        assert_eq!(s.polls[2].2, PollAction::Cancel);
-        // Idempotent: the end flush after the Cancel also says Cancel.
-        assert_eq!(
-            s.polls.last().unwrap(),
-            &(String::new(), 0, PollAction::Cancel)
-        );
-        assert!(logs.contains("task cancelled"), "{logs}");
-        assert!(logs.contains("tokens=3"), "{logs}");
-        // end() ran: the handle is free for the next task.
-        assert!(!h.cancelled());
     }
 
     /// `key=value` of the first log line holding `line`, as the hardware
@@ -2618,330 +3316,430 @@ mod tests {
     /// The cancelled task's line carries the count at the moment the poll saw
     /// the signal (this poll's tokens included), never above the final count;
     /// the hardware check takes `tokens - tokens_at_signal` as the overrun.
+    /// Both modes: the poll runs in the worker's job either way, and the line
+    /// is logged from the outcome it hands back.
     #[test]
     fn stateful_cancel_logs_the_tokens_at_the_signal() {
-        let st = Arc::new(Mutex::new(StatefulState::default()));
-        let mut e = stateful_engine(&st);
-        let h = e.inflight_cancel().unwrap();
-        {
-            let mut s = st.lock().unwrap();
-            // A speculative round writes several ids at once: the signal lands
-            // before the third write (2 ids), which the poll still counts.
-            s.writes = vec![
-                vec!["one".into()],
-                vec![" two".into(), " three".into()],
-                vec![" four".into(), " five".into()],
-                vec![" six".into()],
-            ];
-            s.cancel_before = Some((2, h.clone(), TaskId::from("t1")));
+        for stream in MODES {
+            let st = Arc::new(Mutex::new(StatefulState::default()));
+            let mut e = stateful_engine_in(&st, stream);
+            let h = e.inflight_cancel().unwrap();
+            {
+                let mut s = st.lock().unwrap();
+                // A speculative round writes several ids at once: the signal
+                // lands before the third write (2 ids), which the poll still
+                // counts.
+                s.writes = vec![
+                    vec!["one".into()],
+                    vec![" two".into(), " three".into()],
+                    vec![" four".into(), " five".into()],
+                    vec![" six".into()],
+                ];
+                s.cancel_before = Some((2, h.clone(), TaskId::from("t1")));
+            }
+            e.submit(task("t1", 64)).unwrap();
+            let (_, logs) = capture_logs(|| until_final(&mut e));
+            let at = log_field(&logs, "task cancelled", "tokens_at_signal");
+            let n = log_field(&logs, "task cancelled", "tokens");
+            assert_eq!(at, Some(5), "{stream}: {logs}");
+            assert_eq!(n, Some(5), "{stream}: {logs}");
+            assert!(at <= n, "{stream}: {logs}");
         }
-        e.submit(task("t1", 64)).unwrap();
-        let (_, logs) = capture_logs(|| e.step().unwrap());
-        let at = log_field(&logs, "task cancelled", "tokens_at_signal");
-        let n = log_field(&logs, "task cancelled", "tokens");
-        assert_eq!(at, Some(5), "{logs}");
-        assert_eq!(n, Some(5), "{logs}");
-        assert!(at <= n, "{logs}");
     }
 
     /// The at-signal count exists only for a cancelled task: 0 for one
     /// cancelled before it began, absent from `task done` and the stop line.
     #[test]
     fn stateful_tokens_at_signal_only_on_a_cancel() {
-        let st = Arc::new(Mutex::new(StatefulState::default()));
-        st.lock().unwrap().pieces = pieces(&["a"]);
-        let mut e = stateful_engine(&st);
-        let h = e.inflight_cancel().unwrap();
-        e.submit(task("t1", 64)).unwrap();
-        h.cancel(&TaskId::from("t1"));
-        let (_, logs) = capture_logs(|| e.step().unwrap());
-        assert_eq!(
-            log_field(&logs, "task cancelled", "tokens_at_signal"),
-            Some(0),
-            "{logs}"
-        );
+        for stream in MODES {
+            let st = Arc::new(Mutex::new(StatefulState::default()));
+            st.lock().unwrap().pieces = pieces(&["a"]);
+            let mut e = stateful_engine_in(&st, stream);
+            let h = e.inflight_cancel().unwrap();
+            e.submit(task("t1", 64)).unwrap();
+            h.cancel(&TaskId::from("t1"));
+            let (_, logs) = capture_logs(|| until_final(&mut e));
+            assert_eq!(
+                log_field(&logs, "task cancelled", "tokens_at_signal"),
+                Some(0),
+                "{stream}: {logs}"
+            );
 
-        let (_, logs) = {
             e.submit(task("t2", 64)).unwrap();
-            capture_logs(|| e.step().unwrap())
-        };
-        assert!(logs.contains("task done"), "{logs}");
-        assert!(!logs.contains("tokens_at_signal"), "{logs}");
+            let (_, logs) = capture_logs(|| until_final(&mut e));
+            assert!(logs.contains("task done"), "{stream}: {logs}");
+            assert!(!logs.contains("tokens_at_signal"), "{stream}: {logs}");
 
-        st.lock().unwrap().pieces = pieces(&["one", " two", " tw", "enty", " more"]);
-        e.submit(stop_task("t3", 64, &["twenty"])).unwrap();
-        let (_, logs) = capture_logs(|| e.step().unwrap());
-        assert!(logs.contains("task stopped at stop string"), "{logs}");
-        assert!(!logs.contains("tokens_at_signal"), "{logs}");
+            st.lock().unwrap().pieces = pieces(&["one", " two", " tw", "enty", " more"]);
+            e.submit(stop_task("t3", 64, &["twenty"])).unwrap();
+            let (_, logs) = capture_logs(|| until_final(&mut e));
+            assert!(
+                logs.contains("task stopped at stop string"),
+                "{stream}: {logs}"
+            );
+            assert!(!logs.contains("tokens_at_signal"), "{stream}: {logs}");
+        }
     }
 
     /// An interrupted generation still books its prompt: the cancelled final
     /// carries `prompt_tokens` (counted before generate), with no text and no
-    /// `n_tokens`, so no TTFT sample and 0 generated tokens.
+    /// `n_tokens`, so no TTFT sample and 0 generated tokens when nothing went
+    /// out before the cancel.
     #[tokio::test]
     async fn stateful_interrupt_books_the_prompt_tokens() {
-        use cascadia_types::{PeerLayout, ShardSpec};
         use futures::StreamExt;
-        const MODEL: &str = "ov-genai-interrupt-prompt-model";
-
-        struct Prebuilt(Option<Box<dyn Engine>>);
-        #[async_trait::async_trait]
-        impl Builder for Prebuilt {
-            async fn connect(&mut self, _peers: PeerLayout) -> EngineResult<()> {
-                Ok(())
+        for (stream, model) in [
+            (false, "ov-genai-interrupt-prompt-model"),
+            (true, "ov-genai-interrupt-prompt-model-streaming"),
+        ] {
+            let st = Arc::new(Mutex::new(StatefulState::default()));
+            let e = stateful_engine_in(&st, stream);
+            let h = e.inflight_cancel().unwrap();
+            {
+                let mut s = st.lock().unwrap();
+                s.pieces = pieces(&["one", " two", " three"]);
+                // What Runner::interrupt does: signal the handle, nothing else.
+                // Streaming, before the first write, so nothing went out.
+                let at = if stream { 0 } else { 1 };
+                s.cancel_before = Some((at, h, TaskId::from("t-intr")));
             }
-            async fn load(&mut self, _shard: ShardSpec) -> EngineResult<LoadStream> {
-                Ok(Box::pin(futures::stream::empty()))
+            let runner = Arc::new(cascadia_runner::Runner::new(Box::new(Prebuilt(Some(e)))));
+            runner
+                .start(
+                    PeerLayout::single_stage(),
+                    ShardSpec::single_stage(model, "CPU"),
+                )
+                .await
+                .unwrap();
+            let prompt = || {
+                cascadia_metrics::TOKENS_PROMPT_TOTAL
+                    .with_label_values(&[model])
+                    .get()
+            };
+            let generated = || {
+                cascadia_metrics::TOKENS_GENERATED_TOTAL
+                    .with_label_values(&[model])
+                    .get()
+            };
+            let ttft = || {
+                cascadia_metrics::GENERATION_TTFT_SECONDS
+                    .with_label_values(&[model])
+                    .get_sample_count()
+            };
+            let (p0, g0, t0) = (prompt(), generated(), ttft());
+            let mut chunks = runner.generate_async(task("t-intr", 64)).await.unwrap();
+            let mut last = None;
+            while let Some(c) = chunks.next().await {
+                last = Some(c);
             }
-            fn build(mut self: Box<Self>) -> EngineResult<Box<dyn Engine>> {
-                Ok(self.0.take().unwrap())
-            }
+            let last = last.expect("a final chunk");
+            assert!(is_empty_cancelled(&last), "{stream}: {last:?}");
+            assert_eq!(last.n_tokens, None);
+            // The mock counts the prompt "hello" as 1 token.
+            assert_eq!(prompt() - p0, 1, "{stream}: the prompt is booked");
+            assert_eq!(generated() - g0, 0, "{stream}");
+            assert_eq!(ttft() - t0, 0, "{stream}: no TTFT sample");
         }
-
-        let st = Arc::new(Mutex::new(StatefulState::default()));
-        let e = stateful_engine(&st);
-        let h = e.inflight_cancel().unwrap();
-        {
-            let mut s = st.lock().unwrap();
-            s.pieces = pieces(&["one", " two", " three"]);
-            // What Runner::interrupt does: signal the handle, nothing else.
-            s.cancel_before = Some((1, h, TaskId::from("t-intr")));
-        }
-        let runner = Arc::new(cascadia_runner::Runner::new(Box::new(Prebuilt(Some(e)))));
-        runner
-            .start(
-                PeerLayout::single_stage(),
-                ShardSpec::single_stage(MODEL, "CPU"),
-            )
-            .await
-            .unwrap();
-        let prompt = || {
-            cascadia_metrics::TOKENS_PROMPT_TOTAL
-                .with_label_values(&[MODEL])
-                .get()
-        };
-        let generated = || {
-            cascadia_metrics::TOKENS_GENERATED_TOTAL
-                .with_label_values(&[MODEL])
-                .get()
-        };
-        let ttft = || {
-            cascadia_metrics::GENERATION_TTFT_SECONDS
-                .with_label_values(&[MODEL])
-                .get_sample_count()
-        };
-        let (p0, g0, t0) = (prompt(), generated(), ttft());
-        let mut stream = runner.generate_async(task("t-intr", 64)).await.unwrap();
-        let mut last = None;
-        while let Some(c) = stream.next().await {
-            last = Some(c);
-        }
-        let last = last.expect("a final chunk");
-        assert!(is_empty_cancelled(&last), "{last:?}");
-        assert_eq!(last.n_tokens, None);
-        // The mock counts the prompt "hello" as 1 token.
-        assert_eq!(prompt() - p0, 1, "the prompt is booked");
-        assert_eq!(generated() - g0, 0);
-        assert_eq!(ttft() - t0, 0, "no TTFT sample");
     }
 
     #[test]
     fn stateful_cancel_before_begin_never_generates() {
-        let st = Arc::new(Mutex::new(StatefulState::default()));
-        st.lock().unwrap().pieces = pieces(&["a"]);
-        let mut e = stateful_engine(&st);
-        let h = e.inflight_cancel().unwrap();
-        e.submit(task("t1", 64)).unwrap();
-        // The runner signals the handle while the task is still queued.
-        h.cancel(&TaskId::from("t1"));
-        let out = e.step().unwrap();
-        assert!(is_empty_cancelled(&out[0].1), "{:?}", out[0].1);
-        let s = st.lock().unwrap();
-        assert_eq!((s.polled_calls, s.plain_calls), (0, 0));
-        drop(s);
-        // end() ran: a next task begins clean.
-        assert!(!h.begin(&TaskId::from("t2")));
-        h.end();
+        for stream in MODES {
+            let st = Arc::new(Mutex::new(StatefulState::default()));
+            st.lock().unwrap().pieces = pieces(&["a"]);
+            let mut e = stateful_engine_in(&st, stream);
+            let h = e.inflight_cancel().unwrap();
+            e.submit(task("t1", 64)).unwrap();
+            // The runner signals the handle while the task is still queued.
+            h.cancel(&TaskId::from("t1"));
+            let out = e.step().unwrap();
+            assert_eq!(out.len(), 1, "{stream}");
+            assert!(is_empty_cancelled(&out[0].1), "{:?}", out[0].1);
+            let s = st.lock().unwrap();
+            assert_eq!((s.polled_calls, s.plain_calls), (0, 0));
+            drop(s);
+            // end() ran: a next task begins clean.
+            assert!(!h.begin(&TaskId::from("t2")));
+            h.end();
+        }
     }
 
     #[test]
     fn stateful_engine_cancel_forgets_a_queued_task() {
-        let st = Arc::new(Mutex::new(StatefulState::default()));
-        st.lock().unwrap().pieces = pieces(&["a"]);
-        let mut e = stateful_engine(&st);
-        let h = e.inflight_cancel().unwrap();
-        e.submit(task("t1", 64)).unwrap();
-        // Runner order: signal the handle (an early entry), then Engine::cancel.
-        h.cancel(&TaskId::from("t1"));
-        e.cancel(&TaskId::from("t1"));
-        // The early entry is gone: a resubmit of the same id runs.
-        e.submit(task("t1", 64)).unwrap();
-        let out = e.step().unwrap();
-        assert_eq!(out[0].1.text, "a");
-        assert_eq!(out[0].1.finish_reason, Some(FinishReason::Stop));
+        for stream in MODES {
+            let st = Arc::new(Mutex::new(StatefulState::default()));
+            st.lock().unwrap().pieces = pieces(&["a"]);
+            let mut e = stateful_engine_in(&st, stream);
+            let h = e.inflight_cancel().unwrap();
+            e.submit(task("t1", 64)).unwrap();
+            // Runner order: signal the handle (an early entry), then Engine::cancel.
+            h.cancel(&TaskId::from("t1"));
+            e.cancel(&TaskId::from("t1"));
+            // The early entry is gone: a resubmit of the same id runs.
+            e.submit(task("t1", 64)).unwrap();
+            let out = until_final(&mut e);
+            assert_eq!(joined(&out), "a", "{stream}");
+            assert_eq!(out.last().unwrap().finish_reason, Some(FinishReason::Stop));
+        }
     }
 
     #[test]
     fn stateful_stop_match_stops_keeps_the_match_and_logs() {
-        let st = Arc::new(Mutex::new(StatefulState::default()));
-        st.lock().unwrap().pieces = pieces(&["one", " two", " tw", "enty", " more", " more"]);
-        let mut e = stateful_engine(&st);
-        e.submit(stop_task("t1", 64, &["twenty"])).unwrap();
-        let (out, logs) = capture_logs(|| e.step().unwrap());
-        let c = &out[0].1;
-        assert!(c.error.is_none(), "{c:?}");
-        assert_eq!(c.text, "one two twenty");
-        assert_eq!(c.finish_reason, Some(FinishReason::Stop));
-        let s = st.lock().unwrap();
-        assert_eq!(s.consumed, 4);
-        assert_eq!(s.polls[3].2, PollAction::Stop);
-        // Idempotent at the end flush.
-        assert_eq!(s.polls.last().unwrap().2, PollAction::Stop);
-        assert!(logs.contains("task stopped at stop string"), "{logs}");
-        assert!(logs.contains("tokens=3"), "{logs}");
+        for stream in MODES {
+            let st = Arc::new(Mutex::new(StatefulState::default()));
+            st.lock().unwrap().pieces = pieces(&["one", " two", " tw", "enty", " more", " more"]);
+            let mut e = stateful_engine_in(&st, stream);
+            e.submit(stop_task("t1", 64, &["twenty"])).unwrap();
+            let (out, logs) = capture_logs(|| until_final(&mut e));
+            let c = out.last().unwrap();
+            assert!(c.error.is_none(), "{c:?}");
+            assert_eq!(joined(&out), "one two twenty", "{stream}");
+            assert_eq!(c.finish_reason, Some(FinishReason::Stop));
+            let s = st.lock().unwrap();
+            assert_eq!(s.consumed, 4, "{stream}");
+            assert_eq!(s.polls[3].2, PollAction::Stop);
+            // Idempotent at the end flush.
+            assert_eq!(s.polls.last().unwrap().2, PollAction::Stop);
+            assert!(logs.contains("task stopped at stop string"), "{logs}");
+            assert!(logs.contains("tokens=3"), "{logs}");
+        }
     }
 
     #[test]
     fn stateful_stop_check_off_runs_to_the_end() {
-        let st = Arc::new(Mutex::new(StatefulState::default()));
-        st.lock().unwrap().pieces = pieces(&["one", " twenty", " more"]);
-        let mut e = stateful_engine_with(&st, |b| b.with_engine_stop_check(false));
-        e.submit(stop_task("t1", 64, &["twenty"])).unwrap();
-        let out = e.step().unwrap();
-        assert_eq!(out[0].1.text, "one twenty more");
-        let s = st.lock().unwrap();
-        assert_eq!(s.consumed, 3);
-        assert!(s.polls.iter().all(|p| p.2 == PollAction::Running));
+        for stream in MODES {
+            let st = Arc::new(Mutex::new(StatefulState::default()));
+            st.lock().unwrap().pieces = pieces(&["one", " twenty", " more"]);
+            let mut e = stateful_engine_with(&st, |b| {
+                b.with_engine_stop_check(false).stream_writes(stream)
+            });
+            e.submit(stop_task("t1", 64, &["twenty"])).unwrap();
+            let out = until_final(&mut e);
+            assert_eq!(joined(&out), "one twenty more", "{stream}");
+            let s = st.lock().unwrap();
+            assert_eq!(s.consumed, 3);
+            assert!(s.polls.iter().all(|p| p.2 == PollAction::Running));
+        }
     }
 
     #[test]
     fn stateful_poll_panic_is_a_chunk_error() {
-        let st = Arc::new(Mutex::new(StatefulState::default()));
-        {
-            let mut s = st.lock().unwrap();
-            s.pieces = pieces(&["a", " b", " c"]);
-            s.poll_panic_at = Some(1);
+        for stream in MODES {
+            let st = Arc::new(Mutex::new(StatefulState::default()));
+            {
+                let mut s = st.lock().unwrap();
+                s.pieces = pieces(&["a", " b", " c"]);
+                s.poll_panic_at = Some(1);
+            }
+            let mut e = stateful_engine_in(&st, stream);
+            let h = e.inflight_cancel().unwrap();
+            e.submit(task("t1", 64)).unwrap();
+            let out = until_final(&mut e);
+            let c = out.last().unwrap();
+            assert!(c.is_final);
+            assert!(c.error.is_some(), "a poll panic must fail the task: {c:?}");
+            assert!(c.text.is_empty());
+            // end() ran on the error path too.
+            assert!(!h.begin(&TaskId::from("t2")));
+            h.end();
         }
-        let mut e = stateful_engine(&st);
-        let h = e.inflight_cancel().unwrap();
-        e.submit(task("t1", 64)).unwrap();
-        let out = e.step().unwrap();
-        let c = &out[0].1;
-        assert!(c.is_final);
-        assert!(c.error.is_some(), "a poll panic must fail the task: {c:?}");
-        assert!(c.text.is_empty());
-        // end() ran on the error path too.
-        assert!(!h.begin(&TaskId::from("t2")));
-        h.end();
     }
 
     #[test]
     fn stateful_err_after_cancel_is_cancelled_not_an_error() {
-        let st = Arc::new(Mutex::new(StatefulState::default()));
-        let mut e = stateful_engine(&st);
-        let h = e.inflight_cancel().unwrap();
-        {
-            let mut s = st.lock().unwrap();
-            s.pieces = pieces(&["a", " b", " c"]);
-            s.cancel_before = Some((1, h.clone(), TaskId::from("t1")));
-            s.err_after_cancel = true;
+        for stream in MODES {
+            let st = Arc::new(Mutex::new(StatefulState::default()));
+            let mut e = stateful_engine_in(&st, stream);
+            let h = e.inflight_cancel().unwrap();
+            {
+                let mut s = st.lock().unwrap();
+                s.pieces = pieces(&["a", " b", " c"]);
+                s.cancel_before = Some((1, h.clone(), TaskId::from("t1")));
+                s.err_after_cancel = true;
+            }
+            e.submit(task("t1", 64)).unwrap();
+            let out = until_final(&mut e);
+            assert!(is_empty_cancelled(out.last().unwrap()), "{out:?}");
+            assert!(!h.cancelled());
         }
-        e.submit(task("t1", 64)).unwrap();
-        let out = e.step().unwrap();
-        assert!(is_empty_cancelled(&out[0].1), "{:?}", out[0].1);
-        assert!(!h.cancelled());
     }
 
     #[test]
     fn stateful_without_stop_keeps_text_finish_and_counts() {
-        for (max_tokens, want) in [(64u32, FinishReason::Stop), (3, FinishReason::Length)] {
-            let st = Arc::new(Mutex::new(StatefulState::default()));
-            st.lock().unwrap().pieces = pieces(&["alpha", " beta", " gamma"]);
-            let mut e = stateful_engine(&st);
-            e.submit(task("t1", max_tokens)).unwrap();
-            let (out, logs) = capture_logs(|| e.step().unwrap());
-            let c = &out[0].1;
-            assert!(c.is_final && c.error.is_none(), "{c:?}");
-            assert_eq!(c.text, "alpha beta gamma");
-            assert_eq!(c.n_tokens, Some(3));
-            // The mock's count of the prompt "hello".
-            assert_eq!(c.prompt_tokens, Some(1));
-            assert_eq!(c.finish_reason, Some(want), "max_tokens {max_tokens}");
-            assert!(logs.contains("task done"), "{logs}");
-            let s = st.lock().unwrap();
-            assert_eq!((s.polled_calls, s.plain_calls), (1, 0));
-            assert_eq!(s.last_cfg.as_ref().unwrap().max_new_tokens, max_tokens);
+        for stream in MODES {
+            for (max_tokens, want) in [(64u32, FinishReason::Stop), (3, FinishReason::Length)] {
+                let st = Arc::new(Mutex::new(StatefulState::default()));
+                st.lock().unwrap().pieces = pieces(&["alpha", " beta", " gamma"]);
+                let mut e = stateful_engine_in(&st, stream);
+                e.submit(task("t1", max_tokens)).unwrap();
+                let (out, logs) = capture_logs(|| until_final(&mut e));
+                let c = out.last().unwrap();
+                assert!(c.is_final && c.error.is_none(), "{c:?}");
+                assert_eq!(joined(&out), "alpha beta gamma");
+                assert_eq!(usage(&out), 3, "{stream}");
+                if stream {
+                    assert_eq!(c.completion_tokens, Some(3));
+                } else {
+                    assert_eq!(c.n_tokens, Some(3));
+                }
+                // The mock's count of the prompt "hello".
+                assert_eq!(c.prompt_tokens, Some(1));
+                assert_eq!(c.finish_reason, Some(want), "max_tokens {max_tokens}");
+                assert!(logs.contains("task done"), "{logs}");
+                let s = st.lock().unwrap();
+                assert_eq!((s.polled_calls, s.plain_calls), (1, 0));
+                assert_eq!(s.last_cfg.as_ref().unwrap().max_new_tokens, max_tokens);
+            }
         }
     }
 
-    /// A stop split over two tokens is found: the tail decode spans them.
+    /// A stop split over two tokens is found: without streaming the tail
+    /// decode spans them, streaming the check runs on each write's newest
+    /// visible text.
     #[test]
     fn stateful_stop_across_a_token_boundary() {
-        let st = Arc::new(Mutex::new(StatefulState::default()));
-        st.lock().unwrap().pieces = pieces(&["a", " sto", "p!", " more"]);
-        let mut e = stateful_engine(&st);
-        e.submit(stop_task("t1", 64, &["stop"])).unwrap();
-        let out = e.step().unwrap();
-        assert_eq!(out[0].1.text, "a stop!");
-        assert_eq!(out[0].1.finish_reason, Some(FinishReason::Stop));
-        let s = st.lock().unwrap();
-        assert_eq!(s.consumed, 3);
-        // The window covers the longest stop plus slack.
-        assert_eq!(s.tail_tokens, [4 + 16]);
+        for stream in MODES {
+            let st = Arc::new(Mutex::new(StatefulState::default()));
+            st.lock().unwrap().pieces = pieces(&["a", " sto", "p!", " more"]);
+            let mut e = stateful_engine_in(&st, stream);
+            e.submit(stop_task("t1", 64, &["stop"])).unwrap();
+            let out = until_final(&mut e);
+            assert_eq!(joined(&out), "a stop!");
+            assert_eq!(out.last().unwrap().finish_reason, Some(FinishReason::Stop));
+            let s = st.lock().unwrap();
+            assert_eq!(s.consumed, 3);
+            // The window covers the longest stop plus slack; streaming has none.
+            let want = if stream { 0 } else { 4 + 16 };
+            assert_eq!(s.tail_tokens, [want], "{stream}");
+        }
     }
 
     /// With nothing to match, the shim decodes nothing per token.
     #[test]
     fn stateful_tail_tokens_is_zero_without_an_active_stop_check() {
-        let cases: [(&str, bool, Vec<&str>); 3] = [
-            ("no stops", true, vec![]),
-            ("only empty stops", true, vec![""]),
-            ("check off", false, vec!["x"]),
-        ];
-        for (name, check, stops) in cases {
-            let st = Arc::new(Mutex::new(StatefulState::default()));
-            st.lock().unwrap().pieces = pieces(&["a", " x", " b"]);
-            let mut e = stateful_engine_with(&st, |b| b.with_engine_stop_check(check));
-            e.submit(stop_task("t1", 64, &stops)).unwrap();
-            let out = e.step().unwrap();
-            assert_eq!(out[0].1.text, "a x b", "{name}");
-            let s = st.lock().unwrap();
-            assert_eq!(s.tail_tokens, [0], "{name}");
-            assert!(s.polls.iter().all(|p| p.0.is_empty()), "{name}");
+        for stream in MODES {
+            let cases: [(&str, bool, Vec<&str>); 3] = [
+                ("no stops", true, vec![]),
+                ("only empty stops", true, vec![""]),
+                ("check off", false, vec!["x"]),
+            ];
+            for (name, check, stops) in cases {
+                let st = Arc::new(Mutex::new(StatefulState::default()));
+                st.lock().unwrap().pieces = pieces(&["a", " x", " b"]);
+                let mut e = stateful_engine_with(&st, |b| {
+                    b.with_engine_stop_check(check).stream_writes(stream)
+                });
+                e.submit(stop_task("t1", 64, &stops)).unwrap();
+                let out = until_final(&mut e);
+                assert_eq!(joined(&out), "a x b", "{name}");
+                let s = st.lock().unwrap();
+                assert_eq!(s.tail_tokens, [0], "{name}");
+                assert!(s.polls.iter().all(|p| p.0.is_empty()), "{name}");
+            }
         }
     }
 
-    /// One stateful step over `toks` (one token per write) with `stops`, with the
-    /// engine stop check on or off: (final chunk, writes consumed).
-    fn run_stateful(prompt: &str, toks: &[&str], stops: &[&str], check: bool) -> (Chunk, usize) {
+    /// What the closure does with the window: without the streaming switch
+    /// it gets none (an empty window from id 0) and the answer is today's one
+    /// final chunk; with it, the chunks come from the scripted windows (a
+    /// decode the pieces don't predict), one write late. The engine never
+    /// confirms a window either way.
+    #[test]
+    fn stateful_polls_with_stream_text_only_when_streaming() {
+        for stream in MODES {
+            for stops in [vec![], vec!["x"]] {
+                let st = Arc::new(Mutex::new(StatefulState::default()));
+                {
+                    let mut s = st.lock().unwrap();
+                    s.pieces = pieces(&["a", " b", " c"]);
+                    s.window_script = vec!["A".into(), "A B".into(), "A B C".into()];
+                }
+                let mut e = stateful_engine_in(&st, stream);
+                e.submit(stop_task("t1", 64, &stops)).unwrap();
+                let out = until_final(&mut e);
+                let got: Vec<(&str, Option<u32>, bool)> = out
+                    .iter()
+                    .map(|c| (c.text.as_str(), c.n_tokens, c.is_final))
+                    .collect();
+                if stream {
+                    assert_eq!(
+                        got,
+                        [
+                            ("A", Some(1), false),
+                            (" B", Some(1), false),
+                            (" C", Some(1), true)
+                        ],
+                        "{stops:?}"
+                    );
+                } else {
+                    assert_eq!(got, [("a b c", Some(3), true)], "{stops:?}");
+                }
+                let s = st.lock().unwrap();
+                assert_eq!(s.stream_text, [stream], "{stops:?}");
+                if !stream {
+                    assert!(s.windows.iter().all(|w| w == &(Vec::new(), 0)));
+                }
+                assert_eq!(s.replies.len(), 4);
+                assert!(
+                    s.replies.iter().all(|r| r.confirm_upto.is_none()),
+                    "never a confirm: {:?}",
+                    s.replies
+                );
+            }
+        }
+    }
+
+    /// One stateful generation over `toks` (one token per write) with
+    /// `stops`, with the engine stop check on or off, streaming or not:
+    /// (every chunk, writes consumed).
+    fn run_stateful(
+        prompt: &str,
+        toks: &[&str],
+        stops: &[&str],
+        check: bool,
+        stream: bool,
+    ) -> (Vec<Chunk>, usize) {
         let st = Arc::new(Mutex::new(StatefulState::default()));
         st.lock().unwrap().pieces = pieces(toks);
-        let mut e = stateful_engine_with(&st, |b| b.with_engine_stop_check(check));
+        let mut e = stateful_engine_with(&st, |b| {
+            b.with_engine_stop_check(check).stream_writes(stream)
+        });
         let mut t = stop_task("t1", 64, stops);
         t.prompt = prompt.into();
         e.submit(t).unwrap();
-        let out = e.step().unwrap();
+        let out = until_final(&mut e);
         let consumed = st.lock().unwrap().consumed;
-        (out[0].1.clone(), consumed)
+        (out, consumed)
     }
 
-    /// An empty prompt: step's strip_prefix + trim_start apply, and the
+    /// The text before the first `stop`: what the API's cut leaves.
+    fn cut_at<'a>(text: &'a str, stop: &str) -> &'a str {
+        text.split(stop).next().unwrap_or(text)
+    }
+
+    /// An empty prompt: the strip_prefix + trim_start apply, and the
     /// leading "\n"s are not part of the answer. The engine must not stop on
-    /// them: it returns the visible text, so the API cut gives "Hi",
-    /// the same as with the check off.
+    /// them, so the API cut gives "Hi", the same as with the check off.
+    /// Without streaming the tail check is not armed inside its window and
+    /// runs to the end; streaming, it stops at the first visible "\n".
     #[test]
     fn stateful_empty_prompt_does_not_stop_in_leading_whitespace() {
         let toks = ["\n", "\n", "Hi", "\n", "There"];
-        let (on, consumed) = run_stateful("", &toks, &["\n"], true);
-        let (off, _) = run_stateful("", &toks, &["\n"], false);
-        assert_eq!(on.text, "Hi\nThere");
-        assert_eq!(on.text, off.text);
-        assert_eq!(on.finish_reason, off.finish_reason);
+        let (off, _) = run_stateful("", &toks, &["\n"], false, false);
+        let off = joined(&off);
+        assert_eq!(off, "Hi\nThere");
+        let (on, consumed) = run_stateful("", &toks, &["\n"], true, false);
+        assert_eq!(joined(&on), off);
+        assert_eq!(on.last().unwrap().finish_reason, Some(FinishReason::Stop));
         assert_eq!(
             consumed,
             toks.len(),
             "not armed inside the window: no engine stop"
         );
+        let (streamed, consumed) = run_stateful("", &toks, &["\n"], true, true);
+        assert_eq!(joined(&streamed), "Hi\n");
+        assert_eq!(consumed, 4, "stopped at the first visible stop");
+        assert_eq!(cut_at(&joined(&streamed), "\n"), cut_at(&off, "\n"));
     }
 
     /// The model repeats the prompt: the strip removes it, so a stop inside
@@ -2950,30 +3748,37 @@ mod tests {
     #[test]
     fn stateful_stop_in_a_prompt_echo_keeps_the_visible_answer() {
         let toks = ["Hi", "\n", "There", "\n"];
-        let (on, _) = run_stateful("Hi", &toks, &["\n"], true);
-        let (off, _) = run_stateful("Hi", &toks, &["\n"], false);
-        assert_eq!(on.text, "There\n");
-        assert_eq!(on.text, off.text);
+        let (off, _) = run_stateful("Hi", &toks, &["\n"], false, false);
+        assert_eq!(joined(&off), "There\n");
+        for stream in MODES {
+            let (on, consumed) = run_stateful("Hi", &toks, &["\n"], true, stream);
+            assert_eq!(joined(&on), joined(&off), "{stream}");
+            assert_eq!(consumed, 4, "{stream}");
+        }
     }
 
     /// A chat-style prompt the output doesn't start with: no strip, so the
     /// check is armed from the first token.
     #[test]
     fn stateful_chat_prompt_arms_the_stop_at_once() {
-        let (c, consumed) = run_stateful(
-            "<|user|>count<|assistant|>",
-            &["one", "\n", "two", "\n"],
-            &["\n"],
-            true,
-        );
-        assert_eq!(consumed, 2);
-        assert_eq!(c.text, "one\n");
-        assert_eq!(c.finish_reason, Some(FinishReason::Stop));
+        for stream in MODES {
+            let (c, consumed) = run_stateful(
+                "<|user|>count<|assistant|>",
+                &["one", "\n", "two", "\n"],
+                &["\n"],
+                true,
+                stream,
+            );
+            assert_eq!(consumed, 2);
+            assert_eq!(joined(&c), "one\n");
+            assert_eq!(c.last().unwrap().finish_reason, Some(FinishReason::Stop));
+        }
     }
 
-    /// An echo longer than the window: the visible text starts after the
-    /// window decode stopped being the whole text, so the check never arms
-    /// (latency only; the answer equals the check-off run).
+    /// An echo longer than the tail window: without streaming the visible
+    /// text starts after the window decode stopped being the whole text, so
+    /// the check never arms (latency only; the answer equals the check-off
+    /// run). Streaming holds the echo and checks the answer after it.
     #[test]
     fn stateful_a_long_echo_never_arms() {
         // Stop "x": window 1 + 16 = 17 tokens; the echo is 20.
@@ -2981,15 +3786,20 @@ mod tests {
         let prompt = echo.concat();
         let mut toks: Vec<&str> = echo.iter().map(String::as_str).collect();
         toks.extend(["x", " y", " x", " z"]);
-        let (on, consumed) = run_stateful(&prompt, &toks, &["x"], true);
-        let (off, _) = run_stateful(&prompt, &toks, &["x"], false);
+        let (on, consumed) = run_stateful(&prompt, &toks, &["x"], true, false);
+        let (off, _) = run_stateful(&prompt, &toks, &["x"], false, false);
         assert_eq!(consumed, toks.len());
-        assert_eq!(on.text, "x y x z");
-        assert_eq!(on.text, off.text);
+        assert_eq!(joined(&on), "x y x z");
+        assert_eq!(joined(&on), joined(&off));
+        let (streamed, consumed) = run_stateful(&prompt, &toks, &["x"], true, true);
+        assert_eq!(joined(&streamed), "x");
+        assert_eq!(consumed, 21);
+        assert_eq!(cut_at(&joined(&streamed), "x"), cut_at(&joined(&off), "x"));
     }
 
     /// The window is the last `tail_tokens` tokens, not the whole history:
-    /// stop "x" asks for 1 + 16 = 17.
+    /// stop "x" asks for 1 + 16 = 17. (Without streaming only: streaming
+    /// decodes no tail.)
     #[test]
     fn stateful_tail_window_is_the_last_tail_tokens() {
         let st = Arc::new(Mutex::new(StatefulState::default()));
@@ -3009,9 +3819,10 @@ mod tests {
         assert_eq!(s.polls[30], (String::new(), 0, PollAction::Running));
     }
 
-    /// The stop-text invariant broken (a window decode that matched while the visible
-    /// text doesn't hold the stop): keep the visible text,
-    /// and say so in a warn the hardware check fails on.
+    /// The stop-text invariant broken (a window decode that matched while the
+    /// visible text doesn't hold the stop): keep the visible text, and say so
+    /// in a warn the hardware check fails on. (Without streaming only:
+    /// streaming checks the visible text itself, not a separate decode.)
     #[test]
     fn stateful_stop_missing_from_both_texts_keeps_visible_and_warns() {
         let st = Arc::new(Mutex::new(StatefulState::default()));
@@ -3035,7 +3846,7 @@ mod tests {
 
     /// A speculative round writes up to `num_assistant_tokens` + 1 ids at
     /// once, so the window grows by that much with a draft model or
-    /// prompt-lookup on.
+    /// prompt-lookup on. Streaming decodes no tail at all.
     #[test]
     fn stateful_tail_tokens_adds_the_round_with_draft_or_prompt_lookup() {
         type Configure = fn(OvGenaiBuilder) -> OvGenaiBuilder;
@@ -3045,58 +3856,69 @@ mod tests {
             // prompt-lookup proposes max(k, 5) candidates per round.
             ("prompt-lookup", |b| b.with_prompt_lookup(3), 4 + 16 + 6),
         ];
-        for (name, configure, want) in cases {
-            let st = Arc::new(Mutex::new(StatefulState::default()));
-            st.lock().unwrap().pieces = pieces(&["a", " b"]);
-            let mut e = stateful_engine_with(&st, configure);
-            e.submit(stop_task("t1", 64, &["stop"])).unwrap();
-            e.step().unwrap();
-            assert_eq!(st.lock().unwrap().tail_tokens, [want], "{name}");
+        for stream in MODES {
+            for (name, configure, want) in cases {
+                let st = Arc::new(Mutex::new(StatefulState::default()));
+                st.lock().unwrap().pieces = pieces(&["a", " b"]);
+                let mut e = stateful_engine_with(&st, |b| configure(b).stream_writes(stream));
+                e.submit(stop_task("t1", 64, &["stop"])).unwrap();
+                until_final(&mut e);
+                let want = if stream { 0 } else { want };
+                assert_eq!(st.lock().unwrap().tail_tokens, [want], "{name} {stream}");
+            }
         }
     }
 
     /// One write carries a whole speculative round of 23 ids, with the stop
     /// at its start: the window without the round slack (6 + 16 = 22 ids)
-    /// misses it, with the slack the engine stops on that write.
+    /// misses it, with the slack the engine stops on that write; streaming
+    /// finds it in that write's text.
     #[test]
     fn stateful_stop_at_the_start_of_a_long_round_is_found() {
-        let st = Arc::new(Mutex::new(StatefulState::default()));
-        {
-            let mut round = vec!["twenty".to_string()];
-            round.extend(std::iter::repeat_n(" a".to_string(), 22));
-            let mut s = st.lock().unwrap();
-            s.writes = vec![vec!["one ".into()], round, vec![" more".into()]];
+        for stream in MODES {
+            let st = Arc::new(Mutex::new(StatefulState::default()));
+            {
+                let mut round = vec!["twenty".to_string()];
+                round.extend(std::iter::repeat_n(" a".to_string(), 22));
+                let mut s = st.lock().unwrap();
+                s.writes = vec![vec!["one ".into()], round, vec![" more".into()]];
+            }
+            let mut e =
+                stateful_engine_with(&st, |b| b.with_draft("/d", "CPU", 22).stream_writes(stream));
+            e.submit(stop_task("t1", 64, &["twenty"])).unwrap();
+            let out = until_final(&mut e);
+            let s = st.lock().unwrap();
+            assert_eq!(s.polls[1].1, 23, "one write of 23 ids");
+            assert_eq!(s.consumed, 2, "stopped on the long write");
+            assert_eq!(s.polls[1].2, PollAction::Stop);
+            assert_eq!(out.last().unwrap().finish_reason, Some(FinishReason::Stop));
+            assert!(joined(&out).starts_with("one twenty"));
+            assert_eq!(usage(&out), 24, "{stream}");
         }
-        let mut e = stateful_engine_with(&st, |b| b.with_draft("/d", "CPU", 22));
-        e.submit(stop_task("t1", 64, &["twenty"])).unwrap();
-        let out = e.step().unwrap();
-        let s = st.lock().unwrap();
-        assert_eq!(s.polls[1].1, 23, "one write of 23 ids");
-        assert_eq!(s.consumed, 2, "stopped on the long write");
-        assert_eq!(s.polls[1].2, PollAction::Stop);
-        assert_eq!(out[0].1.finish_reason, Some(FinishReason::Stop));
-        assert!(out[0].1.text.starts_with("one twenty"));
     }
 
     /// A match on the last allowed token is `stop`, not `length`.
     #[test]
     fn stateful_stop_beats_length() {
-        let st = Arc::new(Mutex::new(StatefulState::default()));
-        st.lock().unwrap().pieces = pieces(&["a", " b", " stop", " x"]);
-        let mut e = stateful_engine(&st);
-        e.submit(stop_task("t1", 3, &["stop"])).unwrap();
-        let out = e.step().unwrap();
-        let c = &out[0].1;
-        assert_eq!(c.text, "a b stop");
-        assert_eq!(c.n_tokens, Some(3));
-        assert_eq!(c.finish_reason, Some(FinishReason::Stop));
+        for stream in MODES {
+            let st = Arc::new(Mutex::new(StatefulState::default()));
+            st.lock().unwrap().pieces = pieces(&["a", " b", " stop", " x"]);
+            let mut e = stateful_engine_in(&st, stream);
+            e.submit(stop_task("t1", 3, &["stop"])).unwrap();
+            let out = until_final(&mut e);
+            assert_eq!(joined(&out), "a b stop");
+            assert_eq!(usage(&out), 3);
+            assert_eq!(out.last().unwrap().finish_reason, Some(FinishReason::Stop));
+        }
     }
 
-    /// A panic inside step after begin still ends the handle's task.
+    /// Without streaming a panic inside step after begin still ends the
+    /// handle's task. (Streaming, the worker catches it:
+    /// `stateful_worker_panic_costs_one_task`.)
     #[test]
     fn stateful_panic_in_step_still_ends_the_inflight_task() {
         let st = Arc::new(Mutex::new(StatefulState::default()));
-        st.lock().unwrap().count_panics = true;
+        st.lock().unwrap().count_panics = 1;
         let mut e = stateful_engine(&st);
         let h = e.inflight_cancel().unwrap();
         e.submit(task("t1", 64)).unwrap();
@@ -3114,26 +3936,32 @@ mod tests {
 
     #[test]
     fn stateful_warmup_uses_plain_generate() {
-        let st = Arc::new(Mutex::new(StatefulState::default()));
-        let mut e = stateful_engine(&st);
-        e.warmup();
-        let s = st.lock().unwrap();
-        assert_eq!((s.plain_calls, s.polled_calls), (1, 0));
-        assert_eq!(s.last_cfg.as_ref().unwrap().max_new_tokens, 4);
+        for stream in MODES {
+            let st = Arc::new(Mutex::new(StatefulState::default()));
+            let mut e = stateful_engine_in(&st, stream);
+            e.warmup();
+            let s = st.lock().unwrap();
+            assert_eq!((s.plain_calls, s.polled_calls), (1, 0));
+            assert_eq!(s.last_cfg.as_ref().unwrap().max_new_tokens, 4);
+        }
     }
 
     #[test]
     fn stateful_window_still_caps_max_new() {
-        let st = Arc::new(Mutex::new(StatefulState::default()));
-        st.lock().unwrap().pieces = pieces(&["x"]);
-        let mut e = stateful_engine_with(&st, |b| b.with_context_window(Some(10)));
-        // The mock counts 3 prompt tokens: 10 - 3 = 7 left.
-        let mut t = task("t1", 4096);
-        t.prompt = "a b c".into();
-        e.submit(t).unwrap();
-        e.step().unwrap();
-        let s = st.lock().unwrap();
-        assert_eq!(s.last_cfg.as_ref().unwrap().max_new_tokens, 7);
+        for stream in MODES {
+            let st = Arc::new(Mutex::new(StatefulState::default()));
+            st.lock().unwrap().pieces = pieces(&["x"]);
+            let mut e = stateful_engine_with(&st, |b| {
+                b.with_context_window(Some(10)).stream_writes(stream)
+            });
+            // The mock counts 3 prompt tokens: 10 - 3 = 7 left.
+            let mut t = task("t1", 4096);
+            t.prompt = "a b c".into();
+            e.submit(t).unwrap();
+            until_final(&mut e);
+            let s = st.lock().unwrap();
+            assert_eq!(s.last_cfg.as_ref().unwrap().max_new_tokens, 7);
+        }
     }
 
     #[test]
@@ -3143,21 +3971,658 @@ mod tests {
             ("draft", |b| b.with_draft("/d", "CPU", 5)),
             ("prompt-lookup", |b| b.with_prompt_lookup(3)),
         ];
-        for (name, configure) in cases {
-            let st = Arc::new(Mutex::new(StatefulState::default()));
-            st.lock().unwrap().pieces = pieces(&["a", " stop", " b"]);
-            let mut e = stateful_engine_with(&st, configure);
-            assert!(e.inflight_cancel().is_some(), "{name}");
-            e.submit(stop_task("t1", 64, &["stop"])).unwrap();
-            let out = e.step().unwrap();
-            assert_eq!(out[0].1.text, "a stop", "{name}");
-            let s = st.lock().unwrap();
-            assert_eq!(s.polled_calls, 1, "{name}");
-            let cfg = s.last_cfg.as_ref().unwrap();
-            match name {
-                "draft" => assert_eq!(cfg.num_assistant_tokens, 5),
-                _ => assert_eq!(cfg.max_ngram_size, 3),
+        for stream in MODES {
+            for (name, configure) in cases {
+                let st = Arc::new(Mutex::new(StatefulState::default()));
+                st.lock().unwrap().pieces = pieces(&["a", " stop", " b"]);
+                let mut e = stateful_engine_with(&st, |b| configure(b).stream_writes(stream));
+                assert!(e.inflight_cancel().is_some(), "{name}");
+                e.submit(stop_task("t1", 64, &["stop"])).unwrap();
+                let out = until_final(&mut e);
+                assert_eq!(joined(&out), "a stop", "{name}");
+                let s = st.lock().unwrap();
+                assert_eq!(s.polled_calls, 1, "{name}");
+                let cfg = s.last_cfg.as_ref().unwrap();
+                match name {
+                    "draft" => assert_eq!(cfg.num_assistant_tokens, 5),
+                    _ => assert_eq!(cfg.max_ngram_size, 3),
+                }
             }
         }
+    }
+
+    // ---- stateful engine: streaming ---------------------------------------
+
+    /// One write late: each write sends, as a token chunk, the text the write
+    /// before it added (the text two decodes agree on), with that write's
+    /// token count; the first chunk books the prompt. The final carries the
+    /// last write's text and token, the answer's count, the prompt count and
+    /// the finish reason.
+    #[test]
+    fn stateful_streams_one_chunk_per_write() {
+        let st = Arc::new(Mutex::new(StatefulState::default()));
+        st.lock().unwrap().pieces = pieces(&["one", " two", " three"]);
+        let mut e = stateful_engine_in(&st, true);
+        e.submit(task("t1", 64)).unwrap();
+        let out = until_final(&mut e);
+        assert_eq!(out.len(), 3, "{out:?}");
+        let deltas: Vec<(&str, Option<u32>, bool)> = out[..2]
+            .iter()
+            .map(|c| (c.text.as_str(), c.n_tokens, c.is_final))
+            .collect();
+        assert_eq!(deltas, [("one", Some(1), false), (" two", Some(1), false)]);
+        assert_eq!(
+            out[0].prompt_tokens,
+            Some(1),
+            "the first chunk books the prompt"
+        );
+        assert_eq!(out[1].prompt_tokens, None);
+        let fin = &out[2];
+        assert!(fin.is_final && fin.error.is_none(), "{fin:?}");
+        assert_eq!(fin.text, " three");
+        assert_eq!(fin.n_tokens, Some(1));
+        assert_eq!(fin.completion_tokens, Some(3));
+        assert_eq!(fin.prompt_tokens, Some(1));
+        assert_eq!(fin.finish_reason, Some(FinishReason::Stop));
+        assert_eq!(usage(&out), 3);
+    }
+
+    /// The default stays one final chunk with the whole answer and its count,
+    /// exactly what the non-streamed path always returned.
+    #[test]
+    fn stateful_stream_writes_off_keeps_one_final_chunk() {
+        let st = Arc::new(Mutex::new(StatefulState::default()));
+        st.lock().unwrap().pieces = pieces(&["one", " two", " three"]);
+        let mut e = stateful_engine(&st);
+        e.submit(task("t1", 64)).unwrap();
+        let out = e.step().unwrap();
+        assert_eq!(out.len(), 1);
+        let want = Chunk::final_marker("t1", "one two three")
+            .with_n_tokens(3)
+            .with_finish_reason(FinishReason::Stop)
+            .with_prompt_tokens(1);
+        assert_eq!(
+            serde_json::to_string(&out[0].1).unwrap(),
+            serde_json::to_string(&want).unwrap()
+        );
+        assert_eq!(st.lock().unwrap().stream_text, [false]);
+    }
+
+    /// One generation at a time: the second task's first chunk comes after
+    /// the first task's final.
+    #[test]
+    fn stateful_second_task_waits_for_the_first() {
+        let st = Arc::new(Mutex::new(StatefulState::default()));
+        st.lock().unwrap().pieces = pieces(&["a", " b"]);
+        let mut e = stateful_engine_in(&st, true);
+        e.submit(task("t1", 64)).unwrap();
+        e.submit(task("t2", 64)).unwrap();
+        let mut order = Vec::new();
+        for _ in 0..10_000 {
+            for (id, c) in e.step().unwrap() {
+                if !c.is_progress() {
+                    order.push((id.to_string(), c.text.clone(), c.is_final));
+                }
+            }
+            if order.iter().filter(|o| o.2).count() == 2 {
+                break;
+            }
+        }
+        let ids: Vec<&str> = order.iter().map(|o| o.0.as_str()).collect();
+        // Each task: its first write's text on the second write, then the final.
+        assert_eq!(ids, ["t1", "t1", "t2", "t2"], "{order:?}");
+        assert!(order[1].2 && order[3].2);
+        assert_eq!(st.lock().unwrap().polled_calls, 2);
+    }
+
+    /// While the generation has nothing new (a held prefill), `step()` returns
+    /// one progress chunk for the running task instead of blocking.
+    #[test]
+    fn stateful_step_returns_progress_while_the_generation_is_held() {
+        let st = Arc::new(Mutex::new(StatefulState::default()));
+        let gate = Arc::new(std::sync::Barrier::new(2));
+        {
+            let mut s = st.lock().unwrap();
+            s.pieces = pieces(&["a", " b"]);
+            s.gate = Some(gate.clone());
+        }
+        let mut e = stateful_engine_in(&st, true);
+        e.submit(task("t1", 64)).unwrap();
+        for _ in 0..3 {
+            let out = e.step().unwrap();
+            assert_eq!(out.len(), 1, "{out:?}");
+            assert_eq!(out[0].0, TaskId::from("t1"));
+            assert!(out[0].1.is_progress(), "{:?}", out[0].1);
+        }
+        assert_eq!(st.lock().unwrap().consumed, 0);
+        gate.wait();
+        let out = until_final(&mut e);
+        assert_eq!(joined(&out), "a b");
+    }
+
+    /// Through the runner: a prefill of about 20 step waits is progress, not
+    /// a stall (the runner closes a stream after a few empty steps).
+    #[tokio::test]
+    async fn stateful_long_prefill_survives_the_no_progress_guard() {
+        use futures::StreamExt;
+        const MODEL: &str = "ov-genai-long-prefill-model";
+        let st = Arc::new(Mutex::new(StatefulState::default()));
+        {
+            let mut s = st.lock().unwrap();
+            s.pieces = pieces(&["one", " two"]);
+            s.prefill = Some(STEP_POLL * 20);
+        }
+        let e = stateful_engine_in(&st, true);
+        let runner = Arc::new(cascadia_runner::Runner::new(Box::new(Prebuilt(Some(e)))));
+        runner
+            .start(
+                PeerLayout::single_stage(),
+                ShardSpec::single_stage(MODEL, "CPU"),
+            )
+            .await
+            .unwrap();
+        let mut chunks = runner.generate_async(task("t-prefill", 64)).await.unwrap();
+        let mut all = Vec::new();
+        while let Some(c) = chunks.next().await {
+            all.push(c);
+        }
+        let progress = all.iter().filter(|c| c.is_progress()).count();
+        let out: Vec<Chunk> = all.into_iter().filter(|c| !c.is_progress()).collect();
+        let last = out.last().expect("a final chunk");
+        assert!(last.is_final && last.error.is_none(), "{last:?}");
+        assert_eq!(joined(&out), "one two");
+        assert!(progress >= 10, "about 20 progress chunks: {progress}");
+    }
+
+    /// The API's running sum of `n_tokens` is the tokens generated at every
+    /// chunk, held writes included, so a cut at a cancel, a stop or the
+    /// window counts what was generated; the final's count replaces the sum.
+    #[test]
+    fn stateful_usage_on_cancel_stop_and_window() {
+        /// The running sum after each chunk.
+        fn running(chunks: &[Chunk]) -> Vec<u32> {
+            let mut total = 0;
+            chunks
+                .iter()
+                .map(|c| {
+                    c.accumulate_tokens(&mut total);
+                    total
+                })
+                .collect()
+        }
+
+        // Stop, after an echo the stream holds: the held writes ride on the
+        // first delta, which comes one write late; the stop is found at the
+        // write that completes it.
+        let st = Arc::new(Mutex::new(StatefulState::default()));
+        st.lock().unwrap().pieces = pieces(&["Q", "\n", " one", " two", " stop", " x"]);
+        let mut e = stateful_engine_in(&st, true);
+        let mut t = stop_task("t1", 64, &["stop"]);
+        t.prompt = "Q".into();
+        e.submit(t).unwrap();
+        let out = until_final(&mut e);
+        assert_eq!(joined(&out), "one two stop");
+        assert_eq!(running(&out), [3, 4, 3], "{out:?}");
+        assert_eq!(st.lock().unwrap().consumed, 5);
+
+        // Cancel: what went out is what was generated before it.
+        let st = Arc::new(Mutex::new(StatefulState::default()));
+        let mut e = stateful_engine_in(&st, true);
+        let h = e.inflight_cancel().unwrap();
+        {
+            let mut s = st.lock().unwrap();
+            s.pieces = pieces(&["a", " b", " c", " d"]);
+            s.cancel_before = Some((3, h, TaskId::from("t1")));
+        }
+        e.submit(task("t1", 64)).unwrap();
+        let out = until_final(&mut e);
+        assert!(is_empty_cancelled(out.last().unwrap()));
+        // " c" is held (one write late): its token is on the cancelled final.
+        assert_eq!(running(&out), [1, 2, 3]);
+
+        // The window: the limit is cut to 7 - 3 = 4; each delta's sum is the
+        // tokens of the text sent so far, so the sum reaches the window only
+        // on the final and the API's window guard never cuts off the held
+        // last write.
+        let st = Arc::new(Mutex::new(StatefulState::default()));
+        st.lock().unwrap().pieces = pieces(&["a", " b", " c", " d"]);
+        let mut e =
+            stateful_engine_with(&st, |b| b.with_context_window(Some(7)).stream_writes(true));
+        let mut t = task("t1", 4096);
+        t.prompt = "p q r".into();
+        e.submit(t).unwrap();
+        let out = until_final(&mut e);
+        assert_eq!(
+            st.lock().unwrap().last_cfg.as_ref().unwrap().max_new_tokens,
+            4
+        );
+        assert_eq!(running(&out), [1, 2, 3, 4]);
+        let fin = out.last().unwrap();
+        assert_eq!(fin.finish_reason, Some(FinishReason::Length));
+        assert_eq!(fin.prompt_tokens, Some(3));
+    }
+
+    /// A panic inside a streaming generation (here the prompt count) costs
+    /// that task an error chunk; the engine and its handle go on, and the
+    /// next task runs.
+    #[test]
+    fn stateful_worker_panic_costs_one_task() {
+        let st = Arc::new(Mutex::new(StatefulState::default()));
+        {
+            let mut s = st.lock().unwrap();
+            s.pieces = pieces(&["a", " b"]);
+            s.count_panics = 1;
+        }
+        let mut e = stateful_engine_in(&st, true);
+        let h = e.inflight_cancel().unwrap();
+        e.submit(task("t1", 64)).unwrap();
+        e.submit(task("t2", 64)).unwrap();
+        let first = until_final(&mut e);
+        let fail = first.last().unwrap();
+        assert!(
+            fail.error
+                .as_deref()
+                .is_some_and(|m| m.contains("panicked")),
+            "{fail:?}"
+        );
+        // t1 is over on the handle: its cancel sets nothing.
+        h.cancel(&TaskId::from("t1"));
+        assert!(!h.cancelled());
+        let second = until_final(&mut e);
+        assert_eq!(joined(&second), "a b");
+        assert!(second.last().unwrap().error.is_none());
+    }
+
+    /// The engine built directly, streaming, so a test can reach its worker.
+    fn streaming_engine(st: &Arc<Mutex<StatefulState>>) -> OvGenaiEngine {
+        let params = GenParams {
+            speculative_k: 0,
+            prompt_lookup_ngram: 0,
+            prompt_pretemplated: false,
+            max_tokens_default: 256,
+            context_window: None,
+            engine_stop_check: true,
+            stream_text: true,
+        };
+        OvGenaiEngine::new(
+            Box::new(MockStatefulPipe { st: st.clone() }),
+            Some(Box::new(MockTokenizer { st: st.clone() })),
+            params,
+            String::new(),
+        )
+        .unwrap()
+    }
+
+    /// A worker thread that is gone mid-generation fails that task with an
+    /// error chunk; the next task runs on a new thread.
+    #[test]
+    fn stateful_worker_exit_fails_the_running_task_and_respawns() {
+        let st = Arc::new(Mutex::new(StatefulState::default()));
+        let gate = Arc::new(std::sync::Barrier::new(2));
+        {
+            let mut s = st.lock().unwrap();
+            s.pieces = pieces(&["a", " b"]);
+            s.gate = Some(gate.clone());
+        }
+        let mut e = streaming_engine(&st);
+        let h = e.inflight_cancel().unwrap();
+        e.submit(task("t1", 64)).unwrap();
+        let out = e.step().unwrap();
+        assert!(out[0].1.is_progress(), "{out:?}");
+        // The engine loses its thread while t1 generates.
+        let old = std::mem::replace(
+            &mut e.stream.as_mut().unwrap().worker,
+            StatefulWorker::gone(),
+        );
+        let out = e.step().unwrap();
+        assert_eq!(out.len(), 1);
+        let c = &out[0].1;
+        assert!(c.is_final, "{c:?}");
+        assert!(
+            c.error
+                .as_deref()
+                .is_some_and(|m| m.contains("worker thread exited")),
+            "{c:?}"
+        );
+        assert!(!h.cancelled(), "t1 is over on the handle");
+        // Let the lost thread finish and go.
+        st.lock().unwrap().gate = None;
+        gate.wait();
+        drop(old);
+        e.submit(task("t2", 64)).unwrap();
+        let mut boxed: Box<dyn Engine> = Box::new(e);
+        let out = until_final(&mut boxed);
+        assert_eq!(joined(&out), "a b");
+    }
+
+    /// A worker thread that is gone between tasks: the next task's job goes
+    /// to a new thread.
+    #[test]
+    fn stateful_worker_gone_before_a_task_is_replaced() {
+        let st = Arc::new(Mutex::new(StatefulState::default()));
+        st.lock().unwrap().pieces = pieces(&["a", " b"]);
+        let mut e = streaming_engine(&st);
+        e.stream.as_mut().unwrap().worker = StatefulWorker::gone();
+        e.submit(task("t1", 64)).unwrap();
+        let mut boxed: Box<dyn Engine> = Box::new(e);
+        let out = until_final(&mut boxed);
+        assert_eq!(joined(&out), "a b");
+        assert!(out.last().unwrap().error.is_none());
+    }
+
+    /// Dropping a streaming engine mid-generation ends the generation at its
+    /// next write and joins the worker.
+    #[test]
+    fn stateful_dropping_a_streaming_engine_mid_generation_ends_it() {
+        let st = Arc::new(Mutex::new(StatefulState::default()));
+        {
+            let mut s = st.lock().unwrap();
+            let many: Vec<String> = (0..1000).map(|i| format!(" w{i}")).collect();
+            s.pieces = many.into_iter().map(|w| (w, 1)).collect();
+            s.prefill = Some(std::time::Duration::from_millis(200));
+        }
+        let mut e = stateful_engine_in(&st, true);
+        e.submit(task("t1", 4096)).unwrap();
+        assert!(e.step().unwrap()[0].1.is_progress());
+        let t0 = std::time::Instant::now();
+        drop(e);
+        assert!(t0.elapsed() < std::time::Duration::from_secs(5));
+        let s = st.lock().unwrap();
+        assert_eq!(s.consumed, 1, "ended at its first write");
+        assert_eq!(s.polls[0].2, PollAction::Cancel);
+    }
+
+    /// A stop split across two and three writes is found on the newest
+    /// visible text (at the write that completes it, not one write late),
+    /// and the match stays in the answer for the API's cut.
+    #[test]
+    fn stateful_stream_stop_split_across_writes() {
+        for (toks, consumed) in [
+            (vec!["say ", "<e", "nd>", " more"], 3),
+            (vec!["say ", "<", "en", "d>", " more"], 4),
+        ] {
+            let (out, n) = run_stateful("<chat>", &toks, &["<end>"], true, true);
+            assert_eq!(joined(&out), "say <end>", "{toks:?}");
+            assert_eq!(n, consumed, "{toks:?}");
+            assert_eq!(out.last().unwrap().finish_reason, Some(FinishReason::Stop));
+        }
+    }
+
+    /// A stop inside the echoed prompt (held, never handed out) does not end
+    /// the generation; the same stop in the answer does.
+    #[test]
+    fn stateful_stream_stop_inside_the_prompt_echo_is_not_a_stop() {
+        let prompt = "Q: one;A:";
+        let toks = ["Q: ", "one", ";", "A:", " two", ";", " three"];
+        let (out, consumed) = run_stateful(prompt, &toks, &[";"], true, true);
+        assert_eq!(joined(&out), "two;");
+        assert_eq!(consumed, 6);
+        let (off, _) = run_stateful(prompt, &toks, &[";"], false, false);
+        assert_eq!(cut_at(&joined(&out), ";"), cut_at(&joined(&off), ";"));
+    }
+
+    /// Speculative rounds write several ids at once: each round's text goes
+    /// out (one write late) with its id count, and the counts add up to the
+    /// tokens generated.
+    #[test]
+    fn stateful_stream_speculative_multi_id_writes() {
+        let st = Arc::new(Mutex::new(StatefulState::default()));
+        st.lock().unwrap().writes = vec![
+            vec!["a".into(), " b".into(), " c".into()],
+            vec![" d".into()],
+            vec![" e".into(), " f".into()],
+        ];
+        let mut e = stateful_engine_with(&st, |b| b.with_prompt_lookup(3).stream_writes(true));
+        e.submit(task("t1", 64)).unwrap();
+        let out = until_final(&mut e);
+        let got: Vec<(&str, Option<u32>)> =
+            out.iter().map(|c| (c.text.as_str(), c.n_tokens)).collect();
+        assert_eq!(
+            got,
+            [("a b c", Some(3)), (" d", Some(1)), (" e f", Some(2))]
+        );
+        assert!(out[2].is_final);
+        assert_eq!(usage(&out), 6);
+        assert_eq!(joined(&out), "a b c d e f");
+    }
+
+    /// A cancel while text is held (an echo and the whitespace after it):
+    /// the cancelled final carries the held writes' tokens, so the API's sum
+    /// counts every token generated.
+    #[test]
+    fn stateful_cancel_during_held_text_counts_the_held_tokens() {
+        let st = Arc::new(Mutex::new(StatefulState::default()));
+        let mut e = stateful_engine_in(&st, true);
+        let h = e.inflight_cancel().unwrap();
+        {
+            let mut s = st.lock().unwrap();
+            s.pieces = pieces(&["Q", "\n", " one", " two"]);
+            s.cancel_before = Some((2, h, TaskId::from("t1")));
+        }
+        let mut t = task("t1", 64);
+        t.prompt = "Q".into();
+        e.submit(t).unwrap();
+        let out = until_final(&mut e);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert!(is_empty_cancelled(&out[0]), "{out:?}");
+        assert_eq!(out[0].n_tokens, Some(2));
+        assert_eq!(usage(&out), 2);
+    }
+
+    /// A generation the worker finished stays finished when the cancel flag
+    /// goes up after it (a client gone just as the answer completed): the
+    /// final carries the rest, completion_tokens and the finish reason.
+    #[test]
+    fn stateful_finished_wins_over_a_later_cancel() {
+        for stream in MODES {
+            let st = Arc::new(Mutex::new(StatefulState::default()));
+            let mut e = stateful_engine_in(&st, stream);
+            let h = e.inflight_cancel().unwrap();
+            {
+                let mut s = st.lock().unwrap();
+                s.pieces = pieces(&["a", " b"]);
+                // The answer's count runs after generate() returned and the
+                // job checked the flag.
+                s.cancel_at_count = Some((2, h.clone(), TaskId::from("t1")));
+            }
+            e.submit(task("t1", 64)).unwrap();
+            let out = until_final(&mut e);
+            // The cancel went in after the generation was over.
+            assert_eq!(st.lock().unwrap().count_calls, 2, "{stream}");
+            let fin = out.last().unwrap();
+            assert!(fin.error.is_none(), "{stream}: {fin:?}");
+            assert_eq!(fin.finish_reason, Some(FinishReason::Stop), "{stream}");
+            assert_eq!(joined(&out), "a b", "{stream}");
+            assert_eq!(usage(&out), 2, "{stream}");
+            if stream {
+                assert_eq!(fin.text, " b");
+                assert_eq!(fin.completion_tokens, Some(2));
+            }
+        }
+    }
+
+    /// One streamed generation over scripted window decodes (one id per
+    /// write) with `stops`: (every chunk, writes consumed).
+    fn run_stream_script(windows: &[&str], stops: &[&str]) -> (Vec<Chunk>, usize) {
+        let raw: Vec<&[u8]> = windows.iter().map(|w| w.as_bytes()).collect();
+        run_stream_script_raw(&raw, stops)
+    }
+
+    /// [`run_stream_script`] over raw window bytes (a window can end inside a
+    /// character, or hold a byte no character takes).
+    fn run_stream_script_raw(windows: &[&[u8]], stops: &[&str]) -> (Vec<Chunk>, usize) {
+        let st = Arc::new(Mutex::new(StatefulState::default()));
+        {
+            let mut s = st.lock().unwrap();
+            s.pieces = pieces(&vec!["x"; windows.len()]);
+            s.window_script = windows.iter().map(|w| w.to_vec()).collect();
+        }
+        let mut e = stateful_engine_in(&st, true);
+        e.submit(stop_task("t1", 64, stops)).unwrap();
+        let out = until_final(&mut e);
+        let consumed = st.lock().unwrap().consumed;
+        (out, consumed)
+    }
+
+    /// A cleanup rule rewrites `it '` to `it's`: the stop `' ` is in no
+    /// later decode, so the generation must not stop on it (a running copy of
+    /// the pieces would still hold `it ' a`).
+    #[test]
+    fn stateful_stream_a_rewrite_does_not_fake_a_stop() {
+        let (out, consumed) = run_stream_script(&["it '", "it's", "it's a", "it's a b"], &["' "]);
+        assert_eq!(consumed, 4, "{out:?}");
+        assert_eq!(joined(&out), "it's a b");
+    }
+
+    /// A rewrite that completes a stop (`it '` to `it's\n`, stop `\n`) stops
+    /// at that write, as the non-streamed tail decode would.
+    #[test]
+    fn stateful_stream_a_rewrite_does_not_hide_a_stop() {
+        let (out, consumed) = run_stream_script(&["it '", "it's\n", "it's\nmore"], &["\n"]);
+        assert_eq!(consumed, 2, "{out:?}");
+        assert_eq!(joined(&out), "it's\n");
+        assert_eq!(out.last().unwrap().finish_reason, Some(FinishReason::Stop));
+    }
+
+    /// A detokenizer that rewrites text two decodes agreed on (`it 's` to
+    /// `it's`): a client that does not stream gets the final decode byte for
+    /// byte, in one chunk, with no per-write decode, although `stream_writes`
+    /// is on; a streaming client gets what the stream rules send (the agreed
+    /// text, then the answer past the re-anchored text) and the divergence is
+    /// logged.
+    #[test]
+    fn stateful_a_non_streamed_client_gets_the_exact_answer_past_a_rewrite() {
+        let windows = ["it '", "it 's", "it's a"];
+        let answer = "it's a";
+        let run = |client_streams: bool| {
+            let st = Arc::new(Mutex::new(StatefulState::default()));
+            {
+                let mut s = st.lock().unwrap();
+                // The pieces' concat is the final decode, as the shim returns it.
+                s.pieces = pieces(&["it", "'s", " a"]);
+                s.window_script = windows.iter().map(|w| w.as_bytes().to_vec()).collect();
+            }
+            let mut e = stateful_engine_with(&st, |mut b| {
+                b.model_id = "divergence-model".into();
+                b.stream_writes(true)
+            });
+            e.submit(task("t1", 64).with_client_streams(client_streams))
+                .unwrap();
+            let (out, logs) = capture_logs(|| until_final(&mut e));
+            let stream_text = st.lock().unwrap().stream_text.clone();
+            (out, logs, stream_text)
+        };
+
+        let diverged = || {
+            cascadia_metrics::OV_GENAI_STREAM_DIVERGENCE_TOTAL
+                .with_label_values(&["divergence-model"])
+                .get()
+        };
+        let before = diverged();
+        let (plain, logs, stream_text) = run(false);
+        assert_eq!(plain.len(), 1, "{plain:?}");
+        assert!(plain[0].is_final && plain[0].error.is_none(), "{plain:?}");
+        assert_eq!(joined(&plain).as_bytes(), answer.as_bytes());
+        // The mock counts the answer's words.
+        assert_eq!(plain[0].n_tokens, Some(2));
+        assert_eq!(stream_text, [false], "no per-write decode");
+        assert!(!logs.contains("ov_genai_stream_divergence"), "{logs}");
+        assert_eq!(diverged(), before, "a non-streamed answer never diverges");
+
+        let (streamed, logs, stream_text) = run(true);
+        assert_eq!(stream_text, [true]);
+        // The agreed `it '`, then the answer past the re-anchored text.
+        assert_eq!(joined(&streamed), "it ''s a", "{streamed:?}");
+        assert_eq!(usage(&streamed), 2, "{streamed:?}");
+        assert!(logs.contains("ov_genai_stream_divergence"), "{logs}");
+        assert_eq!(
+            diverged(),
+            before + 1,
+            "the divergence is counted once under its model"
+        );
+    }
+
+    /// A U+FFFD that stays (a byte no character takes) refuses the check of
+    /// the write it ends; the next write's tail still reaches back over the
+    /// text before it, so a stop there is found at that write, not missed.
+    #[test]
+    fn stateful_stream_a_stop_before_a_lasting_replacement_is_found() {
+        let windows: [&[u8]; 4] = [b"a", b"a\n\x80", b"a\n\x80b", b"a\n\x80bc"];
+        let (out, consumed) = run_stream_script_raw(&windows, &["\n"]);
+        assert_eq!(consumed, 3, "{out:?}");
+        assert_eq!(out.last().unwrap().finish_reason, Some(FinishReason::Stop));
+    }
+
+    /// A stop-completing id that also starts a multibyte character (`是的`
+    /// plus `\xE4`, stop `的`) stops one id later, once the character is
+    /// whole: the same write the non-streamed tail check (`是的\u{FFFD}`,
+    /// refused) stops at.
+    #[test]
+    fn stateful_stream_stops_on_the_same_id_as_without_streaming() {
+        let windows: [&[u8]; 3] = [
+            b"\xE6\x98\xAF\xE7\x9A\x84\xE4",
+            "是的中".as_bytes(),
+            "是的中x".as_bytes(),
+        ];
+        let (out, streamed) = run_stream_script_raw(&windows, &["的"]);
+        assert_eq!(out.last().unwrap().finish_reason, Some(FinishReason::Stop));
+
+        // Without streaming: the shim's lossy tail of the same ids.
+        let st = Arc::new(Mutex::new(StatefulState::default()));
+        {
+            let mut s = st.lock().unwrap();
+            s.pieces = pieces(&["是的", "中", "x"]);
+            s.tail_override = Some((0, "是的\u{FFFD}".into()));
+        }
+        let mut e = stateful_engine_in(&st, false);
+        e.submit(stop_task("t1", 64, &["的"])).unwrap();
+        let plain = until_final(&mut e);
+        assert_eq!(
+            plain.last().unwrap().finish_reason,
+            Some(FinishReason::Stop)
+        );
+        let plain_consumed = st.lock().unwrap().consumed;
+        assert_eq!(plain_consumed, 2, "{plain:?}");
+        assert_eq!(streamed, plain_consumed, "{out:?}");
+    }
+
+    /// A generation that fails while the cancel flag goes up ends as
+    /// cancelled, and still books the tokens of the writes whose text was
+    /// held (an echo and the whitespace after it), as a plain cancel does.
+    #[test]
+    fn stateful_failed_with_the_cancel_flag_up_books_the_held_tokens() {
+        let st = Arc::new(Mutex::new(StatefulState::default()));
+        {
+            let mut s = st.lock().unwrap();
+            s.pieces = pieces(&["Q", "\n", " one", " two"]);
+            s.poll_panic_at = Some(3);
+        }
+        let pipe = MockStatefulPipe { st: st.clone() };
+        let params = GenParams {
+            speculative_k: 0,
+            prompt_lookup_ngram: 0,
+            prompt_pretemplated: false,
+            max_tokens_default: 256,
+            context_window: None,
+            engine_stop_check: true,
+            stream_text: true,
+        };
+        let inflight = InflightCancel::new();
+        let id = TaskId::from("t1");
+        assert!(!inflight.begin(&id));
+        let mut t = task("t1", 64);
+        t.prompt = "Q".into();
+        let mut deltas = 0;
+        let done = run_job(&pipe, &params, &inflight, &t, false, &mut |ev| {
+            if matches!(ev, Event::Delta { .. }) {
+                deltas += 1;
+            }
+        });
+        assert_eq!(deltas, 0, "every write's text was still held");
+        // The flag goes up after the job looked at it.
+        inflight.cancel(&id);
+        let chunk = final_chunk(&inflight, &mut false, "m", &id, done, None);
+        assert!(is_empty_cancelled(&chunk), "{chunk:?}");
+        assert_eq!(chunk.n_tokens, Some(3));
     }
 }

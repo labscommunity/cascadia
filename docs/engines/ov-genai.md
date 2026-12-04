@@ -161,14 +161,76 @@ are long, benchmark your own model. Raising `--cb-max-batched-tokens` above the
 prompt length recovers much of the GPU loss (Phi-3.5-mini went 0.6× → 1.1× at 4
 concurrent) because it stops splitting the prefill; it does nothing on CPU.
 
+## Checking streaming on hardware
+
+Two checks cover the streamed default path on a real device; neither runs in CI.
+
+**Engine parity test.** Runs the engine itself on a real IR, once with streaming
+off (twice, to see whether the device repeats itself at temperature 0) and once
+with it on, over six prompts (ASCII, code, CJK, emoji, a counting list, an
+answer that starts with whitespace), greedy, 256 new tokens. It fails when the
+streamed text plus the final chunk differs from the non-streamed answer by a
+single byte, when the engine logs `ov_genai_stream_divergence`, or when there
+is less than one delta per 8 tokens. It prints each prompt's first delta,
+total time, tok/s and the engine's `ttft_ms`.
+
+```bash
+CASCADIA_STREAM_PARITY_MODEL=./phi-3.5-mini-int4-ov CASCADIA_STREAM_PARITY_DEVICE=GPU \
+  cargo test -p cascadia-engine-openvino --features openvino \
+  --test stateful_stream_parity -- --nocapture
+```
+
+It skips when `CASCADIA_STREAM_PARITY_MODEL` is unset. `CASCADIA_STREAM_PARITY_DEVICE`
+defaults to `GPU`; `CASCADIA_STREAM_PARITY_DRAFT` (with `CASCADIA_STREAM_PARITY_SPEC_K`)
+or `CASCADIA_STREAM_PARITY_PROMPT_LOOKUP` test a speculative pipeline, and then
+`CASCADIA_STREAM_PARITY_TOKENS_PER_DELTA` should be k+1.
+
+**Live check against a running worker.** `scripts/ov-genai-stream-check.sh` needs
+only bash, curl and python3 and talks to the worker's OpenAI endpoint. Run it on
+the worker's own machine over loopback for the timing rows to mean anything:
+
+```bash
+cascadia worker --rank 0 --total 1 --engine ov-genai --device GPU \
+              --model ./phi-3.5-mini-int4-ov --api 127.0.0.1:8000 > node.log 2>&1 &
+scripts/ov-genai-stream-check.sh --url http://127.0.0.1:8000 --node-log node.log
+```
+
+Each row prints PASS or FAIL, and the run ends with
+`OV-GENAI STREAM CHECK: ALL PASS` (exit 0) or `<n> FAILED` (exit 1):
+
+| Row | Passes when |
+|---|---|
+| `first-byte` | the median of 3 streamed 256-token runs reaches its first content delta within `--first-byte-max` (0.12 s); `--ttft-factor 2` compares with 2× the engine's logged `ttft_ms` instead (NPU) |
+| `deltas` | at least one content delta per 8 completion tokens (per k+1 with `--speculative k`) |
+| `tok-s` | completion tokens / total time ≥ `--tok-s-min` (41) |
+| `parity` | the streamed content equals the `stream: false` answer to the same request byte for byte |
+| `queued-headers` | a streamed request sent 0.5 s after a 1500-token one gets HTTP 200 and `text/event-stream` headers within 1 s |
+| `cb-gap` (`--cb-gap`) | a streamed request beside a running non-streamed one has no gap between deltas over 3× its median gap (`--cb` workers) |
+| `divergence` (`--node-log`) | the worker log gains no `ov_genai_stream_divergence` line during the run |
+
+Before any row, the check sends two unmeasured warm-up requests: a short streamed chat, then the
+256-token count prompt with `stream: false`. On a GPU the first full-length answer after a worker loads
+can differ from every later answer to the same request, streamed or not. Without the second warm-up,
+the `parity` row would compare that cold answer with warm ones.
+
+On an Intel GPU, OpenVINO's greedy answer to a request can also depend on the previous request's
+prompt: the same prompt sent right after itself gets a different text than after another prompt or
+first after a load. CPU does not show it, and it happens in plain OpenVINO GenAI too, so it does not
+come from Cascadia.
+
+`--node-log` also takes `ssh:HOST:PATH` to read a remote worker's log. `--dry-run`
+prints the plan and the full `reproduce:` command line without sending
+anything; `--help` lists every option. The helpers' unit tests run with
+`python3 -m unittest scripts/test_ov_genai_stream_check.py`.
+
 ## Limitations
 
 - **Single-stage only.** No pipeline parallelism (`--total 1` enforced).
-- **Streaming**: the default path yields one chunk per task with `is_final=True`; `--cb` streams per-iteration text deltas.
-- **Cancel and `stop` on the default path.** The default (non-`--cb`) path makes the whole answer in one `generate()` call, and that call now ends early on a client disconnect, on `/v1/cancel/{task_id}`, or at a `stop` match. It ends within one token, or within one decode round with `--draft-model` / `--prompt-lookup`, which deliver several tokens at a time. The first 4 `stop` sequences that are non-empty, at most 256 bytes and contain no U+FFFD are checked in the engine; all others are still cut by the API once the answer is complete. For models whose chat template frames output with special tokens, the engine's stop check is off (the API still cuts), and cancel still works. The cost is one callback per generated token, plus a short decode of the newest tokens while a `stop` is set. `--cb` already cancels per request.
+- **Streaming.** The default (stateful, non-`--cb`) path streams too: each time the pipeline writes a token (or a whole speculative round with `--draft-model` / `--prompt-lookup`), new text goes to the client, one write late: a write sends only the text its decode and the previous write's decode agree on, so a tokenizer cleanup rule that rewrites text because of the newest token (`it '` then `it's`) never sends a wrong byte, and the final chunk sends the last write's text. That costs about one token of delay per delta (the first byte comes at the second token). The streamed deltas join to exactly the text a non-streamed request returns: an echoed prompt and the whitespace after it are held back and dropped, a character split across tokens goes out whole, and the final chunk carries the rest and the answer's token count, so `usage` is the same as non-streamed, with one exception: with a `stop` that the engine can only see once the visible text starts (an empty prompt, or an answer that begins by echoing the prompt), a streamed request stops there while a non-streamed one generates on and reports more tokens; the text after the stop cut is the same. A non-streamed request (`stream: false` or unset) does not take this route: it gets the pipeline's own answer in one final chunk, exactly as before streaming existed, with no per-write decode, so a rewrite can never reach it. A rewrite of text already sent to a streaming client is logged as `ov_genai_stream_divergence` (the line carries byte counts only: the bytes sent and the answer's bytes, never the text) and counted in `cascadia_ov_genai_stream_divergence_total{model}`. One generation still runs at a time; while its prompt is still being read, the node keeps the stream alive and a queued request's headers go out at once. Each write re-decodes the answer so far, so the per-token cost grows with the answer's length: streaming runs at 99.8% of the non-streamed speed at 256 tokens (42.84 vs 42.94 tok/s) and 98.9% at 2048 tokens (39.572 vs 40.03 tok/s) (Phi-3.5-mini int4 on an Arc 140V iGPU, OpenVINO GenAI 2026.4.1). `--cb` streams per-iteration text deltas. An embedder that builds `OvGenaiBuilder` itself gets one final chunk per task unless it calls `stream_writes(true)`; the `cascadia worker` command turns it on.
+- **Cancel and `stop` on the default path.** The default (non-`--cb`) path makes the whole answer in one `generate()` call, and that call now ends early on a client disconnect, on `/v1/cancel/{task_id}`, or at a `stop` match. It ends within one token, or within one decode round with `--draft-model` / `--prompt-lookup`, which deliver several tokens at a time. The first 4 `stop` sequences that are non-empty, at most 256 bytes and contain no U+FFFD are checked in the engine; all others are still cut by the API once the answer is complete. For models whose chat template frames output with special tokens, the engine's stop check is off (the API still cuts), and cancel still works. The cost is one callback per generated token; with streaming off (an embedder's default) also a short decode of the newest tokens while a `stop` is set. With streaming on, the check runs on the streamed text itself, so a stop split across tokens is found where it completes. `--cb` already cancels per request.
   - The prompt's prefill is one call that can't be interrupted, so a cancel during a long prompt's prefill waits for it to finish.
   - When ov-genai runs the streamer on its own worker thread, a cancel or stop lands one step later. That happens with the paged-attention / continuous-batching backend a plain pipeline can pick, and with the speculative pipelines. The node logs which one it got once, at the first request: `ov-genai streamer thread threaded_streamer=true`.
-  - When the answer starts with text the server strips (an echoed prompt and the whitespace after it; an empty prompt counts as echoed), the engine's stop check starts one short window after that text: about the longest stop's length + 16 tokens, plus one speculative round with `--draft-model` / `--prompt-lookup`. If the stripped text itself runs past that window, the check is skipped for the request. A stop the engine doesn't catch is cut by the API at the end, so the answer is the same either way; only the latency differs. A chat answer that merely starts with whitespace is checked at once.
+  - When the answer starts with text the server strips (an echoed prompt and the whitespace after it; an empty prompt counts as echoed), the streaming path never checks that text and checks the answer from its first visible character. With streaming off, the engine's stop check starts one short window after that text: about the longest stop's length + 16 tokens, plus one speculative round with `--draft-model` / `--prompt-lookup`. If the stripped text itself runs past that window, the check is skipped for the request. A stop the engine doesn't catch is cut by the API at the end, so the answer is the same either way; only the latency and the reported token count differ. A chat answer that merely starts with whitespace is checked at once.
   - A non-streaming client that half-closes its socket after sending the request (`shutdown(SHUT_WR)`: raw sockets, `nc -N`, some proxies) counts as a disconnect, and its request is cancelled. curl and the OpenAI SDKs don't half-close.
 - **Draft / target tokeniser must match.** FastDraft companions are trained per target family; mixing across families won't work.
 - **`--draft-model` and `--prompt-lookup` are mutually exclusive.** Both set `GenerationConfig.num_assistant_tokens`; the validator rejects the combination.

@@ -456,6 +456,7 @@ name = "cascadia-engine-openvino"
 version = "0.2.7"
 dependencies = [
  "async-trait",
+ "cascadia-api",
  "cascadia-engine",
  "cascadia-kv-wire",
  "cascadia-metrics",

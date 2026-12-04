@@ -3116,6 +3116,8 @@ async fn chat_completions(
         // rescue path sets it, engine-side of this API.
         resume_token_ids: None,
         decision: None,
+        // A non-streamed client gets the engine's exact final text.
+        client_streams: req.stream,
     };
 
     // Acquire a request slot before touching the engine. Contended streams
@@ -3389,6 +3391,8 @@ async fn completions(
         // Never client-settable; see the chat endpoint's note.
         resume_token_ids: None,
         decision: None,
+        // A non-streamed client gets the engine's exact final text.
+        client_streams: req.stream,
     };
 
     let permit = match state.permits.clone().try_acquire_owned() {
@@ -5109,7 +5113,7 @@ mod tests {
     }
 
     async fn make_app() -> Router {
-        let mut runner = Runner::new(Box::new(MockBuilder::new()));
+        let runner = Runner::new(Box::new(MockBuilder::new()));
         runner
             .start(
                 PeerLayout::single_stage(),
@@ -7969,7 +7973,7 @@ mod tests {
         // pipeline health. Letting it flip `ready` drains a healthy node for
         // good: behind a load balancer gating on /health, the traffic that
         // would have produced the recovering 2xx never arrives.
-        let mut runner = Runner::new(Box::new(MockBuilder::new()));
+        let runner = Runner::new(Box::new(MockBuilder::new()));
         runner
             .start(
                 PeerLayout::single_stage(),
@@ -11668,12 +11672,15 @@ level={{ effort_map[eff] }}";
             post_completions_big(app, payload).await
         };
         assert_eq!(status, StatusCode::OK, "{extra}: {v}");
-        let schema = if chat {
-            "CreateChatCompletionResponse"
-        } else {
-            "CreateCompletionResponse"
-        };
-        crate::spec_schema::assert_spec(schema, &v);
+        // A streamed answer is SSE, not one JSON body.
+        if extra.get("stream") != Some(&serde_json::json!(true)) {
+            let schema = if chat {
+                "CreateChatCompletionResponse"
+            } else {
+                "CreateCompletionResponse"
+            };
+            crate::spec_schema::assert_spec(schema, &v);
+        }
         let tasks = seen.lock();
         assert_eq!(tasks.len(), 1, "{extra}");
         tasks[0].clone()
@@ -11708,6 +11715,24 @@ level={{ effort_map[eff] }}";
         assert_eq!(t.max_tokens, TEST_DEFAULTS.max_tokens);
         assert_eq!(t.temperature, TEST_DEFAULTS.temperature);
         assert_eq!(t.sampling.top_p, TEST_DEFAULTS.top_p);
+    }
+
+    /// The task says whether its client streams, from the request's
+    /// `stream` (unset = not streaming), on both endpoints: an engine that
+    /// streams its writes answers a non-streamed client with its exact final
+    /// text.
+    #[tokio::test]
+    async fn the_task_carries_whether_the_client_streams() {
+        for chat in [true, false] {
+            for (extra, want) in [
+                (serde_json::json!({}), false),
+                (serde_json::json!({"stream": false}), false),
+                (serde_json::json!({"stream": true}), true),
+            ] {
+                let t = captured_task(chat, extra.clone()).await;
+                assert_eq!(t.client_streams, want, "chat={chat} {extra}");
+            }
+        }
     }
 
     #[tokio::test]
@@ -12462,6 +12487,21 @@ level={{ effort_map[eff] }}";
         inflight: Option<Arc<cascadia_engine::InflightCancel>>,
         /// The pending task's slice count (its `max_tokens`).
         slices: u32,
+        /// Hand out a [`cascadia_engine::SubmitAdmission`] (accepting every
+        /// task), so a submit behind a running step is queued by the runner.
+        admission: bool,
+        /// `submit` refuses a task whose prompt contains this as too long for
+        /// the window, as a packed engine refuses an over-region prompt.
+        refuse_prompt: Option<&'static str>,
+    }
+
+    /// Accepts every task.
+    struct AdmitAll;
+
+    impl cascadia_engine::SubmitAdmission for AdmitAll {
+        fn check(&self, _task: &GenerationTask) -> cascadia_engine::EngineResult<()> {
+            Ok(())
+        }
     }
 
     #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -12500,12 +12540,21 @@ level={{ effort_map[eff] }}";
             }
         }
         fn submit(&mut self, task: GenerationTask) -> cascadia_engine::EngineResult<()> {
+            if self.refuse_prompt.is_some_and(|p| task.prompt.contains(p)) {
+                return Err(cascadia_engine::EngineError::PromptTooLong(
+                    "prompt does not fit the window".into(),
+                ));
+            }
             self.slices = task.max_tokens;
             self.pending = Some((task.task_id, 0));
             Ok(())
         }
         fn inflight_cancel(&self) -> Option<Arc<cascadia_engine::InflightCancel>> {
             self.inflight.clone()
+        }
+        fn submit_admission(&self) -> Option<Arc<dyn cascadia_engine::SubmitAdmission>> {
+            self.admission
+                .then(|| Arc::new(AdmitAll) as Arc<dyn cascadia_engine::SubmitAdmission>)
         }
         fn step(&mut self) -> cascadia_engine::EngineResult<Vec<(cascadia_types::TaskId, Chunk)>> {
             let Some((id, i)) = self.pending.take() else {
@@ -12662,6 +12711,10 @@ level={{ effort_map[eff] }}";
         metrics_model: &'static str,
         /// One-shot mode (see [`ScriptEngine::inflight`]).
         inflight: bool,
+        /// See [`ScriptEngine::admission`].
+        admission: bool,
+        /// See [`ScriptEngine::refuse_prompt`].
+        refuse_prompt: Option<&'static str>,
     }
 
     impl Default for ScriptOpts<'_> {
@@ -12677,6 +12730,8 @@ level={{ effort_map[eff] }}";
                 window: None,
                 metrics_model: "mock-model",
                 inflight: false,
+                admission: false,
+                refuse_prompt: None,
             }
         }
     }
@@ -12696,6 +12751,8 @@ level={{ effort_map[eff] }}";
             window,
             metrics_model,
             inflight,
+            admission,
+            refuse_prompt,
         } = opts;
         let log = Arc::new(ScriptLog::default());
         let gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -12710,6 +12767,8 @@ level={{ effort_map[eff] }}";
             pending: None,
             inflight: inflight.then(|| Arc::new(cascadia_engine::InflightCancel::new())),
             slices: 0,
+            admission,
+            refuse_prompt,
         }))));
         runner
             .start(
@@ -14254,6 +14313,224 @@ level={{ effort_map[eff] }}";
         }
     }
 
+    // --- The streaming stateful ov-genai engine's chunk shape --------------
+
+    /// One step of a [`StatefulShapeEngine`] script.
+    #[derive(Clone)]
+    enum ShapeStep {
+        /// A zero-token progress chunk (the generation had nothing new).
+        Progress,
+        /// A delta and the tokens it stands for (held writes' included).
+        Delta(&'static str, u32),
+    }
+
+    /// Replays the chunks the streaming stateful ov-genai engine sends: deltas
+    /// with their token counts (the first one with the prompt count),
+    /// progress chunks while nothing is new, then a final with the rest of
+    /// the answer, the carried tokens, `completion_tokens`, the prompt count
+    /// and the finish reason.
+    struct StatefulShapeEngine {
+        steps: Vec<ShapeStep>,
+        rest: &'static str,
+        completion_tokens: u32,
+        prompt_tokens: u32,
+        pending: Option<(cascadia_types::TaskId, usize, bool)>,
+    }
+
+    impl cascadia_engine::Engine for StatefulShapeEngine {
+        fn warmup(&mut self) {}
+        fn submit(&mut self, task: GenerationTask) -> cascadia_engine::EngineResult<()> {
+            self.pending = Some((task.task_id, 0, false));
+            Ok(())
+        }
+        fn cancel(&mut self, task_id: &cascadia_types::TaskId) {
+            if self.pending.as_ref().is_some_and(|(id, ..)| id == task_id) {
+                self.pending = None;
+            }
+        }
+        fn step(&mut self) -> cascadia_engine::EngineResult<Vec<(cascadia_types::TaskId, Chunk)>> {
+            let Some((id, i, mut reported)) = self.pending.take() else {
+                return Ok(Vec::new());
+            };
+            let chunk = match self.steps.get(i).cloned() {
+                Some(ShapeStep::Progress) => Chunk::progress(id.clone()),
+                Some(ShapeStep::Delta(text, n)) => Chunk::token(&id, 0, text)
+                    .with_n_tokens(n)
+                    .with_first_prompt_tokens(&mut reported, self.prompt_tokens),
+                None => {
+                    return Ok(vec![(
+                        id.clone(),
+                        Chunk::final_marker(&id, self.rest)
+                            .with_n_tokens(0)
+                            .with_completion_tokens(self.completion_tokens)
+                            .with_finish_reason(cascadia_types::FinishReason::Stop)
+                            .with_prompt_tokens(self.prompt_tokens),
+                    )]);
+                }
+            };
+            self.pending = Some((id.clone(), i + 1, reported));
+            Ok(vec![(id, chunk)])
+        }
+    }
+
+    struct ShapeBuilder(Option<StatefulShapeEngine>);
+
+    #[::async_trait::async_trait]
+    impl cascadia_engine::Builder for ShapeBuilder {
+        async fn connect(&mut self, _peers: PeerLayout) -> cascadia_engine::EngineResult<()> {
+            Ok(())
+        }
+        async fn load(
+            &mut self,
+            _shard: ShardSpec,
+        ) -> cascadia_engine::EngineResult<cascadia_engine::LoadStream> {
+            Ok(Box::pin(stream::empty()))
+        }
+        fn build(
+            mut self: Box<Self>,
+        ) -> cascadia_engine::EngineResult<Box<dyn cascadia_engine::Engine>> {
+            Ok(Box::new(self.0.take().unwrap()))
+        }
+    }
+
+    /// Router over a [`StatefulShapeEngine`] replaying `steps`.
+    async fn shape_app(
+        steps: Vec<ShapeStep>,
+        rest: &'static str,
+        completion_tokens: u32,
+        window: Option<u32>,
+    ) -> Router {
+        let runner = Runner::new(Box::new(ShapeBuilder(Some(StatefulShapeEngine {
+            steps,
+            rest,
+            completion_tokens,
+            prompt_tokens: 5,
+            pending: None,
+        }))));
+        runner
+            .start(
+                PeerLayout::single_stage(),
+                ShardSpec::single_stage("mock-model", "CPU"),
+            )
+            .await
+            .unwrap();
+        let cfg = Config {
+            chat_template: ChatTemplateConfig {
+                template: Some("{% for m in messages %}{{ m.content }}{% endfor %}".into()),
+                bos_token: None,
+                eos_token: None,
+            },
+            generation_defaults: GenerationDefaults {
+                context_window: window,
+                ..GenerationDefaults::default()
+            },
+            ..Config::default()
+        };
+        make_router_with_config(Arc::new(runner), "mock-model", cfg)
+    }
+
+    /// The answer's deltas, with or without progress chunks between them.
+    fn shape_steps(progress: bool) -> Vec<ShapeStep> {
+        let deltas = [
+            ShapeStep::Delta("Hello", 3),
+            ShapeStep::Delta(" wor", 1),
+            ShapeStep::Delta("ld", 2),
+        ];
+        let mut steps = Vec::new();
+        for d in deltas {
+            if progress {
+                steps.extend([ShapeStep::Progress, ShapeStep::Progress]);
+            }
+            steps.push(d);
+        }
+        if progress {
+            steps.push(ShapeStep::Progress);
+        }
+        steps
+    }
+
+    /// Progress chunks are never a client frame, and change nothing a client
+    /// gets: the streamed frames and the non-streamed content and usage are
+    /// those of the same answer without them. The final's rest and its
+    /// `completion_tokens` (which replaces the deltas' sum) are honoured.
+    #[tokio::test]
+    async fn stateful_progress_never_reaches_the_client() {
+        let chat = serde_json::json!({"model": "mock-model",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": true, "stream_options": {"include_usage": true}});
+        let mut bodies = Vec::new();
+        for progress in [false, true] {
+            let app = shape_app(shape_steps(progress), "!", 7, None).await;
+            let (status, text) = post_text(app, "/v1/chat/completions", &chat).await;
+            assert_eq!(status, StatusCode::OK);
+            let events = sse_events(&text);
+            for event in &events {
+                crate::spec_schema::assert_spec("CreateChatCompletionStreamResponse", event);
+                let choice = &event["choices"][0];
+                assert!(
+                    !(choice["delta"]["content"] == "" && choice["finish_reason"].is_null()),
+                    "progress={progress}: an empty interior frame: {text}"
+                );
+            }
+            assert_eq!(streamed_content(&events), "Hello world!", "{text}");
+            assert_usage(&events.last().unwrap()["usage"], 5, 7, &text);
+            bodies.push(normalize_sse(&text));
+
+            let app = shape_app(shape_steps(progress), "!", 7, None).await;
+            let (status, v) = post_chat(
+                app,
+                serde_json::json!({"model": "mock-model",
+                    "messages": [{"role": "user", "content": "hi"}]}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{v}");
+            assert_eq!(v["choices"][0]["message"]["content"], "Hello world!", "{v}");
+            assert_eq!(v["choices"][0]["finish_reason"], "stop", "{v}");
+            assert_usage(&v["usage"], 5, 7, &v.to_string());
+        }
+        assert_eq!(bodies[0], bodies[1], "progress changed the stream");
+    }
+
+    /// At the window the API ends a stream on the deltas' running sum, before
+    /// the engine's final: the answer is what went out, with `length`. A rest
+    /// the final would have carried (here a held U+FFFD whose token was
+    /// already counted) is not sent.
+    #[tokio::test]
+    async fn stateful_stream_at_the_window_ends_with_length() {
+        let steps = vec![
+            ShapeStep::Delta("a b", 2),
+            ShapeStep::Progress,
+            ShapeStep::Delta(" c d", 2),
+        ];
+        for stream in [false, true] {
+            // Prompt 5 + 4 answer tokens fill a window of 9.
+            let app = shape_app(steps.clone(), "\u{FFFD}", 4, Some(9)).await;
+            let mut body = serde_json::json!({"model": "mock-model",
+                "messages": [{"role": "user", "content": "hi"}], "stream": stream});
+            if stream {
+                body["stream_options"] = serde_json::json!({"include_usage": true});
+            }
+            let (status, text) = post_text(app, "/v1/chat/completions", &body).await;
+            assert_eq!(status, StatusCode::OK, "{text}");
+            if stream {
+                let events = sse_events(&text);
+                assert_eq!(streamed_content(&events), "a b c d", "{text}");
+                let finishes: Vec<&Value> = events
+                    .iter()
+                    .map(|e| &e["choices"][0]["finish_reason"])
+                    .filter(|f| !f.is_null())
+                    .collect();
+                assert_eq!(finishes, [&serde_json::json!("length")], "{text}");
+                assert_usage(&events.last().unwrap()["usage"], 5, 4, &text);
+            } else {
+                let v: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(v["choices"][0]["message"]["content"], "a b c d", "{v}");
+                assert_eq!(v["choices"][0]["finish_reason"], "length", "{v}");
+                assert_usage(&v["usage"], 5, 4, &v.to_string());
+            }
+        }
+    }
+
     // --- A length cut inside a tool call ------------------------------------
 
     /// A complete call, then a second one the window (5 prompt + 2) cuts in
@@ -14804,6 +15081,8 @@ level={{ effort_map[eff] }}";
             pending: None,
             inflight: Some(handle.clone()),
             slices: 0,
+            admission: false,
+            refuse_prompt: None,
         })))));
         runner
             .start(
@@ -14869,6 +15148,8 @@ level={{ effort_map[eff] }}";
             pending: None,
             inflight: None,
             slices: 0,
+            admission: false,
+            refuse_prompt: None,
         })))));
         runner
             .start(
@@ -14921,6 +15202,8 @@ level={{ effort_map[eff] }}";
             pending: None,
             inflight: Some(handle.clone()),
             slices: 0,
+            admission: false,
+            refuse_prompt: None,
         })))));
         runner
             .start(
@@ -14955,5 +15238,262 @@ level={{ effort_map[eff] }}";
             "the finished task's id was parked in the early-cancel set"
         );
         handle.end();
+    }
+
+    // --- A request queued behind a one-shot generation --------------------
+
+    /// A streamed request that arrives while a one-shot generation holds the
+    /// engine (about 2 s here) gets its 200 and SSE headers at once, keep-alive
+    /// comments while it waits, and its content once that generation is done.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn queued_stream_gets_headers_while_a_stateful_generation_runs() {
+        const STEP: Duration = Duration::from_millis(100);
+        let (app, log, _) = script_app_opts(
+            &["queued "],
+            ScriptOpts {
+                step_delay: STEP,
+                inflight: true,
+                admission: true,
+                keepalive: Duration::from_millis(200),
+                ..ScriptOpts::default()
+            },
+        )
+        .await;
+        // A: non-streamed, 20 slices of 100 ms.
+        let a_app = app.clone();
+        let a = tokio::spawn(async move {
+            let payload =
+                serde_json::json!({"model": "mock-model", "prompt": "a", "max_tokens": 20});
+            post_text(a_app, "/v1/completions", &payload).await
+        });
+        wait_for(&log.step_starts, 1, Duration::from_secs(5))
+            .await
+            .expect("A's step never started");
+
+        let request = Request::builder()
+            .method("POST")
+            .uri("/v1/completions")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({"model": "mock-model", "prompt": "b",
+                    "max_tokens": 1, "stream": true})
+                .to_string(),
+            ))
+            .unwrap();
+        let resp = tokio::time::timeout(Duration::from_secs(1), app.oneshot(request))
+            .await
+            .expect("the queued request's headers must come within 1 s")
+            .unwrap();
+        assert!(
+            log.step_ends.lock().unwrap().is_empty(),
+            "the headers must come while A still runs"
+        );
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()[header::CONTENT_TYPE],
+            "text/event-stream",
+            "{:?}",
+            resp.headers()
+        );
+
+        let mut body = resp.into_body().into_data_stream();
+        let mut frames = Vec::new();
+        while let Some(frame) = tokio::time::timeout(Duration::from_secs(10), body.next())
+            .await
+            .expect("the queued stream must end, not hang")
+        {
+            let text = String::from_utf8(frame.unwrap().to_vec()).unwrap();
+            if !text.is_empty() {
+                frames.push((std::time::Instant::now(), text));
+            }
+        }
+        let a_end = log.step_ends.lock().unwrap()[0].0;
+        assert!(
+            frames
+                .iter()
+                .any(|(t, f)| f == ": keep-alive\n\n" && *t < a_end),
+            "no keep-alive while the request was queued: {frames:?}"
+        );
+        let content = frames
+            .iter()
+            .find(|(_, f)| f.contains("\"queued \""))
+            .unwrap_or_else(|| panic!("no content: {frames:?}"))
+            .0;
+        assert!(
+            content > a_end,
+            "content came before A was done: {frames:?}"
+        );
+        assert!(
+            frames.iter().any(|(_, f)| f == "data: [DONE]\n\n"),
+            "{frames:?}"
+        );
+
+        let (status, a_body) = a.await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{a_body}");
+    }
+
+    /// An engine without an admission keeps refusing an over-window prompt
+    /// before any response starts, even while another request holds the
+    /// engine: a 413, booked as a `prompt_over_window` rejection.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn over_window_prompt_while_another_steps_is_still_413() {
+        let (app, log, _) = script_app_opts(
+            &["a "],
+            ScriptOpts {
+                step_delay: Duration::from_millis(100),
+                inflight: true,
+                refuse_prompt: Some("TOO-LONG"),
+                ..ScriptOpts::default()
+            },
+        )
+        .await;
+        let a_app = app.clone();
+        let a = tokio::spawn(async move {
+            let payload =
+                serde_json::json!({"model": "mock-model", "prompt": "a", "max_tokens": 10});
+            post_text(a_app, "/v1/completions", &payload).await
+        });
+        wait_for(&log.step_starts, 1, Duration::from_secs(5))
+            .await
+            .expect("A's step never started");
+
+        let before = cascadia_metrics::API_REJECTED_TOTAL
+            .with_label_values(&["prompt_over_window"])
+            .get();
+        let (status, body) = post_text(
+            app.clone(),
+            "/v1/completions",
+            &serde_json::json!({"model": "mock-model", "prompt": "TOO-LONG",
+                "max_tokens": 4, "stream": true}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
+        let after = cascadia_metrics::API_REJECTED_TOTAL
+            .with_label_values(&["prompt_over_window"])
+            .get();
+        assert!(
+            after > before,
+            "not booked as a rejection ({before} -> {after})"
+        );
+
+        let (status, a_body) = a.await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{a_body}");
+    }
+
+    /// A prompt over the engine's limit that queues behind a running
+    /// generation passes the queue's admission check, so its response has
+    /// started before the engine refuses it. The refusal then reaches the
+    /// client as the engine's `prompt too long` error: a streamed request gets
+    /// its 200, one SSE error event and `[DONE]`; a non-streamed one gets a
+    /// 503 with that error. The refused prompt never takes an engine step.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn over_limit_prompt_queued_behind_a_generation_gets_the_prompt_too_long_answer() {
+        const REASON: &str = "prompt too long: prompt does not fit the window";
+        for (uri, id_prefix) in [
+            ("/v1/chat/completions", "chatcmpl-"),
+            ("/v1/completions", "cmpl-"),
+        ] {
+            for stream in [true, false] {
+                let case = format!("{uri} stream={stream}");
+                let (app, log, _) = script_app_opts(
+                    &["a "],
+                    ScriptOpts {
+                        step_delay: Duration::from_millis(100),
+                        inflight: true,
+                        admission: true,
+                        refuse_prompt: Some("TOO-LONG"),
+                        ..ScriptOpts::default()
+                    },
+                )
+                .await;
+                // A holds the engine: 10 slices of 100 ms.
+                let a_app = app.clone();
+                let a = tokio::spawn(async move {
+                    let payload = serde_json::json!({"model": "mock-model", "prompt": "a",
+                        "max_tokens": 10});
+                    post_text(a_app, "/v1/completions", &payload).await
+                });
+                wait_for(&log.step_starts, 1, Duration::from_secs(5))
+                    .await
+                    .unwrap_or_else(|| panic!("{case}: A's step never started"));
+
+                let mut payload = if uri == "/v1/completions" {
+                    serde_json::json!({"model": "mock-model", "prompt": "TOO-LONG"})
+                } else {
+                    serde_json::json!({"model": "mock-model",
+                        "messages": [{"role": "user", "content": "TOO-LONG"}]})
+                };
+                payload["max_tokens"] = serde_json::json!(4);
+                payload["stream"] = serde_json::json!(stream);
+                let request = Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap();
+                let resp = tokio::time::timeout(Duration::from_secs(10), app.oneshot(request))
+                    .await
+                    .unwrap_or_else(|_| panic!("{case}: no response"))
+                    .unwrap();
+                let status = resp.status();
+                if stream {
+                    // The headers go out while A still runs: the prompt was
+                    // queued, not refused at submit.
+                    assert!(
+                        log.step_ends.lock().unwrap().is_empty(),
+                        "{case}: the headers must come while A still runs"
+                    );
+                    assert_eq!(status, StatusCode::OK, "{case}");
+                    assert_eq!(
+                        resp.headers()[header::CONTENT_TYPE],
+                        "text/event-stream",
+                        "{case}"
+                    );
+                }
+                let body = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    to_bytes(resp.into_body(), 1 << 20),
+                )
+                .await
+                .unwrap_or_else(|_| panic!("{case}: the body must end, not hang"))
+                .unwrap();
+                let body = String::from_utf8_lossy(&body).into_owned();
+                if stream {
+                    let frames: Vec<&str> = body
+                        .split_inclusive("\n\n")
+                        .filter(|f| *f != SSE_KEEPALIVE_COMMENT)
+                        .collect();
+                    assert_eq!(frames.len(), 2, "{case}: {body}");
+                    assert_eq!(frames[1], "data: [DONE]\n\n", "{case}: {body}");
+                    let event: Value = serde_json::from_str(
+                        frames[0]
+                            .strip_prefix("data: ")
+                            .and_then(|f| f.strip_suffix("\n\n"))
+                            .unwrap_or_else(|| panic!("{case}: not a data frame: {body}")),
+                    )
+                    .unwrap();
+                    let id = event["id"].as_str().unwrap_or_default();
+                    assert!(id.starts_with(id_prefix), "{case}: {event}");
+                    assert_eq!(
+                        event,
+                        serde_json::json!({"id": id, "object": "error",
+                            "error": {"message": REASON, "type": "engine_error"}}),
+                        "{case}"
+                    );
+                } else {
+                    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{case}: {body}");
+                    let v: Value = serde_json::from_str(&body).unwrap();
+                    assert_eq!(v, serde_json::json!({"error": REASON}), "{case}");
+                }
+
+                let (status, a_body) = a.await.unwrap();
+                assert_eq!(status, StatusCode::OK, "{case}: {a_body}");
+                assert_eq!(
+                    log.step_starts.lock().unwrap().len(),
+                    1,
+                    "{case}: the refused prompt took an engine step"
+                );
+            }
+        }
     }
 }
