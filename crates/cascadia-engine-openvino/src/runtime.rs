@@ -918,29 +918,79 @@ fn is_control_ack(_: &WireTensor) -> bool {
     false
 }
 
-/// Skip a control ack the link still owes (`owed > 0`) when it arrives on a later read.
+/// Control acks the downstream link still owes, by ack opcode, oldest first.
 ///
-/// The downstream answers in order, so an ack whose wait timed out arrives ahead of whatever the
-/// next exchange reads. Returns true when `t` was such a late ack (and `owed` was decremented); an
-/// ack that was never owed is not skipped, so it stays a loud error for the caller.
-fn skip_late_control_ack(
-    t: &WireTensor,
-    owed: &std::sync::atomic::AtomicU32,
-    reader: &str,
-) -> bool {
-    use std::sync::atomic::Ordering::Relaxed;
-    if owed.load(Relaxed) == 0 || !is_control_ack(t) {
+/// Each CAPTURE/RESTORE/ABORT ack wait that times out (or reads a frame that is not its ack)
+/// pushes the opcode of the ack it was waiting for. The downstream answers in order, so owed acks
+/// arrive in the order their waits gave up. Tracking the opcode, not just a count, matters because
+/// a tail can fail a control frame WITHOUT acking it (a bad body, or an older build meeting
+/// CAPTURE_V2): a bare count would then make the next exchange skip its own real ack as "late".
+/// A std mutex, never held across an await.
+type OwedAcks = std::sync::Mutex<std::collections::VecDeque<u8>>;
+
+/// At most this many owed acks are remembered; past it the oldest is dropped (and warned about).
+#[cfg(feature = "kv_coord")]
+const OWED_ACKS_CAP: usize = 8;
+
+fn lock_owed(owed: &OwedAcks) -> std::sync::MutexGuard<'_, std::collections::VecDeque<u8>> {
+    owed.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Record that the ack `opcode` is still on its way (its wait gave up before it arrived).
+#[cfg(feature = "kv_coord")]
+fn owe_control_ack(owed: &OwedAcks, opcode: u8) {
+    let mut q = lock_owed(owed);
+    if q.len() >= OWED_ACKS_CAP {
+        let dropped = q.pop_front();
+        warn!(
+            event = "ov_owed_ctrl_ack_overflow",
+            dropped = ?dropped,
+            cap = OWED_ACKS_CAP,
+            "too many owed control acks; forgetting the oldest"
+        );
+    }
+    q.push_back(opcode);
+}
+
+/// Nothing can still be owed once the downstream has answered a later request (it answers in
+/// order), so the queue is cleared.
+fn clear_owed_acks(owed: &OwedAcks) {
+    lock_owed(owed).clear();
+}
+
+/// Skip a control ack the link still owes when it arrives on a later read.
+///
+/// For a control-ack frame with opcode `op`, the owed queue is walked from the front: an `op`
+/// equal to the front is that late ack (popped, frame skipped); a different front is an ack that
+/// will never come (the tail failed that frame without acking), so it is popped as abandoned and
+/// `op` is tested against the next one. With nothing (left) owed the frame is NOT skipped: an ack
+/// wait returns it as its own reply, and a token read hits the decode error, so it stays loud.
+fn skip_late_control_ack(t: &WireTensor, owed: &OwedAcks, reader: &str) -> bool {
+    if !is_control_ack(t) {
         return false;
     }
-    let left = owed.fetch_sub(1, Relaxed) - 1;
-    info!(
-        event = "ov_late_ctrl_ack_skipped",
-        opcode = ?t.data.first().copied(),
-        owed = left,
-        reader,
-        "skipped a late control ack whose wait had timed out"
-    );
-    true
+    let op = t.data[0];
+    let mut q = lock_owed(owed);
+    while let Some(front) = q.pop_front() {
+        if front == op {
+            info!(
+                event = "ov_late_ctrl_ack_skipped",
+                opcode = op,
+                owed = q.len(),
+                reader,
+                "skipped a late control ack whose wait had timed out"
+            );
+            return true;
+        }
+        info!(
+            event = "ov_owed_ctrl_ack_abandoned",
+            opcode = front,
+            got = op,
+            reader,
+            "an owed control ack never came (the downstream failed that frame without acking)"
+        );
+    }
+    false
 }
 
 /// Consecutive token-wait timeouts after which a RELAY rank gives up on its
@@ -1046,15 +1096,15 @@ fn token_wait_timeout_error(
 /// bounded frame-start timeout) returns the Err so the engine lock releases for a
 /// retry (#40 self-heal). Returns the token whose echoed seq matches `awaiting_seq`.
 ///
-/// `owed` counts control acks (CAPTURE/RESTORE/ABORT) whose wait timed out on this link. The
-/// downstream answers in order, so such an ack arrives ahead of this token: up to `owed` of them
-/// are skipped (they are not stale tokens, so they do not count as discards). Once the matching
-/// token arrives nothing more can be owed, so `owed` is cleared.
+/// `owed` holds the control acks (CAPTURE/RESTORE/ABORT) whose wait gave up on this link. The
+/// downstream answers in order, so such an ack arrives ahead of this token and is skipped (it is
+/// not a stale token, so it does not count as a discard; see `skip_late_control_ack`). Once the
+/// matching token arrives nothing more can be owed, so `owed` is cleared.
 async fn recv_token_seq_checked(
     downstream: &Arc<tokio::sync::Mutex<ActivationClient>>,
     awaiting_seq: u32,
     prefill: bool,
-    owed: &std::sync::atomic::AtomicU32,
+    owed: &OwedAcks,
 ) -> Result<i32, TokenWaitFailure> {
     let budget = token_recv_deadline(cascadia_transport::recv_timeout(), prefill);
     let deadline_at = std::time::Instant::now() + budget;
@@ -1132,7 +1182,7 @@ async fn recv_token_seq_checked(
             );
         }
         // An ack still owed behind this reply never comes: the downstream answers in order.
-        owed.store(0, std::sync::atomic::Ordering::Relaxed);
+        clear_owed_acks(owed);
         // A NACK for THIS generation: the downstream consumed our activation
         // group and then failed. The batch is lost, the link is not — so this
         // is `BatchAborted`, which `is_connection_fatal` answers false to
@@ -1596,7 +1646,7 @@ pub struct OvRuntimeEngine {
     /// Control acks the downstream link still owes: each CAPTURE/RESTORE/ABORT ack wait that
     /// timed out leaves one ack in flight, and the next read on the link skips it when it arrives
     /// late. See `skip_late_control_ack`.
-    control_acks_owed: std::sync::atomic::AtomicU32,
+    control_acks_owed: OwedAcks,
     /// Issue-34 Option C: opaque KV blob cache + NEGOTIATE/GET offers for the coordination plane.
     #[cfg(feature = "kv_coord")]
     kv: crate::kv_coordination::OvKvCache,
@@ -4382,8 +4432,8 @@ const OPCODE_CAPTURE_V2: u8 = 7;
 ///
 /// Reads with the transport's frame-start deadline (`recv_token`), which times out only before a
 /// frame starts, so a timeout never cuts a frame in half and the link stays aligned. A timed-out
-/// wait counts one ack as `owed`; the next read on the link skips it when it arrives late. While
-/// reading, it also skips:
+/// wait pushes `own_ack` (the opcode of the ack it waited for) onto `owed`; the next read on the
+/// link skips it when it arrives late. While reading, it also skips:
 /// - a control ack owed by an EARLIER timed-out exchange (the link is in order, so it comes first);
 /// - a seq-tagged token reply (NACK included) left by an earlier timed-out token wait: no control
 ///   exchange is ever answered with one.
@@ -4395,12 +4445,13 @@ async fn recv_control_ack(
     g: &mut ActivationClient,
     deadline_at: std::time::Instant,
     budget: Duration,
-    owed: &std::sync::atomic::AtomicU32,
+    owed: &OwedAcks,
+    own_ack: u8,
     what: &str,
     on_timeout: &str,
 ) -> EngineResult<WireTensor> {
     let timed_out = || {
-        owed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        owe_control_ack(owed, own_ack);
         EngineError::Backend(format!(
             "ov-runtime: {what} ack timed out after {budget:?} (the late ack is skipped when it \
              arrives); {on_timeout}"
@@ -4440,6 +4491,19 @@ async fn recv_control_ack(
     }
 }
 
+/// An exchange read a frame that is not its own ack: that ack is still on its way, so it is owed.
+#[cfg(feature = "kv_coord")]
+fn owe_unanswered_ack(owed: &OwedAcks, own_ack: u8, what: &str, got: &WireTensor) {
+    warn!(
+        event = "ov_ctrl_ack_mismatch",
+        what,
+        got_dtype = ?got.dtype,
+        got_opcode = ?got.data.first().copied(),
+        "read a frame that is not this exchange's ack; its ack is now owed"
+    );
+    owe_control_ack(owed, own_ack);
+}
+
 /// The wire body of `send_capture_downstream`: send the CAPTURE frame and await its ack within
 /// `budget` (counted from before the send). A free function over the downstream link so the
 /// loopback tests can drive it; `OvRuntimeEngine` needs a compiled IR to exist at all.
@@ -4448,7 +4512,7 @@ async fn capture_exchange(
     downstream: &Arc<tokio::sync::Mutex<ActivationClient>>,
     frame: &WireTensor,
     budget: Duration,
-    owed: &std::sync::atomic::AtomicU32,
+    owed: &OwedAcks,
 ) -> EngineResult<()> {
     let deadline_at = std::time::Instant::now() + budget;
     let ack = {
@@ -4465,6 +4529,7 @@ async fn capture_exchange(
             deadline_at,
             budget,
             owed,
+            OPCODE_CAPTURE_ACK,
             "CAPTURE",
             "turn not cached",
         )
@@ -4473,6 +4538,7 @@ async fn capture_exchange(
     if ack.dtype == WireDType::I8 && ack.data.first() == Some(&OPCODE_CAPTURE_ACK) {
         Ok(())
     } else {
+        owe_unanswered_ack(owed, OPCODE_CAPTURE_ACK, "CAPTURE", &ack);
         Err(EngineError::Backend("ov-runtime: bad CAPTURE ack".into()))
     }
 }
@@ -4485,7 +4551,7 @@ async fn restore_exchange(
     downstream: &Arc<tokio::sync::Mutex<ActivationClient>>,
     frame: &WireTensor,
     budget: Duration,
-    owed: &std::sync::atomic::AtomicU32,
+    owed: &OwedAcks,
 ) -> EngineResult<bool> {
     let started = std::time::Instant::now();
     let deadline_at = started + budget;
@@ -4505,6 +4571,7 @@ async fn restore_exchange(
             deadline_at,
             budget,
             owed,
+            OPCODE_RESTORE_ACK,
             "RESTORE",
             "cold reprefill",
         )
@@ -4513,17 +4580,19 @@ async fn restore_exchange(
     if ack.dtype == WireDType::I8 && ack.data.first() == Some(&OPCODE_RESTORE_ACK) {
         Ok(ack.data.get(1) == Some(&1))
     } else {
+        owe_unanswered_ack(owed, OPCODE_RESTORE_ACK, "RESTORE", &ack);
         Err(EngineError::Backend("ov-runtime: bad RESTORE ack".into()))
     }
 }
 
 /// The wire body of `send_abort_downstream`: send ABORT, await the ack best-effort within `budget`
-/// (counted from before the send). A timed-out ack still counts as owed.
+/// (counted from before the send). A timed-out ack, or a frame that is not the ABORT ack, still
+/// leaves the ABORT ack owed.
 #[cfg(feature = "kv_coord")]
 async fn abort_exchange(
     downstream: &Arc<tokio::sync::Mutex<ActivationClient>>,
     budget: Duration,
-    owed: &std::sync::atomic::AtomicU32,
+    owed: &OwedAcks,
 ) -> EngineResult<()> {
     let deadline_at = std::time::Instant::now() + budget;
     let t = WireTensor::new(WireDType::I8, [1, 1, 1], vec![OPCODE_ABORT]);
@@ -4532,7 +4601,21 @@ async fn abort_exchange(
         .await
         .map_err(|e| EngineError::Backend(e.to_string()))?;
     // Best-effort ack, bounded: a silent downstream must not wedge the abort path.
-    let _ = recv_control_ack(&mut g, deadline_at, budget, owed, "ABORT", "best-effort").await;
+    if let Ok(ack) = recv_control_ack(
+        &mut g,
+        deadline_at,
+        budget,
+        owed,
+        OPCODE_ABORT_ACK,
+        "ABORT",
+        "best-effort",
+    )
+    .await
+    {
+        if !(ack.dtype == WireDType::I8 && ack.data.first() == Some(&OPCODE_ABORT_ACK)) {
+            owe_unanswered_ack(owed, OPCODE_ABORT_ACK, "ABORT", &ack);
+        }
+    }
     Ok(())
 }
 
@@ -5679,7 +5762,6 @@ impl Builder for OvRuntimeBuilder {
 mod tests {
     use super::*;
     use cascadia_types::PeerLayout;
-    use std::sync::atomic::AtomicU32;
 
     #[tokio::test]
     async fn rejects_missing_pipeline_config() {
@@ -6572,7 +6654,7 @@ mod tests {
             .await
             .unwrap();
         let downstream = Arc::new(tokio::sync::Mutex::new(client));
-        let tok = recv_token_seq_checked(&downstream, awaiting, false, &AtomicU32::new(0))
+        let tok = recv_token_seq_checked(&downstream, awaiting, false, &OwedAcks::default())
             .await
             .unwrap();
         assert_eq!(tok, 42, "stale token must be skipped, correct one returned");
@@ -6619,8 +6701,8 @@ mod tests {
     }
 
     #[cfg(feature = "kv_coord")]
-    fn owed_now(owed: &AtomicU32) -> u32 {
-        owed.load(std::sync::atomic::Ordering::Relaxed)
+    fn owed_now(owed: &OwedAcks) -> Vec<u8> {
+        lock_owed(owed).iter().copied().collect()
     }
 
     /// The rig failure: the RESTORE ack misses the head's deadline, the ABORT wait then reads
@@ -6631,7 +6713,7 @@ mod tests {
     async fn a_late_restore_ack_does_not_desync_the_cold_reprefill() {
         let (client, tail) = loopback().await;
         let downstream = Arc::new(tokio::sync::Mutex::new(client));
-        let owed = AtomicU32::new(0);
+        let owed = OwedAcks::default();
         let (release, released) = tokio::sync::oneshot::channel();
         let tail = spawn_late_ack_tail(tail, released);
 
@@ -6644,14 +6726,17 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.to_string().contains("RESTORE ack timed out"), "{err}");
-        assert_eq!(owed_now(&owed), 1, "the timed-out RESTORE ack is owed");
+        assert_eq!(
+            owed_now(&owed),
+            [OPCODE_RESTORE_ACK],
+            "the timed-out RESTORE ack is owed"
+        );
         release.send(()).unwrap();
         abort_exchange(&downstream, Duration::from_secs(5), &owed)
             .await
             .unwrap();
-        assert_eq!(
-            owed_now(&owed),
-            0,
+        assert!(
+            owed_now(&owed).is_empty(),
             "the ABORT wait skipped the late RESTORE ack"
         );
 
@@ -6662,7 +6747,7 @@ mod tests {
             .map_err(TokenWaitFailure::into_error)
             .unwrap();
         assert_eq!(tok, 42);
-        assert_eq!(owed_now(&owed), 0);
+        assert!(owed_now(&owed).is_empty());
         tail.await.unwrap();
     }
 
@@ -6673,7 +6758,7 @@ mod tests {
     async fn late_restore_and_abort_acks_do_not_desync_the_cold_reprefill() {
         let (client, tail) = loopback().await;
         let downstream = Arc::new(tokio::sync::Mutex::new(client));
-        let owed = AtomicU32::new(0);
+        let owed = OwedAcks::default();
         let (release, released) = tokio::sync::oneshot::channel();
         let tail = spawn_late_ack_tail(tail, released);
 
@@ -6688,7 +6773,11 @@ mod tests {
         abort_exchange(&downstream, Duration::from_millis(50), &owed)
             .await
             .unwrap();
-        assert_eq!(owed_now(&owed), 2, "both timed-out acks are owed");
+        assert_eq!(
+            owed_now(&owed),
+            [OPCODE_RESTORE_ACK, OPCODE_ABORT_ACK],
+            "both timed-out acks are owed, in order"
+        );
         release.send(()).unwrap();
 
         let hid = WireTensor::new(WireDType::F16, [1, 1, 2], vec![1, 2, 3, 4]);
@@ -6698,7 +6787,7 @@ mod tests {
             .map_err(TokenWaitFailure::into_error)
             .unwrap();
         assert_eq!(tok, 42);
-        assert_eq!(owed_now(&owed), 0);
+        assert!(owed_now(&owed).is_empty());
         tail.await.unwrap();
     }
 
@@ -6712,13 +6801,13 @@ mod tests {
         server.send(&ack).await.unwrap();
         server.send(&encode_token_with_seq(42, 5)).await.unwrap();
         let downstream = Arc::new(tokio::sync::Mutex::new(client));
-        let owed = AtomicU32::new(0);
+        let owed = OwedAcks::default();
         let err = recv_token_seq_checked(&downstream, 5, false, &owed)
             .await
             .map_err(TokenWaitFailure::into_error)
             .unwrap_err();
         assert!(err.to_string().contains("expected an I32"), "{err}");
-        assert_eq!(owed_now(&owed), 0);
+        assert!(owed_now(&owed).is_empty());
     }
 
     /// A late CAPTURE ack: its wait times out (owed 1), and the next RESTORE's ack wait skips the
@@ -6728,7 +6817,7 @@ mod tests {
     async fn a_late_capture_ack_is_skipped_by_the_next_restore() {
         let (client, mut tail) = loopback().await;
         let downstream = Arc::new(tokio::sync::Mutex::new(client));
-        let owed = AtomicU32::new(0);
+        let owed = OwedAcks::default();
         let (release, released) = tokio::sync::oneshot::channel::<()>();
         let tail = tokio::spawn(async move {
             let (capture, _) = tail.recv().await.unwrap();
@@ -6747,7 +6836,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("CAPTURE ack timed out"), "{err}");
-        assert_eq!(owed_now(&owed), 1);
+        assert_eq!(owed_now(&owed), [OPCODE_CAPTURE_ACK]);
         release.send(()).unwrap();
 
         let ok = restore_exchange(
@@ -6762,7 +6851,7 @@ mod tests {
             ok,
             "the RESTORE verdict must be read past the late CAPTURE ack"
         );
-        assert_eq!(owed_now(&owed), 0);
+        assert!(owed_now(&owed).is_empty());
         tail.await.unwrap();
     }
 
@@ -6773,7 +6862,7 @@ mod tests {
     async fn an_orphan_token_ahead_of_a_restore_ack_is_skipped() {
         let (client, mut tail) = loopback().await;
         let downstream = Arc::new(tokio::sync::Mutex::new(client));
-        let owed = AtomicU32::new(0);
+        let owed = OwedAcks::default();
         let tail = tokio::spawn(async move {
             let (restore, _) = tail.recv().await.unwrap();
             assert_eq!(restore.data.first(), Some(&OPCODE_RESTORE));
@@ -6791,7 +6880,126 @@ mod tests {
         .await
         .unwrap();
         assert!(ok);
-        assert_eq!(owed_now(&owed), 0);
+        assert!(owed_now(&owed).is_empty());
+        tail.await.unwrap();
+    }
+
+    /// A CAPTURE the tail fails WITHOUT acking (a bad body, or an older build meeting CAPTURE_V2):
+    /// the owed CAPTURE ack never comes, so the next RESTORE must read its own ack at once rather
+    /// than skip it as "late" and burn its whole budget.
+    #[cfg(feature = "kv_coord")]
+    #[tokio::test]
+    async fn a_capture_ack_that_never_comes_does_not_eat_the_next_restore_ack() {
+        let (client, mut tail) = loopback().await;
+        let downstream = Arc::new(tokio::sync::Mutex::new(client));
+        let owed = OwedAcks::default();
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let tail = tokio::spawn(async move {
+            let (capture, _) = tail.recv().await.unwrap();
+            assert_eq!(capture.data.first(), Some(&OPCODE_CAPTURE));
+            // The tail rejects the frame and sends nothing back.
+            released.await.unwrap();
+            let (restore, _) = tail.recv().await.unwrap();
+            assert_eq!(restore.data.first(), Some(&OPCODE_RESTORE));
+            let ack = WireTensor::new(WireDType::I8, [1, 1, 2], vec![OPCODE_RESTORE_ACK, 1]);
+            tail.send(&ack).await.unwrap();
+        });
+
+        let capture = WireTensor::new(WireDType::I8, [1, 1, 1], vec![OPCODE_CAPTURE]);
+        capture_exchange(&downstream, &capture, Duration::from_millis(50), &owed)
+            .await
+            .unwrap_err();
+        assert_eq!(owed_now(&owed), [OPCODE_CAPTURE_ACK]);
+        release.send(()).unwrap();
+
+        let budget = Duration::from_secs(5);
+        let started = std::time::Instant::now();
+        let ok = restore_exchange(&downstream, &restore_frame(9), budget, &owed)
+            .await
+            .unwrap();
+        assert!(ok, "the RESTORE must read its own verdict");
+        assert!(
+            started.elapsed() < budget / 2,
+            "the RESTORE ack was read at once, not after the budget ran out"
+        );
+        assert!(
+            owed_now(&owed).is_empty(),
+            "the never-sent CAPTURE ack is abandoned"
+        );
+        tail.await.unwrap();
+    }
+
+    /// A left-over RESTORE ack and ABORT ack (owed [4, 6]) ahead of a new RESTORE's ack: both are
+    /// skipped in order and the new RESTORE reads its own verdict.
+    #[cfg(feature = "kv_coord")]
+    #[tokio::test]
+    async fn owed_restore_and_abort_acks_are_skipped_before_a_new_restore_verdict() {
+        let (client, mut tail) = loopback().await;
+        let downstream = Arc::new(tokio::sync::Mutex::new(client));
+        let owed = OwedAcks::default();
+        owe_control_ack(&owed, OPCODE_RESTORE_ACK);
+        owe_control_ack(&owed, OPCODE_ABORT_ACK);
+        let tail = tokio::spawn(async move {
+            let (restore, _) = tail.recv().await.unwrap();
+            assert_eq!(restore.data.first(), Some(&OPCODE_RESTORE));
+            let old = WireTensor::new(WireDType::I8, [1, 1, 2], vec![OPCODE_RESTORE_ACK, 1]);
+            tail.send(&old).await.unwrap();
+            let abort = WireTensor::new(WireDType::I8, [1, 1, 1], vec![OPCODE_ABORT_ACK]);
+            tail.send(&abort).await.unwrap();
+            let new = WireTensor::new(WireDType::I8, [1, 1, 2], vec![OPCODE_RESTORE_ACK, 0]);
+            tail.send(&new).await.unwrap();
+        });
+
+        let ok = restore_exchange(
+            &downstream,
+            &restore_frame(9),
+            Duration::from_secs(5),
+            &owed,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !ok,
+            "the new RESTORE's own verdict (0) must be read, not the old one (1)"
+        );
+        assert!(owed_now(&owed).is_empty());
+        tail.await.unwrap();
+    }
+
+    /// The ABORT wait reads a frame that is not its ack (an unowed CAPTURE ack): ABORT stays
+    /// best-effort (Ok), and its own ack becomes owed so the token read skips it when it arrives.
+    #[cfg(feature = "kv_coord")]
+    #[tokio::test]
+    async fn an_abort_wait_that_reads_a_foreign_frame_owes_its_ack() {
+        let (client, mut tail) = loopback().await;
+        let downstream = Arc::new(tokio::sync::Mutex::new(client));
+        let owed = OwedAcks::default();
+        let tail = tokio::spawn(async move {
+            let (abort, _) = tail.recv().await.unwrap();
+            assert_eq!(abort.data.first(), Some(&OPCODE_ABORT));
+            let stray = WireTensor::new(WireDType::I8, [1, 1, 1], vec![OPCODE_CAPTURE_ACK]);
+            tail.send(&stray).await.unwrap();
+            let ack = WireTensor::new(WireDType::I8, [1, 1, 1], vec![OPCODE_ABORT_ACK]);
+            tail.send(&ack).await.unwrap();
+            let (lead, _) = tail.recv().await.unwrap();
+            let (seq, _) = decode_wire_lead(&lead, false).unwrap();
+            let _hidden = tail.recv().await.unwrap();
+            tail.send(&encode_token_with_seq(42, seq)).await.unwrap();
+        });
+
+        abort_exchange(&downstream, Duration::from_secs(5), &owed)
+            .await
+            .unwrap();
+        assert_eq!(owed_now(&owed), [OPCODE_ABORT_ACK]);
+
+        let hid = WireTensor::new(WireDType::F16, [1, 1, 2], vec![1, 2, 3, 4]);
+        send_hidden_frames(&downstream, 3, None, hid).await.unwrap();
+        let tok = recv_token_seq_checked(&downstream, 3, true, &owed)
+            .await
+            .map_err(TokenWaitFailure::into_error)
+            .unwrap();
+        assert_eq!(tok, 42);
+        assert!(owed_now(&owed).is_empty());
         tail.await.unwrap();
     }
 
@@ -6830,7 +7038,7 @@ mod tests {
             .await
             .unwrap();
         let downstream = Arc::new(tokio::sync::Mutex::new(client));
-        let tok = recv_token_seq_checked(&downstream, awaiting, false, &AtomicU32::new(0))
+        let tok = recv_token_seq_checked(&downstream, awaiting, false, &OwedAcks::default())
             .await
             .unwrap();
         assert_eq!(tok, 123);
@@ -6865,7 +7073,7 @@ mod tests {
             .await
             .unwrap();
         let downstream = Arc::new(tokio::sync::Mutex::new(client));
-        let err = recv_token_seq_checked(&downstream, awaiting, false, &AtomicU32::new(0))
+        let err = recv_token_seq_checked(&downstream, awaiting, false, &OwedAcks::default())
             .await
             .unwrap_err();
         // `Other`, not `TimedOut`: a NACK proves the link delivered bytes, so
@@ -6899,7 +7107,7 @@ mod tests {
         // ...then the current generation's real token.
         server.send(&encode_token_with_seq(42, 5)).await.unwrap();
         let downstream = Arc::new(tokio::sync::Mutex::new(client));
-        let tok = recv_token_seq_checked(&downstream, 5, false, &AtomicU32::new(0))
+        let tok = recv_token_seq_checked(&downstream, 5, false, &OwedAcks::default())
             .await
             .unwrap();
         assert_eq!(tok, 42, "a stale NACK must be discarded, not honoured");
@@ -6919,7 +7127,7 @@ mod tests {
             server.send(&encode_token_with_seq(5, s)).await.unwrap();
         }
         let downstream = Arc::new(tokio::sync::Mutex::new(client));
-        let err = recv_token_seq_checked(&downstream, 99, false, &AtomicU32::new(0))
+        let err = recv_token_seq_checked(&downstream, 99, false, &OwedAcks::default())
             .await
             .unwrap_err();
         cascadia_transport::set_activation_timeout_secs(0);
@@ -6940,7 +7148,7 @@ mod tests {
         let _knob = crate::timeout_knob_lock();
         cascadia_transport::set_activation_timeout_secs(1);
         let downstream = Arc::new(tokio::sync::Mutex::new(client));
-        let err = recv_token_seq_checked(&downstream, 7, false, &AtomicU32::new(0))
+        let err = recv_token_seq_checked(&downstream, 7, false, &OwedAcks::default())
             .await
             .unwrap_err();
         cascadia_transport::set_activation_timeout_secs(0);
@@ -7062,7 +7270,7 @@ mod tests {
         let downstream = Arc::new(tokio::sync::Mutex::new(client));
         let _knob = crate::timeout_knob_lock();
         cascadia_transport::set_activation_timeout_secs(1);
-        let err = recv_token_seq_checked(&downstream, 0, false, &AtomicU32::new(0))
+        let err = recv_token_seq_checked(&downstream, 0, false, &OwedAcks::default())
             .await
             .unwrap_err();
         cascadia_transport::set_activation_timeout_secs(0);
@@ -7073,7 +7281,7 @@ mod tests {
         let (client, mut server) = loopback().await;
         server.send(&encode_wire_tokens(&[7])).await.unwrap();
         let downstream = Arc::new(tokio::sync::Mutex::new(client));
-        let err = recv_token_seq_checked(&downstream, 0, false, &AtomicU32::new(0))
+        let err = recv_token_seq_checked(&downstream, 0, false, &OwedAcks::default())
             .await
             .unwrap_err();
         assert!(matches!(err, TokenWaitFailure::Other(_)), "{err:?}");
@@ -7277,7 +7485,7 @@ mod tests {
             .send(&encode_token_with_seq(55, inbound))
             .await
             .unwrap();
-        let tok = recv_token_seq_checked(&downstream, stamped, false, &AtomicU32::new(0))
+        let tok = recv_token_seq_checked(&downstream, stamped, false, &OwedAcks::default())
             .await
             .unwrap();
         assert_eq!(tok, 55);
@@ -7360,7 +7568,7 @@ mod tests {
             .await
             .unwrap();
         let downstream = Arc::new(tokio::sync::Mutex::new(client));
-        let tok = recv_token_seq_checked(&downstream, u32::MAX, false, &AtomicU32::new(0))
+        let tok = recv_token_seq_checked(&downstream, u32::MAX, false, &OwedAcks::default())
             .await
             .unwrap();
         assert_eq!(tok, 8);
