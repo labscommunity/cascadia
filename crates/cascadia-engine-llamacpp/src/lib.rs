@@ -2589,6 +2589,59 @@ mod tests {
         );
     }
 
+    /// A streamed call's pieces carry the per-token timings count like
+    /// content does: the first chunk takes the tokens counted since the last
+    /// one (reasoning included) and the prompt count, a chunk sent in the
+    /// same event as another takes none, and the chunks add up to the total
+    /// the final reports.
+    #[test]
+    fn sse_streamed_call_pieces_carry_the_timings_count() {
+        let tid = "t".to_string();
+        let mut st = SseState::default();
+        let mut got = Vec::new();
+        for line in [
+            r#"data: {"choices":[{"delta":{"reasoning_content":"hm"}}],"timings":{"cache_n":3,"prompt_n":7,"predicted_n":2}}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"f","arguments":"{\"x\""}}]}}],"timings":{"cache_n":3,"prompt_n":7,"predicted_n":5}}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":":1}"}}]}}],"timings":{"cache_n":3,"prompt_n":7,"predicted_n":7}}"#,
+            r#"data: {"choices":[{"delta":{"content":" ok"}}],"timings":{"cache_n":3,"prompt_n":7,"predicted_n":9}}"#,
+            r#"data: {"choices":[{"delta":{},"finish_reason":"stop"}],"timings":{"cache_n":3,"prompt_n":7,"predicted_n":9}}"#,
+            r#"data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":9}}"#,
+            "data: [DONE]",
+        ] {
+            got.extend(
+                collect(line, &tid, &mut st)
+                    .1
+                    .into_iter()
+                    .map(|r| r.unwrap().1),
+            );
+        }
+        let tokens: Vec<(&str, u32, Option<u32>)> = got
+            .iter()
+            .filter(|c| !c.is_final && !c.is_progress())
+            .map(|c| (c.text.as_str(), c.token_count(), c.prompt_tokens))
+            .collect();
+        assert_eq!(
+            tokens,
+            [
+                (r#"<tool_call>{"name":"f","arguments":{"x""#, 5, Some(10)),
+                (":1}", 2, None),
+                ("}</tool_call>", 2, None),
+                (" ok", 0, None),
+            ]
+        );
+        let mut count = 0;
+        for c in got.iter().filter(|c| !c.is_final) {
+            c.accumulate_tokens(&mut count);
+        }
+        assert_eq!(count, 9, "the chunks add up to llama-server's count");
+        let last = got.last().unwrap();
+        assert!(last.is_final);
+        assert_eq!(
+            (last.prompt_tokens, last.completion_tokens),
+            (Some(10), Some(9))
+        );
+    }
+
     #[test]
     fn sse_unparseable_arguments_surface_as_a_string() {
         let tid2 = "t2".to_string();
