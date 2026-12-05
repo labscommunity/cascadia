@@ -217,8 +217,8 @@ pub enum EngineKind {
     /// CPU sparse-MoE engine: routes only the top-k experts per token. The
     /// family is read from the export's `manifest.json`: Kimi K2.6 (AVX-512
     /// int4 GEMM + Rust MLA shells), MiniMax-M2 (OV-IR shells), and the
-    /// Rust-shell + int4-mmap-expert families GLM-5, DeepSeek-V4 and Inkling
-    /// (N-rank pipeline).
+    /// Rust-shell + int4-mmap-expert families GLM-5, DeepSeek-V4, Inkling,
+    /// and Qwen4-MoE (`qwen4_moe`, N-rank pipeline).
     SparseMoe,
     /// Qwen3.5-family staged engine (`qwen35`; `qwen36-moe` kept as an
     /// alias). Runs the IR-surgery shard chain
@@ -250,7 +250,7 @@ pub struct WorkerArgs {
     /// Together with --layer-end, pins an explicit asymmetric layer split
     /// instead of the default even split across ranks — e.g. a high-RAM CPU
     /// node holding most layers while small iGPU nodes hold a few each.
-    /// `0/0` (both default) = even split. MiniMax-M2 sparse-moe only.
+    /// `0/0` (both default) = even split. Staged sparse-moe engines only.
     #[arg(long, default_value_t = 0)]
     pub layer_start: u32,
 
@@ -276,6 +276,12 @@ pub struct WorkerArgs {
     /// Context size for the spawned llama-server (-c). sycl-llama only.
     #[arg(long, default_value_t = 4096)]
     pub llama_ctx: u32,
+
+    /// Context window budget for staged sparse-moe engines (e.g. qwen4_moe,
+    /// glm5, dsv4, inkling). Omit to let the engine choose the largest context
+    /// fitting available memory (up to native 1,048,576 for qwen4_moe).
+    #[arg(long)]
+    pub max_seq: Option<usize>,
 
     /// GPU layers for the spawned llama-server (-ngl). sycl-llama only.
     #[arg(long, default_value_t = 99)]
@@ -915,6 +921,12 @@ pub struct RunArgs {
     #[arg(long, default_value_t = 4096)]
     pub llama_ctx: u32,
 
+    /// Context window budget for staged sparse-moe engines (e.g. qwen4_moe,
+    /// glm5, dsv4, inkling). Omit to let the engine choose the largest context
+    /// fitting available memory (up to native 1,048,576 for qwen4_moe).
+    #[arg(long)]
+    pub max_seq: Option<usize>,
+
     /// GPU layers for the spawned llama-server (-ngl). sycl-llama only.
     #[arg(long, default_value_t = 99)]
     pub llama_ngl: u32,
@@ -1037,6 +1049,7 @@ impl WorkerArgs {
             ffn_sparsity_capture_dir: None,
             llama_bin: None,
             llama_ctx: 4096,
+            max_seq: None,
             llama_ngl: 99,
             llama_args: Vec::new(),
             llama_host_layers: None,
@@ -1311,6 +1324,7 @@ async fn cmd_run(args: RunArgs) -> Result<()> {
     worker.elastic = args.elastic;
     worker.llama_bin = args.llama_bin;
     worker.llama_ctx = args.llama_ctx;
+    worker.max_seq = args.max_seq;
     worker.llama_ngl = args.llama_ngl;
     worker.llama_args = args.llama_args;
     worker.llama_host_layers = args.llama_host_layers;
@@ -1343,7 +1357,7 @@ fn cmd_engines() -> Result<()> {
     println!("  ov-runtime     multi-stage stateful KV cache; pre-exported per-stage v3+ shards");
     println!("  ov-dist-spec   multi-stage spec decode (mask-based KV rewind); v5 shards");
     println!("  gemma4         Gemma 4 multi-stage (per-layer-type attn, KV-sharing, PLI, sliding window); gemma4_cached_v1.x shards");
-    println!("  sparse-moe     sparse mixture-of-experts on CPU: Kimi K2.6 (AVX-512 int4 GEMM), MiniMax-M2 (OV-IR shells), GLM-5 / DeepSeek-V4 / Inkling (Rust shells + int4 mmap experts, N-rank pipeline)");
+    println!("  sparse-moe     sparse mixture-of-experts on CPU: Kimi K2.6 (AVX-512 int4 GEMM), MiniMax-M2 (OV-IR shells), GLM-5 / DeepSeek-V4 / Inkling / Qwen4-MoE (Rust shells + int4 mmap experts, N-rank pipeline)");
     println!("  sycl-llama     external llama.cpp SYCL server (GGUF, spawned subprocess); bin via --llama-bin / CASCADIA_LLAMA_BIN / PATH; --elastic = GGML_STREAM_WEIGHTS device-side streaming (needs a streaming build, scripts/build-llama-stream.sh)");
     println!("  qwen35         Qwen3.5-family staged chain (GatedDeltaNet; 3.5/3.6 MoE or 3.8 dense); qwen3_5* IR-surgery shards (alias: qwen36-moe)");
     Ok(())
@@ -1748,7 +1762,7 @@ fn export_hint(model: &str, engine: EngineKind) -> String {
         EngineKind::SparseMoe => {
             "  sparse-moe needs a manifest.json + per-expert tree — see\n  \
              docs/architectures/moe.md (tools/export_minimax_m2.py, export_glm5.py, \
-             export_deepseek_v4.py, export_inkling.py)."
+             export_deepseek_v4.py, export_inkling.py, export_qwen4.py)."
                 .to_string()
         }
         EngineKind::OvDistSpec => format!(
@@ -1952,6 +1966,7 @@ fn build_builder(args: &WorkerArgs, prefix_cache_bytes: usize) -> Result<Box<dyn
             cfg.ov_properties = ov_perf_properties(args);
             cfg.top_k_override = args.top_k_override;
             cfg.routing_threshold = args.routing_threshold;
+            cfg.max_seq = args.max_seq;
             cfg.max_cached_experts = args.max_cached_experts;
             cfg.ffn_sparsity_threshold = args.ffn_sparsity_threshold;
             cfg.ffn_axpy_down = args.ffn_axpy_down;
@@ -3284,8 +3299,16 @@ fn shard_tree_engine(dir: &std::path::Path) -> &'static str {
     if read_key("pipeline_config.json", "export_version").is_some_and(|v| v.starts_with("gemma4")) {
         return "gemma4";
     }
-    if read_key("manifest.json", "arch").is_some_and(|a| a.starts_with("qwen3_5")) {
-        return "qwen35";
+    if let Some(arch) = read_key("manifest.json", "arch") {
+        if arch.starts_with("qwen3_5") {
+            return "qwen35";
+        }
+        if matches!(
+            arch.as_str(),
+            "qwen4_moe" | "deepseek_v4" | "glm5" | "inkling" | "kimi_k2.6" | "minimax_m2"
+        ) {
+            return "sparse-moe";
+        }
     }
     "ov-runtime"
 }

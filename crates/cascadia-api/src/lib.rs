@@ -1645,13 +1645,69 @@ fn build_chat_env(template_src: &str) -> Result<minijinja::Environment<'static>,
     // bracket form `m.content[0]` that minijinja accepts. GLM-5's tool handling
     // hits this; without the rewrite the whole template fails to parse and the
     // API silently drops to the legacy formatter.
+    // Also strip HF Transformers 5.x training-only `{% generation %}` /
+    // `{% endgeneration %}` delimiters (used by Qwen4's chat_template.jinja for
+    // assistant-token loss masks; pure no-ops at inference time that minijinja
+    // otherwise rejects as unknown tags).
     let src = sanitize_numeric_dot_index(template_src);
+    let src = strip_generation_tags(&src);
 
     // add_template_owned (not add_template) so the Environment owns the source
     // and is 'static — it can then live in AppState behind an Arc.
     env.add_template_owned("chat", src.into_owned())
         .map_err(|e| format!("template parse: {e}"))?;
     Ok(env)
+}
+
+/// Remove HF Transformers `{% generation %}` / `{%- generation -%}` /
+/// `{% endgeneration %}` / `{%- endgeneration -%}` SFT loss-mask tags so
+/// `minijinja` can parse templates that carry them (e.g. Qwen4), while
+/// preserving Jinja2's compile-time `-` whitespace stripping on the tag edges.
+fn strip_generation_tags(src: &str) -> std::borrow::Cow<'_, str> {
+    if !src.contains("generation") {
+        return std::borrow::Cow::Borrowed(src);
+    }
+    let mut out = String::with_capacity(src.len());
+    let mut rest = src;
+    let mut changed = false;
+    while let Some(start) = rest.find("{%") {
+        let after = &rest[start + 2..];
+        let Some(end_rel) = after.find("%}") else {
+            break;
+        };
+        let raw_inner = &after[..end_rel];
+        let (left_trim, body) = match raw_inner.strip_prefix('-') {
+            Some(b) => (true, b),
+            None => (false, raw_inner),
+        };
+        let (right_trim, body) = match body.strip_suffix('-') {
+            Some(b) => (true, b),
+            None => (false, body),
+        };
+        let kw = body.trim();
+        if kw == "generation" || kw == "endgeneration" {
+            out.push_str(&rest[..start]);
+            if left_trim {
+                while out.ends_with(char::is_whitespace) {
+                    out.pop();
+                }
+            }
+            rest = &after[end_rel + 2..];
+            if right_trim {
+                rest = rest.trim_start();
+            }
+            changed = true;
+        } else {
+            let advance = start + 2 + end_rel + 2;
+            out.push_str(&rest[..advance]);
+            rest = &rest[advance..];
+        }
+    }
+    if !changed {
+        return std::borrow::Cow::Borrowed(src);
+    }
+    out.push_str(rest);
+    std::borrow::Cow::Owned(out)
 }
 
 /// Rewrite Jinja2 numeric dot-index (`foo.0`, `bar.12`) to bracket-index
@@ -1861,13 +1917,25 @@ pub fn template_speaks_effort_words(
         |w: &str| render_with_chat_env(env, &msgs, bos_token, eos_token, true, Some(w), None);
     match (render("low"), render("medium")) {
         (Ok(a), Ok(b)) => a != b,
+        // Some templates (e.g. Qwen4) support ("low", "high", "xhigh", "off")
+        // without "medium". Probe ("low", "high") before giving up.
+        (Ok(a), Err(_)) => match render("high") {
+            Ok(b) => a != b,
+            Err(e) => {
+                warn!(
+                    error = %e,
+                    "reasoning_effort probe could not render the chat template; assuming GLM-style high/max mapping (effort words will not reach the template)"
+                );
+                false
+            }
+        },
         // A probe render that errors is indeterminate, not "identical" — a
         // template that genuinely speaks the effort words but throws on the
         // bare probe input (e.g. it requires a system turn) would otherwise be
         // silently mapped GLM-style, escalating a thinking-off/low request.
         // Fall back to the mapping but leave a trace so the mis-detection is
         // visible.
-        (Err(e), _) | (_, Err(e)) => {
+        (Err(e), _) => {
             warn!(
                 error = %e,
                 "reasoning_effort probe could not render the chat template; assuming GLM-style high/max mapping (effort words will not reach the template)"
@@ -1943,11 +2011,24 @@ fn render_or_fallback(
     if template_words {
         match raw {
             Some("none") if enable_thinking && explicit_thinking => push(&mut order, mapped),
+            Some("none") => {
+                // OpenAI's thinking off-switch is `"none"`, while some templates
+                // (e.g. Qwen4) accept `"off"` and raise on `"none"`. Try `"none"`
+                // first for templates that accept it, then `"off"` and `None`
+                // (where `enable_thinking == false` already selects off).
+                push(&mut order, Some("none"));
+                push(&mut order, Some("off"));
+            }
             Some(r) => push(&mut order, Some(r)),
-            None if !enable_thinking => push(&mut order, Some("none")),
+            None if !enable_thinking => {
+                push(&mut order, Some("none"));
+                push(&mut order, Some("off"));
+            }
             None => push(&mut order, mapped),
         }
-        push(&mut order, mapped);
+        if enable_thinking || raw != Some("none") {
+            push(&mut order, mapped);
+        }
     } else {
         push(&mut order, mapped);
         if let Some(r) = raw {
@@ -1955,8 +2036,10 @@ fn render_or_fallback(
         }
     }
     push(&mut order, None);
-    // The caller's own word, when it is not also the API's.
-    let callers = raw.filter(|r| Some(*r) != mapped);
+    // The caller's own word, when it is not also the API's — except OpenAI's
+    // standard `"none"` off-switch when thinking is disabled, which may map to
+    // `"off"` or `None` on templates whose off-word is `"off"` (e.g. Qwen4).
+    let callers = raw.filter(|r| Some(*r) != mapped && !(*r == "none" && !enable_thinking));
     let mut first = Err(PromptRenderError::Failed("no render attempted".into()));
     for (i, candidate) in order.iter().enumerate() {
         first = render_with_chat_env(
@@ -10211,6 +10294,111 @@ level={{ effort_map[eff] }}";
         assert!(
             text.contains("cascadia_api_rejected_total{reason=\"empty_prompt\"}"),
             "{text}"
+        );
+    }
+
+    #[test]
+    fn qwen4_chat_template_strips_generation_tags_and_speaks_effort_words() {
+        let qwen4_tpl = r#"{%- set enable_thinking = enable_thinking | default(none) -%}
+{%- set reasoning_effort = reasoning_effort | default(none) -%}
+{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}
+    {{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort ~ '. Supported efforts are xhigh, high, low and off.') -}}
+{%- endif -%}
+{%- set effort = 'off' if enable_thinking == false else (reasoning_effort if reasoning_effort is not none else 'high') -%}
+{{- '<|im_start|>system\nReasoning effort is set to ' + effort + '.<|im_end|>\n' -}}
+{%- for message in messages -%}
+    {%- if message.role == 'assistant' -%}
+        {{- '<|im_start|>assistant\n<think>' -}}
+        {%- generation -%}
+        {{- '</think>' + message.content + '<|im_end|>' -}}
+        {%- endgeneration -%}
+        {{- '\n' -}}
+    {%- else -%}
+        {{- '<|im_start|>' + message.role + '\n' + message.content + '<|im_end|>\n' -}}
+    {%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+    {{- '<|im_start|>assistant\n<think>' -}}
+    {%- if effort == 'off' -%}{{- '</think>' -}}{%- endif -%}
+{%- endif -%}"#;
+
+        let env =
+            build_chat_env(qwen4_tpl).expect("qwen4 template parses after generation-tag strip");
+        assert!(
+            template_speaks_effort_words(&env, "", "<|im_end|>"),
+            "Qwen4 template should be detected as effort-word aware via (low, high) fallback"
+        );
+        let msgs = [ChatMessage {
+            role: "user".into(),
+            content: "hi".into(),
+            name: None,
+            tool_calls: None,
+            tool_call_id: None,
+        }];
+        let rendered_off = render_or_fallback(
+            Some(&env),
+            &msgs,
+            "",
+            "<|im_end|>",
+            false,
+            EffortArgs {
+                mapped: Some("high"),
+                raw: None,
+                explicit_thinking: true,
+                template_words: true,
+            },
+            None,
+        )
+        .expect("thinking-off renders cleanly");
+        assert!(rendered_off.contains("Reasoning effort is set to off."));
+        assert!(rendered_off.ends_with("<|im_start|>assistant\n<think></think>"));
+
+        let rendered_openai_none = render_or_fallback(
+            Some(&env),
+            &msgs,
+            "",
+            "<|im_end|>",
+            false,
+            EffortArgs {
+                mapped: Some("high"),
+                raw: Some("none"),
+                explicit_thinking: false,
+                template_words: true,
+            },
+            None,
+        )
+        .expect("OpenAI reasoning_effort=none maps cleanly to Qwen4 off");
+        assert!(rendered_openai_none.contains("Reasoning effort is set to off."));
+        assert!(rendered_openai_none.ends_with("<|im_start|>assistant\n<think></think>"));
+
+        let rendered_low = render_or_fallback(
+            Some(&env),
+            &msgs,
+            "",
+            "<|im_end|>",
+            true,
+            EffortArgs {
+                mapped: Some("high"),
+                raw: Some("low"),
+                explicit_thinking: false,
+                template_words: true,
+            },
+            None,
+        )
+        .expect("effort=low renders cleanly");
+        assert!(rendered_low.contains("Reasoning effort is set to low."));
+        assert!(rendered_low.ends_with("<|im_start|>assistant\n<think>"));
+
+        // Whitespace-trimming and safety invariants of `strip_generation_tags`:
+        let trimmed = strip_generation_tags("A\n    {%- generation -%}\n    B{% endgeneration %}C");
+        assert_eq!(trimmed, "ABC");
+        let untrimmed = strip_generation_tags("A {% generation %} B {% endgeneration %} C");
+        assert_eq!(untrimmed, "A  B  C");
+        let untouched =
+            strip_generation_tags("{% if add_generation_prompt %}ok{% endif %}{% unclosed");
+        assert_eq!(
+            untouched,
+            "{% if add_generation_prompt %}ok{% endif %}{% unclosed"
         );
     }
 }

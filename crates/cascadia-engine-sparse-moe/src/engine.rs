@@ -335,6 +335,8 @@ pub struct SparseMoEBuilder {
     glm_runner: Option<crate::glm::stage::GlmRunner>,
     /// Set when the manifest's arch is "inkling" (Rust Inkling shell + int4 experts).
     inkling_runner: Option<crate::inkling::stage::InklingRunner>,
+    /// Set when the manifest's arch is "qwen4_moe" (Rust Qwen4-35B-A3B shell + int4 experts).
+    qwen4_runner: Option<crate::qwen4::stage::Qwen4Runner>,
     /// Expert-parallel driver: one connection per expert worker (`ep_workers`).
     ep_clients: Vec<Arc<TokioMutex<ActivationClient>>>,
     /// Expert-parallel worker: the driver's connection (`ep_worker`).
@@ -418,6 +420,7 @@ impl SparseMoEBuilder {
             dsv4_runner: None,
             glm_runner: None,
             inkling_runner: None,
+            qwen4_runner: None,
             ep_clients: Vec::new(),
             ep_server: None,
             ep_bank: None,
@@ -743,6 +746,30 @@ impl Builder for SparseMoEBuilder {
             )])));
         }
 
+        // Qwen4-MoE (`qwen4_moe`, e.g. Qwen4-35B-A3B): Rust GDN + QSA sparse
+        // attention + 4x Hyper-Connections + Stage-0-confined Layer-1 PLE
+        // N-gram engram + int4 mmap experts on the staged PipelineEngine.
+        if arch.as_deref() == Some("qwen4_moe") {
+            let total = self.config.total.max(1);
+            let rank = self.config.rank.min(total - 1);
+            let runner = crate::qwen4::stage::Qwen4Runner::load_staged(
+                &self.config.model_dir,
+                self.config.max_seq,
+                rank,
+                total,
+                shard.layer_start,
+                shard.layer_end,
+                self.config.experts_mode.clone(),
+                self.config.prefix_cache_depth,
+            )
+            .map_err(|e| EngineError::Backend(format!("qwen4_moe load: {e}")))?;
+            self.load_rank0_tokenizer(rank, "qwen4_moe")?;
+            self.qwen4_runner = Some(runner);
+            return Ok(Box::pin(stream::iter(vec![LoadProgress::message(
+                "loaded Qwen4-MoE stage (qwen4_moe Rust shell)",
+            )])));
+        }
+
         // OV-IR shell backend (MiniMax-M2): the whole architecture lives in
         // the traced graphs, so we run a dedicated runner instead of the
         // K2.6 MLA kernel. Single-stage loads the whole model; multi-stage
@@ -1016,6 +1043,38 @@ impl Builder for SparseMoEBuilder {
                 self.config.prefix_cache_depth.map(|d| d as usize),
             )));
         }
+        if let Some(runner) = self.qwen4_runner {
+            let total = self.config.total.max(1);
+            let rank = self.config.rank.min(total - 1);
+            if rank == 0 && self.tokenizer.is_none() {
+                return Err(EngineError::Backend(
+                    "tokenizer.json missing (required for the qwen4_moe API rank)".into(),
+                ));
+            }
+            let runtime_handle = tokio::runtime::Handle::try_current()
+                .map_err(|_| EngineError::Backend("Builder::build outside tokio context".into()))?;
+            info!(rank, total, "built qwen4_moe engine");
+            let cache_depth = self
+                .config
+                .prefix_cache_depth
+                .map(|d| d as usize)
+                .or_else(|| {
+                    std::env::var("CASCADIA_QWEN4_PREFIX_CACHE")
+                        .ok()
+                        .and_then(|s| s.trim().parse::<usize>().ok())
+                });
+            // Pass `Some(0)` rather than `None` when unset so PipelineEngine::new
+            // does not fall back to `CASCADIA_GLM5_PREFIX_CACHE`.
+            return Ok(Box::new(PipelineEngine::new(
+                runner,
+                self.tokenizer,
+                self.transport,
+                runtime_handle,
+                rank,
+                total,
+                Some(cache_depth.unwrap_or(0)),
+            )));
+        }
         if let Some(ov) = self.ov_runner {
             let total = self.config.total.max(1);
             let rank = self.config.rank.min(total - 1);
@@ -1242,6 +1301,26 @@ fn utf8_safe_delta(full: &str, emitted: &mut usize) -> String {
     let d = full.get(*emitted..).unwrap_or("").to_string();
     *emitted = full.len();
     d
+}
+
+/// Decode a generated prefix, optionally preserving non-EOS structural special
+/// tokens (`<think>`, `</think>`, `<tool_call>`, `</tool_call>` — marked
+/// `special: true` in Qwen4's tokenizer) while stripping stop tokens in `eos`.
+fn decode_generated_prefix(
+    tok: &Tokenizer,
+    ids: &[u32],
+    eos: &[u32],
+    preserve_special_delimiters: bool,
+) -> Result<String, tokenizers::Error> {
+    if !preserve_special_delimiters {
+        return tok.decode(ids, true);
+    }
+    if ids.iter().any(|id| eos.contains(id)) {
+        let filtered: Vec<u32> = ids.iter().copied().filter(|id| !eos.contains(id)).collect();
+        tok.decode(&filtered, false)
+    } else {
+        tok.decode(ids, false)
+    }
 }
 
 /// Option B resume budget: total (prefix + new) must equal `max_tokens`.
@@ -6278,7 +6357,12 @@ impl<R: StagedRunner> PipelineEngine<R> {
             st.generated.push(t);
             // On a decode error, send no text now: `emitted` stays, so the
             // next good decode carries this token's text once.
-            let delta = match tok.decode(&st.generated, true) {
+            let delta = match decode_generated_prefix(
+                tok,
+                &st.generated,
+                &eos,
+                self.runner.preserve_special_delimiters(),
+            ) {
                 Ok(full) => utf8_safe_delta(&full, &mut st.emitted),
                 Err(e) => {
                     warn!(task = %st.id, "token decode failed; text held back: {e}");
@@ -6861,7 +6945,12 @@ impl<R: StagedRunner> PipelineEngine<R> {
             st.history.push(st.next);
             // On a decode error, send no text now: `emitted` stays, so the
             // next good decode carries this token's text once.
-            let delta = match tok.decode(&st.generated, true) {
+            let delta = match decode_generated_prefix(
+                tok,
+                &st.generated,
+                &eos,
+                self.runner.preserve_special_delimiters(),
+            ) {
                 Ok(full) => utf8_safe_delta(&full, &mut st.emitted),
                 Err(e) => {
                     warn!(task = %st.id, "token decode failed; text held back: {e}");
@@ -7194,10 +7283,13 @@ impl<R: StagedRunner> PipelineEngine<R> {
         // special-token framing → <think>/<tool_call> delimiters) reads the
         // token ids off each chunk, and a single chunk carrying the whole turn
         // has no ids to align its text with. Same text, same count.
+        let eos_ids = self.runner.eos_token_ids();
+        let preserve = self.runner.preserve_special_delimiters();
         let mut out = Vec::with_capacity(generated.len() + 1);
         let mut emitted = 0usize;
         for i in 0..generated.len() {
-            let full = tok.decode(&generated[..=i], true).unwrap_or_default();
+            let full = decode_generated_prefix(tok, &generated[..=i], eos_ids, preserve)
+                .unwrap_or_default();
             let delta = utf8_safe_delta(&full, &mut emitted);
             let mut c = Chunk::token(task.task_id.clone(), generated[i] as i64, delta);
             c.n_tokens = Some(1);
@@ -7441,18 +7533,20 @@ impl<R: StagedRunner> PipelineEngine<R> {
                         }
                         info!(
                             task = %id,
+                            arch = self.runner.arch_name(),
                             reused = k,
                             prompt = n_prefill,
                             suffix = n_prefill - k,
-                            "glm5 kv-prefix cache HIT: prefilling suffix only"
+                            "kv-prefix cache HIT: prefilling suffix only"
                         );
                         k
                     }
                     Some((key, k)) => {
                         warn!(
                             task = %id,
+                            arch = self.runner.arch_name(),
                             expected = k,
-                            "glm5 kv-prefix cache index/slice disagreement; full prefill"
+                            "kv-prefix cache index/slice disagreement; full prefill"
                         );
                         // Drop the stale entry so the next turn of this
                         // conversation does not re-miss on the same key.
@@ -7558,12 +7652,13 @@ impl<R: StagedRunner> PipelineEngine<R> {
         // completes it (matches qwen36). The token is still counted (n_tokens=1)
         // so the completion total equals `generated.len()` as the batch driver
         // reported it.
-        let full = self
-            .tokenizer
-            .as_ref()
-            .unwrap()
-            .decode(&self.active.as_ref().unwrap().generated, true)
-            .unwrap_or_default();
+        let full = decode_generated_prefix(
+            self.tokenizer.as_ref().unwrap(),
+            &self.active.as_ref().unwrap().generated,
+            self.runner.eos_token_ids(),
+            self.runner.preserve_special_delimiters(),
+        )
+        .unwrap_or_default();
         let delta = {
             let a = self.active.as_mut().unwrap();
             utf8_safe_delta(&full, &mut a.emitted)
@@ -8417,7 +8512,9 @@ impl<R: StagedRunner> PipelineEngine<R> {
         // for a restored prefix or a later window of a >MAX_BATCH_COUNT prompt).
         // Each rank appends rows at [base, ..). `sample=false` windows advance KV
         // without sampling and reply with a dummy Token(-1).
-        let h = self.runner.forward_layers_batch(batch, base, rows);
+        let h = self
+            .runner
+            .forward_layers_batch_with_tokens(batch, base, rows, Some(prompt));
         let cfg = cfg.clone();
         self.block_on(async {
             if sample {

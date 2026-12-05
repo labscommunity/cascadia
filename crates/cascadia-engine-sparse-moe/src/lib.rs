@@ -50,6 +50,7 @@ pub mod ov_kv_cache;
 #[cfg(feature = "kv_coord")]
 pub mod ov_kv_coordination;
 pub mod ov_moe;
+pub mod qwen4;
 pub mod runner;
 pub mod sampling;
 pub mod spec_decode;
