@@ -142,8 +142,8 @@ fn common_prefix(a: &str, b: &str) -> usize {
 }
 
 impl StreamText {
-    /// `stop_bytes`: the longest stop the caller checks, 0 for none
-    /// ([`cascadia_engine::OneShotStop::max_stop_bytes`]).
+    /// `stop_bytes`: the bytes one stop check must see, 0 for none
+    /// ([`cascadia_engine::OneShotStop::window_bytes`]).
     pub(crate) fn new(prompt: &str, stop_bytes: usize) -> Self {
         Self {
             prompt: prompt.to_string(),

@@ -137,6 +137,7 @@ impl OneShotStop {
     /// The longest active stop in bytes (0 when none is active; never more than
     /// [`MAX_STOP_BYTES`]). A caller that decodes its own tail sizes it from
     /// [`window_bytes`](Self::window_bytes) instead.
+    #[cfg(test)]
     pub fn max_stop_bytes(&self) -> usize {
         self.max_len
     }

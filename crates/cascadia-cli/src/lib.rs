@@ -2080,10 +2080,12 @@ fn ovgenai_chat_template(model: &str) -> cascadia_api::ChatTemplateConfig {
 }
 
 /// Whether ov-genai receives prompts the API already templated. Only when the
-/// template parses and renders the smoke cases ([`cascadia_api::check_chat_template`]):
-/// otherwise the API falls back to its legacy formatter (the last message's
-/// text, no chat markers), and ov-genai must then apply its own template
-/// instead of being told to skip it.
+/// template parses and renders the thinking-off smoke case
+/// ([`cascadia_api::check_chat_template`]), the one shape ov-genai receives
+/// pre-rendered (it renders thinking-on prompts itself): otherwise the API
+/// falls back to its legacy formatter (the last message's text, no chat
+/// markers), and ov-genai must then apply its own template instead of being
+/// told to skip it. A request whose own render fails falls back per request.
 fn ovgenai_prompt_pretemplated(cfg: &cascadia_api::ChatTemplateConfig) -> bool {
     cfg.template
         .as_deref()

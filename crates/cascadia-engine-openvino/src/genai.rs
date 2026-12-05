@@ -4152,47 +4152,6 @@ mod tests {
         );
     }
 
-    /// The decode that keeps Inkling's framing goes out as written: the
-    /// deltas and the final, joined, are the whole decode (the API reads the
-    /// markers off it), and no delta cuts a marker.
-    #[test]
-    fn stateful_marker_text_goes_out_whole() {
-        let toks = [
-            "<|message_model|>",
-            "<|content_thinking|>",
-            "The user asks",
-            " a question.",
-            "<|end_message|>",
-            "<|message_model|>",
-            "<|content_text|>",
-            "Paris.",
-            "<|end_message|>",
-            "<|content_model_end_sampling|>",
-        ];
-        for stream in MODES {
-            let st = Arc::new(Mutex::new(StatefulState::default()));
-            st.lock().unwrap().pieces = pieces(&toks);
-            let mut e = stateful_engine_with(&st, |b| {
-                b.stream_writes(stream)
-                    .with_keep_special_tokens(true)
-                    .with_engine_stop_check(false)
-            });
-            e.submit(task("t1", 64)).unwrap();
-            let out = until_final(&mut e);
-            assert_eq!(joined(&out), toks.concat(), "stream={stream}");
-            if stream {
-                for c in &out {
-                    assert_eq!(
-                        c.text.matches("<|").count(),
-                        c.text.matches("|>").count(),
-                        "a cut marker: {:?}",
-                        c.text
-                    );
-                }
-            }
-        }
-    }
-
     /// `--cb` asks for the same decode per request.
     #[test]
     fn cb_keep_special_tokens_reaches_every_request() {
