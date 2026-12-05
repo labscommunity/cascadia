@@ -214,7 +214,40 @@ struct cascadia_pipeline_t {
 };
 struct cascadia_genconfig_t {
     ov::genai::GenerationConfig cfg;
+    bool has_max_new_tokens = false;
+    bool has_temperature = false;
+    bool has_do_sample = false;
+    bool has_num_assistant_tokens = false;
+    bool has_max_ngram_size = false;
+    bool has_apply_chat_template = false;
+    bool has_top_p = false;
+    bool has_top_k = false;
+    bool has_frequency_penalty = false;
+    bool has_presence_penalty = false;
+    bool has_rng_seed = false;
 };
+
+namespace {
+// Overlay only the explicitly-set Cascadia fields onto a pipeline's default
+// GenerationConfig so the model's eos_token_id / stop_token_ids from
+// generation_config.json are preserved instead of wiped by an empty config.
+ov::genai::GenerationConfig merge_genconfig(
+    ov::genai::GenerationConfig base, const cascadia_genconfig_t* ov) {
+    if (!ov) return base;
+    if (ov->has_max_new_tokens) base.max_new_tokens = ov->cfg.max_new_tokens;
+    if (ov->has_temperature) base.temperature = ov->cfg.temperature;
+    if (ov->has_do_sample) base.do_sample = ov->cfg.do_sample;
+    if (ov->has_num_assistant_tokens) base.num_assistant_tokens = ov->cfg.num_assistant_tokens;
+    if (ov->has_max_ngram_size) base.max_ngram_size = ov->cfg.max_ngram_size;
+    if (ov->has_apply_chat_template) base.apply_chat_template = ov->cfg.apply_chat_template;
+    if (ov->has_top_p) base.top_p = ov->cfg.top_p;
+    if (ov->has_top_k) base.top_k = ov->cfg.top_k;
+    if (ov->has_frequency_penalty) base.frequency_penalty = ov->cfg.frequency_penalty;
+    if (ov->has_presence_penalty) base.presence_penalty = ov->cfg.presence_penalty;
+    if (ov->has_rng_seed) base.rng_seed = ov->cfg.rng_seed;
+    return base;
+}
+}  // namespace
 struct cascadia_tokenizer_t {
     ov::genai::Tokenizer tok;
 };
@@ -431,39 +464,39 @@ cascadia_genconfig_t* cascadia_genconfig_new() {
 }
 void cascadia_genconfig_destroy(cascadia_genconfig_t* cfg) { delete cfg; }
 void cascadia_genconfig_set_max_new_tokens(cascadia_genconfig_t* cfg, uint32_t v) {
-    if (cfg) cfg->cfg.max_new_tokens = v;
+    if (cfg) { cfg->cfg.max_new_tokens = v; cfg->has_max_new_tokens = true; }
 }
 void cascadia_genconfig_set_temperature(cascadia_genconfig_t* cfg, float v) {
-    if (cfg) cfg->cfg.temperature = v;
+    if (cfg) { cfg->cfg.temperature = v; cfg->has_temperature = true; }
 }
 void cascadia_genconfig_set_do_sample(cascadia_genconfig_t* cfg, int32_t enabled) {
-    if (cfg) cfg->cfg.do_sample = enabled != 0;
+    if (cfg) { cfg->cfg.do_sample = enabled != 0; cfg->has_do_sample = true; }
 }
 void cascadia_genconfig_set_num_assistant_tokens(cascadia_genconfig_t* cfg, uint32_t v) {
-    if (cfg) cfg->cfg.num_assistant_tokens = v;
+    if (cfg) { cfg->cfg.num_assistant_tokens = v; cfg->has_num_assistant_tokens = true; }
 }
 void cascadia_genconfig_set_max_ngram_size(cascadia_genconfig_t* cfg, uint32_t v) {
-    if (cfg) cfg->cfg.max_ngram_size = v;
+    if (cfg) { cfg->cfg.max_ngram_size = v; cfg->has_max_ngram_size = true; }
 }
 void cascadia_genconfig_set_apply_chat_template(cascadia_genconfig_t* cfg, int32_t enabled) {
-    if (cfg) cfg->cfg.apply_chat_template = enabled != 0;
+    if (cfg) { cfg->cfg.apply_chat_template = enabled != 0; cfg->has_apply_chat_template = true; }
 }
 // OpenAI-compatible sampling knobs (#14). All map to standard public fields
 // of ov::genai::GenerationConfig; trivial assignments that cannot throw.
 void cascadia_genconfig_set_top_p(cascadia_genconfig_t* cfg, float v) {
-    if (cfg) cfg->cfg.top_p = v;
+    if (cfg) { cfg->cfg.top_p = v; cfg->has_top_p = true; }
 }
 void cascadia_genconfig_set_top_k(cascadia_genconfig_t* cfg, uint32_t v) {
-    if (cfg) cfg->cfg.top_k = static_cast<size_t>(v);
+    if (cfg) { cfg->cfg.top_k = static_cast<size_t>(v); cfg->has_top_k = true; }
 }
 void cascadia_genconfig_set_frequency_penalty(cascadia_genconfig_t* cfg, float v) {
-    if (cfg) cfg->cfg.frequency_penalty = v;
+    if (cfg) { cfg->cfg.frequency_penalty = v; cfg->has_frequency_penalty = true; }
 }
 void cascadia_genconfig_set_presence_penalty(cascadia_genconfig_t* cfg, float v) {
-    if (cfg) cfg->cfg.presence_penalty = v;
+    if (cfg) { cfg->cfg.presence_penalty = v; cfg->has_presence_penalty = true; }
 }
 void cascadia_genconfig_set_rng_seed(cascadia_genconfig_t* cfg, uint64_t v) {
-    if (cfg) cfg->cfg.rng_seed = static_cast<size_t>(v);
+    if (cfg) { cfg->cfg.rng_seed = static_cast<size_t>(v); cfg->has_rng_seed = true; }
 }
 
 int32_t cascadia_pipeline_generate(
@@ -477,8 +510,10 @@ int32_t cascadia_pipeline_generate(
         uint32_t generated = 0;
         if (handle->vlm) {
             // Text-only generate on a VLM-layout export; no image tensors.
+            // Seed from the pipeline's generation_config.json so multi-EOS
+            // stop_token_ids (e.g. Qwen3.6 [248046, 248044]) stay intact.
             ov::genai::GenerationConfig gen_cfg =
-                cfg ? cfg->cfg : ov::genai::GenerationConfig{};
+                merge_genconfig(handle->vlm->get_generation_config(), cfg);
             // StreamerVariant{} default-constructs its FIRST alternative —
             // an empty std::function — which fast-fails (0xc0000409) when
             // invoked. Pass monostate explicitly: "no streamer".
@@ -491,9 +526,10 @@ int32_t cascadia_pipeline_generate(
                     results.perf_metrics.get_num_generated_tokens());
             } catch (...) { generated = 0; }
         } else {
-            ov::genai::DecodedResults results = cfg
-                ? handle->pipe->generate(std::string(prompt), cfg->cfg)
-                : handle->pipe->generate(std::string(prompt));
+            ov::genai::GenerationConfig gen_cfg =
+                merge_genconfig(handle->pipe->get_generation_config(), cfg);
+            ov::genai::DecodedResults results =
+                handle->pipe->generate(std::string(prompt), gen_cfg);
             text = results;
             try {
                 generated = static_cast<uint32_t>(
@@ -601,8 +637,11 @@ int32_t cascadia_cb_add_request(
         // same GenerationConfig changes the output and here it changed nothing.
         // So when the caller asked for templating we render it ourselves;
         // otherwise the untouched string overload keeps its exact behaviour.
+        // Merge Cascadia's explicit overrides onto the pipeline's loaded
+        // generation_config.json defaults so model EOS / stop_token_ids stay intact.
+        const auto eff_cfg = merge_genconfig(handle->pipe->get_config(), cfg);
         const bool want_template =
-            cfg->cfg.apply_chat_template && !handle->tok->get_chat_template().empty();
+            eff_cfg.apply_chat_template && !handle->tok->get_chat_template().empty();
         if (want_template) {
             ov::genai::ChatHistory history(std::vector<ov::AnyMap>{
                 {{"role", std::string("user")}, {"content", std::string(prompt)}}});
@@ -613,10 +652,10 @@ int32_t cascadia_cb_add_request(
             // prompt, invisible in the output unless compared side by side.
             auto enc = handle->tok->encode(
                 rendered, ov::AnyMap{{"add_special_tokens", false}});
-            h->handle = handle->pipe->add_request(request_id, enc.input_ids, cfg->cfg);
+            h->handle = handle->pipe->add_request(request_id, enc.input_ids, eff_cfg);
         } else {
             h->handle =
-                handle->pipe->add_request(request_id, std::string(prompt), cfg->cfg);
+                handle->pipe->add_request(request_id, std::string(prompt), eff_cfg);
         }
         *out_handle = h.release();
         return 0;

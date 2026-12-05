@@ -1031,7 +1031,7 @@ fn build_gen_config(
     prompt_pretemplated: bool,
     max_tokens: u32,
     temperature: f32,
-    enable_thinking: bool,
+    _enable_thinking: bool,
     sampling: &SamplingParams,
 ) -> GenConfig {
     let do_sample = temperature > 0.0;
@@ -1041,11 +1041,10 @@ fn build_gen_config(
         temperature: if do_sample { temperature } else { 0.0 },
         num_assistant_tokens: 0,
         max_ngram_size: 0,
-        // Hybrid: only when the API rendered the template for us — i.e. a
-        // template loaded AND this request is thinking-OFF — do we tell
-        // ov-genai to skip its own apply. Thinking-ON keeps ov-genai's
-        // native templating (the legacy join the API emitted), untouched.
-        skip_chat_template: prompt_pretemplated && !enable_thinking,
+        // When the API rendered the chat template (both thinking-ON and
+        // thinking-OFF, preserving system prompt, multi-turn history, and
+        // tools), tell ov-genai to skip its own single-turn template apply.
+        skip_chat_template: prompt_pretemplated,
         // OpenAI sampling knobs (#14). top_p/top_k take effect in the
         // sampling regime (do_sample, i.e. temperature > 0); penalties and
         // seed are forwarded regardless.
@@ -1866,5 +1865,16 @@ mod tests {
             assert!(err.contains("staged tree"), "{err}");
             assert!(err.contains(&format!("--engine {engine}")), "{err}");
         }
+    }
+
+    #[test]
+    fn build_gen_config_skips_chat_template_when_pretemplated_even_with_thinking() {
+        let sampling = SamplingParams::default();
+        let cfg_think = build_gen_config(0, 0, true, 128, 0.0, true, &sampling);
+        assert!(cfg_think.skip_chat_template);
+        let cfg_nothink = build_gen_config(0, 0, true, 128, 0.0, false, &sampling);
+        assert!(cfg_nothink.skip_chat_template);
+        let cfg_raw = build_gen_config(0, 0, false, 128, 0.0, true, &sampling);
+        assert!(!cfg_raw.skip_chat_template);
     }
 }

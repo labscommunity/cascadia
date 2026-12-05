@@ -935,6 +935,9 @@ pub struct ChatCompletionRequest {
     pub messages: Vec<ChatMessage>,
     #[serde(default = "default_max_tokens")]
     pub max_tokens: u32,
+    /// OpenAI newer alias (`integer | null`); takes precedence over `max_tokens` when present.
+    #[serde(default)]
+    pub max_completion_tokens: Option<u32>,
     #[serde(default)]
     pub temperature: f32,
     #[serde(default)]
@@ -1117,6 +1120,10 @@ impl ChatCompletionRequest {
             _ => "high",
         }
     }
+
+    pub fn effective_max_tokens(&self) -> u32 {
+        self.max_completion_tokens.unwrap_or(self.max_tokens)
+    }
 }
 
 fn default_max_tokens() -> u32 {
@@ -1182,6 +1189,8 @@ pub struct CompletionRequest {
     pub prompt: PromptSpec,
     #[serde(default = "default_max_tokens")]
     pub max_tokens: u32,
+    #[serde(default)]
+    pub max_completion_tokens: Option<u32>,
     #[serde(default)]
     pub temperature: f32,
     #[serde(default)]
@@ -1597,6 +1606,13 @@ fn chat_template_smoke_failures(
             }
         })
         .collect()
+}
+
+/// Return `true` iff `template_src` compiles cleanly in `cascadia-api`'s
+/// `minijinja` environment so callers (e.g. `ov-genai`) only skip engine-side
+/// templating when the API will actually render the template.
+pub fn chat_template_is_parseable(template_src: &str) -> bool {
+    build_chat_env(template_src).is_ok()
 }
 
 fn build_chat_env(template_src: &str) -> Result<minijinja::Environment<'static>, String> {
@@ -2860,7 +2876,7 @@ async fn chat_completions(
         messages: chat_turns(&req),
         tools: chat_tools(&req),
         tool_choice: req.tool_choice.clone(),
-        max_tokens: req.max_tokens,
+        max_tokens: req.effective_max_tokens(),
         temperature: req.temperature,
         logprobs: req.logprobs_count(),
         sampling: req.sampling_params(),
@@ -3093,7 +3109,7 @@ async fn completions(
         messages: Vec::new(),
         tools: None,
         tool_choice: None,
-        max_tokens: req.max_tokens,
+        max_tokens: req.max_completion_tokens.unwrap_or(req.max_tokens),
         temperature: req.temperature,
         logprobs: req.logprobs_count(),
         sampling: req.sampling_params(),
@@ -10400,5 +10416,34 @@ level={{ effort_map[eff] }}";
             untouched,
             "{% if add_generation_prompt %}ok{% endif %}{% unclosed"
         );
+    }
+
+    #[test]
+    fn max_completion_tokens_alias_deserializes_on_chat_and_completion_requests() {
+        // 1. max_completion_tokens alone
+        let chat: ChatCompletionRequest = serde_json::from_str(
+            r#"{"model":"qwen","messages":[{"role":"user","content":"hi"}],"max_completion_tokens":1024}"#,
+        )
+        .expect("ChatCompletionRequest accepts max_completion_tokens");
+        assert_eq!(chat.effective_max_tokens(), 1024);
+
+        // 2. Both max_tokens and max_completion_tokens present (OpenAI precedence)
+        let both: ChatCompletionRequest = serde_json::from_str(
+            r#"{"model":"qwen","messages":[{"role":"user","content":"hi"}],"max_tokens":128,"max_completion_tokens":2048}"#,
+        )
+        .expect("ChatCompletionRequest accepts both max_tokens and max_completion_tokens");
+        assert_eq!(both.effective_max_tokens(), 2048);
+
+        // 3. Explicit null max_completion_tokens falls back to max_tokens
+        let null_val: ChatCompletionRequest = serde_json::from_str(
+            r#"{"model":"qwen","messages":[{"role":"user","content":"hi"}],"max_tokens":300,"max_completion_tokens":null}"#,
+        )
+        .expect("ChatCompletionRequest accepts null max_completion_tokens");
+        assert_eq!(null_val.effective_max_tokens(), 300);
+
+        let comp: CompletionRequest =
+            serde_json::from_str(r#"{"model":"qwen","prompt":"hi","max_completion_tokens":512}"#)
+                .expect("CompletionRequest accepts max_completion_tokens");
+        assert_eq!(comp.max_completion_tokens.unwrap_or(comp.max_tokens), 512);
     }
 }

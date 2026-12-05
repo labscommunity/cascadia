@@ -393,9 +393,9 @@ unsafe fn native_genconfig(cfg: &GenConfig) -> Result<*mut sys::cascadia_genconf
         if cfg.skip_chat_template { 0 } else { 1 },
     );
     // OpenAI-compatible sampling knobs (#14). top_p / penalties take
-    // their OV defaults (1.0 / 0.0) when unset, so setting them is a
-    // no-op; top_k=0 and seed=None mean "disabled" so only forward
-    // when explicitly chosen (OV treats top_k=0 as no truncation).
+    // their OV defaults (1.0 / 0.0) when unset; top_k=0 and seed=None
+    // leave the model's generation_config.json defaults intact when
+    // merged in the shim (forward only when explicitly chosen).
     sys::cascadia_genconfig_set_top_p(raw_cfg, cfg.top_p);
     if cfg.top_k > 0 {
         sys::cascadia_genconfig_set_top_k(raw_cfg, cfg.top_k);

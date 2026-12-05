@@ -1876,10 +1876,15 @@ fn build_builder(args: &WorkerArgs, prefix_cache_bytes: usize) -> Result<Box<dyn
             } else if args.prompt_lookup > 0 {
                 b = b.with_prompt_lookup(args.prompt_lookup);
             }
-            // If the model ships a chat template, the API renders it (honoring
-            // enable_thinking) and the engine tells ov-genai to skip its own
-            // internal apply. No template → leave ov-genai's apply on.
-            b = b.with_prompt_pretemplated(ovgenai_chat_template(&args.model).template.is_some());
+            // If the model ships a chat template that minijinja can parse, the
+            // API renders it (honoring enable_thinking) and the engine tells
+            // ov-genai to skip its own internal apply. No parseable template →
+            // leave ov-genai's apply on as a safe fallback.
+            let api_renders_template = ovgenai_chat_template(&args.model)
+                .template
+                .as_deref()
+                .is_some_and(cascadia_api::chat_template_is_parseable);
+            b = b.with_prompt_pretemplated(api_renders_template);
             Ok(Box::new(b))
         }
         EngineKind::OvRuntime => {
@@ -2902,7 +2907,7 @@ async fn cmd_worker(args: WorkerArgs) -> Result<()> {
                 model = %args.model,
                 bos = chat_template.bos_token.is_some(),
                 eos = chat_template.eos_token.is_some(),
-                "loaded chat_template from tokenizer_config.json"
+                "loaded chat_template"
             );
         } else {
             info!(
@@ -2930,10 +2935,11 @@ async fn cmd_worker(args: WorkerArgs) -> Result<()> {
         // windows admit. Both caps follow one operator-facing knob.
         cfg.max_body_bytes = max_body;
         cfg.max_prompt_bytes = max_body;
-        // ov-genai owns native templating: render the template API-side only for
-        // the thinking-OFF path (engine sets apply_chat_template=false then);
-        // thinking-ON stays on ov-genai's native template, untouched.
-        cfg.defer_template_on_thinking = matches!(args.engine, EngineKind::OvGenai);
+        // ov-genai: always render the full chat template API-side (system prompt,
+        // multi-turn history, tools, enable_thinking, reasoning_effort) when a
+        // template loaded; build_builder mirrors this via with_prompt_pretemplated
+        // so ov-genai skips its own single-turn template apply.
+        cfg.defer_template_on_thinking = false;
         // sycl-llama's child renders the GGUF template itself (the engine
         // forwards the structured turns + tools); the API-side render is
         // only a placeholder so tool requests are not refused here
