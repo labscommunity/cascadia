@@ -83,6 +83,9 @@ pub(crate) struct Written {
     /// before it, cut at a character boundary. Empty when no stop is checked, the rule is not
     /// decided yet, the text did not change, or the window ends inside a character.
     pub stop_tail: String,
+    /// [`Self::stop_tail`] is the whole visible text so far, from the reply's first byte (for
+    /// [`cascadia_engine::OneShotStop::see_reply`]).
+    pub stop_tail_from_start: bool,
     /// The text to hand out and the tokens it stands for.
     pub delta: Option<(String, usize)>,
 }
@@ -139,8 +142,8 @@ fn common_prefix(a: &str, b: &str) -> usize {
 }
 
 impl StreamText {
-    /// `stop_bytes`: the longest stop the caller checks, 0 for none
-    /// ([`cascadia_engine::OneShotStop::max_stop_bytes`]).
+    /// `stop_bytes`: the bytes one stop check must see, 0 for none
+    /// ([`cascadia_engine::OneShotStop::window_bytes`]).
     pub(crate) fn new(prompt: &str, stop_bytes: usize) -> Self {
         Self {
             prompt: prompt.to_string(),
@@ -176,9 +179,11 @@ impl StreamText {
         }
         let visible = visible_text(&text, &self.prompt);
         let stop_tail = self.stop_tail(visible, cut < w.window.len());
+        let stop_tail_from_start = !stop_tail.is_empty() && stop_tail.len() == visible.len();
         let Some(prev) = self.prev.replace(visible.to_string()) else {
             return Written {
                 stop_tail,
+                stop_tail_from_start,
                 delta: None,
             };
         };
@@ -188,6 +193,7 @@ impl StreamText {
         if delta.is_empty() {
             return Written {
                 stop_tail,
+                stop_tail_from_start,
                 delta: None,
             };
         }
@@ -195,6 +201,7 @@ impl StreamText {
         let n_tokens = std::mem::take(&mut self.carried_tokens);
         Written {
             stop_tail,
+            stop_tail_from_start,
             delta: Some((delta, n_tokens)),
         }
     }
@@ -548,6 +555,24 @@ mod tests {
             .iter()
             .map(|w| s.on_write(&write(w.as_bytes(), 1)).stop_tail)
             .collect()
+    }
+
+    /// A stop tail that is the whole visible text says so, for the reasoning
+    /// gate's start decision; a later, shorter tail does not.
+    #[test]
+    fn the_stop_tail_says_when_it_starts_at_the_reply() {
+        let mut s = StreamText::new("Q", 8);
+        let from_start: Vec<bool> = [
+            "Q",
+            "<thi",
+            "<think>",
+            "<think> a b c d e f g h",
+            "<think> a b c d e f g h i",
+        ]
+        .iter()
+        .map(|w| s.on_write(&write(w.as_bytes(), 1)).stop_tail_from_start)
+        .collect();
+        assert_eq!(from_start, [false, true, true, true, false]);
     }
 
     /// The stop check sees each write's newest visible text at once, not one write late: a stop

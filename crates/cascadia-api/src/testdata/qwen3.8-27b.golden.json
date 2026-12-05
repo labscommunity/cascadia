@@ -1,0 +1,73 @@
+{
+ "source": "Qwen/Qwen3.8-27B@37561816e66b5b9153b1b64c10968c18c1e6f4a0 chat_template.jinja, rendered by transformers 5.15.1",
+ "cases": [
+  {
+   "name": "single_thinking_off",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Name three fruits."
+    }
+   ],
+   "kwargs": {
+    "enable_thinking": false
+   },
+   "add_generation_prompt": true,
+   "expected": "<|im_start|>user\nName three fruits.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+  },
+  {
+   "name": "single_thinking_on",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Name three fruits."
+    }
+   ],
+   "kwargs": {
+    "enable_thinking": true
+   },
+   "add_generation_prompt": true,
+   "expected": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.<|im_end|>\n<|im_start|>user\nName three fruits.<|im_end|>\n<|im_start|>assistant\n<think>\n"
+  },
+  {
+   "name": "system_user_thinking_off",
+   "messages": [
+    {
+     "role": "system",
+     "content": "Be brief."
+    },
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ],
+   "kwargs": {
+    "enable_thinking": false
+   },
+   "add_generation_prompt": true,
+   "expected": "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+  },
+  {
+   "name": "multi_turn_thinking_off",
+   "messages": [
+    {
+     "role": "user",
+     "content": "2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "4"
+    },
+    {
+     "role": "user",
+     "content": "and 3+3?"
+    }
+   ],
+   "kwargs": {
+    "enable_thinking": false
+   },
+   "add_generation_prompt": true,
+   "expected": "<|im_start|>user\n2+2?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n4<|im_end|>\n<|im_start|>user\nand 3+3?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+  }
+ ]
+}

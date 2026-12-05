@@ -6185,6 +6185,7 @@ mod tests {
                 needs_snapshot: false,
             }),
             client_streams: false,
+            reply_opens_in_reasoning: false,
         }
     }
 

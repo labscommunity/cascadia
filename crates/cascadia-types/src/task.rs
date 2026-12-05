@@ -166,6 +166,16 @@ pub struct GenerationTask {
     /// stream its writes ignores it.
     #[serde(default)]
     pub client_streams: bool,
+    /// The reply starts inside the model's reasoning: the API found that the
+    /// prompt the model continues ends with `<think>`. That includes a prompt
+    /// the engine renders itself (ov-genai's thinking-on render), which the
+    /// engine can't see in `prompt`. An engine's own `stop` check matches only
+    /// the answer, after the reasoning, by the API's rule: the reply is in
+    /// reasoning when this is set or its text starts with `<think>`, and the
+    /// answer starts after the first `</think>`. Defaults to `false` (the
+    /// reply opens in reasoning only if its text starts with `<think>`).
+    #[serde(default)]
+    pub reply_opens_in_reasoning: bool,
 }
 
 /// See `resume_token_ids`: `Some([])` on the wire normalizes to `None`.
@@ -244,6 +254,7 @@ impl GenerationTask {
             resume_token_ids: None,
             decision: None,
             client_streams: false,
+            reply_opens_in_reasoning: false,
         }
     }
 
@@ -299,6 +310,7 @@ mod tests {
             resume_token_ids: None,
             decision: None,
             client_streams: false,
+            reply_opens_in_reasoning: false,
         };
         let json = serde_json::to_string(&t).unwrap();
         let back: GenerationTask = serde_json::from_str(&json).unwrap();
@@ -312,6 +324,23 @@ mod tests {
         });
         let back: GenerationTask = serde_json::from_value(without_field).unwrap();
         assert_eq!(back.resume_token_ids, None);
+    }
+
+    /// A payload from a sender that predates the field reads as "not opened";
+    /// a set flag round-trips.
+    #[test]
+    fn reply_opens_in_reasoning_defaults_false_and_round_trips() {
+        let back: GenerationTask =
+            serde_json::from_value(serde_json::json!({ "task_id": "t1", "prompt": "hello" }))
+                .unwrap();
+        assert!(!back.reply_opens_in_reasoning);
+        assert!(!GenerationTask::new("t1", "hello").reply_opens_in_reasoning);
+
+        let mut t = GenerationTask::new("t1", "hello");
+        t.reply_opens_in_reasoning = true;
+        let back: GenerationTask =
+            serde_json::from_str(&serde_json::to_string(&t).unwrap()).unwrap();
+        assert!(back.reply_opens_in_reasoning);
     }
 
     #[test]

@@ -86,7 +86,12 @@ decoding. `cascadia-api` reads the marker ids off each chunk
 (`MarkerDialect`, ids from `tokenizer_config.json`) and re-inserts the
 textual delimiters every other served template uses — `<think>…</think>`
 around the scratchpad and a Hermes `<tool_call>{"name","arguments"}</tool_call>`
-for tool calls — in the non-streaming and streaming paths. The chat template
+for tool calls — in the non-streaming and streaming paths. ov-genai hands
+out text only, no ids, so for a model with that framing the CLI has it keep
+special tokens in its decode (streamed deltas, the final text and `--cb`
+reads) and the API reads the same markers off the text, holding a marker
+split across chunks and dropping every other special token (eos included),
+as the stripped decode would. The chat template
 turns `reasoning_effort` into a numeric thinking level (`none` = 0 switches
 thinking off, `high` = 0.9 is the default); the API probes at load that the
 template distinguishes the OpenAI words and passes the caller's own word

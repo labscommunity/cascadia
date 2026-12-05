@@ -2055,9 +2055,15 @@ fn api_chat_template(engine: EngineKind, model: &str) -> cascadia_api::ChatTempl
 /// it for both the API and the engines' stop check: with a dialect the
 /// engine's text isn't the text the API matches stops against, so the engine
 /// must not end an answer at a `stop` match itself (a cancel still works).
+/// ov-genai hands out text only, so with a dialect it also keeps the special
+/// tokens in its decode, and the API reads the markers off the text
+/// (`in_text`); every other engine sends the ids and keeps the id-only read.
 fn model_marker_dialect(engine: EngineKind, model: &str) -> Option<cascadia_api::MarkerDialect> {
     let template = api_chat_template(engine, model).template;
-    cascadia_api::MarkerDialect::load(std::path::Path::new(model), template.as_deref())
+    let mut d =
+        cascadia_api::MarkerDialect::load(std::path::Path::new(model), template.as_deref())?;
+    d.in_text = engine == EngineKind::OvGenai;
+    Some(d)
 }
 
 /// Load a whole-model chat template for ov-genai, tolerating both layouts:
@@ -2071,6 +2077,19 @@ fn ovgenai_chat_template(model: &str) -> cascadia_api::ChatTemplateConfig {
     } else {
         cascadia_api::load_chat_template_config_at(p)
     }
+}
+
+/// Whether ov-genai receives prompts the API already templated. Only when the
+/// template parses and renders the thinking-off smoke case
+/// ([`cascadia_api::check_chat_template`]), the one shape ov-genai receives
+/// pre-rendered (it renders thinking-on prompts itself): otherwise the API
+/// falls back to its legacy formatter (the last message's text, no chat
+/// markers), and ov-genai must then apply its own template instead of being
+/// told to skip it. A request whose own render fails falls back per request.
+fn ovgenai_prompt_pretemplated(cfg: &cascadia_api::ChatTemplateConfig) -> bool {
+    cfg.template
+        .as_deref()
+        .is_some_and(|src| cascadia_api::check_chat_template(src).is_ok())
 }
 
 /// Warn when a performance flag the user explicitly set will be silently
@@ -2235,7 +2254,8 @@ fn preflight_model_path(args: &WorkerArgs) -> Result<()> {
 /// [`cmd_worker`]); only the qwen35 arm has anywhere to put it.
 /// The ov-genai builder for `args` (the `--engine ov-genai` arm of
 /// [`build_builder`]).
-fn ov_genai_builder(args: &WorkerArgs, engine_stop_check: bool) -> Result<OvGenaiBuilder> {
+/// `marker_dialect`: the model has one ([`model_marker_dialect`]).
+fn ov_genai_builder(args: &WorkerArgs, marker_dialect: bool) -> Result<OvGenaiBuilder> {
     if args.total != 1 {
         return Err(anyhow!("ov-genai is single-stage only; use --total 1"));
     }
@@ -2278,15 +2298,20 @@ fn ov_genai_builder(args: &WorkerArgs, engine_stop_check: bool) -> Result<OvGena
     } else if args.prompt_lookup > 0 {
         b = b.with_prompt_lookup(args.prompt_lookup);
     }
-    // If the model ships a chat template, the API renders it (honoring
-    // enable_thinking) and the engine tells ov-genai to skip its own
-    // internal apply. No template → leave ov-genai's apply on.
-    b = b.with_prompt_pretemplated(ovgenai_chat_template(&args.model).template.is_some());
+    // If the model ships a chat template the API can render, the API
+    // renders it (honoring enable_thinking) and the engine tells
+    // ov-genai to skip its own internal apply. No template, or one the
+    // API cannot parse or render → leave ov-genai's apply on.
+    b = b.with_prompt_pretemplated(ovgenai_prompt_pretemplated(&ovgenai_chat_template(
+        &args.model,
+    )));
     // Without --cb one generate() call makes the whole answer, so the
     // engine cuts its limit to what the prompt leaves of the window.
     let info = cascadia_api::read_model_generation_info(std::path::Path::new(&args.model));
     b = b.with_context_window(resolve_generation_defaults(args, &info).0.context_window);
-    b = b.with_engine_stop_check(engine_stop_check);
+    b = b.with_engine_stop_check(!marker_dialect);
+    // The API reads the dialect's markers off the text, so they must stay in it.
+    b = b.with_keep_special_tokens(marker_dialect);
     // The default (stateful) path streams each write's text as it is
     // generated; `--cb` streams on its own.
     b = b.stream_writes(true);
@@ -2350,18 +2375,18 @@ fn sparse_moe_config(args: &WorkerArgs, engine_stop_check: bool) -> Result<Spars
     Ok(cfg.with_engine_stop_check(engine_stop_check))
 }
 
-/// `engine_stop_check`: whether a one-shot engine may end a generation at a
-/// `stop` match itself (off for a marker-dialect model; see
-/// [`model_marker_dialect`]).
+/// `marker_dialect`: the model has one ([`model_marker_dialect`]). Then a
+/// one-shot engine may not end a generation at a `stop` match itself, and
+/// ov-genai keeps special tokens in its text.
 fn build_builder(
     args: &WorkerArgs,
     prefix_cache_bytes: usize,
-    engine_stop_check: bool,
+    marker_dialect: bool,
 ) -> Result<Box<dyn Builder>> {
     warn_ignored_ov_perf_flags(args);
     match args.engine {
         EngineKind::Mock => Ok(Box::new(MockBuilder::new())),
-        EngineKind::OvGenai => Ok(Box::new(ov_genai_builder(args, engine_stop_check)?)),
+        EngineKind::OvGenai => Ok(Box::new(ov_genai_builder(args, marker_dialect)?)),
         EngineKind::OvRuntime => {
             let mut b = OvRuntimeBuilder::new(&args.model, args.rank, args.total, &args.device);
             if let Some(dev) = &args.prefill_device {
@@ -2438,7 +2463,7 @@ fn build_builder(
         }
         EngineKind::SparseMoe => Ok(Box::new(SparseMoEBuilder::new(sparse_moe_config(
             args,
-            engine_stop_check,
+            !marker_dialect,
         )?))),
         EngineKind::SyclLlama => {
             if args.total != 1 {
@@ -3106,7 +3131,7 @@ async fn cmd_worker(args: WorkerArgs) -> Result<()> {
     // Loaded once, for the API (marker translation) and for the engines'
     // in-engine stop check, which is off with a dialect.
     let marker_dialect = model_marker_dialect(args.engine, &args.model);
-    let builder = build_builder(&args, prefix_cache_bytes, marker_dialect.is_none())?;
+    let builder = build_builder(&args, prefix_cache_bytes, marker_dialect.is_some())?;
     let runner = Arc::new(Runner::new(builder));
     let listen = if !is_first {
         Some((listen_host.as_str(), listen_port))
@@ -3487,6 +3512,7 @@ async fn cmd_worker(args: WorkerArgs) -> Result<()> {
             decision: None,
             // Printed chunk by chunk as it arrives.
             client_streams: true,
+            reply_opens_in_reasoning: false,
         };
         // `generate_async`, not `generate`: this loop runs on the tokio
         // runtime, and the sync path would block a worker on the engine
@@ -5031,10 +5057,20 @@ mod tests {
                 panic!("expected worker subcommand");
             };
             assert_eq!(args.engine, engine);
-            let check = model_marker_dialect(args.engine, &args.model).is_none();
+            let dialect = model_marker_dialect(args.engine, &args.model).is_some();
             match engine {
-                EngineKind::OvGenai => ov_genai_builder(&args, check).unwrap().engine_stop_check,
-                EngineKind::SparseMoe => sparse_moe_config(&args, check).unwrap().engine_stop_check,
+                EngineKind::OvGenai => {
+                    let b = ov_genai_builder(&args, dialect).unwrap();
+                    // ov-genai keeps special tokens exactly when the stop
+                    // check is off: with the dialect.
+                    assert_eq!(b.keep_special_tokens, !b.engine_stop_check, "{model}");
+                    b.engine_stop_check
+                }
+                EngineKind::SparseMoe => {
+                    sparse_moe_config(&args, !dialect)
+                        .unwrap()
+                        .engine_stop_check
+                }
                 _ => unreachable!(),
             }
         };
@@ -5043,9 +5079,12 @@ mod tests {
             (EngineKind::SparseMoe, "sparse-moe"),
         ] {
             let m = marker.path().to_str().unwrap();
-            assert!(
-                model_marker_dialect(engine, m).is_some(),
-                "{engine:?}: the fixture must give the API a marker dialect"
+            let d = model_marker_dialect(engine, m)
+                .expect("the fixture must give the API a marker dialect");
+            assert_eq!(
+                d.in_text,
+                engine == EngineKind::OvGenai,
+                "{engine:?}: only ov-genai's text carries the markers"
             );
             assert!(!built(engine, name, m), "{engine:?}: marker model");
             assert!(
@@ -5080,7 +5119,7 @@ mod tests {
         else {
             panic!("expected worker subcommand");
         };
-        assert!(ov_genai_builder(&args, true).unwrap().stream_writes);
+        assert!(ov_genai_builder(&args, false).unwrap().stream_writes);
         assert!(!OvGenaiBuilder::new("/m", "GPU").stream_writes);
     }
 
@@ -5751,6 +5790,34 @@ mod tests {
         }
         assert!(check_api_addr_is_tcp(Some("0.0.0.0:8000")).is_ok());
         assert!(check_api_addr_is_tcp(None).is_ok());
+    }
+
+    /// ov-genai is told to skip its own chat template only when the API will
+    /// really render one: a template file that fails to parse or to render
+    /// must not count.
+    #[test]
+    fn ovgenai_pretemplated_only_when_template_parses() {
+        let cfg = |t: Option<&str>| cascadia_api::ChatTemplateConfig {
+            template: t.map(str::to_owned),
+            ..Default::default()
+        };
+        assert!(!ovgenai_prompt_pretemplated(&cfg(None)));
+        assert!(ovgenai_prompt_pretemplated(&cfg(Some(
+            "{%- for m in messages %}{{ m.content }}{%- endfor %}"
+        ))));
+        // Present but unparseable: the API falls back to its legacy formatter,
+        // so ov-genai has to keep applying its own template.
+        assert!(!ovgenai_prompt_pretemplated(&cfg(Some(
+            "{% no_such_statement %}"
+        ))));
+        // Parses, but fails to render: the API falls back the same way.
+        assert!(!ovgenai_prompt_pretemplated(&cfg(Some(
+            "{{ messages[0].content.missing.deeper }}"
+        ))));
+        // HF's generation tags (Qwen3.8) parse now, so they count.
+        assert!(ovgenai_prompt_pretemplated(&cfg(Some(
+            "{%- for m in messages %}{%- generation %}{{ m.content }}{%- endgeneration %}{%- endfor %}"
+        ))));
     }
 
     /// --ep-workers may mix an in-host unix worker with a TCP one.

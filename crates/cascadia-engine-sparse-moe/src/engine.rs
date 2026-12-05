@@ -2129,8 +2129,7 @@ impl SparseMoEEngine {
         };
         let poll = crate::one_shot::OneShotPoll::new(
             &inflight,
-            &task.sampling.stop,
-            self.engine_stop_check,
+            cascadia_engine::OneShotStop::for_task(&task, self.engine_stop_check),
             round_slack,
             |ids: &[i64]| {
                 let ids: Vec<u32> = ids.iter().map(|&i| i as u32).collect();
@@ -2269,7 +2268,7 @@ impl SparseMoEEngine {
             };
             // A withheld tail lacks the stop on purpose; only a tail we emit can break the invariant.
             if stopped_on_match && seam_ok {
-                crate::one_shot::check_text_after_stop(&task.task_id, &task.sampling.stop, &tail);
+                crate::one_shot::check_text_after_stop(&task, &tail);
             }
             tail
         } else {
@@ -2282,11 +2281,7 @@ impl SparseMoEEngine {
                 None => raw,
             };
             if stopped_on_match {
-                crate::one_shot::check_text_after_stop(
-                    &task.task_id,
-                    &task.sampling.stop,
-                    &visible,
-                );
+                crate::one_shot::check_text_after_stop(&task, &visible);
             }
             visible
         };
@@ -4422,8 +4417,7 @@ impl OvMoeEngine {
         // the returned text.
         let mut poll = crate::one_shot::OneShotPoll::new(
             &inflight,
-            &task.sampling.stop,
-            self.engine_stop_check,
+            cascadia_engine::OneShotStop::for_task(&task, self.engine_stop_check),
             0,
             |ids: &[u32]| tok.decode(ids, true).ok(),
         );
@@ -7418,8 +7412,7 @@ impl<R: StagedRunner> PipelineEngine<R> {
         // is a substring of the streamed text.
         let mut poll = crate::one_shot::OneShotPoll::new(
             &inflight,
-            &task.sampling.stop,
-            self.engine_stop_check,
+            cascadia_engine::OneShotStop::for_task(&task, self.engine_stop_check),
             0,
             |ids: &[u32]| tok.decode(ids, true).ok(),
         );

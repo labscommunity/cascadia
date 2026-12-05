@@ -419,6 +419,11 @@ impl Default for Config {
 /// the textual delimiters every other served template uses (`<think>…</think>`,
 /// Hermes `<tool_call>{"name","arguments"}</tool_call>`), so the response side
 /// keeps a single dialect.
+///
+/// An engine that hands out text only (ov-genai) keeps the special tokens in
+/// its decode instead ([`Self::in_text`]): [`MarkerFilter`] then reads the same
+/// markers off the text (the marker strings, also split across chunks) and
+/// drops the text of every other special token, as a stripped decode would.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MarkerDialect {
     pub message_model: i64,
@@ -426,7 +431,25 @@ pub struct MarkerDialect {
     pub content_thinking: i64,
     pub end_message: i64,
     pub invoke_tool_json: i64,
+    /// The text of every other special token (`special: true` in
+    /// `added_tokens_decoder`), dropped where it appears in chunk text.
+    pub specials: Vec<String>,
+    /// The engine keeps special tokens in its text, so the markers are read
+    /// off the text. Off (the default from [`Self::load`]), only ids are read
+    /// and text passes as is: an engine that strips special tokens can only
+    /// carry `<|…|>` text the model wrote as ordinary tokens. The CLI sets it
+    /// for ov-genai.
+    pub in_text: bool,
 }
+
+/// The marker strings of a [`MarkerDialect`], in its field order.
+const MARKER_TEXTS: [&str; 5] = [
+    "<|message_model|>",
+    "<|content_text|>",
+    "<|content_thinking|>",
+    "<|end_message|>",
+    "<|content_invoke_tool_json|>",
+];
 
 impl MarkerDialect {
     /// Read the marker ids from `<tok_dir>/tokenizer_config.json`
@@ -480,12 +503,23 @@ impl MarkerDialect {
             }
             id
         };
+        let mut specials: Vec<String> = table
+            .values()
+            .filter(|tok| tok.get("special").and_then(|v| v.as_bool()) == Some(true))
+            .filter_map(|tok| tok.get("content")?.as_str())
+            .filter(|t| !t.is_empty() && !MARKER_TEXTS.contains(t))
+            .map(str::to_owned)
+            .collect();
+        specials.sort();
+        specials.dedup();
         let d = Self {
-            message_model: need("<|message_model|>")?,
-            content_text: need("<|content_text|>")?,
-            content_thinking: need("<|content_thinking|>")?,
-            end_message: need("<|end_message|>")?,
-            invoke_tool_json: need("<|content_invoke_tool_json|>")?,
+            message_model: need(MARKER_TEXTS[0])?,
+            content_text: need(MARKER_TEXTS[1])?,
+            content_thinking: need(MARKER_TEXTS[2])?,
+            end_message: need(MARKER_TEXTS[3])?,
+            invoke_tool_json: need(MARKER_TEXTS[4])?,
+            specials,
+            in_text: false,
         };
         info!(
             ?d,
@@ -516,16 +550,104 @@ pub struct MarkerFilter {
     mode: MarkerMode,
     header: String,
     tool_json: String,
+    /// Every special token's text with its marker id (`None`: dropped).
+    texts: Vec<(String, Option<i64>)>,
+    /// The bytes a special token's text starts with.
+    first_bytes: [bool; 256],
+    /// Chunk text that may be the start of a special token's text the next
+    /// chunk completes: held until it does, or doesn't.
+    pending: String,
 }
 
 impl MarkerFilter {
     pub fn new(d: MarkerDialect) -> Self {
+        let ids = [
+            d.message_model,
+            d.content_text,
+            d.content_thinking,
+            d.end_message,
+            d.invoke_tool_json,
+        ];
+        let texts: Vec<(String, Option<i64>)> = MARKER_TEXTS
+            .iter()
+            .zip(ids)
+            .map(|(t, id)| ((*t).to_owned(), Some(id)))
+            .chain(d.specials.iter().map(|t| (t.clone(), None)))
+            .filter(|(t, _)| !t.is_empty())
+            .collect();
+        let mut first_bytes = [false; 256];
+        for (t, _) in &texts {
+            first_bytes[t.as_bytes()[0] as usize] = true;
+        }
         Self {
             d,
             mode: MarkerMode::Idle,
             header: String::new(),
             tool_json: String::new(),
+            texts,
+            first_bytes,
+            pending: String::new(),
         }
+    }
+
+    /// Plain text, routed by the current state.
+    fn route(&mut self, text: &str, out: &mut String) {
+        match self.mode {
+            MarkerMode::Header => self.header.push_str(text),
+            MarkerMode::Tool => self.tool_json.push_str(text),
+            _ => out.push_str(text),
+        }
+    }
+
+    /// The special token text `s` starts with (the longest): its length and
+    /// marker id.
+    fn special_at(&self, s: &str) -> Option<(usize, Option<i64>)> {
+        self.texts
+            .iter()
+            .filter(|(t, _)| s.starts_with(t.as_str()))
+            .max_by_key(|(t, _)| t.len())
+            .map(|(t, id)| (t.len(), *id))
+    }
+
+    /// `s` is the start of a special token's text, cut short.
+    fn starts_special(&self, s: &str) -> bool {
+        self.texts
+            .iter()
+            .any(|(t, _)| t.len() > s.len() && t.starts_with(s))
+    }
+
+    /// Chunk text with the special tokens' text in it (an engine that keeps
+    /// them in its decode): a marker drives the state as its id does, any
+    /// other special token's text is dropped, plain text is routed. A tail
+    /// that may be a special token cut short is held for the next chunk.
+    fn feed_text(&mut self, text: &str) -> String {
+        let mut out = String::new();
+        let mut buf = std::mem::take(&mut self.pending);
+        buf.push_str(text);
+        let mut plain = 0;
+        let mut i = 0;
+        while i < buf.len() {
+            let rest = &buf[i..];
+            if self.first_bytes[rest.as_bytes()[0] as usize] {
+                if let Some((len, id)) = self.special_at(rest) {
+                    self.route(&buf[plain..i], &mut out);
+                    if let Some(id) = id {
+                        self.on_marker(id, &mut out);
+                    }
+                    i += len;
+                    plain = i;
+                    continue;
+                }
+                if self.starts_special(rest) {
+                    self.route(&buf[plain..i], &mut out);
+                    self.pending = rest.to_owned();
+                    return out;
+                }
+            }
+            i += rest.chars().next().map_or(1, char::len_utf8);
+        }
+        self.route(&buf[plain..], &mut out);
+        out
     }
 
     fn on_marker(&mut self, id: i64, out: &mut String) -> bool {
@@ -587,7 +709,8 @@ impl MarkerFilter {
     /// Translate one chunk. Marker ids (empty text after special-token
     /// stripping) drive the state; other text is routed by the current state.
     /// A chunk carrying several ids (spec-decode) routes its text by the state
-    /// after all of them.
+    /// after all of them. With [`MarkerDialect::in_text`], marker text in the
+    /// chunk's text drives the state the same way.
     pub fn feed(&mut self, chunk: &cascadia_types::Chunk) -> String {
         let mut out = String::new();
         let ids: Vec<i64> = if chunk.token_ids.is_empty() {
@@ -597,6 +720,12 @@ impl MarkerFilter {
         };
         let mut all_markers = !ids.is_empty();
         for id in ids {
+            if self.is_marker(id) {
+                // Held text came before this marker: it belongs to the
+                // state the marker ends.
+                let pending = std::mem::take(&mut self.pending);
+                self.route(&pending, &mut out);
+            }
             if !self.on_marker(id, &mut out) {
                 all_markers = false;
             }
@@ -604,17 +733,33 @@ impl MarkerFilter {
         if all_markers && chunk.text.is_empty() {
             return out;
         }
-        match self.mode {
-            MarkerMode::Header => self.header.push_str(&chunk.text),
-            MarkerMode::Tool => self.tool_json.push_str(&chunk.text),
-            _ => out.push_str(&chunk.text),
+        if self.d.in_text {
+            out.push_str(&self.feed_text(&chunk.text));
+        } else {
+            self.route(&chunk.text, &mut out);
         }
         out
     }
 
-    /// Flush anything still withheld (the stream ended mid-header / mid-call).
+    fn is_marker(&self, id: i64) -> bool {
+        let d = &self.d;
+        [
+            d.message_model,
+            d.content_text,
+            d.content_thinking,
+            d.end_message,
+            d.invoke_tool_json,
+        ]
+        .contains(&id)
+    }
+
+    /// Flush anything still withheld (the stream ended mid-header / mid-call,
+    /// or on text that only looked like the start of a special token).
     pub fn finish(&mut self) -> String {
-        let mut out = std::mem::take(&mut self.header);
+        let mut out = String::new();
+        let pending = std::mem::take(&mut self.pending);
+        self.route(&pending, &mut out);
+        out.push_str(&std::mem::take(&mut self.header));
         if self.mode == MarkerMode::Tool && !self.tool_json.is_empty() {
             out.push_str(&self.tool_call_block());
         } else if self.mode == MarkerMode::Thinking {
@@ -1955,13 +2100,112 @@ fn build_chat_env(template_src: &str) -> Result<minijinja::Environment<'static>,
     // bracket form `m.content[0]` that minijinja accepts. GLM-5's tool handling
     // hits this; without the rewrite the whole template fails to parse and the
     // API silently drops to the legacy formatter.
-    let src = sanitize_numeric_dot_index(template_src);
+    //
+    // HF's `{% generation %}` / `{% endgeneration %}` (Qwen3.8 wraps assistant
+    // turns in them) only mark assistant tokens for transformers'
+    // `return_assistant_tokens_mask`; the rendered text is the same. minijinja
+    // has no such statement and fails the whole parse, so turn them into
+    // `{% with %}` / `{% endwith %}`, which scope their body the way
+    // transformers' generation block does (a `{% set %}` inside stays inside).
+    let src = sanitize_hf_generation_tags(template_src);
+    let src = sanitize_numeric_dot_index(&src).into_owned();
 
     // add_template_owned (not add_template) so the Environment owns the source
     // and is 'static — it can then live in AppState behind an Arc.
-    env.add_template_owned("chat", src.into_owned())
+    env.add_template_owned("chat", src)
         .map_err(|e| format!("template parse: {e}"))?;
     Ok(env)
+}
+
+/// Whether the API renders ov-genai's prompts with `template_src`: the
+/// template parses and renders the "thinking-off" smoke case (a plain user
+/// turn, thinking off), the one shape ov-genai receives pre-rendered (a
+/// thinking-on prompt is left for ov-genai to render). `Err` carries the parse
+/// or render error. A request whose own render fails still falls back to the
+/// legacy formatter, per request. For callers outside the router (the CLI)
+/// that must agree with the API on whether the prompt arrives already
+/// templated.
+pub fn check_chat_template(template_src: &str) -> Result<(), String> {
+    let env = build_chat_env(template_src)?;
+    let failed: Vec<String> = chat_template_smoke_failures(&env)
+        .into_iter()
+        .filter(|(case, _)| *case == "thinking-off")
+        .map(|(case, e)| format!("{case}: {e}"))
+        .collect();
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("template render: {}", failed.join("; ")))
+    }
+}
+
+/// Rewrite HF's `{% generation %}` / `{% endgeneration %}` statements to
+/// `{% with %}` / `{% endwith %}` (same scoping, same output), keeping
+/// whitespace-control markers (`{%-`, `{%+`, `-%}`, `+%}`) and inner whitespace
+/// as they were. Only the statement name directly after the block opener is
+/// matched, as a whole word, so `add_generation_prompt` and `generation`
+/// elsewhere are left alone, and `{% raw %}…{% endraw %}` spans are skipped.
+/// Not handled: a `{% generation %}` spelled inside a string literal, which no
+/// known template does.
+fn sanitize_hf_generation_tags(src: &str) -> std::borrow::Cow<'_, str> {
+    let b = src.as_bytes();
+    // Byte offset of the statement name in the block tag opening at `open`.
+    let name_at = |open: usize| {
+        let mut j = open + 2;
+        if matches!(b.get(j), Some(b'-' | b'+')) {
+            j += 1;
+        }
+        while b.get(j).is_some_and(u8::is_ascii_whitespace) {
+            j += 1;
+        }
+        j
+    };
+    // Whether the word at `at` is exactly `word`.
+    let is_word = |at: usize, word: &str| {
+        src[at..].starts_with(word)
+            && b.get(at + word.len())
+                .is_none_or(|c| !(c.is_ascii_alphanumeric() || *c == b'_'))
+    };
+    let mut out = String::new();
+    let mut last = 0usize;
+    let mut i = 0usize;
+    while let Some(off) = src[i..].find("{%") {
+        let open = i + off;
+        let j = name_at(open);
+        let (word, replacement) = if is_word(j, "endgeneration") {
+            ("endgeneration", "endwith")
+        } else if is_word(j, "generation") {
+            ("generation", "with")
+        } else if is_word(j, "raw") {
+            // Everything up to the matching `{% endraw %}` is literal text.
+            let mut k = j;
+            i = loop {
+                match src[k..].find("{%") {
+                    Some(o) => {
+                        let n = name_at(k + o);
+                        if is_word(n, "endraw") {
+                            break n;
+                        }
+                        k = k + o + 2;
+                    }
+                    None => break src.len(),
+                }
+            };
+            continue;
+        } else {
+            i = open + 2;
+            continue;
+        };
+        out.push_str(&src[last..j]);
+        out.push_str(replacement);
+        last = j + word.len();
+        i = last;
+    }
+    if last == 0 {
+        return std::borrow::Cow::Borrowed(src);
+    }
+    out.push_str(&src[last..]);
+    std::borrow::Cow::Owned(out)
 }
 
 /// Rewrite Jinja2 numeric dot-index (`foo.0`, `bar.12`) to bracket-index
@@ -3082,6 +3326,27 @@ async fn chat_completions(
         )
             .into_response();
     }
+    // `stop` matches the answer only, never the reasoning (see `StopMatcher`).
+    // A one-shot engine (ov-genai, sparse-moe) gets the stops and checks them
+    // itself, to end the generation early instead of running to `max_tokens`;
+    // its check (`OneShotStop`) waits for the end of the reasoning by this
+    // same rule, told by `reply_opens_in_reasoning` whether the prompt opened
+    // it (it can't see a prompt it renders itself). The API's matcher still
+    // makes the cut. sycl-llama's stops are always withheld, thinking on or
+    // off: llama-server's stop words see reasoning and answer as one text and
+    // would end it inside the reasoning, and its template (which may open the
+    // reasoning even thinking off, as DeepSeek-R1-Distill's does) is not seen
+    // here. llama-server sends that reasoning as `reasoning_content`, which
+    // never reaches the text, so the matcher sees the answer only and still
+    // ends the request early (llama.cpp streams to the API). A marker-dialect
+    // model (Inkling) reasons even thinking off: its engine runs no stop
+    // check of its own (the CLI's `engine_stop_check`).
+    let opens_in_reasoning = reply_opens_in_reasoning(&state, &req, enable_thinking, &prompt);
+    let mut sampling = req.sampling_params(&state.generation_defaults);
+    let reply_stops = sampling.stop.clone();
+    if state.engine_applies_template {
+        sampling.stop.clear();
+    }
     let task = GenerationTask {
         task_id: task_id.clone(),
         prompt,
@@ -3103,7 +3368,7 @@ async fn chat_completions(
             .temperature
             .unwrap_or(state.generation_defaults.temperature),
         logprobs: req.logprobs_count(),
-        sampling: req.sampling_params(&state.generation_defaults),
+        sampling,
         enable_thinking,
         trust_remote_code: false,
         // H.1b: hardcoded, never read from the request. The tenant is a KV-namespace boundary; a
@@ -3118,6 +3383,7 @@ async fn chat_completions(
         decision: None,
         // A non-streamed client gets the engine's exact final text.
         client_streams: req.stream,
+        reply_opens_in_reasoning: opens_in_reasoning,
     };
 
     // Acquire a request slot before touching the engine. Contended streams
@@ -3159,6 +3425,7 @@ async fn chat_completions(
             state,
             req.model,
             task,
+            StopMatcher::for_reply(&reply_stops, opens_in_reasoning),
             permit,
             inflight,
             include_usage,
@@ -3200,8 +3467,8 @@ async fn chat_completions(
     // `stop`. Engines that don't distinguish leave it None → "stop".
     let mut finish_reason: &'static str = "stop";
     let mut logprobs_content: Vec<cascadia_types::TokenLogprobs> = Vec::new();
-    let stops = req.sampling_params(&state.generation_defaults).stop;
-    let mut stop = StopMatcher::new(&stops);
+    let stops = reply_stops;
+    let mut stop = StopMatcher::for_reply(&stops, opens_in_reasoning);
     let mut early = None;
     while let Some(chunk) = chunks.recv().await {
         // A failed task carries `error` on its final chunk. Without this
@@ -3253,6 +3520,13 @@ async fn chat_completions(
             break;
         }
     }
+    // Ended without a final chunk (cancelled): what the marker filter holds
+    // goes out too (a second `finish` after a final one adds nothing).
+    if early.is_none() {
+        if let Some(f) = marker.as_mut() {
+            buf.push_str(&stop.push(&f.finish()));
+        }
+    }
     chunks.close(early).await;
     buf.push_str(&stop.finish());
     state
@@ -3262,15 +3536,16 @@ async fn chat_completions(
 
     // Final guard on `stop`: the matcher above already ended the generation
     // at the earliest match; trimming the assembled text again keeps the
-    // OpenAI output contract whatever reached `buf`.
-    if !stops.is_empty() {
+    // OpenAI output contract whatever reached `buf`. Only the answer is
+    // searched, as the matcher does.
+    if let Some(from) = reply_answer_start(&buf, opens_in_reasoning).filter(|_| !stops.is_empty()) {
         if let Some(cut) = stops
             .iter()
             .filter(|s| !s.is_empty())
-            .filter_map(|s| buf.find(s.as_str()))
+            .filter_map(|s| buf[from..].find(s.as_str()))
             .min()
         {
-            buf.truncate(cut);
+            buf.truncate(from + cut);
             finish_reason = "stop";
         }
     }
@@ -3393,6 +3668,9 @@ async fn completions(
         decision: None,
         // A non-streamed client gets the engine's exact final text.
         client_streams: req.stream,
+        // A raw prompt is never read as opening reasoning (the API's matcher
+        // here is `StopMatcher::new`).
+        reply_opens_in_reasoning: false,
     };
 
     let permit = match state.permits.clone().try_acquire_owned() {
@@ -3494,6 +3772,13 @@ async fn completions(
             finish_reason = "stop";
             early = Some(cascadia_types::FinishReason::Stop);
             break;
+        }
+    }
+    // Ended without a final chunk (cancelled): what the marker filter holds
+    // goes out too (a second `finish` after a final one adds nothing).
+    if early.is_none() {
+        if let Some(f) = marker.as_mut() {
+            buf.push_str(&stop.push(&f.finish()));
         }
     }
     chunks.close(early).await;
@@ -3605,6 +3890,8 @@ async fn stream_completion(
     state: AppState,
     model: String,
     task: GenerationTask,
+    // The reply's stops: the task's own may be withheld from the engine.
+    stop: StopMatcher,
     permit: tokio::sync::OwnedSemaphorePermit,
     inflight: InFlightGuard,
     include_usage: bool,
@@ -3616,7 +3903,6 @@ async fn stream_completion(
     // Captured before `task` moves into `generate` below — arms the tool-call
     // scan the same way the non-streaming path does (see `tool_call_scan_text`).
     let enable_thinking = task.enable_thinking;
-    let stop = StopMatcher::new(&task.sampling.stop);
 
     let chunk_stream = match generate_in_window(&state, task).await {
         Ok(s) => s,
@@ -3889,6 +4175,19 @@ async fn generate_in_window(
 /// any length, so the work is linear: each stop is a KMP automaton fed byte
 /// by byte (O(stops) per byte, amortized), and the held tail is an offset
 /// into a buffer compacted as it is released, never rescanned.
+///
+/// A chat reply ([`Self::for_reply`]) matches stops in its answer only, never
+/// in the model's reasoning: text of a reply that opens in reasoning (the
+/// rendered prompt ends inside `<think>`, or the reply starts with `<think>`,
+/// which [`MarkerFilter`] also writes for a marker dialect's thinking block)
+/// passes through untouched, unheld and unmatched, up to and including the
+/// first `</think>`; matching starts right after it. A reply that never closes
+/// its reasoning ignores its stop strings: `max_tokens` (or the model's own
+/// end) ends it. Only the leading reasoning block is exempt; a later
+/// `<think>` is answer text. A reply with no reasoning is matched from its
+/// first byte as before; only a start that is still a prefix of `<think>`
+/// waits for the next text to decide. Raw-prompt completions
+/// ([`Self::new`]) have no reasoning and match everything.
 #[derive(Debug, Default)]
 struct StopMatcher {
     stops: Vec<StopAutomaton>,
@@ -3896,6 +4195,80 @@ struct StopMatcher {
     buf: String,
     start: usize,
     stopped: bool,
+    phase: ReplyPhase,
+    /// [`ReplyPhase::Start`]: the reply so far, a proper prefix of `<think>`.
+    /// [`ReplyPhase::Reasoning`]: the last reasoning bytes (already released),
+    /// kept to find a `</think>` split across pushes.
+    lead: String,
+}
+
+/// Where a reply's text is relative to its reasoning (see [`StopMatcher`]).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum ReplyPhase {
+    /// Stops are matched: no reasoning, or it has closed.
+    #[default]
+    Answer,
+    /// Nothing decided yet: the reply so far may still become `<think>`.
+    Start,
+    /// Inside the leading reasoning: passed through until `</think>`.
+    Reasoning,
+}
+
+/// Opening delimiter of the reasoning block (see [`THINK_CLOSE`]).
+const THINK_OPEN: &str = "<think>";
+
+/// The rendered prompt leaves the model inside a reasoning block (templates
+/// that end the generation prompt with `<think>`), so the reply starts in
+/// reasoning without writing `<think>` itself.
+fn prompt_opens_reasoning(prompt: &str) -> bool {
+    prompt.trim_end().ends_with(THINK_OPEN)
+}
+
+/// Whether a chat reply starts inside reasoning because its prompt opened it.
+/// The prompt the engine gets is `prompt`, except where the engine renders the
+/// template itself: for ov-genai's thinking-on render (same template, effort
+/// left undefined as ov-genai leaves it, no tools) the ending is rendered here
+/// to be looked at; llama-server's render is not seen, and its reasoning never
+/// reaches the text (it streams it as `reasoning_content`). A prompt the
+/// legacy formatter made (no chat template, or this request's render fell
+/// back) is the user's own text: a `<think>` it ends with opens nothing.
+fn reply_opens_in_reasoning(
+    state: &AppState,
+    req: &ChatCompletionRequest,
+    enable_thinking: bool,
+    prompt: &str,
+) -> bool {
+    if state.engine_applies_template {
+        return false;
+    }
+    if state.defer_template_on_thinking && enable_thinking {
+        return state.chat_env.as_deref().is_some_and(|env| {
+            render_with_chat_env(
+                env,
+                &req.messages,
+                &state.bos_token,
+                &state.eos_token,
+                true,
+                None,
+                None,
+            )
+            .is_ok_and(|p| prompt_opens_reasoning(&p))
+        });
+    }
+    prompt_opens_reasoning(prompt)
+        && state.chat_env.is_some()
+        && prompt != render_prompt_legacy(&req.messages)
+}
+
+/// Byte offset where the answer of a whole `reply` starts, by the rule
+/// [`StopMatcher::for_reply`] applies while streaming; `None` when the reply
+/// opened reasoning and never closed it (it has no answer to match).
+fn reply_answer_start(reply: &str, opens_in_reasoning: bool) -> Option<usize> {
+    if opens_in_reasoning || reply.starts_with(THINK_OPEN) {
+        reply.find(THINK_CLOSE).map(|i| i + THINK_CLOSE.len())
+    } else {
+        Some(0)
+    }
 }
 
 /// One stop string as a Knuth-Morris-Pratt automaton over its bytes.
@@ -3959,6 +4332,20 @@ impl StopMatcher {
         }
     }
 
+    /// For a chat reply: stops match only its answer (see the type docs).
+    /// `opens_in_reasoning`: the rendered prompt already opened the reasoning
+    /// ([`prompt_opens_reasoning`]).
+    fn for_reply(stops: &[String], opens_in_reasoning: bool) -> Self {
+        Self {
+            phase: if opens_in_reasoning {
+                ReplyPhase::Reasoning
+            } else {
+                ReplyPhase::Start
+            },
+            ..Self::new(stops)
+        }
+    }
+
     fn is_active(&self) -> bool {
         !self.stops.is_empty()
     }
@@ -3978,6 +4365,52 @@ impl StopMatcher {
         if self.stops.is_empty() {
             return text.to_owned();
         }
+        match self.phase {
+            ReplyPhase::Answer => self.push_answer(text),
+            ReplyPhase::Start => {
+                self.lead.push_str(text);
+                if self.lead.starts_with(THINK_OPEN) {
+                    self.phase = ReplyPhase::Reasoning;
+                    let lead = std::mem::take(&mut self.lead);
+                    self.push_reasoning(&lead)
+                } else if THINK_OPEN.starts_with(self.lead.as_str()) {
+                    String::new()
+                } else {
+                    self.phase = ReplyPhase::Answer;
+                    let lead = std::mem::take(&mut self.lead);
+                    self.push_answer(&lead)
+                }
+            }
+            ReplyPhase::Reasoning => self.push_reasoning(text),
+        }
+    }
+
+    /// Reasoning text: released as is, never matched. At the first
+    /// `</think>` (also one split across pushes) the rest is the answer.
+    fn push_reasoning(&mut self, text: &str) -> String {
+        // `lead` holds fewer bytes than `</think>`, so a close found in it
+        // ends inside `text`.
+        let seen = self.lead.len();
+        self.lead.push_str(text);
+        if let Some(i) = self.lead.find(THINK_CLOSE) {
+            let end = i + THINK_CLOSE.len();
+            let mut out = self.lead[seen..end].to_owned();
+            let answer = self.lead[end..].to_owned();
+            self.lead = String::new();
+            self.phase = ReplyPhase::Answer;
+            out.push_str(&self.push_answer(&answer));
+            return out;
+        }
+        let mut keep = self.lead.len().saturating_sub(THINK_CLOSE.len() - 1);
+        while !self.lead.is_char_boundary(keep) {
+            keep -= 1;
+        }
+        self.lead.drain(..keep);
+        text.to_owned()
+    }
+
+    /// Answer text: matched against the stops, a possible stop start held.
+    fn push_answer(&mut self, text: &str) -> String {
         let base = self.buf.len();
         self.buf.push_str(text);
         for (j, &b) in text.as_bytes().iter().enumerate() {
@@ -4017,9 +4450,18 @@ impl StopMatcher {
         out
     }
 
-    /// Releases whatever is held (the generation ended without a match).
+    /// Releases whatever is held (the generation ended without a match). A
+    /// reply that ended on a prefix of `<think>` is answer text: it is matched
+    /// first, so a stop in it still cuts.
     fn finish(&mut self) -> String {
-        let out = self.buf[self.start..].to_owned();
+        let mut out = String::new();
+        if self.phase == ReplyPhase::Start {
+            self.phase = ReplyPhase::Answer;
+            let lead = std::mem::take(&mut self.lead);
+            out = self.push(&lead);
+        }
+        self.lead = String::new();
+        out.push_str(&self.buf[self.start..]);
         self.buf = String::new();
         self.start = 0;
         out
@@ -4345,7 +4787,13 @@ impl TextStream {
                 // (as the tools stream settles what it holds).
                 StreamNext::Chunk(None) => {
                     self.phase = ToolStreamPhase::Done;
-                    let rest = self.stop.finish();
+                    // What the marker filter holds goes through the matcher
+                    // first (a stop there still cuts it).
+                    let mut rest = match self.marker.as_mut() {
+                        Some(f) => self.stop.push(&f.finish()),
+                        None => String::new(),
+                    };
+                    rest.push_str(&self.stop.finish());
                     if rest.is_empty() {
                         return Some(self.tail());
                     }
@@ -4559,7 +5007,11 @@ impl ToolStream {
                     // Ended without a final chunk (cancelled): settle what
                     // is held instead of dropping it.
                     self.phase = ToolStreamPhase::Tail;
-                    let rest = self.stop.finish();
+                    let mut rest = match self.marker.as_mut() {
+                        Some(f) => self.stop.push(&f.finish()),
+                        None => String::new(),
+                    };
+                    rest.push_str(&self.stop.finish());
                     return Some(self.close_choice(&rest, None, "stop"));
                 }
             };
@@ -4853,6 +5305,210 @@ mod tests {
         // minijinja rejects the raw form, proving the sanitizer is what fixes it.
         let mut raw = minijinja::Environment::new();
         assert!(raw.add_template_owned("t", src.to_owned()).is_err());
+    }
+
+    /// Qwen/Qwen3.8-27B's own chat_template.jinja (Apache-2.0, see
+    /// THIRD_PARTY_NOTICES.md), byte for byte.
+    const QWEN38_TEMPLATE: &str = include_str!("testdata/qwen3.8-27b.chat_template.jinja");
+
+    #[test]
+    fn qwen38_template_with_generation_tags_builds() {
+        // The template wraps assistant turns in HF's `{%- generation %}` /
+        // `{%- endgeneration %}`. Unknown to minijinja, they failed the whole
+        // parse and the API fell back to its legacy formatter: the last user
+        // message's text only (no chat markers, history or system prompt), and
+        // requests with tools refused with a 400.
+        assert!(QWEN38_TEMPLATE.contains("{%- generation %}"));
+        if let Err(e) = build_chat_env(QWEN38_TEMPLATE) {
+            panic!("Qwen3.8 template must build: {e}");
+        }
+        assert_eq!(check_chat_template(QWEN38_TEMPLATE), Ok(()));
+    }
+
+    #[test]
+    fn qwen38_template_renders_like_transformers() {
+        // Golden prompts rendered by transformers from the same template
+        // (source + version in the fixture). Each case goes through the
+        // render path requests use: the request JSON is deserialized, and the
+        // thinking flag, effort arguments and tools are derived exactly as
+        // `chat_completions` derives them for `render_or_fallback`.
+        let golden: serde_json::Value =
+            serde_json::from_str(include_str!("testdata/qwen3.8-27b.golden.json")).unwrap();
+        let cases = golden["cases"].as_array().unwrap();
+        assert_eq!(cases.len(), 4);
+        let env = build_chat_env(QWEN38_TEMPLATE).expect("template builds");
+        let template_words = template_speaks_effort_words(&env, "", "");
+        let mut mismatches = Vec::new();
+        for case in cases {
+            let name = case["name"].as_str().unwrap();
+            assert_eq!(case["add_generation_prompt"], true, "{name}");
+            // transformers takes tool-call arguments as an object; on the
+            // OpenAI wire they are a JSON string, which the API parses back
+            // into an object for the template.
+            let mut messages = case["messages"].clone();
+            for m in messages.as_array_mut().unwrap() {
+                for call in m["tool_calls"].as_array_mut().into_iter().flatten() {
+                    let args = &mut call["function"]["arguments"];
+                    if !args.is_string() {
+                        *args = serde_json::Value::String(args.to_string());
+                    }
+                }
+            }
+            let mut body = serde_json::json!({
+                "model": "x",
+                "messages": messages,
+                "chat_template_kwargs": case["kwargs"],
+            });
+            if let Some(tools) = case.get("tools").filter(|t| !t.is_null()) {
+                body["tools"] = tools.clone();
+            }
+            let req: ChatCompletionRequest = serde_json::from_value(body).unwrap();
+            let got = render_or_fallback(
+                Some(&env),
+                &req.messages,
+                "",
+                "",
+                req.effective_enable_thinking(),
+                EffortArgs {
+                    mapped: Some(req.effective_reasoning_effort()),
+                    raw: req.reasoning_effort.as_deref(),
+                    explicit_thinking: req.enable_thinking.is_some(),
+                    template_words,
+                },
+                req.tools.as_deref(),
+            )
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+            let want = case["expected"].as_str().unwrap();
+            if got != want {
+                mismatches.push(format!("{name}:\n  got:  {got:?}\n  want: {want:?}"));
+            }
+        }
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    }
+
+    #[test]
+    fn sanitizes_hf_generation_tags() {
+        use std::borrow::Cow;
+        let s = sanitize_hf_generation_tags;
+        // Plain and every whitespace-control variant, markers kept as written.
+        assert_eq!(
+            s("{% generation %}x{% endgeneration %}"),
+            "{% with %}x{% endwith %}"
+        );
+        assert_eq!(
+            s("{%- generation -%}x{%- endgeneration -%}"),
+            "{%- with -%}x{%- endwith -%}"
+        );
+        assert_eq!(
+            s("{%+ generation +%}x{%+ endgeneration +%}"),
+            "{%+ with +%}x{%+ endwith +%}"
+        );
+        assert_eq!(
+            s("{%generation%}x{%endgeneration%}"),
+            "{%with%}x{%endwith%}"
+        );
+        assert_eq!(
+            s("{%-  \n\tgeneration  %}x{%-\nendgeneration\n-%}"),
+            "{%-  \n\twith  %}x{%-\nendwith\n-%}"
+        );
+        // Every rewritten form parses.
+        for src in [
+            "{%- generation %}a{%- endgeneration %}",
+            "{%+ generation +%}a{%+ endgeneration +%}",
+            "{%generation%}a{%endgeneration%}",
+        ] {
+            assert!(build_chat_env(src).is_ok(), "{src}");
+        }
+        // `generation` anywhere but the statement name is untouched, and a
+        // template without the tag is returned as is, not copied.
+        let untouched = [
+            "{%- if add_generation_prompt %}x{%- endif %}",
+            "{{ generation }}{% set generation_x = 1 %}{% if generation %}{% endif %}",
+            "{% generations %}{% endgenerationx %}{% generation_prompt %}",
+            "a generation of text",
+            "{%- for m in messages %}{{ m.content }}{%- endfor %}",
+        ];
+        for src in untouched {
+            assert!(matches!(s(src), Cow::Borrowed(p) if p == src), "{src}");
+        }
+        // The real template has the tags, so it is rewritten.
+        assert!(matches!(s(QWEN38_TEMPLATE), Cow::Owned(_)));
+        // Multi-byte text around the tag survives.
+        assert_eq!(
+            s("é{% generation %}ü{% endgeneration %}→"),
+            "é{% with %}ü{% endwith %}→"
+        );
+        // A raw span is literal text: its tags stay, the ones after it change.
+        let raw = "{% raw %}{% generation %}{% endgeneration %}{% endraw %}{% generation %}{% endgeneration %}";
+        assert_eq!(
+            s(raw),
+            "{% raw %}{% generation %}{% endgeneration %}{% endraw %}{% with %}{% endwith %}"
+        );
+        assert_eq!(
+            s("{%- raw -%}{% generation %}{%- endraw %}"),
+            "{%- raw -%}{% generation %}{%- endraw %}"
+        );
+        let env = build_chat_env(raw).unwrap();
+        let out = env.get_template("chat").unwrap().render(()).unwrap();
+        assert_eq!(out, "{% generation %}{% endgeneration %}");
+        // An unterminated raw span is left alone (minijinja rejects it anyway).
+        assert_eq!(s("{% raw %}{% generation %}"), "{% raw %}{% generation %}");
+    }
+
+    #[test]
+    fn generation_block_scopes_like_transformers() {
+        // transformers parses `{% generation %}` as a call block, which scopes
+        // its body: a `{% set %}` inside does not leak out. Outer variables,
+        // `loop` and namespace assignments still work inside.
+        let render = |src: &str| {
+            let env = build_chat_env(src).unwrap_or_else(|e| panic!("{src}: {e}"));
+            env.get_template("chat")
+                .unwrap()
+                .render(minijinja::context! { messages => vec!["a", "b"], y => 7 })
+                .unwrap()
+        };
+        assert_eq!(
+            render("{% generation %}{% set x = 1 %}{% endgeneration %}[{{ x }}]"),
+            "[]"
+        );
+        assert_eq!(
+            render(
+                "{%- set ns = namespace(n=0) %}\
+                 {%- for m in messages %}{%- generation %}{{ loop.index }}{{ m }}{{ y }}\
+                 {%- set ns.n = ns.n + 1 %}{%- endgeneration %}{%- endfor %}|{{ ns.n }}"
+            ),
+            "1a72b7|2"
+        );
+    }
+
+    #[test]
+    fn check_chat_template_requires_the_smoke_renders() {
+        // Parses, but every render fails: the API would fall back to its
+        // legacy formatter, so the template must not count as usable.
+        let src = "{{ messages[0].content.missing.deeper }}";
+        assert!(build_chat_env(src).is_ok());
+        let err = check_chat_template(src).unwrap_err();
+        assert!(err.starts_with("template render: thinking-off: "), "{err}");
+        assert!(!err.contains("plain"), "{err}");
+        // A parse error is reported as one.
+        let err = check_chat_template("{% no_such_statement %}").unwrap_err();
+        assert!(err.starts_with("template parse: "), "{err}");
+        // Fails only in a branch the plain cases never reach (tools): still
+        // usable for the requests ov-genai is told are templated.
+        assert_eq!(
+            check_chat_template("{% if tools %}{{ nope.missing.deeper }}{% endif %}ok"),
+            Ok(())
+        );
+        // Fails only with thinking on, which ov-genai renders itself (the API
+        // defers that render to it): the thinking-off prompt the API sends is
+        // templated, so ov-genai must be told so, or it templates it again.
+        assert_eq!(
+            check_chat_template(
+                "{% if enable_thinking is not defined or enable_thinking %}\
+                 {{ messages[0].content.missing.deeper }}{% endif %}ok"
+            ),
+            Ok(())
+        );
     }
 
     // Guards the contract the ov-genai usage fix (#55) depends on: when an
@@ -10036,6 +10692,8 @@ level={{ effort_map[eff] }}";
             content_thinking: 200008,
             end_message: 200010,
             invoke_tool_json: 200049,
+            specials: Vec::new(),
+            in_text: false,
         };
         let tok = |id: i64, text: &str| {
             let mut c = Chunk::token(String::from("t"), id, text.to_string());
@@ -10088,6 +10746,204 @@ level={{ effort_map[eff] }}";
         let mut f = MarkerFilter::new(d);
         assert_eq!(f.feed(&tok(9, "42")), "42");
         assert_eq!(f.finish(), "");
+    }
+
+    /// Inkling's dialect as [`MarkerDialect::load`] reads it, with the other
+    /// special tokens an ov-genai decode that keeps them can carry.
+    fn inkling_dialect() -> MarkerDialect {
+        MarkerDialect {
+            message_model: 200001,
+            content_text: 200004,
+            content_thinking: 200008,
+            end_message: 200010,
+            invoke_tool_json: 200049,
+            specials: vec![
+                "<|content_model_end_sampling|>".into(),
+                "<|endoftext|>".into(),
+                "<|message_user|>".into(),
+            ],
+            in_text: true,
+        }
+    }
+
+    /// What an ov-genai decode that keeps special tokens gives for Inkling's
+    /// "reasoning, then answer", eos included.
+    const INKLING_RAW: &str = "<|message_model|><|content_thinking|>The user asks a simple \
+        factual question. No extra.<|end_message|><|message_model|><|content_text|>The \
+        capital of France is Paris.<|end_message|><|content_model_end_sampling|>";
+    const INKLING_OUT: &str = "<think>The user asks a simple factual question. No \
+        extra.</think>The capital of France is Paris.";
+
+    /// Text chunks as the ov-genai engine sends them (token id 0, the
+    /// framing as text): every piece's translation, then the finish.
+    fn feed_texts(f: &mut MarkerFilter, pieces: &[&str]) -> Vec<String> {
+        let mut out: Vec<String> = pieces
+            .iter()
+            .map(|p| f.feed(&cascadia_types::Chunk::token(String::from("t"), 0, *p)))
+            .collect();
+        out.push(f.finish());
+        out
+    }
+
+    /// The framing read off the text gives what the id path gives:
+    /// `<think>reasoning</think>answer`, other special tokens dropped.
+    #[test]
+    fn marker_filter_reads_markers_off_the_text() {
+        let pieces = [
+            "<|message_model|>",
+            "<|content_thinking|>The user asks",
+            " a simple factual question. No extra.<|end_message|>",
+            "<|message_model|><|content_text|>The capital of France is Paris.",
+            "<|end_message|>",
+            "<|content_model_end_sampling|>",
+        ];
+        assert_eq!(pieces.concat(), INKLING_RAW);
+        let out = feed_texts(&mut MarkerFilter::new(inkling_dialect()), &pieces);
+        assert_eq!(out.concat(), INKLING_OUT);
+        // Streamed: the reasoning opens at once, nothing waits for the end.
+        assert_eq!(out[1], "<think>The user asks");
+        // Non-streamed: the whole answer on one (final) chunk.
+        let mut f = MarkerFilter::new(inkling_dialect());
+        let fin = cascadia_types::Chunk::final_marker("t", INKLING_RAW);
+        let mut whole = f.feed(&fin);
+        whole.push_str(&f.finish());
+        assert_eq!(whole, INKLING_OUT);
+    }
+
+    /// A marker split across two chunks, at every byte: the same answer, and
+    /// no half marker ever goes out.
+    #[test]
+    fn marker_filter_holds_a_marker_split_across_chunks() {
+        for at in 1..INKLING_RAW.len() {
+            if !INKLING_RAW.is_char_boundary(at) {
+                continue;
+            }
+            let out = feed_texts(
+                &mut MarkerFilter::new(inkling_dialect()),
+                &[&INKLING_RAW[..at], &INKLING_RAW[at..]],
+            );
+            assert_eq!(out.concat(), INKLING_OUT, "split at {at}");
+            for piece in &out {
+                assert!(!piece.contains("<|"), "split at {at} leaked {piece:?}");
+            }
+        }
+    }
+
+    /// Text without framing (thinking off, or a model that writes `<|` as
+    /// text) comes out unchanged; a `<|` that ends a chunk is held, then
+    /// released by the next chunk or the finish.
+    #[test]
+    fn marker_filter_passes_unframed_text_through() {
+        let text = "a <| b |> c <|not_special|> <think>x</think> done <|";
+        for at in 0..=text.len() {
+            let out = feed_texts(
+                &mut MarkerFilter::new(inkling_dialect()),
+                &[&text[..at], &text[at..]],
+            );
+            assert_eq!(out.concat(), text, "split at {at}");
+        }
+        let mut f = MarkerFilter::new(inkling_dialect());
+        let out = feed_texts(&mut f, &["x <|", "nope"]);
+        assert_eq!(out, ["x ", "<|nope", ""]);
+        let out = feed_texts(&mut MarkerFilter::new(inkling_dialect()), &["x <|end_"]);
+        assert_eq!(out, ["x ", "<|end_"], "held, then flushed by the finish");
+    }
+
+    /// A tool call framed in text: one Hermes block, nothing of the name or
+    /// the JSON before the closing marker.
+    #[test]
+    fn marker_filter_reads_a_tool_call_off_the_text() {
+        let pieces = [
+            "<|message_model|>get_",
+            "weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",",
+            "\"args\":{\"city\":\"Paris\"}}<|end_",
+            "message|><|content_model_end_sampling|>",
+        ];
+        let out = feed_texts(&mut MarkerFilter::new(inkling_dialect()), &pieces);
+        assert_eq!(out[..3].concat(), "", "withheld until the closing marker");
+        let all = out.concat();
+        assert_eq!(
+            all,
+            "<tool_call>{\"arguments\":{\"city\":\"Paris\"},\"name\":\"get_weather\"}</tool_call>"
+        );
+        assert_eq!(
+            parse_tool_calls(&all).unwrap()[0].function.name,
+            "get_weather"
+        );
+    }
+
+    /// Id path: text held as a possible marker start, then an id-only
+    /// marker chunk: the held text stays in the state the marker ends.
+    #[test]
+    fn marker_filter_flushes_held_text_before_an_id_marker() {
+        use cascadia_types::Chunk;
+        let mut f = MarkerFilter::new(inkling_dialect());
+        let mut out = String::new();
+        for c in [
+            Chunk::token("t", 200001, ""),
+            Chunk::token("t", 200008, ""),
+            Chunk::token("t", 7, "so x <"),
+            Chunk::token("t", 200010, ""),
+            Chunk::token("t", 200001, ""),
+            Chunk::token("t", 200004, ""),
+            Chunk::token("t", 9, "The answer"),
+        ] {
+            out.push_str(&f.feed(&c));
+        }
+        out.push_str(&f.finish());
+        assert_eq!(out, "<think>so x <</think>The answer");
+    }
+
+    /// An id-sending engine (special tokens stripped, `in_text` off): `<|…|>`
+    /// text is what the model wrote and passes unchanged; only ids frame.
+    #[test]
+    fn marker_filter_without_in_text_reads_ids_only() {
+        use cascadia_types::Chunk;
+        let d = MarkerDialect {
+            in_text: false,
+            ..inkling_dialect()
+        };
+        let mut f = MarkerFilter::new(d);
+        let mut out = String::new();
+        for c in [
+            Chunk::token("t", 200001, ""),
+            Chunk::token("t", 200008, ""),
+            Chunk::token("t", 7, "a <|end_message|> b <|endoftext|> <"),
+            Chunk::token("t", 200010, ""),
+            Chunk::token("t", 9, "<|content_text|>x"),
+        ] {
+            out.push_str(&f.feed(&c));
+        }
+        out.push_str(&f.finish());
+        assert_eq!(
+            out,
+            "<think>a <|end_message|> b <|endoftext|> <</think><|content_text|>x"
+        );
+    }
+
+    /// `load` keeps every other special token's text to drop, not the
+    /// markers and not the added tokens that are plain text.
+    #[test]
+    fn marker_dialect_load_lists_the_other_special_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        let tok = |c: &str, special: bool| serde_json::json!({"content": c, "special": special});
+        let cfg = serde_json::json!({"added_tokens_decoder": {
+            "200001": tok("<|message_model|>", true),
+            "200004": tok("<|content_text|>", true),
+            "200006": tok("<|content_model_end_sampling|>", true),
+            "200008": tok("<|content_thinking|>", true),
+            "200010": tok("<|end_message|>", true),
+            "200049": tok("<|content_invoke_tool_json|>", true),
+            "199999": tok("<|endoftext|>", true),
+            "151667": tok("<think>", false),
+        }});
+        std::fs::write(dir.path().join("tokenizer_config.json"), cfg.to_string()).unwrap();
+        let d = MarkerDialect::load(dir.path(), Some("<|content_thinking|>")).unwrap();
+        assert_eq!(d.content_thinking, 200008);
+        assert_eq!(
+            d.specials,
+            ["<|content_model_end_sampling|>", "<|endoftext|>"]
+        );
     }
 
     #[test]
@@ -11640,6 +12496,36 @@ level={{ effort_map[eff] }}";
         chat: bool,
         extra: serde_json::Value,
     ) -> GenerationTask {
+        captured_task_full(defaults, chat, extra, None, false).await
+    }
+
+    /// [`captured_task`] with the server's chat template set to `template`
+    /// and the engine applying the template itself or not (sycl-llama).
+    async fn captured_task_templated(
+        chat: bool,
+        extra: serde_json::Value,
+        template: Option<&str>,
+        engine_applies_template: bool,
+    ) -> GenerationTask {
+        captured_task_full(
+            TEST_DEFAULTS,
+            chat,
+            extra,
+            template,
+            engine_applies_template,
+        )
+        .await
+    }
+
+    /// [`captured_task`] with server defaults, chat template and template
+    /// ownership all given.
+    async fn captured_task_full(
+        defaults: GenerationDefaults,
+        chat: bool,
+        extra: serde_json::Value,
+        template: Option<&str>,
+        engine_applies_template: bool,
+    ) -> GenerationTask {
         let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let runner = Runner::new(Box::new(CaptureBuilder { seen: seen.clone() }));
         runner
@@ -11651,6 +12537,12 @@ level={{ effort_map[eff] }}";
             .unwrap();
         let cfg = Config {
             generation_defaults: defaults,
+            chat_template: ChatTemplateConfig {
+                template: template.map(str::to_owned),
+                bos_token: None,
+                eos_token: None,
+            },
+            engine_applies_template,
             ..Config::default()
         };
         let app = make_router_with_config(Arc::new(runner), "mock-model", cfg);
@@ -12518,6 +13410,8 @@ level={{ effort_map[eff] }}";
     #[derive(Default)]
     struct ScriptLog {
         cancelled: std::sync::Mutex<Vec<String>>,
+        /// Every task submitted, in order.
+        submitted: std::sync::Mutex<Vec<String>>,
         emitted: std::sync::atomic::AtomicUsize,
         /// The router's counters.
         stats: Arc<ApiStats>,
@@ -12546,6 +13440,11 @@ level={{ effort_map[eff] }}";
                 ));
             }
             self.slices = task.max_tokens;
+            self.log
+                .submitted
+                .lock()
+                .unwrap()
+                .push(task.task_id.to_string());
             self.pending = Some((task.task_id, 0));
             Ok(())
         }
@@ -12715,6 +13614,8 @@ level={{ effort_map[eff] }}";
         admission: bool,
         /// See [`ScriptEngine::refuse_prompt`].
         refuse_prompt: Option<&'static str>,
+        /// The server's [`Config::marker_dialect`].
+        marker_dialect: Option<MarkerDialect>,
     }
 
     impl Default for ScriptOpts<'_> {
@@ -12732,6 +13633,7 @@ level={{ effort_map[eff] }}";
                 inflight: false,
                 admission: false,
                 refuse_prompt: None,
+                marker_dialect: None,
             }
         }
     }
@@ -12753,6 +13655,7 @@ level={{ effort_map[eff] }}";
             inflight,
             admission,
             refuse_prompt,
+            marker_dialect,
         } = opts;
         let log = Arc::new(ScriptLog::default());
         let gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -12789,6 +13692,7 @@ level={{ effort_map[eff] }}";
                 context_window: window,
                 ..GenerationDefaults::default()
             },
+            marker_dialect,
             ..Config::default()
         };
         (
@@ -12796,6 +13700,390 @@ level={{ effort_map[eff] }}";
             log,
             gate,
         )
+    }
+
+    /// The content an answer carries: the message's, or every content
+    /// delta's of a stream, with the finish reason.
+    async fn chat_content(app: Router, stream: bool, stop: Option<&str>) -> (String, String) {
+        let mut body = serde_json::json!({"model": "mock-model",
+            "messages": [{"role": "user", "content": "What is the capital of France?"}],
+            "stream": stream});
+        if let Some(stop) = stop {
+            body["stop"] = serde_json::json!(stop);
+        }
+        let (status, text) = post_text(app, "/v1/chat/completions", &body).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        if !stream {
+            let v: Value = serde_json::from_str(&text).unwrap();
+            let choice = &v["choices"][0];
+            return (
+                choice["message"]["content"].as_str().unwrap().to_owned(),
+                choice["finish_reason"].as_str().unwrap().to_owned(),
+            );
+        }
+        let events = sse_events(&text);
+        let content = events
+            .iter()
+            .filter_map(|e| e["choices"][0]["delta"]["content"].as_str())
+            .collect();
+        let finish = events
+            .iter()
+            .find_map(|e| e["choices"][0]["finish_reason"].as_str())
+            .unwrap_or_else(|| panic!("no finish: {text}"))
+            .to_owned();
+        (content, finish)
+    }
+
+    /// The parts an ov-genai engine that keeps special tokens sends for
+    /// Inkling (token chunks, then the rest on the final), and the answer.
+    const INKLING_PARTS: [&str; 4] = [
+        "<|message_model|><|content_thinking|>The user asks",
+        " a simple factual question.<|end_",
+        "message|><|message_model|><|content_text|>The capital",
+        " of France is Paris.",
+    ];
+    const INKLING_FINAL: &str = "<|end_message|><|content_model_end_sampling|>";
+
+    /// The parts, with and without the server's marker dialect.
+    async fn inkling_app(dialect: bool) -> Router {
+        script_app_opts(
+            &INKLING_PARTS,
+            ScriptOpts {
+                final_text: INKLING_FINAL,
+                marker_dialect: dialect.then(|| MarkerDialect {
+                    message_model: 200001,
+                    content_text: 200004,
+                    content_thinking: 200008,
+                    end_message: 200010,
+                    invoke_tool_json: 200049,
+                    specials: vec!["<|content_model_end_sampling|>".into()],
+                    in_text: true,
+                }),
+                ..ScriptOpts::default()
+            },
+        )
+        .await
+        .0
+    }
+
+    /// Inkling over a text-only engine: streamed and not, the answer is
+    /// `<think>reasoning</think>answer`, not the reasoning glued to it.
+    #[tokio::test]
+    async fn marker_text_from_a_text_engine_becomes_think_tags() {
+        for stream in [false, true] {
+            let (content, finish) = chat_content(inkling_app(true).await, stream, None).await;
+            assert_eq!(
+                content,
+                "<think>The user asks a simple factual question.</think>The capital of France \
+                 is Paris.",
+                "stream={stream}"
+            );
+            assert_eq!(finish, "length", "stream={stream}");
+        }
+    }
+
+    /// A stop inside the answer cuts the translated text there.
+    #[tokio::test]
+    async fn a_stop_in_the_answer_cuts_the_translated_text() {
+        for stream in [false, true] {
+            let (content, finish) =
+                chat_content(inkling_app(true).await, stream, Some("Paris")).await;
+            assert_eq!(
+                content,
+                "<think>The user asks a simple factual question.</think>The capital of France \
+                 is ",
+                "stream={stream}"
+            );
+            assert_eq!(finish, "stop", "stream={stream}");
+        }
+    }
+
+    /// Without a dialect (every other model, Qwen's `<think>` included) the
+    /// engine's text goes out byte for byte.
+    #[tokio::test]
+    async fn without_a_dialect_the_text_is_unchanged() {
+        let raw = format!("{}{INKLING_FINAL}", INKLING_PARTS.concat());
+        for stream in [false, true] {
+            let (content, _) = chat_content(inkling_app(false).await, stream, None).await;
+            assert_eq!(content, raw, "stream={stream}");
+        }
+        let qwen = ["<think>\nplan", "</think>\n\nThe capital", " is Paris."];
+        for stream in [false, true] {
+            let app = script_app_full(
+                &qwen,
+                "",
+                true,
+                false,
+                SSE_KEEPALIVE_INTERVAL,
+                Duration::ZERO,
+            )
+            .await
+            .0;
+            let (content, _) = chat_content(app, stream, None).await;
+            assert_eq!(content, qwen.concat(), "stream={stream}");
+        }
+    }
+
+    /// The bug seen on Inkling: `stop: "5"` while it counts in its reasoning
+    /// ended the reply there (`<think>…` unclosed, no answer). A stop that
+    /// only the reasoning holds now leaves the reply whole, streamed and not.
+    #[tokio::test]
+    async fn a_stop_only_in_the_marker_reasoning_does_not_cut() {
+        for stream in [false, true] {
+            let (content, finish) =
+                chat_content(inkling_app(true).await, stream, Some("simple")).await;
+            assert_eq!(
+                content,
+                "<think>The user asks a simple factual question.</think>The capital of France \
+                 is Paris.",
+                "stream={stream}"
+            );
+            assert_eq!(finish, "length", "stream={stream}");
+        }
+    }
+
+    /// Qwen-style `<think>` text: the "5" in the reasoning is passed, the
+    /// answer is cut at its own "5", streamed (with and without tools) and
+    /// not.
+    #[tokio::test]
+    async fn a_stop_in_think_text_is_ignored_and_the_answer_is_cut() {
+        const PARTS: [&str; 3] = ["<think>\ncount 1..5", "</think>\n\n1, 2, 3, 4, ", "5, 6"];
+        for (stream, tools) in [(false, false), (true, false), (true, true)] {
+            let app = script_app_full(
+                &PARTS,
+                "",
+                true,
+                false,
+                SSE_KEEPALIVE_INTERVAL,
+                Duration::ZERO,
+            )
+            .await
+            .0;
+            let mut body = serde_json::json!({"model": "mock-model",
+                "messages": [{"role": "user", "content": "count"}],
+                "stop": "5", "stream": stream});
+            if tools {
+                body["tools"] =
+                    serde_json::json!([{"type": "function", "function": {"name": "f"}}]);
+            }
+            let (status, text) = post_text(app, "/v1/chat/completions", &body).await;
+            assert_eq!(status, StatusCode::OK, "{text}");
+            let (content, finish) = if stream {
+                let events = sse_events(&text);
+                let content: String = events
+                    .iter()
+                    .filter_map(|e| e["choices"][0]["delta"]["content"].as_str())
+                    .collect();
+                let finish = events
+                    .iter()
+                    .find_map(|e| e["choices"][0]["finish_reason"].as_str())
+                    .unwrap_or_else(|| panic!("no finish: {text}"))
+                    .to_owned();
+                (content, finish)
+            } else {
+                let v: Value = serde_json::from_str(&text).unwrap();
+                (
+                    v["choices"][0]["message"]["content"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned(),
+                    v["choices"][0]["finish_reason"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned(),
+                )
+            };
+            assert_eq!(
+                content, "<think>\ncount 1..5</think>\n\n1, 2, 3, 4, ",
+                "stream={stream} tools={tools}"
+            );
+            assert_eq!(finish, "stop", "stream={stream} tools={tools}");
+        }
+    }
+
+    /// `/v1/completions` has no reasoning: the same text is cut at the first
+    /// "5", inside the `<think>`, as before.
+    #[tokio::test]
+    async fn legacy_completions_still_match_stops_everywhere() {
+        const PARTS: [&str; 3] = ["<think>\ncount 1..5", "</think>\n\n1, 2, 3, 4, ", "5, 6"];
+        for stream in [false, true] {
+            let app = script_app_full(
+                &PARTS,
+                "",
+                true,
+                false,
+                SSE_KEEPALIVE_INTERVAL,
+                Duration::ZERO,
+            )
+            .await
+            .0;
+            let body = serde_json::json!({"model": "mock-model", "prompt": "count",
+                "stop": "5", "stream": stream});
+            let (status, text) = post_text(app, "/v1/completions", &body).await;
+            assert_eq!(status, StatusCode::OK, "{text}");
+            let out: String = if stream {
+                sse_events(&text)
+                    .iter()
+                    .filter_map(|e| e["choices"][0]["text"].as_str())
+                    .collect()
+            } else {
+                let v: Value = serde_json::from_str(&text).unwrap();
+                v["choices"][0]["text"].as_str().unwrap().to_owned()
+            };
+            assert_eq!(out, "<think>\ncount 1..", "stream={stream}");
+        }
+    }
+
+    /// The engine gets the stops, and the task says whether the prompt opened
+    /// the reasoning, so a one-shot engine's own check waits for the answer
+    /// as the API's matcher does. Only an engine that renders the template
+    /// itself (sycl-llama, whose stop words see reasoning and answer as one
+    /// text) loses them, thinking on or off: its template may open the
+    /// reasoning either way.
+    #[tokio::test]
+    async fn stops_reach_the_engine_unless_it_renders_the_template() {
+        // Writes `<think>`: thinking on may reason, thinking off renders the
+        // closed empty block.
+        const THINKING: &str = "{{ messages[0].content }}\
+            {% if not enable_thinking %}<think></think>{% endif %}";
+        // Ends the prompt inside `<think>` whatever the toggle.
+        const OPENS: &str = "{{ messages[0].content }}<think>\n";
+        const PLAIN: &str = "{{ messages[0].content }}";
+        let stop = serde_json::json!({"stop": ["5"]});
+        let off = serde_json::json!({"stop": ["5"], "enable_thinking": false});
+        let tag = serde_json::json!({"stop": ["5"],
+            "messages": [{"role": "user", "content": "Write the tag <think>"}]});
+        // `engine_renders`: the engine renders the template (sycl-llama).
+        // `kept`: the engine gets the stops; `opens`: the task's
+        // `reply_opens_in_reasoning`.
+        for (chat, extra, template, engine_renders, kept, opens) in [
+            (true, &stop, Some(THINKING), false, true, false),
+            (true, &off, Some(THINKING), false, true, false),
+            (true, &stop, Some(OPENS), false, true, true),
+            (true, &off, Some(OPENS), false, true, true),
+            (true, &stop, Some(PLAIN), false, true, false),
+            (true, &stop, None, false, true, false),
+            (false, &stop, Some(THINKING), false, true, false),
+            (false, &stop, Some(OPENS), false, true, false),
+            (true, &stop, Some(PLAIN), true, false, false),
+            (true, &off, Some(PLAIN), true, false, false),
+            (false, &stop, Some(PLAIN), true, true, false),
+            // No chat template: the legacy prompt is the user's own text, so
+            // a `<think>` it ends with opens nothing.
+            (true, &tag, None, false, true, false),
+            // A template that opens the reasoning still does.
+            (true, &tag, Some(OPENS), false, true, true),
+        ] {
+            let t = captured_task_templated(chat, extra.clone(), template, engine_renders).await;
+            let want: Vec<String> = if kept { vec!["5".into()] } else { vec![] };
+            let at = format!("chat={chat} {extra} {template:?} engine_renders={engine_renders}");
+            assert_eq!(t.sampling.stop, want, "{at}");
+            assert_eq!(t.reply_opens_in_reasoning, opens, "{at}");
+        }
+    }
+
+    fn reply_run(stops: &[&str], opens: bool, pieces: &[&str]) -> (Vec<String>, bool, String) {
+        let stops: Vec<String> = stops.iter().map(|s| (*s).to_owned()).collect();
+        let mut m = StopMatcher::for_reply(&stops, opens);
+        let out = pieces.iter().map(|p| m.push(p)).collect();
+        let stopped = m.stopped();
+        (out, stopped, m.finish())
+    }
+
+    #[test]
+    fn reply_stop_inside_think_is_ignored_and_the_answer_cut() {
+        let (out, stopped, rest) = reply_run(
+            &["5"],
+            false,
+            &["<think>1,2,3,4,5", " ok</think>1, 2, 3, 4, ", "5, 6"],
+        );
+        // Reasoning is released as it arrives, nothing held.
+        assert_eq!(out, ["<think>1,2,3,4,5", " ok</think>1, 2, 3, 4, ", ""]);
+        assert!(stopped);
+        assert_eq!(rest, "");
+    }
+
+    #[test]
+    fn reply_without_reasoning_matches_as_new_does() {
+        for (stops, pieces) in [
+            (
+                &["\nObservation:"][..],
+                &["Thought: x\nObs", "ervation: y", "z"][..],
+            ),
+            (&["5"], &["1, 2, 3, 4, ", "5, 6"]),
+            (&["ab", "b"], &["xa", "b", "c"]),
+            (&["zz"], &["no stop here", " at all"]),
+            (&["5"], &["  <think>5</think>"]),
+        ] {
+            let plain = stop_matcher_run(stops, pieces);
+            assert_eq!(
+                reply_run(stops, false, pieces),
+                plain,
+                "{stops:?} {pieces:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn reply_stop_split_across_pieces_right_after_think_close() {
+        let (out, stopped, _) = reply_run(
+            &["STOP"],
+            false,
+            &["<think>a STOP b</th", "ink>ST", "OP tail"],
+        );
+        assert_eq!(out, ["<think>a STOP b</th", "ink>", ""]);
+        assert!(stopped);
+        // The close itself split across three pieces.
+        let (out, stopped, _) = reply_run(&["5"], false, &["<think>5<", "/thi", "nk>4", "5"]);
+        assert_eq!(out.concat(), "<think>5</think>4");
+        assert!(stopped);
+    }
+
+    #[test]
+    fn reply_opened_by_the_prompt_starts_in_reasoning() {
+        let (out, stopped, _) = reply_run(&["5"], true, &["1,5", "</think>", "x5y"]);
+        assert_eq!(out, ["1,5", "</think>", "x"]);
+        assert!(stopped);
+        assert!(prompt_opens_reasoning("<|im_start|>assistant\n<think>\n"));
+        assert!(!prompt_opens_reasoning(
+            "assistant\n<think>\n\n</think>\n\n"
+        ));
+        assert!(!prompt_opens_reasoning("assistant\n"));
+    }
+
+    #[test]
+    fn reply_that_never_closes_its_reasoning_ignores_stops() {
+        let (out, stopped, rest) = reply_run(&["5"], false, &["<think>5 5", " 5"]);
+        assert_eq!(out, ["<think>5 5", " 5"]);
+        assert!(!stopped);
+        assert_eq!(rest, "");
+        let (out, stopped, _) = reply_run(&["5"], true, &["5 5"]);
+        assert_eq!(out, ["5 5"]);
+        assert!(!stopped);
+    }
+
+    #[test]
+    fn reply_start_that_may_become_think_waits_for_the_next_text() {
+        // `<` could open `<think>`: decided by the next piece, then matched.
+        let (out, stopped, _) = reply_run(&["5"], false, &["<", "b>5"]);
+        assert_eq!(out, ["", "<b>"]);
+        assert!(stopped);
+        // Ended while still undecided: it is answer text, matched at finish.
+        let (out, stopped, rest) = reply_run(&["h"], false, &["<t", "h"]);
+        assert_eq!(out, ["", ""]);
+        assert!(!stopped);
+        assert_eq!(rest, "<t");
+        let (_, _, rest) = reply_run(&["zz"], false, &["<thi"]);
+        assert_eq!(rest, "<thi");
+    }
+
+    #[test]
+    fn reply_answer_start_follows_the_matcher() {
+        assert_eq!(reply_answer_start("plain 5", false), Some(0));
+        assert_eq!(reply_answer_start("<think>5</think>x", false), Some(16));
+        assert_eq!(reply_answer_start("5</think>x", true), Some(9));
+        assert_eq!(reply_answer_start("<think>5", false), None);
+        assert_eq!(reply_answer_start(" <think>5", false), Some(0));
     }
 
     /// Twenty filler parts after `head`: an engine that ran to its end would
@@ -13577,6 +14865,92 @@ level={{ effort_map[eff] }}";
                 "tools={tools}: {text}"
             );
             assert!(text.ends_with("data: [DONE]\n\n"), "{text}");
+        }
+    }
+
+    /// A marker-dialect stream that ends without a final chunk (cancelled)
+    /// still sends what the marker filter held (`<|`, maybe a split special
+    /// token that never completed) and closes the open thinking block:
+    /// streamed (with and without tools) and not.
+    #[tokio::test]
+    async fn cancelled_marker_stream_flushes_the_held_text() {
+        const WANT: &str = "<think>thinking <|</think>";
+        for (stream, tools) in [(false, false), (true, false), (true, true)] {
+            let (app, log, gate) = script_app_opts(
+                &[
+                    "<|message_model|><|content_thinking|>thinking <|",
+                    "never sent",
+                ],
+                ScriptOpts {
+                    gated: true,
+                    marker_dialect: Some(MarkerDialect {
+                        message_model: 200001,
+                        content_text: 200004,
+                        content_thinking: 200008,
+                        end_message: 200010,
+                        invoke_tool_json: 200049,
+                        specials: vec![],
+                        in_text: true,
+                    }),
+                    ..ScriptOpts::default()
+                },
+            )
+            .await;
+            let mut payload = serde_json::json!({"model": "mock-model", "stream": stream,
+                "messages": [{"role": "user", "content": "hi"}]});
+            if tools {
+                payload["tools"] =
+                    serde_json::json!([{"type": "function", "function": {"name": "f"}}]);
+            }
+            let request = Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap();
+            let pending = tokio::spawn(app.clone().oneshot(request));
+            // The first part is out (the rest waits on the gate): cancel.
+            let mut id = None;
+            for _ in 0..1000 {
+                if log.emitted.load(Ordering::SeqCst) >= 1 {
+                    id = log.submitted.lock().unwrap().first().cloned();
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let id = id.expect("first part emitted");
+            let cancel = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(format!("/v1/cancel/{id}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(cancel.status(), StatusCode::OK);
+            let resp = tokio::time::timeout(Duration::from_secs(10), pending)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let text = String::from_utf8(bytes.to_vec()).unwrap();
+            drop(gate);
+            let content = if stream {
+                streamed_content(&sse_events(&text))
+            } else {
+                let v: Value = serde_json::from_str(&text).unwrap();
+                v["choices"][0]["message"]["content"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            };
+            assert_eq!(content, WANT, "stream={stream} tools={tools}: {text}");
         }
     }
 

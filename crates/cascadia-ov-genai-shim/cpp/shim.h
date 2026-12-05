@@ -111,6 +111,15 @@ void cascadia_genconfig_set_top_k(cascadia_genconfig_t* cfg, uint32_t v);
 void cascadia_genconfig_set_frequency_penalty(cascadia_genconfig_t* cfg, float v);
 void cascadia_genconfig_set_presence_penalty(cascadia_genconfig_t* cfg, float v);
 void cascadia_genconfig_set_rng_seed(cascadia_genconfig_t* cfg, uint64_t v);
+// Shim-side, not a GenerationConfig field: whether the shim's decodes of the
+// generated ids skip special tokens (ov::genai::skip_special_tokens). Default
+// (never called, or skip != 0): every decode is exactly as before. skip == 0
+// keeps them (a model that frames its answer with special tokens, e.g.
+// Inkling's <|content_thinking|>): the polled streamer's tail and window
+// decodes keep them, the returned text of cascadia_pipeline_generate[_polled]
+// is the shim's own decode of every id the streamer was written (a streamer is
+// attached even when poll is NULL), and a CB handle's reads keep them.
+void cascadia_genconfig_set_skip_special_tokens(cascadia_genconfig_t* cfg, int32_t skip);
 
 // ---- Generation -----------------------------------------------------------
 
