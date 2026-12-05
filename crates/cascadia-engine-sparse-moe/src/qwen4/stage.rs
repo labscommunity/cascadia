@@ -25,8 +25,10 @@ use tracing::info;
 use crate::dsv4::loader::{ExpertsMode, LoadError};
 use crate::staged::StagedRunner;
 
-use super::loader::{load_stage_model, read_manifest, AttnKind, Qwen4Manifest, Qwen4StageModel};
-use super::math::linear_bf16_w_f32_out;
+use super::loader::{
+    load_stage_model_with_quant, read_manifest, AttnKind, Qwen4Manifest, Qwen4StageModel,
+};
+use super::qlinear::ShellQuant;
 use super::qsa::QsaState;
 use super::state::{LayerStateSnapshot, SliceHybridCache, StageStateSnapshot};
 
@@ -187,6 +189,31 @@ impl Qwen4Runner {
         experts_mode: Option<String>,
         prefix_cache_depth: Option<u32>,
     ) -> Result<Self, LoadError> {
+        Self::load_staged_with_quant(
+            model_dir,
+            configured_max_seq,
+            rank,
+            total,
+            layer_start,
+            layer_end,
+            experts_mode,
+            prefix_cache_depth,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_staged_with_quant(
+        model_dir: &Path,
+        configured_max_seq: Option<usize>,
+        rank: u32,
+        total: u32,
+        layer_start: u32,
+        layer_end: u32,
+        experts_mode: Option<String>,
+        prefix_cache_depth: Option<u32>,
+        shell_quant_override: Option<ShellQuant>,
+    ) -> Result<Self, LoadError> {
         let m = read_manifest(model_dir)?;
         let total = total.max(1);
         let rank = rank.min(total - 1);
@@ -260,7 +287,16 @@ impl Qwen4Runner {
             })
             .unwrap_or(0);
 
-        let model = load_stage_model(model_dir, max_seq, lo, hi, is_first, is_last, mode)?;
+        let model = load_stage_model_with_quant(
+            model_dir,
+            max_seq,
+            lo,
+            hi,
+            is_first,
+            is_last,
+            mode,
+            shell_quant_override,
+        )?;
         let eos = m.eos_token_ids.iter().map(|&e| e as u32).collect();
         let hidden_wire = m.hc_count * m.hidden_size;
 
@@ -278,6 +314,7 @@ impl Qwen4Runner {
             gdn_layers,
             qsa_layers,
             has_ple = model.ple.is_some(),
+            shell_quant = ?model.shell_quant,
             max_seq,
             prefix_cache = cache_depth,
             "qwen4_moe stage loaded"
@@ -527,17 +564,27 @@ impl Qwen4Runner {
                 }
             }
 
-            // 2. Attention HC + GDN/QSA per row (advancing recurrent/KV state sequentially)
+            // 2. Attention HC + batched GDN/QSA (tiled multi-token GEMM for projections,
+            //    L2-resident head-parallel recurrence in GDN, bit-exact with per-token!)
+            let mut attn_inputs = vec![0.0f32; rows * h_dim];
+            let mut attn_injs = vec![0.0f32; rows * hc];
+            for r in 0..rows {
+                let row = &hidden[r * hs..(r + 1) * hs];
+                let (mixed_a, inj_a) = layer.attn_hc.mix(row);
+                attn_inputs[r * h_dim..(r + 1) * h_dim].copy_from_slice(&mixed_a);
+                attn_injs[r * hc..(r + 1) * hc].copy_from_slice(inj_a.as_deref().unwrap());
+            }
+            let attn_outs = match &mut layer.attn {
+                AttnKind::Gdn(g) => g.forward_batch(&attn_inputs, rows),
+                AttnKind::Qsa(q) => q.forward_batch(&attn_inputs, base, rows, &self.model.rope),
+            };
             for r in 0..rows {
                 let row = &mut hidden[r * hs..(r + 1) * hs];
-                let (mixed_a, inj_a) = layer.attn_hc.mix(row);
-                let attn_out = match &mut layer.attn {
-                    AttnKind::Gdn(g) => g.forward_token(&mixed_a),
-                    AttnKind::Qsa(q) => q.forward_token(&mixed_a, base + r, &self.model.rope),
-                };
-                layer
-                    .attn_hc
-                    .inject_residual(row, &attn_out, inj_a.as_deref().unwrap());
+                layer.attn_hc.inject_residual(
+                    row,
+                    &attn_outs[r * h_dim..(r + 1) * h_dim],
+                    &attn_injs[r * hc..(r + 1) * hc],
+                );
             }
 
             // 3. MLP HC + batched MoE (groups tokens by expert id -> 1 mmap read per active expert!)
@@ -653,13 +700,7 @@ impl StagedRunner for Qwen4Runner {
             .expect("head_logits called on non-last Qwen4 stage");
         let (final_h, _) = head.mixer.mix(hidden);
         let mut logits = vec![0.0f32; head.vocab_size];
-        linear_bf16_w_f32_out(
-            &final_h,
-            head.lm_head.as_slice(),
-            head.vocab_size,
-            head.hidden_size,
-            &mut logits,
-        );
+        head.lm_head.forward_vec(&final_h, &mut logits, false);
         logits
     }
 

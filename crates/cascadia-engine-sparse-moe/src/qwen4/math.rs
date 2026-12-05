@@ -56,22 +56,28 @@ pub fn gemma_rmsnorm(x: &[f32], w: &[f32], eps: f32, group_size: Option<usize>) 
     out
 }
 
-/// Sigmoid-gated RMSNorm used at the output of Gated DeltaNet (`linear_attn.norm`).
-/// Matches HF `Qwen4MoeRMSNormGated`: uses `w` directly (NOT `1.0 + w`),
-/// rounds the normalized value to bf16 before multiplying by `w`, then gates
-/// by `sigmoid(gate)` and rounds to bf16.
-pub fn rmsnorm_gated_sigmoid(x: &[f32], w: &[f32], gate: &[f32], eps: f32) -> Vec<f32> {
+/// Sigmoid-gated RMSNorm writing directly into `out` (zero heap allocation).
+pub fn rmsnorm_gated_sigmoid_into(x: &[f32], w: &[f32], gate: &[f32], eps: f32, out: &mut [f32]) {
     let dim = w.len();
-    assert_eq!(x.len(), dim);
-    assert_eq!(gate.len(), dim);
+    debug_assert_eq!(x.len(), dim);
+    debug_assert_eq!(gate.len(), dim);
+    debug_assert_eq!(out.len(), dim);
     let ms: f32 = x.iter().map(|&v| v * v).sum::<f32>() / dim as f32;
     let r = 1.0 / (ms + eps).sqrt();
-    let mut out = vec![0.0f32; dim];
     for i in 0..dim {
         let xn = to_bf16(x[i] * r);
         let scaled = to_bf16(w[i] * xn);
         out[i] = to_bf16(scaled * sigmoid(gate[i]));
     }
+}
+
+/// Sigmoid-gated RMSNorm used at the output of Gated DeltaNet (`linear_attn.norm`).
+/// Matches HF `Qwen4MoeRMSNormGated`: uses `w` directly (NOT `1.0 + w`),
+/// rounds the normalized value to bf16 before multiplying by `w`, then gates
+/// by `sigmoid(gate)` and rounds to bf16.
+pub fn rmsnorm_gated_sigmoid(x: &[f32], w: &[f32], gate: &[f32], eps: f32) -> Vec<f32> {
+    let mut out = vec![0.0f32; w.len()];
+    rmsnorm_gated_sigmoid_into(x, w, gate, eps, &mut out);
     out
 }
 

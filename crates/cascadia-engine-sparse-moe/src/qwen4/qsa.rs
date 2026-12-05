@@ -15,20 +15,21 @@
 use half::bf16;
 use rayon::prelude::*;
 
-use crate::dsv4::math::{dot_bf16w, linear_bf16_w, to_bf16};
+use crate::dsv4::math::{dot_bf16w, to_bf16};
 
 use super::math::{gemma_rmsnorm, sigmoid, RopeCache};
+use super::qlinear::QLinear;
 
 pub struct QsaWeights {
-    pub q_proj: Vec<u16>,      // [hq * 2 * head_dim, hidden] bf16
-    pub k_proj: Vec<u16>,      // [hkv * head_dim, hidden] bf16
-    pub v_proj: Vec<u16>,      // [hkv * head_dim, hidden] bf16
-    pub o_proj: Vec<u16>,      // [hidden, hq * head_dim] bf16
-    pub q_norm: Vec<f32>,      // [head_dim]
-    pub k_norm: Vec<f32>,      // [head_dim]
-    pub idx_qk_proj: Vec<u16>, // [(idx_hq + 1) * idx_d, hidden] bf16
-    pub idx_q_norm: Vec<f32>,  // [idx_d]
-    pub idx_k_norm: Vec<f32>,  // [idx_d]
+    pub q_proj: QLinear,      // [hq * 2 * head_dim, hidden]
+    pub k_proj: QLinear,      // [hkv * head_dim, hidden]
+    pub v_proj: QLinear,      // [hkv * head_dim, hidden]
+    pub o_proj: QLinear,      // [hidden, hq * head_dim]
+    pub q_norm: Vec<f32>,     // [head_dim]
+    pub k_norm: Vec<f32>,     // [head_dim]
+    pub idx_qk_proj: QLinear, // [(idx_hq + 1) * idx_d, hidden]
+    pub idx_q_norm: Vec<f32>, // [idx_d]
+    pub idx_k_norm: Vec<f32>, // [idx_d]
     pub hidden_size: usize,
     pub hq: usize,
     pub hkv: usize,
@@ -185,7 +186,21 @@ impl QsaLayer {
         self.state.reset();
     }
 
-    pub fn forward_token(&mut self, x: &[f32], pos: usize, rope: &RopeCache) -> Vec<f32> {
+    /// Run Q/K norms + RoPE + KV append + indexer update + SDPA + sigmoid gate
+    /// for one token using pre-projected `qg`, `k_raw`, `v`, and `ik`/`iq_raw`,
+    /// writing the gated attention output `[hq * head_dim]` into `attn_gated`.
+    #[allow(clippy::too_many_arguments)]
+    fn sdpa_step(
+        &mut self,
+        qg: &[f32],
+        k_raw: &[f32],
+        v: &[f32],
+        iq_raw: Option<&[f32]>,
+        ik: &[f32],
+        pos: usize,
+        rope: &RopeCache,
+        attn_gated: &mut [f32],
+    ) {
         let w = &self.w;
         assert_eq!(
             self.state.len, pos,
@@ -199,9 +214,6 @@ impl QsaLayer {
         let q_stride = hq * d;
         let kv_stride = hkv * d;
 
-        let mut qg = vec![0.0f32; hq * 2 * d];
-        linear_bf16_w(x, &w.q_proj, hq * 2 * d, w.hidden_size, &mut qg);
-
         let mut q = vec![0.0f32; q_stride];
         let mut gate = vec![0.0f32; q_stride];
         for h in 0..hq {
@@ -212,8 +224,6 @@ impl QsaLayer {
             gate[h * d..(h + 1) * d].copy_from_slice(&src[d..2 * d]);
         }
 
-        let mut k_raw = vec![0.0f32; kv_stride];
-        linear_bf16_w(x, &w.k_proj, kv_stride, w.hidden_size, &mut k_raw);
         let mut k = vec![0.0f32; kv_stride];
         for h in 0..hkv {
             let mut kh = gemma_rmsnorm(&k_raw[h * d..(h + 1) * d], &w.k_norm, w.eps, None);
@@ -221,57 +231,29 @@ impl QsaLayer {
             k[h * d..(h + 1) * d].copy_from_slice(&kh);
         }
 
-        let mut v = vec![0.0f32; kv_stride];
-        linear_bf16_w(x, &w.v_proj, kv_stride, w.hidden_size, &mut v);
+        self.state.append_kv(&k, v);
+        self.state.push_idx_k(ik, pos, &w.idx_k_norm, w.eps, rope);
 
-        self.state.append_kv(&k, &v);
-
-        // Maintain exact indexer K pool on EVERY token (only projects the 128
-        // `ik` rows below the sparse threshold; projects full `iq + ik` once
-        // `comp_g > max_groups`).
         let q_count = pos + 1;
         let comp_g = q_count / w.idx_compress;
         let max_groups = w.idx_budget / w.idx_compress;
-        let idx_q_rows = w.idx_hq * w.idx_d;
 
-        let iq_opt = if comp_g > max_groups {
-            let mut iqk = vec![0.0f32; (w.idx_hq + 1) * w.idx_d];
-            linear_bf16_w(
-                x,
-                &w.idx_qk_proj,
-                (w.idx_hq + 1) * w.idx_d,
-                w.hidden_size,
-                &mut iqk,
-            );
-            let ik = &iqk[idx_q_rows..idx_q_rows + w.idx_d];
-            self.state.push_idx_k(ik, pos, &w.idx_k_norm, w.eps, rope);
-
+        let selected_positions: Option<Vec<usize>> = if comp_g > max_groups {
+            let iq_src = iq_raw.expect("sparse QSA step requires iq_raw");
+            let idx_d = w.idx_d;
+            let idx_q_rows = w.idx_hq * idx_d;
             let mut iq = vec![0.0f32; idx_q_rows];
             for h in 0..w.idx_hq {
                 let mut iqh = gemma_rmsnorm(
-                    &iqk[h * w.idx_d..(h + 1) * w.idx_d],
+                    &iq_src[h * idx_d..(h + 1) * idx_d],
                     &w.idx_q_norm,
                     w.eps,
                     None,
                 );
                 rope.apply_inplace(&mut iqh, pos);
-                iq[h * w.idx_d..(h + 1) * w.idx_d].copy_from_slice(&iqh);
+                iq[h * idx_d..(h + 1) * idx_d].copy_from_slice(&iqh);
             }
-            Some(iq)
-        } else {
-            // Fast path below sparse threshold: only project the tail `ik` rows.
-            let ik_w = &w.idx_qk_proj[idx_q_rows * w.hidden_size..];
-            let mut ik = vec![0.0f32; w.idx_d];
-            linear_bf16_w(x, ik_w, w.idx_d, w.hidden_size, &mut ik);
-            self.state.push_idx_k(&ik, pos, &w.idx_k_norm, w.eps, rope);
-            None
-        };
 
-        // Select attending positions: either dense `0..q_count` (exact shortcut
-        // when `comp_g <= max_groups`) or top-`max_groups` complete groups +
-        // incomplete tail `[comp_g * idx_compress .. q_count)`.
-        let selected_positions: Option<Vec<usize>> = iq_opt.map(|iq| {
-            let idx_d = w.idx_d;
             let inv_sqrt_id = (idx_d as f32).sqrt().recip();
             let mut scored: Vec<(usize, f32)> = (0..comp_g)
                 .into_par_iter()
@@ -306,8 +288,10 @@ impl QsaLayer {
             for t in tail_start..q_count {
                 pos_list.push(t);
             }
-            pos_list
-        });
+            Some(pos_list)
+        } else {
+            None
+        };
 
         let scale = (d as f32).sqrt().recip();
         let groups_per_kv = hq / hkv;
@@ -316,7 +300,6 @@ impl QsaLayer {
         let pos_ref = selected_positions.as_deref();
 
         // Parallel SDPA across the 16 query heads + output sigmoid gate.
-        let mut attn_gated = vec![0.0f32; q_stride];
         attn_gated
             .par_chunks_exact_mut(d)
             .enumerate()
@@ -325,10 +308,16 @@ impl QsaLayer {
                 let qh = &q[h * d..(h + 1) * d];
                 let gh = &gate[h * d..(h + 1) * d];
 
-                // Online softmax over either dense `0..q_count` or sparse `pos_ref`.
                 let mut m = f32::NEG_INFINITY;
                 let mut l = 0.0f32;
-                let mut acc = vec![0.0f32; d];
+                let mut acc_stack = [0.0f32; 256];
+                let mut acc_heap;
+                let acc = if d <= 256 {
+                    &mut acc_stack[..d]
+                } else {
+                    acc_heap = vec![0.0f32; d];
+                    acc_heap.as_mut_slice()
+                };
 
                 let mut step_token = |t: usize| {
                     let kv_base = t * kv_stride + kvh * d;
@@ -369,10 +358,154 @@ impl QsaLayer {
                     out_h[i] = to_bf16(a * sigmoid(gh[i]));
                 }
             });
+    }
 
-        let mut out = vec![0.0f32; w.hidden_size];
-        linear_bf16_w(&attn_gated, &w.o_proj, w.hidden_size, q_stride, &mut out);
+    pub fn forward_token(&mut self, x: &[f32], pos: usize, rope: &RopeCache) -> Vec<f32> {
+        let hq = self.w.hq;
+        let hkv = self.w.hkv;
+        let d = self.w.head_dim;
+        let q_stride = hq * d;
+        let kv_stride = hkv * d;
+
+        let mut qg = vec![0.0f32; hq * 2 * d];
+        self.w.q_proj.forward_vec(x, &mut qg, true);
+
+        let mut k_raw = vec![0.0f32; kv_stride];
+        self.w.k_proj.forward_vec(x, &mut k_raw, true);
+
+        let mut v = vec![0.0f32; kv_stride];
+        self.w.v_proj.forward_vec(x, &mut v, true);
+
+        let q_count = pos + 1;
+        let comp_g = q_count / self.w.idx_compress;
+        let max_groups = self.w.idx_budget / self.w.idx_compress;
+        let idx_q_rows = self.w.idx_hq * self.w.idx_d;
+
+        let mut attn_gated = vec![0.0f32; q_stride];
+        if comp_g > max_groups {
+            let mut iqk = vec![0.0f32; (self.w.idx_hq + 1) * self.w.idx_d];
+            self.w.idx_qk_proj.forward_vec(x, &mut iqk, true);
+            self.sdpa_step(
+                &qg,
+                &k_raw,
+                &v,
+                Some(&iqk[..idx_q_rows]),
+                &iqk[idx_q_rows..],
+                pos,
+                rope,
+                &mut attn_gated,
+            );
+        } else {
+            let mut ik = vec![0.0f32; self.w.idx_d];
+            self.w
+                .idx_qk_proj
+                .forward_row_slice_vec(idx_q_rows, self.w.idx_d, x, &mut ik, true);
+            self.sdpa_step(&qg, &k_raw, &v, None, &ik, pos, rope, &mut attn_gated);
+        }
+
+        let mut out = vec![0.0f32; self.w.hidden_size];
+        self.w.o_proj.forward_vec(&attn_gated, &mut out, true);
         out
+    }
+
+    /// Batched QSA prefill: tiled multi-token GEMM for Q/K/V/indexer/O
+    /// projections, exact sequential KV append + SDPA per token. Bit-exact
+    /// with calling `forward_token` for each row sequentially.
+    pub fn forward_batch(
+        &mut self,
+        xs: &[f32],
+        base_pos: usize,
+        rows: usize,
+        rope: &RopeCache,
+    ) -> Vec<f32> {
+        if rows == 0 {
+            return Vec::new();
+        }
+        if rows == 1 {
+            return self.forward_token(xs, base_pos, rope);
+        }
+        let h_dim = self.w.hidden_size;
+        let hq = self.w.hq;
+        let hkv = self.w.hkv;
+        let d = self.w.head_dim;
+        let qg_dim = hq * 2 * d;
+        let q_stride = hq * d;
+        let kv_stride = hkv * d;
+
+        let mut qg_all = vec![0.0f32; rows * qg_dim];
+        self.w.q_proj.forward_batch(xs, rows, &mut qg_all, true);
+
+        let mut k_raw_all = vec![0.0f32; rows * kv_stride];
+        self.w.k_proj.forward_batch(xs, rows, &mut k_raw_all, true);
+
+        let mut v_all = vec![0.0f32; rows * kv_stride];
+        self.w.v_proj.forward_batch(xs, rows, &mut v_all, true);
+
+        // Split batch at the exact dense -> sparse threshold so dense tokens
+        // only compute the 128 `ik` rows (exact match to `forward_token`).
+        let max_groups = self.w.idx_budget / self.w.idx_compress;
+        let sparse_start_pos = max_groups
+            .saturating_add(1)
+            .saturating_mul(self.w.idx_compress)
+            .saturating_sub(1);
+        let split_r = sparse_start_pos.saturating_sub(base_pos).min(rows);
+        let idx_q_rows = self.w.idx_hq * self.w.idx_d;
+        let idx_d = self.w.idx_d;
+        let iqk_dim = (self.w.idx_hq + 1) * idx_d;
+
+        let mut dense_ik = vec![0.0f32; split_r * idx_d];
+        if split_r > 0 {
+            self.w.idx_qk_proj.forward_row_slice_batch(
+                idx_q_rows,
+                idx_d,
+                &xs[..split_r * h_dim],
+                split_r,
+                &mut dense_ik,
+                true,
+            );
+        }
+        let sparse_rows = rows - split_r;
+        let mut sparse_iqk = vec![0.0f32; sparse_rows * iqk_dim];
+        if sparse_rows > 0 {
+            self.w.idx_qk_proj.forward_batch(
+                &xs[split_r * h_dim..],
+                sparse_rows,
+                &mut sparse_iqk,
+                true,
+            );
+        }
+
+        let mut attn_gated_all = vec![0.0f32; rows * q_stride];
+        for r in 0..rows {
+            let pos = base_pos + r;
+            let qg = &qg_all[r * qg_dim..(r + 1) * qg_dim];
+            let k_raw = &k_raw_all[r * kv_stride..(r + 1) * kv_stride];
+            let v = &v_all[r * kv_stride..(r + 1) * kv_stride];
+            let out_r = &mut attn_gated_all[r * q_stride..(r + 1) * q_stride];
+            if r < split_r {
+                let ik = &dense_ik[r * idx_d..(r + 1) * idx_d];
+                self.sdpa_step(qg, k_raw, v, None, ik, pos, rope, out_r);
+            } else {
+                let sr = r - split_r;
+                let iqk = &sparse_iqk[sr * iqk_dim..(sr + 1) * iqk_dim];
+                self.sdpa_step(
+                    qg,
+                    k_raw,
+                    v,
+                    Some(&iqk[..idx_q_rows]),
+                    &iqk[idx_q_rows..],
+                    pos,
+                    rope,
+                    out_r,
+                );
+            }
+        }
+
+        let mut out_all = vec![0.0f32; rows * h_dim];
+        self.w
+            .o_proj
+            .forward_batch(&attn_gated_all, rows, &mut out_all, true);
+        out_all
     }
 }
 

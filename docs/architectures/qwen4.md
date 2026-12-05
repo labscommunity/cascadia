@@ -31,13 +31,48 @@ serving via Cascadia's `sparse-moe` engine (`--engine sparse-moe`).
    heterogeneous multi-PC pipelines where ranks have different RAM capacities,
    pass the same explicit `--max-seq` on every rank so Rank 0 enforces the
    cluster-wide limit upfront.
-3. **Batched prefill + distributed hybrid prefix caching:** Rank 0 runs
+3. **INT4 shells + tiled SIMD GEMM prefill (`qlinear.rs`):** On real-sized
+   models (`hidden_size >= 512`), `Qwen4Runner` performs a one-shot parallel
+   INT4 group-32 quantization of `lm_head`, GDN (`in_proj_qkv/z/out_proj`),
+   QSA (`q/k/v/o/idx_qk`), and `shared_expert` projections at load time while
+   keeping tiny routing/gating weights (`router`, `shared_expert_gate`,
+   `in_proj_a/b`, Hyper-Connections) in BF16. Override via
+   `CASCADIA_QWEN4_SHELL_QUANT=bf16|int4|auto` (default `auto`). Prefill runs
+   register-tiled multi-token AVX-512 (8-row) / AVX2+FMA (4-row) GEMM across
+   attention, shared expert, and grouped mmap `int4_bin` routed experts, plus
+   a single head-parallel GDN recurrence pass keeping each head's `64 KiB`
+   state matrix L1/L2 resident (bit-exact with single-token forward).
+4. **Batched prefill + distributed hybrid prefix caching:** Rank 0 runs
    `forward_layers_batch_with_tokens` (feeding prompt tokens to Layer-1 PLE and
    grouping MoE tokens by expert ID so each active `int4_bin` mmap expert is
    read once per batch), sending one `ForwardBatchPrefill` frame downstream.
    `StageStateSnapshot` preserves GDN `S_state` + `conv_buf`, PLE `conv_ring` +
    `prev1/prev2`, and QSA `k_cache`/`v_cache`/`idx_k_pool`/`idx_group_buf` for
    both `SliceHybridCache` prefix reuse and binary failover serialization.
+
+## Measured Performance (`Qwen/Qwen4-35B-A3B`)
+
+| Topology | Load | Peak RAM | Pure Decode | Prefill (507 tok) | Prefill (2,761 tok NIAH) |
+|---|---|---|---|---|---|
+| 1-PC Intel Core Ultra 9 285H (Windows, AVX2+FMA, `8T`, AC, INT4 shells) | `7.3 s` | `13.5 GB` | `6.24–6.88 tok/s` | `17.35 tok/s` | `18.37 tok/s` (`16T`) |
+| 2-PC Intel Core Ultra 9 285H (Windows, Stage 0+PLE, `8T`) + AMD Ryzen 7 255 (Linux, Stage 1 zero-PLE, AVX-512) | `3.8 s` | `8.5 GB` / `8.6 GiB` | `~3.45 tok/s` (`3.03` e2e over Wi-Fi) | `18.79 tok/s` | `20.6 tok/s` |
+
+> **Hybrid Intel CPUs (P + E cores):** On Arrow Lake / Meteor Lake laptops,
+> capping `RAYON_NUM_THREADS` to `8`–`12` avoids Rayon barrier stalls on slow
+> E/LPE cores (`~+14%` E2E decode over default 16 threads).
+
+## OpenVINO Status
+
+Cascadia pins the latest stable OpenVINO GenAI release (`2026.5.0.0`,
+published `2026-11-30`), which predates upstream `openvino.genai` PR `#5139`
+(`qwen4_moe`, merged `2026-12-03`). Once Intel publishes a stable OpenVINO
+GenAI release including `qwen4_moe`, `--engine ov-genai` already auto-detects
+VLM-layout exports (`openvino_language_model.xml` -> `VLMPipeline`) and reads
+`text_config.max_position_embeddings`. Note that `OpenVINO/Qwen4-35B-A3B-int4-ov`
+stores its `20.8 GB` FP16 n-gram table alongside the `18.2 GB` INT4 LM
+(`40.4 GB` total), whereas `--engine sparse-moe` streams the `XE4NGR1` n-gram
+table directly from disk (`0 B` RAM) and splits cleanly across heterogeneous
+16–32 GB machines.
 
 ## Exporting and Running
 

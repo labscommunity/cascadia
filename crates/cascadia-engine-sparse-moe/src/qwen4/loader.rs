@@ -25,6 +25,7 @@ use super::hc::HcBlock;
 use super::math::RopeCache;
 use super::moe::{Qwen4Expert, Qwen4Moe};
 use super::ple::{NgramTable, PleLayer, PleState};
+use super::qlinear::{QLinear, ShellQuant};
 use super::qsa::{QsaLayer, QsaWeights};
 
 #[derive(Debug, Clone, Deserialize)]
@@ -140,7 +141,7 @@ pub struct Qwen4Layer {
 
 pub struct Qwen4Head {
     pub mixer: HcBlock,
-    pub lm_head: MappedBf16OrOwned,
+    pub lm_head: QLinear,
     pub vocab_size: usize,
     pub hidden_size: usize,
 }
@@ -163,6 +164,7 @@ pub struct Qwen4StageModel {
     pub manifest: Qwen4Manifest,
     pub lo: usize,
     pub hi: usize,
+    pub shell_quant: ShellQuant,
     pub embed: Option<MappedBf16OrOwned>,
     pub ple: Option<PleLayer>,
     pub layers: Vec<Qwen4Layer>,
@@ -325,7 +327,24 @@ pub fn load_stage_model(
     is_last: bool,
     mode: ExpertsMode,
 ) -> Result<Qwen4StageModel, LoadError> {
+    load_stage_model_with_quant(model_dir, max_seq, lo, hi, is_first, is_last, mode, None)
+}
+
+/// Same as [`load_stage_model`], with an optional explicit [`ShellQuant`] override
+/// (used by tests to exercise INT4 shells without mutating process env vars).
+#[allow(clippy::too_many_arguments)]
+pub fn load_stage_model_with_quant(
+    model_dir: &Path,
+    max_seq: usize,
+    lo: usize,
+    hi: usize,
+    is_first: bool,
+    is_last: bool,
+    mode: ExpertsMode,
+    shell_quant_override: Option<ShellQuant>,
+) -> Result<Qwen4StageModel, LoadError> {
     let m = read_manifest(model_dir)?;
+    let shell_quant = shell_quant_override.unwrap_or_else(|| ShellQuant::resolve(m.hidden_size));
     if m.arch != "qwen4_moe" {
         return Err(LoadError::Manifest(format!(
             "expected arch \"qwen4_moe\", got \"{}\"",
@@ -344,7 +363,9 @@ pub fn load_stage_model(
         ));
     }
     if m.linear_num_key_heads == 0
+        || m.linear_key_head_dim == 0
         || m.linear_num_value_heads == 0
+        || m.linear_value_head_dim == 0
         || !m
             .linear_num_value_heads
             .is_multiple_of(m.linear_num_key_heads)
@@ -372,10 +393,18 @@ pub fn load_stage_model(
             m.head_dim, m.indexer_head_dim
         )));
     }
-    if m.num_experts == 0 || m.num_experts_per_tok == 0 || m.num_experts_per_tok > m.num_experts {
+    if m.num_experts == 0
+        || m.num_experts_per_tok == 0
+        || m.num_experts_per_tok > m.num_experts
+        || m.moe_intermediate_size == 0
+        || m.shared_expert_intermediate_size == 0
+    {
         return Err(LoadError::Manifest(format!(
-            "invalid MoE expert counts: num_experts={}, top_k={}",
-            m.num_experts, m.num_experts_per_tok
+            "invalid MoE expert counts/dims: num_experts={}, top_k={}, moe_inter={}, shared_inter={}",
+            m.num_experts,
+            m.num_experts_per_tok,
+            m.moe_intermediate_size,
+            m.shared_expert_intermediate_size
         )));
     }
     if lo >= hi || hi > m.num_layers {
@@ -465,14 +494,23 @@ pub fn load_stage_model(
             let (_, idx_qk_proj) = st.bf16_bits("self_attn.indexer.index_qk_proj.weight")?;
             let (_, idx_q_norm) = st.f32("self_attn.indexer.q_layernorm.weight")?;
             let (_, idx_k_norm) = st.f32("self_attn.indexer.k_layernorm.weight")?;
+            let q_out = m.num_attention_heads * 2 * m.head_dim;
+            let kv_out = m.num_key_value_heads * m.head_dim;
+            let o_in = m.num_attention_heads * m.head_dim;
+            let idx_out = (m.indexer_n_heads + 1) * m.indexer_head_dim;
             AttnKind::Qsa(QsaLayer::new(QsaWeights {
-                q_proj,
-                k_proj,
-                v_proj,
-                o_proj,
+                q_proj: QLinear::from_bf16_vec(q_proj, q_out, m.hidden_size, shell_quant),
+                k_proj: QLinear::from_bf16_vec(k_proj, kv_out, m.hidden_size, shell_quant),
+                v_proj: QLinear::from_bf16_vec(v_proj, kv_out, m.hidden_size, shell_quant),
+                o_proj: QLinear::from_bf16_vec(o_proj, m.hidden_size, o_in, shell_quant),
                 q_norm,
                 k_norm,
-                idx_qk_proj,
+                idx_qk_proj: QLinear::from_bf16_vec(
+                    idx_qk_proj,
+                    idx_out,
+                    m.hidden_size,
+                    shell_quant,
+                ),
                 idx_q_norm,
                 idx_k_norm,
                 hidden_size: m.hidden_size,
@@ -495,16 +533,35 @@ pub fn load_stage_model(
             let (_, dt_bias) = st.f32("linear_attn.dt_bias")?;
             let (_, norm) = st.f32("linear_attn.norm.weight")?;
             let (_, out_proj) = st.bf16_bits("linear_attn.out_proj.weight")?;
+            let qkv_dim = m.linear_num_key_heads * m.linear_key_head_dim * 2
+                + m.linear_num_value_heads * m.linear_value_head_dim;
+            let v_dim = m.linear_num_value_heads * m.linear_value_head_dim;
             AttnKind::Gdn(GdnLayer::new(GdnWeights {
-                in_proj_qkv,
-                in_proj_z,
-                in_proj_a,
-                in_proj_b,
+                in_proj_qkv: QLinear::from_bf16_vec(
+                    in_proj_qkv,
+                    qkv_dim,
+                    m.hidden_size,
+                    shell_quant,
+                ),
+                in_proj_z: QLinear::from_bf16_vec(in_proj_z, v_dim, m.hidden_size, shell_quant),
+                // Keep tiny decay/beta projections BF16 to preserve exact recurrence gates.
+                in_proj_a: QLinear::from_bf16_vec(
+                    in_proj_a,
+                    m.linear_num_value_heads,
+                    m.hidden_size,
+                    ShellQuant::Bf16,
+                ),
+                in_proj_b: QLinear::from_bf16_vec(
+                    in_proj_b,
+                    m.linear_num_value_heads,
+                    m.hidden_size,
+                    ShellQuant::Bf16,
+                ),
                 conv1d_w,
                 a_log,
                 dt_bias,
                 norm,
-                out_proj,
+                out_proj: QLinear::from_bf16_vec(out_proj, m.hidden_size, v_dim, shell_quant),
                 hidden_size: m.hidden_size,
                 hk: m.linear_num_key_heads,
                 dk: m.linear_key_head_dim,
@@ -531,11 +588,32 @@ pub fn load_stage_model(
             attn,
             mlp_hc,
             moe: Qwen4Moe {
-                router,
+                // Keep router BF16 (~1 MB/layer) so top-8 expert selection is unperturbed.
+                router: QLinear::from_bf16_vec(
+                    router,
+                    m.num_experts,
+                    m.hidden_size,
+                    ShellQuant::Bf16,
+                ),
                 shared_expert_gate,
-                shared_wg,
-                shared_wu,
-                shared_wd,
+                shared_wg: QLinear::from_bf16_vec(
+                    shared_wg,
+                    m.shared_expert_intermediate_size,
+                    m.hidden_size,
+                    shell_quant,
+                ),
+                shared_wu: QLinear::from_bf16_vec(
+                    shared_wu,
+                    m.shared_expert_intermediate_size,
+                    m.hidden_size,
+                    shell_quant,
+                ),
+                shared_wd: QLinear::from_bf16_vec(
+                    shared_wd,
+                    m.hidden_size,
+                    m.shared_expert_intermediate_size,
+                    shell_quant,
+                ),
                 experts,
                 hidden_size: m.hidden_size,
                 moe_inter: m.moe_intermediate_size,
@@ -548,10 +626,18 @@ pub fn load_stage_model(
     let head = if is_last {
         let head_path = model_dir.join("head.safetensors");
         // Open head.safetensors once via mmap so we never heap-read the ~1 GiB
-        // lm_head.weight just to extract the ~3 MiB hyper_connection_mixer.
+        // lm_head.weight; when `shell_quant == Int4`, quantize straight from the
+        // mapping to ~286 MiB and release the 1 GiB mapping immediately.
         let st = StFile::open_mmap(&head_path)?;
         let mixer = load_hc(&st, "hyper_connection_mixer", &m, false)?;
-        let lm_head = load_bf16_from_st(&st, "lm_head.weight")?;
+        let lm_head = match load_bf16_from_st(&st, "lm_head.weight")? {
+            MappedBf16OrOwned::Mapped(mm) => {
+                QLinear::from_mapped_bf16(mm, m.vocab_size, m.hidden_size, shell_quant)
+            }
+            MappedBf16OrOwned::Owned(v) => {
+                QLinear::from_bf16_vec(v, m.vocab_size, m.hidden_size, shell_quant)
+            }
+        };
         Some(Qwen4Head {
             mixer,
             lm_head,
@@ -568,6 +654,7 @@ pub fn load_stage_model(
         manifest: m,
         lo,
         hi,
+        shell_quant,
         embed,
         ple,
         layers,

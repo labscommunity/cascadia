@@ -15,6 +15,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use cascadia_engine_sparse_moe::qwen4::qlinear::ShellQuant;
 use cascadia_engine_sparse_moe::qwen4::stage::Qwen4Runner;
 use cascadia_engine_sparse_moe::qwen4::state::StageStateSnapshot;
 use cascadia_engine_sparse_moe::staged::StagedRunner;
@@ -466,5 +467,90 @@ fn qwen4_batched_prefill_matches_per_token_prefill_bit_exact() {
         r_tok.snapshot_state().to_bytes(),
         r_bat.snapshot_state().to_bytes(),
         "batched prefill hybrid state must be bit-identical to per-token prefill state"
+    );
+}
+
+#[test]
+fn qwen4_int4_shells_batched_is_bit_exact_and_matches_bf16_reference() {
+    let Some(_) = find_python_with_torch() else {
+        eprintln!("SKIP: python3 with torch+safetensors not available");
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("tiny_int4_shells");
+    let Some(ref_data) = export_tiny_fixture(&dir, "int4", "int4_bin") else {
+        return;
+    };
+    let prompt = &ref_data.long_prompt;
+
+    // Load both per-token and batched runners with explicit ShellQuant::Int4
+    // (quantizes GDN, QSA, shared_expert, and lm_head to INT4 group-32).
+    let mut r_tok = Qwen4Runner::load_staged_with_quant(
+        &dir,
+        Some(128),
+        0,
+        1,
+        0,
+        0,
+        Some("mmap".into()),
+        Some(0),
+        Some(ShellQuant::Int4),
+    )
+    .expect("load int4 per-token runner");
+    let mut r_bat = Qwen4Runner::load_staged_with_quant(
+        &dir,
+        Some(128),
+        0,
+        1,
+        0,
+        0,
+        Some("mmap".into()),
+        Some(0),
+        Some(ShellQuant::Int4),
+    )
+    .expect("load int4 batched runner");
+
+    let hs = r_tok.hidden_size();
+    let mut h_tok_last = Vec::new();
+    for (p, &t) in prompt.iter().enumerate() {
+        let emb = r_tok.embed_token(t);
+        h_tok_last = r_tok.forward_layers(emb, p, Some(t));
+    }
+    let logits_tok = r_tok.head_logits(&h_tok_last);
+
+    let mut batch = vec![0.0f32; prompt.len() * hs];
+    for (i, &t) in prompt.iter().enumerate() {
+        batch[i * hs..(i + 1) * hs].copy_from_slice(&r_bat.embed_token(t));
+    }
+    let h_bat = r_bat.forward_layers_batch_with_tokens(batch, 0, prompt.len(), Some(prompt));
+    let logits_bat = r_bat.head_logits(&h_bat[(prompt.len() - 1) * hs..]);
+
+    assert_eq!(
+        logits_tok, logits_bat,
+        "INT4-shell batched prefill logits must be bit-identical to per-token prefill"
+    );
+    assert_eq!(
+        r_tok.snapshot_state().to_bytes(),
+        r_bat.snapshot_state().to_bytes(),
+        "INT4-shell batched prefill hybrid state must be bit-identical to per-token state"
+    );
+
+    // Logits should remain strongly correlated with the PyTorch BF16 reference.
+    let dot: f32 = logits_bat
+        .iter()
+        .zip(&ref_data.long_first_logits)
+        .map(|(a, b)| a * b)
+        .sum();
+    let na = logits_bat.iter().map(|v| v * v).sum::<f32>().sqrt();
+    let nb = ref_data
+        .long_first_logits
+        .iter()
+        .map(|v| v * v)
+        .sum::<f32>()
+        .sqrt();
+    let cos = dot / (na * nb);
+    assert!(
+        cos > 0.85,
+        "INT4-shell logits cosine similarity vs BF16 reference too low: {cos}"
     );
 }
