@@ -2587,10 +2587,8 @@ impl OvRuntimeEngine {
                     let plane_turn = self.plane_restore && plane_pulled;
                     // A RESTORE carrying the downstream slice may cost more on a slow link than a
                     // cold reprefill of the prefix: then skip the warm resume before touching state.
-                    let skip_warm = multi && {
-                        let epoch = crate::kv_coordination::synth_epoch(&prompt_i32[..len]);
-                        self.skip_carried_warm_restore(epoch, len, plane_turn)
-                    };
+                    let epoch = crate::kv_coordination::synth_epoch(&prompt_i32[..len]);
+                    let skip_warm = multi && self.skip_carried_warm_restore(epoch, len, plane_turn);
                     if !skip_warm {
                         match self.runtime.set_state_blob(&blob) {
                             Ok(()) => {
@@ -2601,8 +2599,6 @@ impl OvRuntimeEngine {
                                     plane_pulled, "ov_step_first_warm_mode"
                                 );
                                 let chain_ok = !multi || {
-                                    let epoch =
-                                        crate::kv_coordination::synth_epoch(&prompt_i32[..len]);
                                     // Binding in BOTH modes: a plane rank now arms in-band, inside its own
                                     // `OPCODE_RESTORE` handler, so a `false` here means it really is cold.
                                     // The old `chain_verdict` override existed for the out-of-band arm and
