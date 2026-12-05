@@ -1201,8 +1201,9 @@ type OwedAcks = std::sync::Mutex<std::collections::VecDeque<u8>>;
 
 /// At most this many owed acks are remembered. On a full queue the NEW ack is not tracked (and is
 /// warned about): the front is the ack that arrives first, so dropping it would make that ack
-/// abandon the rest. The untracked ack then arrives as a stray, which an exchange reports through
-/// `owe_unanswered_ack` and a token read through its loud decode error.
+/// abandon the rest. The untracked ack then arrives as a stray: a token read fails on it with its
+/// loud decode error, an exchange waiting for a different ack reports it through
+/// `owe_unanswered_ack`, and an exchange waiting for the same ack takes it as its own reply.
 #[cfg(feature = "kv_coord")]
 const OWED_ACKS_CAP: usize = 8;
 
@@ -4909,11 +4910,12 @@ async fn restore_exchange(
 /// time covers the downstream's read and apply as well as the wire, which is what a warm move costs.
 ///
 /// A timed-out ack wait records bytes ÷ elapsed too, so that a very slow link learns to go cold.
-/// That sample is always below 1 MiB/s whatever the link's speed (elapsed ≥ the budget, which
-/// allows 1 s per MiB on top of a fixed floor), so a single stall on a fast link with a slow tail
-/// can also push the reading towards cold. [`LINK_RATE_MAX_AGE`] bounds that: the reading expires
-/// and the next carried move re-measures. Any other failure (send error, broken link, a frame that
-/// is not the ack) records nothing, since its time says nothing about throughput.
+/// While the budget is under its cap, that sample is below 1 MiB/s whatever the link's speed
+/// (elapsed ≥ the budget, which allows 1 s per MiB on top of a fixed floor), so a single stall
+/// on a fast link with a slow tail can also push the reading towards cold. [`LINK_RATE_MAX_AGE`]
+/// bounds that: the reading expires and the next carried move re-measures. Any other failure
+/// (send error, broken link, a frame that is not the ack) records nothing, since its time says
+/// nothing about throughput.
 #[cfg(feature = "kv_coord")]
 async fn timed_restore_exchange(
     downstream: &Arc<tokio::sync::Mutex<ActivationClient>>,
