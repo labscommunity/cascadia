@@ -24,7 +24,7 @@ The binary is not installed on your PATH — run it as `./cascadia` from the unp
 
 ### Which OpenVINO version is inside, and choosing another
 
-Every bundle carries one OpenVINO GenAI release. The default is the newest **stable** release validated on our fleet — the `OV_VERSION` pin in `.github/workflows/release.yml` (currently 2026.4.1.0). `cascadia doctor` prints it under `OpenVINO GenAI`, together with the runtime build string the loader actually picked up.
+Every bundle carries one OpenVINO GenAI release. The default is the newest **stable** release validated on our fleet — the `OV_VERSION` pin in `.github/workflows/release.yml` (currently 2026.5.0.0). `cascadia doctor` prints it under `OpenVINO GenAI`, together with the runtime build string the loader actually picked up.
 
 Because OpenVINO's C++ ABI is not stable across releases, the runtime cannot be swapped underneath a binary: a bundle built for 2026.4.1 will not load 2026.5 libraries. Picking a different OpenVINO version therefore means picking a bundle (or a source build) made for it:
 
@@ -117,20 +117,19 @@ Download the **OpenVINO GenAI 2026.2+** archive for your platform from Intel:
 - Archives: <https://storage.openvinotoolkit.org/repositories/openvino_genai/packages/>
 - Or the Intel download center: <https://www.intel.com/content/www/us/en/developer/tools/openvino-toolkit/download.html>
 
-Pick the build matching your OS (e.g. `openvino_genai_ubuntu24_2026.4.1.0_x86_64.tar.gz`). Extract it and point `INTEL_OPENVINO_DIR` at the **extracted SDK root** — the directory that contains `runtime/`, `setupvars.sh`, etc.:
+Pick the build matching your OS (e.g. `openvino_genai_ubuntu24_2026.5.0.0_x86_64.tar.gz`). Extract it and point `INTEL_OPENVINO_DIR` at the **extracted SDK root** — the directory that contains `runtime/`, `setupvars.sh`, etc.:
 
 ```bash
-export INTEL_OPENVINO_DIR=/opt/intel/openvino_genai_2026.4.1.0
+export INTEL_OPENVINO_DIR=/opt/intel/openvino_genai_2026.5.0.0
 ```
 
 Or let the repo's resolver do it — it knows Intel's archive layout (stable, `beta/`, `nightly/`), proves the archive exists, checks the published sha256, and prints the SDK root. Any published version works, including a beta:
 
 ```bash
-export INTEL_OPENVINO_DIR="$(python3 scripts/ov_sdk.py fetch 2026.4.1.0 --dest "$HOME/openvino/2026.4.1.0")"
-#                                                       2026.5.0.0beta1  for the beta, etc.
+export INTEL_OPENVINO_DIR="$(python3 scripts/ov_sdk.py fetch 2026.5.0.0 --dest "$HOME/openvino/2026.5.0.0")"
 ```
 
-(`--os`/`--dist` default to this host; pass `--dist ubuntu22|ubuntu24|ubuntu26` on other Linux flavours. On Windows: `python scripts\ov_sdk.py fetch 2026.4.1.0 --dest C:\openvino\2026.4.1.0`.) The release bundles are built the same way from the `OV_VERSION` pin in `.github/workflows/release.yml`.
+(`--os`/`--dist` default to this host; pass `--dist ubuntu22|ubuntu24|ubuntu26` on other Linux flavours. On Windows: `python scripts\ov_sdk.py fetch 2026.5.0.0 --dest C:\openvino\2026.5.0.0`.) The release bundles are built the same way from the `OV_VERSION` pin in `.github/workflows/release.yml`.
 
 > If you build with `--features openvino` and this isn't set (or points at the wrong place), the build now fails fast with an explanatory message instead of an opaque compile/link error.
 
@@ -170,7 +169,7 @@ On **macOS** there is no Intel GPU runtime — use stub mode for dev only.
 ### Build and verify
 
 ```bash
-INTEL_OPENVINO_DIR=/opt/intel/openvino_genai_2026.4.1.0 \
+INTEL_OPENVINO_DIR=/opt/intel/openvino_genai_2026.5.0.0 \
   cargo build --release -p cascadia --features openvino
 
 ./target/release/cascadia doctor   # should list a GPU device, not just CPU

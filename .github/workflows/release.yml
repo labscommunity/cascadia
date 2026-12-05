@@ -99,7 +99,7 @@ env:
   # release validated on the fleet (single source of truth — see the banner
   # above; scripts/ov_sdk.py turns it into the per-OS archive URLs). Keep
   # ci.yml's OV_VERSION identical; its pin-consistency step enforces it.
-  OV_VERSION: "2026.4.1.0"
+  OV_VERSION: "2026.5.0.0"
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
 
