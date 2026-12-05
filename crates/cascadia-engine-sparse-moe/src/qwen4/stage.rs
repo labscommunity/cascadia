@@ -315,6 +315,12 @@ impl Qwen4Runner {
             qsa_layers,
             has_ple = model.ple.is_some(),
             shell_quant = ?model.shell_quant,
+            ov_head = model
+                .head
+                .as_ref()
+                .and_then(|h| h.ov_head.as_ref())
+                .map(|o| o.device())
+                .unwrap_or("off"),
             max_seq,
             prefix_cache = cache_depth,
             "qwen4_moe stage loaded"
@@ -699,6 +705,11 @@ impl StagedRunner for Qwen4Runner {
             .as_ref()
             .expect("head_logits called on non-last Qwen4 stage");
         let (final_h, _) = head.mixer.mix(hidden);
+        if let Some(ov) = head.ov_head.as_ref() {
+            if let Some(logits) = ov.logits(&final_h) {
+                return logits;
+            }
+        }
         let mut logits = vec![0.0f32; head.vocab_size];
         head.lm_head.forward_vec(&final_h, &mut logits, false);
         logits

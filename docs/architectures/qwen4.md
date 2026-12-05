@@ -31,18 +31,31 @@ serving via Cascadia's `sparse-moe` engine (`--engine sparse-moe`).
    heterogeneous multi-PC pipelines where ranks have different RAM capacities,
    pass the same explicit `--max-seq` on every rank so Rank 0 enforces the
    cluster-wide limit upfront.
-3. **INT4 shells + tiled SIMD GEMM prefill (`qlinear.rs`):** On real-sized
+3. **INT4 shells + `u4 × s8` tiled SIMD GEMM (`qlinear.rs`):** On real-sized
    models (`hidden_size >= 512`), `Qwen4Runner` performs a one-shot parallel
    INT4 group-32 quantization of `lm_head`, GDN (`in_proj_qkv/z/out_proj`),
    QSA (`q/k/v/o/idx_qk`), and `shared_expert` projections at load time while
    keeping tiny routing/gating weights (`router`, `shared_expert_gate`,
    `in_proj_a/b`, Hyper-Connections) in BF16. Override via
-   `CASCADIA_QWEN4_SHELL_QUANT=bf16|int4|auto` (default `auto`). Prefill runs
-   register-tiled multi-token AVX-512 (8-row) / AVX2+FMA (4-row) GEMM across
-   attention, shared expert, and grouped mmap `int4_bin` routed experts, plus
-   a single head-parallel GDN recurrence pass keeping each head's `64 KiB`
-   state matrix L1/L2 resident (bit-exact with single-token forward).
-4. **Batched prefill + distributed hybrid prefix caching:** Rank 0 runs
+   `CASCADIA_QWEN4_SHELL_QUANT=bf16|int4|auto` (default `auto`). Activations
+   are dynamically quantized per-32-group to signed INT8 (`Q8Tile`, toggle via
+   `CASCADIA_QWEN4_Q8_ACT=1|0`, default `1`) and multiplied against unsigned
+   4-bit nibbles via 256-bit AVX-512-VNNI (`_mm256_dpbusd_epi32`) or AVX2
+   (`_mm256_maddubs_epi16` + `_mm256_madd_epi16`) in 8-token register tiles
+   (zero nibble-shuffle unpack, **1.76×–1.88× faster** on Intel Core Ultra 9
+   285H AVX2 and **+25% faster prefill** on AMD Ryzen 7 255 AVX-512-VNNI,
+   bit-exact between single-token and batched forward). GDN prefill runs a
+   single head-parallel recurrence pass keeping each head's `64 KiB` state
+   matrix L1/L2 resident.
+4. **Optional OpenVINO iGPU/NPU `lm_head` offload (`head_ov`):** On Intel
+   laptops with an Arc iGPU, run `tools/export_qwen4.py --out <export-dir> --ov-head`
+   (no PyTorch needed; defaults to per-row symmetric `int8`, `~485 MiB`,
+   `cos = 0.99996` vs BF16) and start the last stage with
+   `CASCADIA_QWEN4_OV_HEAD=1` (`CASCADIA_QWEN4_OV_HEAD_DEVICE=GPU` by default).
+   On Intel Arc 140T 16GB iGPU (OV `2026.5.0.0`), the `248,320 × 2048` head
+   runs in **`5.80 ms`** (`83.5 GB/s` effective, **3.8× faster** than 8T CPU)
+   with automatic fallback to the CPU `QLinear` head if absent or unavailable.
+5. **Batched prefill + distributed hybrid prefix caching:** Rank 0 runs
    `forward_layers_batch_with_tokens` (feeding prompt tokens to Layer-1 PLE and
    grouping MoE tokens by expert ID so each active `int4_bin` mmap expert is
    read once per batch), sending one `ForwardBatchPrefill` frame downstream.

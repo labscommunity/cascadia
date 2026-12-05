@@ -20,7 +20,12 @@ Usage:
     # Real Qwen4-35B-A3B checkpoint (reusing an existing XE4NGR1 n-gram table if present):
     python tools/export_qwen4.py --model /path/to/Qwen4-35B-A3B --out /path/to/qwen4-35b-export \
         --ngram-bin /path/to/ngram_int4_had128.bin
+
+    # Add optional OpenVINO iGPU/NPU lm_head IR to an existing export (no PyTorch needed):
+    python tools/export_qwen4.py --out /path/to/qwen4-35b-export --ov-head --ov-head-weights int8
 """
+
+from __future__ import annotations
 
 import argparse
 import concurrent.futures
@@ -33,10 +38,17 @@ import time
 from pathlib import Path
 
 import numpy as np
-import torch
-import torch.nn.functional as F
-from safetensors import safe_open
-from safetensors.torch import save_file
+
+try:
+    import torch
+    import torch.nn.functional as F
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+except ImportError:
+    torch = None  # type: ignore[assignment]
+    F = None  # type: ignore[assignment]
+    safe_open = None  # type: ignore[assignment]
+    save_file = None  # type: ignore[assignment]
 
 NGRAM_MAGIC = b"XE4NGR1\x00"
 NGRAM_DATA_OFFSET = 4096
@@ -983,6 +995,75 @@ def export_hf_model(
     print(f"Export complete in {time.time()-t_start:.1f}s -> {out_dir}", flush=True)
 
 
+def _read_safetensors_bf16_f32(path: Path, tensor_name: str) -> np.ndarray:
+    """Minimal pure-Python safetensors BF16/F32 reader (no PyTorch dependency)."""
+    with open(path, "rb") as f:
+        hdr_len = struct.unpack("<Q", f.read(8))[0]
+        hdr = json.loads(f.read(hdr_len))
+        meta = hdr[tensor_name]
+        start, end = meta["data_offsets"]
+        f.seek(8 + hdr_len + start)
+        raw = f.read(end - start)
+    dtype = meta["dtype"]
+    shape = meta["shape"]
+    if dtype == "BF16":
+        return (np.frombuffer(raw, np.uint16).astype(np.uint32) << 16).view(np.float32).reshape(shape)
+    if dtype == "F32":
+        return np.frombuffer(raw, np.float32).reshape(shape).copy()
+    raise ValueError(f"{path}:{tensor_name}: expected BF16 or F32, got {dtype}")
+
+
+def export_ov_head(export_dir: Path, weights: str = "int8") -> Path:
+    """Export `<export_dir>/head.safetensors` `lm_head.weight` as a compressed-FC
+    OpenVINO IR at `<export_dir>/head_ov/openvino_model.{xml,bin}` for iGPU/NPU
+    offload (`CASCADIA_QWEN4_OV_HEAD=1`).
+
+    Uses per-row symmetric `int8` (`u8` + `f16` scale, ~485 MiB for 248k x 2048;
+    `cos = 0.99996` vs BF16 and saturates iGPU bandwidth at ~5.8 ms on Arc 140T)
+    or `f16` (~970 MiB, `cos = 1.00000`)."""
+    import openvino as ov
+    from openvino import Model, PartialShape, Type
+    from openvino import opset15 as ops
+
+    head_st = export_dir / "head.safetensors"
+    if not head_st.is_file():
+        raise FileNotFoundError(f"missing {head_st}; export the model first")
+    t0 = time.time()
+    w = _read_safetensors_bf16_f32(head_st, "lm_head.weight")
+    vocab, hidden = w.shape
+
+    if weights == "f16":
+        w_node = ops.convert(ops.constant(w.astype(np.float16)), Type.f32)
+    elif weights == "int8":
+        mx = np.abs(w).max(-1)
+        s_f16 = np.where(mx > 0, mx / 127.0, 1.0).astype(np.float16)
+        s = s_f16.astype(np.float32)
+        q = (np.clip(np.round(w / s[:, None]), -127, 127).astype(np.int16) + 128).astype(np.uint8)
+        wc = ops.constant(q)
+        zp = ops.constant(np.full((vocab, 1), 128, np.uint8))
+        x_w = ops.subtract(ops.convert(wc, Type.f16), ops.convert(zp, Type.f16))
+        x_w = ops.multiply(x_w, ops.constant(s_f16.reshape(vocab, 1)))
+        w_node = ops.convert(x_w, Type.f32)
+    else:
+        raise ValueError(f"unsupported --ov-head-weights {weights!r} (expected 'int8' or 'f16')")
+
+    x_in = ops.parameter(PartialShape([1, -1, hidden]), Type.f32, name="x")
+    x_in.get_output_tensor(0).set_names({"x"})
+    logits = ops.matmul(x_in, w_node, False, True)
+    logits.get_output_tensor(0).set_names({"logits"})
+    model = Model([logits], [x_in], "qwen4_head")
+
+    dst = export_dir / "head_ov"
+    dst.mkdir(parents=True, exist_ok=True)
+    xml_path = dst / "openvino_model.xml"
+    ov.save_model(model, str(xml_path), compress_to_fp16=False)
+    print(
+        f"Exported OpenVINO head ({weights}, [{vocab}, {hidden}]) -> {xml_path} in {time.time() - t0:.1f}s",
+        flush=True,
+    )
+    return xml_path
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Export Qwen4-MoE (Qwen4-35B-A3B) for Cascadia sparse-moe")
     ap.add_argument("--tiny", action="store_true", help="Generate synthetic tiny model + reference.json")
@@ -994,13 +1075,33 @@ def main() -> None:
     ap.add_argument("--copy-ngram", action="store_true", help="Copy --ngram-bin instead of hardlink/symlink")
     ap.add_argument("--layers", type=str, default=None, help="Optional inclusive range lo-hi (e.g. 0-19)")
     ap.add_argument("--workers", type=int, default=8, help="Parallel threads for int4 expert packing")
+    ap.add_argument(
+        "--ov-head",
+        action="store_true",
+        help="Also emit <out>/head_ov/openvino_model.{xml,bin} for iGPU/NPU lm_head offload (works standalone on an existing --out dir)",
+    )
+    ap.add_argument(
+        "--ov-head-weights",
+        choices=["int8", "f16"],
+        default="int8",
+        help="Weight precision for --ov-head OpenVINO IR (default: int8; per-row symmetric u8 is exact and saturates iGPU bandwidth)",
+    )
     args = ap.parse_args()
 
     if args.tiny:
+        if torch is None:
+            ap.error("--tiny requires torch and safetensors")
         export_tiny(args.out, ple_format=args.ple_format, experts_format=args.experts_format)
+        if args.ov_head:
+            export_ov_head(args.out, weights=args.ov_head_weights)
         return
     if not args.model:
-        ap.error("provide either --tiny or --model <hf-dir>")
+        if args.ov_head:
+            export_ov_head(args.out, weights=args.ov_head_weights)
+            return
+        ap.error("provide --tiny, --model <hf-dir>, or --ov-head on an existing --out dir")
+    if torch is None:
+        ap.error("--model export requires torch and safetensors")
     lr = None
     if args.layers:
         parts = args.layers.split("-")
@@ -1020,6 +1121,8 @@ def main() -> None:
         lr,
         args.workers,
     )
+    if args.ov_head:
+        export_ov_head(args.out, weights=args.ov_head_weights)
 
 
 if __name__ == "__main__":

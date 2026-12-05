@@ -19,6 +19,7 @@ use serde::Deserialize;
 use crate::dsv4::expert_mmap::MmapExpert;
 use crate::dsv4::loader::{ExpertsMode, LoadError};
 use crate::dsv4::st::{MappedBf16, StFile};
+use crate::inkling::ov_head::OvHead;
 
 use super::gdn::{GdnLayer, GdnWeights};
 use super::hc::HcBlock;
@@ -142,8 +143,43 @@ pub struct Qwen4Layer {
 pub struct Qwen4Head {
     pub mixer: HcBlock,
     pub lm_head: QLinear,
+    /// Optional OpenVINO compressed-FC head (`<model_dir>/head_ov/openvino_model.xml`)
+    /// for iGPU/NPU offload, enabled via `CASCADIA_QWEN4_OV_HEAD=1`
+    /// (`CASCADIA_QWEN4_OV_HEAD_DEVICE`, default `"GPU"`). Falls back to
+    /// `lm_head` on CPU if absent or if the device refuses a call.
+    pub ov_head: Option<OvHead>,
     pub vocab_size: usize,
     pub hidden_size: usize,
+}
+
+fn load_qwen4_ov_head(model_dir: &Path, vocab_size: usize) -> Option<OvHead> {
+    if !crate::glm::env_flag("CASCADIA_QWEN4_OV_HEAD") {
+        return None;
+    }
+    let xml = model_dir.join("head_ov").join("openvino_model.xml");
+    if !xml.is_file() {
+        tracing::warn!(
+            path = %xml.display(),
+            "CASCADIA_QWEN4_OV_HEAD set but model has no head_ov/ IR \
+             (run tools/export_qwen4.py --out <dir> --ov-head); keeping CPU lm_head"
+        );
+        return None;
+    }
+    let device = std::env::var("CASCADIA_QWEN4_OV_HEAD_DEVICE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "GPU".into());
+    tracing::info!(
+        target: "cascadia::qwen4",
+        event = "ov_head_config",
+        device = %device,
+        path = %xml.display(),
+    );
+    let ov = OvHead::new(xml, device, vocab_size);
+    if !ov.warm() {
+        return None;
+    }
+    Some(ov)
 }
 
 pub enum MappedBf16OrOwned {
@@ -638,9 +674,11 @@ pub fn load_stage_model_with_quant(
                 QLinear::from_bf16_vec(v, m.vocab_size, m.hidden_size, shell_quant)
             }
         };
+        let ov_head = load_qwen4_ov_head(model_dir, m.vocab_size);
         Some(Qwen4Head {
             mixer,
             lm_head,
+            ov_head,
             vocab_size: m.vocab_size,
             hidden_size: m.hidden_size,
         })
