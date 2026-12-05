@@ -15,6 +15,16 @@
 //! the answer with `finish_reason: "stop"` where the API finds no stop to cut at. For the same
 //! reason a stop that contains U+FFFD is never checked: a lossy decode makes that character out of a
 //! character split across pieces or ids, so it can appear in the fed text and not in the answer.
+//!
+//! A chat reply ([`OneShotStop::for_task`], [`OneShotStop::after_reasoning`]) is matched only in its
+//! answer, after the reasoning, by the API `StopMatcher`'s rule: the reply is in reasoning when its
+//! prompt opened it or its text starts with `<think>`, and the answer starts right after the first
+//! `</think>`. A reply still a proper prefix of `<think>` is undecided and nothing is matched; a reply
+//! that never closes its reasoning never matches. "The reply" is the text the engine returns (the
+//! input contract's text), so engine and API decide the same way. Where the engine can't tell, it
+//! does not match: only an early stop is lost, never the API's cut.
+
+use cascadia_types::GenerationTask;
 
 /// How many stops are checked (OpenAI's maximum).
 pub const MAX_STOPS: usize = 4;
@@ -24,6 +34,11 @@ pub const MAX_STOP_BYTES: usize = 256;
 /// newest piece is still inside it.
 pub const TAIL_BYTES: usize = 512;
 
+/// Opens the reasoning block a chat reply may start with.
+const THINK_OPEN: &str = "<think>";
+/// Closes it: the answer starts right after the first one.
+const THINK_CLOSE: &str = "</think>";
+
 /// Stop strings checked against the text a one-shot generation has produced so far.
 #[derive(Debug, Clone, Default)]
 pub struct OneShotStop {
@@ -31,6 +46,30 @@ pub struct OneShotStop {
     max_len: usize,
     tail: String,
     matched: Option<usize>,
+    gate: Gate,
+    /// [`push`](OneShotStop::push) only. [`Gate::Start`]: the reply so far, a proper prefix of
+    /// `<think>`. [`Gate::Reasoning`]: the last reasoning bytes, to find a `</think>` split across
+    /// pieces.
+    lead: String,
+}
+
+/// Where the checked text is relative to the reply's reasoning (see the module docs).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Gate {
+    /// No reasoning gate: everything is matched (a prompt-only task).
+    #[default]
+    Off,
+    /// Nothing decided yet: the reply so far may still become `<think>`. Nothing is matched.
+    Start,
+    /// The start of the reply is not in the text this engine sees (a resumed turn) and the prompt
+    /// did not open reasoning: whether it reasons can't be told, so nothing is matched.
+    Unseen,
+    /// Inside the leading reasoning: nothing is matched until `</think>`.
+    Reasoning,
+    /// The reasoning closed: text after the first `</think>` is matched.
+    Closed,
+    /// The reply did not open in reasoning: all of it is matched.
+    Answer,
 }
 
 impl OneShotStop {
@@ -50,7 +89,43 @@ impl OneShotStop {
             max_len,
             tail: String::new(),
             matched: None,
+            gate: Gate::Off,
+            lead: String::new(),
         }
+    }
+
+    /// Match only the answer of a chat reply, after its reasoning (see the module docs).
+    /// `opens_in_reasoning`: the prompt left the model inside reasoning
+    /// ([`GenerationTask::reply_opens_in_reasoning`]). Without this call everything is matched.
+    #[must_use]
+    pub fn after_reasoning(mut self, opens_in_reasoning: bool) -> Self {
+        self.gate = if opens_in_reasoning {
+            Gate::Reasoning
+        } else {
+            Gate::Start
+        };
+        self
+    }
+
+    /// The engine's own stop check for `task`: its stops, or none when `enabled` is false (the
+    /// engine's `engine_stop_check` off). A chat reply (non-empty `messages`, or a prompt that
+    /// opened reasoning) is matched after its reasoning, as the API matches it; a prompt-only task
+    /// (`/v1/completions`) everywhere, as the API's matcher for it does. A resumed turn's text
+    /// does not start at the reply's start, so unless its prompt opened the reasoning nothing is
+    /// matched in it.
+    pub fn for_task(task: &GenerationTask, enabled: bool) -> Self {
+        if !enabled {
+            return Self::new(&[]);
+        }
+        let stop = Self::new(&task.sampling.stop);
+        if task.messages.is_empty() && !task.reply_opens_in_reasoning {
+            return stop;
+        }
+        let mut stop = stop.after_reasoning(task.reply_opens_in_reasoning);
+        if stop.gate == Gate::Start && task.resume_ids().is_some() {
+            stop.gate = Gate::Unseen;
+        }
+        stop
     }
 
     /// Whether any stop is checked. When `false`, [`push`](Self::push) always returns `false` and a
@@ -60,10 +135,21 @@ impl OneShotStop {
     }
 
     /// The longest active stop in bytes (0 when none is active; never more than
-    /// [`MAX_STOP_BYTES`]). A caller that decodes its own tail ([`matches_tail`](Self::matches_tail))
-    /// sizes it from this.
+    /// [`MAX_STOP_BYTES`]). A caller that decodes its own tail sizes it from
+    /// [`window_bytes`](Self::window_bytes) instead.
     pub fn max_stop_bytes(&self) -> usize {
         self.max_len
+    }
+
+    /// How many bytes of the newest text one check must see, for a caller that cuts its own window
+    /// ([`matches_tail`](Self::matches_tail)): the longest active stop, and with the reasoning gate
+    /// at least `</think>`, so the window sees the close whole. 0 when no stop is active.
+    pub fn window_bytes(&self) -> usize {
+        if self.is_active() && self.gate != Gate::Off {
+            self.max_len.max(THINK_CLOSE.len())
+        } else {
+            self.max_len
+        }
     }
 
     /// Adds the next decoded piece. Returns `true` once any active stop occurs in the text pushed so
@@ -72,7 +158,8 @@ impl OneShotStop {
     /// text.
     ///
     /// The pieces must concatenate to exactly the text the engine returns (the module's input
-    /// contract).
+    /// contract). With the reasoning gate only the answer is matched, so a stop that starts in the
+    /// reasoning and ends in the answer does not match.
     pub fn push(&mut self, piece: &str) -> bool {
         if self.matched.is_some() {
             return true;
@@ -80,6 +167,54 @@ impl OneShotStop {
         if self.stops.is_empty() {
             return false;
         }
+        let answer = match self.gate {
+            Gate::Off | Gate::Answer | Gate::Closed => std::borrow::Cow::Borrowed(piece),
+            Gate::Unseen => return false,
+            Gate::Start => {
+                self.lead.push_str(piece);
+                if self.lead.starts_with(THINK_OPEN) {
+                    self.gate = Gate::Reasoning;
+                    let lead = std::mem::take(&mut self.lead);
+                    match self.push_reasoning(&lead) {
+                        Some(answer) => std::borrow::Cow::Owned(answer),
+                        None => return false,
+                    }
+                } else if THINK_OPEN.starts_with(self.lead.as_str()) {
+                    return false;
+                } else {
+                    self.gate = Gate::Answer;
+                    std::borrow::Cow::Owned(std::mem::take(&mut self.lead))
+                }
+            }
+            Gate::Reasoning => match self.push_reasoning(piece) {
+                Some(answer) => std::borrow::Cow::Owned(answer),
+                None => return false,
+            },
+        };
+        self.push_answer(&answer)
+    }
+
+    /// Reasoning text for [`push`](Self::push): at the first `</think>` (also one split across
+    /// pieces) the gate closes and the text after it is returned, to be matched.
+    fn push_reasoning(&mut self, text: &str) -> Option<String> {
+        self.lead.push_str(text);
+        if let Some(i) = self.lead.find(THINK_CLOSE) {
+            let answer = self.lead[i + THINK_CLOSE.len()..].to_owned();
+            self.lead = String::new();
+            self.gate = Gate::Closed;
+            return Some(answer);
+        }
+        // Keep fewer bytes than `</think>`: a close found later ends in the newer text.
+        let keep = floor_char_boundary(
+            &self.lead,
+            self.lead.len().saturating_sub(THINK_CLOSE.len() - 1),
+        );
+        self.lead.drain(..keep);
+        None
+    }
+
+    /// Answer text for [`push`](Self::push): matched against the stops.
+    fn push_answer(&mut self, piece: &str) -> bool {
         // Every earlier match was already found, so only a match that ends in `piece` is new. It
         // starts at most `max_len - 1` bytes before the piece.
         let from = floor_char_boundary(
@@ -107,11 +242,11 @@ impl OneShotStop {
         self.matched.map(|i| self.stops[i].as_str())
     }
 
-    /// Stateless check of a freshly decoded tail of the output, for a caller that re-decodes its
-    /// newest ids each time instead of feeding pieces. Nothing is remembered between calls, so a
-    /// match counts only if the whole stop lies inside one `tail`.
+    /// Check of a freshly decoded tail of the output, for a caller that re-decodes its newest ids
+    /// each time instead of feeding pieces. No text is remembered between calls (only the
+    /// reasoning gate's state), so a match counts only if the whole stop lies inside one `tail`.
     ///
-    /// Sizing: decode the last `max_stop_bytes() + K` ids, where K bounds consecutive 0-byte tokens
+    /// Sizing: decode the last `window_bytes() + K` ids, where K bounds consecutive 0-byte tokens
     /// (skipped special tokens); K = 16 is recommended. A stop that never lies inside one window is
     /// missed permanently, not found late: generation runs on and the API still cuts at the end, so
     /// the cost is latency only.
@@ -124,11 +259,57 @@ impl OneShotStop {
     /// withholds, so the answer would lack the stop and the text before it. The match lands one id
     /// later instead, once the character is complete. A U+FFFD elsewhere in the tail (a character
     /// split at the window's start) does not block a match.
-    pub fn matches_tail(&self, tail: &str) -> bool {
+    ///
+    /// With the reasoning gate the windows must come in order, each one ending at the newest text,
+    /// and the reply's start is decided only by [`see_reply`](Self::see_reply): until then nothing
+    /// matches. In the reasoning a window holding `</think>` closes it, and only the text after the
+    /// window's last `</think>` is matched (it lies after the first one). Once closed, a window with
+    /// no `</think>` is answer, less a leading piece of `</think>` (a window that starts inside it).
+    /// Size the window from [`window_bytes`](Self::window_bytes), so `</think>` fits in one.
+    pub fn matches_tail(&mut self, tail: &str) -> bool {
+        if self.stops.is_empty() {
+            return false;
+        }
+        let answer = match self.gate {
+            Gate::Off | Gate::Answer => tail,
+            Gate::Start | Gate::Unseen => return false,
+            Gate::Reasoning => match tail.rfind(THINK_CLOSE) {
+                Some(i) => {
+                    self.gate = Gate::Closed;
+                    &tail[i + THINK_CLOSE.len()..]
+                }
+                None => return false,
+            },
+            Gate::Closed => match tail.rfind(THINK_CLOSE) {
+                Some(i) => &tail[i + THINK_CLOSE.len()..],
+                None => skip_close_piece(tail),
+            },
+        };
         if tail.ends_with('\u{FFFD}') {
             return false;
         }
-        self.stops.iter().any(|stop| tail.contains(stop.as_str()))
+        self.stops.iter().any(|stop| answer.contains(stop.as_str()))
+    }
+
+    /// For [`matches_tail`](Self::matches_tail) with the reasoning gate: `reply` is the reply's
+    /// whole text so far, from its first byte (the text the engine returns, not a window that
+    /// misses its start). Decides whether the reply opens in reasoning once `reply` is no longer a
+    /// proper prefix of `<think>`, and closes the reasoning at a `</think>` in it. A caller that
+    /// never has the start leaves the reply undecided, and nothing is matched.
+    pub fn see_reply(&mut self, reply: &str) {
+        if self.gate == Gate::Start {
+            if reply.starts_with(THINK_OPEN) {
+                self.gate = Gate::Reasoning;
+            } else if THINK_OPEN.starts_with(reply) {
+                return;
+            } else {
+                self.gate = Gate::Answer;
+                return;
+            }
+        }
+        if self.gate == Gate::Reasoning && reply.contains(THINK_CLOSE) {
+            self.gate = Gate::Closed;
+        }
     }
 
     #[cfg(test)]
@@ -210,6 +391,19 @@ impl VisibleArm {
         }
     }
 
+    /// The visible text so far, for [`OneShotStop::see_reply`]: `whole` is the decode of every
+    /// generated id (the caller's window still covers them all) and [`armed`](Self::armed) has
+    /// seen it. `None` while it is not decided whether the prompt is stripped, or never.
+    pub fn visible_reply<'a>(&self, whole: &'a str) -> Option<&'a str> {
+        match self.state {
+            ArmState::Armed => Some(whole),
+            ArmState::From(_) => whole
+                .strip_prefix(self.prompt.as_str())
+                .map(str::trim_start),
+            ArmState::Undecided | ArmState::Never => None,
+        }
+    }
+
     fn decide(&mut self, generated: usize, full: &str) {
         if generated > self.window {
             // The window decode is no longer the whole text: k0 can't be found.
@@ -228,6 +422,14 @@ impl VisibleArm {
             Some(_) => {}
         }
     }
+}
+
+/// `tail` without a leading proper suffix of `</think>` (a window that starts inside the close).
+fn skip_close_piece(tail: &str) -> &str {
+    (1..THINK_CLOSE.len())
+        .map(|i| &THINK_CLOSE[i..])
+        .find(|piece| tail.starts_with(piece))
+        .map_or(tail, |piece| &tail[piece.len()..])
 }
 
 /// Among the stops found in `text`, the one whose first occurrence starts earliest, then ends
@@ -468,7 +670,7 @@ mod tests {
 
     #[test]
     fn matches_tail_checks_only_the_given_tail() {
-        let s = OneShotStop::new(&stops(&["twenty", "😀x"]));
+        let mut s = OneShotStop::new(&stops(&["twenty", "😀x"]));
         assert!(s.matches_tail("nineteen twenty"));
         assert!(s.matches_tail("a 😀x b"));
         assert!(!s.matches_tail("nineteen twent"));
@@ -482,7 +684,7 @@ mod tests {
     /// UTF-8-safe streamer withholds, so the stop lands one token later, once the char completes.
     #[test]
     fn matches_tail_waits_for_a_trailing_partial_char() {
-        let s = OneShotStop::new(&stops(&["的"]));
+        let mut s = OneShotStop::new(&stops(&["的"]));
         assert!(!s.matches_tail("是的\u{FFFD}"));
         assert!(s.matches_tail("是的你"));
         // A U+FFFD earlier in the window (a split char at its start) doesn't block a match.
@@ -541,5 +743,298 @@ mod tests {
         assert!(!arm.armed(3, "是的"));
         assert!(!arm.armed(4, "是的 ok"));
         assert!(arm.armed(12, "ok"));
+    }
+
+    // --- The reasoning gate (a chat reply): the API's rule, on pieces and on windows.
+
+    fn pushed(s: &mut OneShotStop, pieces: &[&str]) -> Vec<bool> {
+        pieces.iter().map(|p| s.push(p)).collect()
+    }
+
+    #[test]
+    fn push_a_stop_inside_the_reasoning_is_not_matched() {
+        let mut s = OneShotStop::new(&stops(&["5"])).after_reasoning(false);
+        assert_eq!(
+            pushed(
+                &mut s,
+                &["<think>1,2,3,4,5", " ok</think>1, 2, ", "3, 4, 5, 6"]
+            ),
+            [false, false, true]
+        );
+        assert_eq!(s.matched(), Some("5"));
+    }
+
+    #[test]
+    fn push_matches_right_after_the_close_and_in_the_same_piece() {
+        let mut s = OneShotStop::new(&stops(&["5"])).after_reasoning(false);
+        assert!(s.push("<think>5</think>5"));
+        // A close split across pieces.
+        let mut s = OneShotStop::new(&stops(&["5"])).after_reasoning(false);
+        assert_eq!(
+            pushed(&mut s, &["<think>5</th", "in", "k>", "5"]),
+            [false, false, false, true]
+        );
+    }
+
+    #[test]
+    fn push_a_prompt_that_opened_the_reasoning() {
+        let mut s = OneShotStop::new(&stops(&["5"])).after_reasoning(true);
+        assert_eq!(
+            pushed(&mut s, &["1,5", "</think>", "x5"]),
+            [false, false, true]
+        );
+        // No `<think>` needed in the reply; one there is still reasoning text.
+        let mut s = OneShotStop::new(&stops(&["5"])).after_reasoning(true);
+        assert!(!s.push("<think>5 5 5"));
+    }
+
+    #[test]
+    fn push_a_reasoning_that_never_closes_never_matches() {
+        let mut s = OneShotStop::new(&stops(&["5"])).after_reasoning(false);
+        assert!(!s.push("<think>"));
+        for _ in 0..200 {
+            assert!(!s.push("5 5 5 "));
+        }
+        let mut s = OneShotStop::new(&stops(&["5"])).after_reasoning(true);
+        assert!(!s.push(&"5".repeat(10 * TAIL_BYTES)));
+    }
+
+    /// While the reply is a proper prefix of `<think>` nothing is decided or matched; the next
+    /// piece decides either way.
+    #[test]
+    fn push_an_undecided_think_prefix_waits() {
+        let mut s = OneShotStop::new(&stops(&["<"])).after_reasoning(false);
+        assert_eq!(pushed(&mut s, &["<", "thi"]), [false, false]);
+        assert!(!s.push("nk>< <"), "decided reasoning: no match");
+        // Not `<think>` after all: the held text is answer and matched.
+        let mut s = OneShotStop::new(&stops(&["<"])).after_reasoning(false);
+        assert_eq!(pushed(&mut s, &["<", "thi"]), [false, false]);
+        assert!(s.push("s"));
+        // A leading space: not a reasoning reply (the API's rule).
+        let mut s = OneShotStop::new(&stops(&["5"])).after_reasoning(false);
+        assert!(s.push(" <think>5"));
+    }
+
+    /// A stop that starts in the reasoning and ends in the answer is not in the answer.
+    #[test]
+    fn push_a_stop_straddling_the_close_is_not_matched() {
+        let mut s = OneShotStop::new(&stops(&["k>ab", "</think>a"])).after_reasoning(false);
+        assert!(!s.push("<think>x</think>a"));
+        assert!(!s.push("b"));
+        assert!(s.push(" k>ab"));
+        assert_eq!(s.matched(), Some("k>ab"));
+    }
+
+    /// Without the gate (a prompt-only task) everything is matched, `<think>` or not.
+    #[test]
+    fn no_gate_matches_inside_the_reasoning_as_before() {
+        let mut s = OneShotStop::new(&stops(&["5"]));
+        assert!(s.push("<think>1,5"));
+        let mut s = OneShotStop::new(&stops(&["5"]));
+        assert!(s.matches_tail("<think>1,5"));
+        assert_eq!(s.window_bytes(), 1);
+    }
+
+    /// The gate's window covers `</think>` whole whatever the stops.
+    #[test]
+    fn the_gated_window_covers_the_close() {
+        let s = OneShotStop::new(&stops(&["5"])).after_reasoning(false);
+        assert_eq!(s.max_stop_bytes(), 1);
+        assert_eq!(s.window_bytes(), THINK_CLOSE.len());
+        let long = "x".repeat(40);
+        let s = OneShotStop::new(std::slice::from_ref(&long)).after_reasoning(true);
+        assert_eq!(s.window_bytes(), 40);
+        assert_eq!(
+            OneShotStop::new(&[]).after_reasoning(true).window_bytes(),
+            0
+        );
+    }
+
+    /// Windows of a reply, each with whether it starts at the reply's first byte: the poll loop of
+    /// a tail caller.
+    fn tails(s: &mut OneShotStop, windows: &[(&str, bool)]) -> Vec<bool> {
+        windows
+            .iter()
+            .map(|&(w, from_start)| {
+                if from_start {
+                    s.see_reply(w);
+                }
+                s.matches_tail(w)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn tail_a_stop_inside_the_reasoning_is_not_matched_then_the_answer_is() {
+        let mut s = OneShotStop::new(&stops(&["5"])).after_reasoning(false);
+        assert_eq!(
+            tails(
+                &mut s,
+                &[
+                    ("<think>1", true),
+                    ("<think>1,5", true),
+                    ("1,5,6 ok", false),
+                    ("6 ok</think>1", false),
+                    ("ok</think>1, 5", false),
+                ]
+            ),
+            [false, false, false, false, true]
+        );
+    }
+
+    /// The window holding the close also holds reasoning before it: only text after the last
+    /// `</think>` is matched, also after the gate has closed.
+    #[test]
+    fn tail_matches_only_after_the_last_close_in_the_window() {
+        let mut s = OneShotStop::new(&stops(&["5"])).after_reasoning(true);
+        assert_eq!(
+            tails(&mut s, &[("4,5</think>x", false), ("4,5</think>xy", false)]),
+            [false, false]
+        );
+        assert!(s.matches_tail("5</think>xy5"));
+        // A literal `</think>` later in the answer: matching after it is still the answer.
+        let mut s = OneShotStop::new(&stops(&["5"])).after_reasoning(true);
+        assert!(s.matches_tail("a</think>b</think>5"));
+    }
+
+    #[test]
+    fn tail_a_prompt_that_opened_the_reasoning_needs_no_start() {
+        let mut s = OneShotStop::new(&stops(&["5"])).after_reasoning(true);
+        assert_eq!(
+            tails(
+                &mut s,
+                &[("1,5", false), ("5 5", false), ("5</think>ok", false)]
+            ),
+            [false, false, false]
+        );
+        assert!(s.matches_tail("ok 5"));
+    }
+
+    #[test]
+    fn tail_a_reasoning_that_never_closes_never_matches() {
+        let mut s = OneShotStop::new(&stops(&["5"])).after_reasoning(false);
+        s.see_reply("<think>");
+        for _ in 0..50 {
+            assert!(!s.matches_tail("5 5 5 </think"));
+        }
+    }
+
+    /// Undecided while the reply is a proper prefix of `<think>`; a start that is never seen
+    /// (the window moved past it first) never matches.
+    #[test]
+    fn tail_an_undecided_start_never_matches() {
+        let mut s = OneShotStop::new(&stops(&["<", "x"])).after_reasoning(false);
+        assert_eq!(
+            tails(&mut s, &[("<", true), ("<thi", true)]),
+            [false, false]
+        );
+        assert!(!s.matches_tail("hi x"), "the start was not seen yet");
+        // Decided by a later whole reply.
+        assert!(tails(&mut s, &[("<this x", true)])[0]);
+        // The caller never has the start.
+        let mut s = OneShotStop::new(&stops(&["x"])).after_reasoning(false);
+        assert!(!s.matches_tail("x x x"));
+    }
+
+    #[test]
+    fn tail_a_stop_straddling_the_close_is_not_matched() {
+        let mut s = OneShotStop::new(&stops(&["k>a"])).after_reasoning(false);
+        s.see_reply("<think>");
+        assert!(!s.matches_tail("x</think>a"));
+        assert!(
+            !s.matches_tail("hink>ab"),
+            "a window that starts inside the close"
+        );
+        assert!(!s.matches_tail("</think>ab"));
+        assert!(s.matches_tail("abc k>a"));
+    }
+
+    /// After the close scrolled out, a window is all answer; one that starts inside the close
+    /// skips the close's piece.
+    #[test]
+    fn tail_after_the_close_scrolled_out_is_answer() {
+        let mut s = OneShotStop::new(&stops(&["5", ">"])).after_reasoning(true);
+        assert!(!s.matches_tail("4</think>a"));
+        assert!(!s.matches_tail("nk>a b"), "the close's piece is skipped");
+        assert!(!s.matches_tail("> b c"), "even its last byte");
+        assert!(s.matches_tail("b c 5"));
+        assert!(s.matches_tail("c d > e"));
+    }
+
+    /// A U+FFFD at the end still blocks a match in the answer; the gate's state still moves.
+    #[test]
+    fn tail_the_replacement_char_rule_is_unchanged_with_the_gate() {
+        let mut s = OneShotStop::new(&stops(&["的"])).after_reasoning(true);
+        assert!(!s.matches_tail("的</think>是的\u{FFFD}"));
+        assert!(
+            s.matches_tail("是的你"),
+            "closed by the window that ended in U+FFFD"
+        );
+        let mut s = OneShotStop::new(&stops(&["a\u{FFFD}", "ok"])).after_reasoning(false);
+        s.see_reply("x");
+        assert!(!s.matches_tail("a\u{FFFD}b"));
+        assert!(s.matches_tail("ok"));
+    }
+
+    fn chat_task(stops_: &[&str], opens: bool) -> GenerationTask {
+        let mut t = GenerationTask::new("t", "<|user|>hi<|assistant|>");
+        t.sampling.stop = stops(stops_);
+        t.messages = vec![cascadia_types::ChatTurn {
+            role: "user".into(),
+            content: "hi".into(),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        }];
+        t.reply_opens_in_reasoning = opens;
+        t
+    }
+
+    /// `for_task`: a chat reply is gated, a prompt-only task is not, a disabled check has no stops,
+    /// and a resumed turn whose start is unseen never matches.
+    #[test]
+    fn for_task_picks_the_gate_from_the_task() {
+        let chat = chat_task(&["5"], false);
+        let mut s = OneShotStop::for_task(&chat, true);
+        assert!(!s.push("<think>5"));
+        let mut s = OneShotStop::for_task(&chat, true);
+        assert!(s.push("5"));
+        assert!(!OneShotStop::for_task(&chat, false).is_active());
+
+        let mut s = OneShotStop::for_task(&chat_task(&["5"], true), true);
+        assert!(!s.push("5"));
+        assert!(s.push("</think>5"));
+
+        let mut raw = chat_task(&["5"], false);
+        raw.messages.clear();
+        let mut s = OneShotStop::for_task(&raw, true);
+        assert!(s.push("<think>5"), "a prompt-only task matches everywhere");
+        raw.reply_opens_in_reasoning = true;
+        let mut s = OneShotStop::for_task(&raw, true);
+        assert!(!s.push("5"), "the flag alone gates");
+
+        let mut resumed = chat_task(&["5"], false);
+        resumed.resume_token_ids = Some(vec![1, 2]);
+        let mut s = OneShotStop::for_task(&resumed, true);
+        s.see_reply("5");
+        assert!(!s.matches_tail("5"));
+        assert!(!s.push("5"));
+        resumed.reply_opens_in_reasoning = true;
+        let mut s = OneShotStop::for_task(&resumed, true);
+        assert!(s.matches_tail("x</think>5"));
+    }
+
+    /// The visible text a tail caller hands `see_reply`: the decode as is, or stripped and trimmed.
+    #[test]
+    fn visible_reply_follows_the_strip_rule() {
+        let mut arm = VisibleArm::new("<|user|>hi", 8);
+        assert!(arm.armed(1, "<think>"));
+        assert_eq!(arm.visible_reply("<think>"), Some("<think>"));
+        let mut arm = VisibleArm::new("Q", 8);
+        assert!(!arm.armed(1, "Q"));
+        assert_eq!(arm.visible_reply("Q"), None);
+        assert!(!arm.armed(2, "Q\n <think>"));
+        assert_eq!(arm.visible_reply("Q\n <think>"), Some("<think>"));
+        assert_eq!(VisibleArm::always().visible_reply("x"), Some("x"));
     }
 }

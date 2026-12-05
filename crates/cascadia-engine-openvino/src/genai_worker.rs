@@ -160,6 +160,9 @@ impl Done {
 /// the end of each write's current visible text ([`crate::genai_stream::Written::stop_tail`],
 /// without the delta's one write of lag), so a stop split across writes is found, a stop inside a
 /// stripped echo is not, and text a later decode rewrote can neither fake a stop nor hide one.
+/// Either way a chat reply's stop matches only after its reasoning ([`OneShotStop::for_task`]), by
+/// the API's rule applied to the visible text: a window that still holds the reply's start decides
+/// whether it opens with `<think>`.
 pub(crate) fn run_job(
     pipe: &dyn StatefulPipe,
     params: &GenParams,
@@ -186,16 +189,14 @@ pub(crate) fn run_job(
     );
 
     let started = Instant::now();
-    // Always the polled generate, so a cancel always works.
-    let stop = if params.engine_stop_check {
-        OneShotStop::new(&task.sampling.stop)
-    } else {
-        OneShotStop::new(&[])
-    };
+    // Always the polled generate, so a cancel always works. A chat reply's
+    // stop matches only after its reasoning, as the API matches it.
+    let mut stop = OneShotStop::for_task(task, params.engine_stop_check);
     // Without streaming, the shim decodes the last `tail_tokens` generated ids
     // per write and the check runs on that suffix decode: it is a substring of
     // the returned text (OneShotStop's input contract), unlike streamer
-    // pieces. The +16 covers a run of 0-byte (special) tokens. A draft
+    // pieces. Sized from `window_bytes` (the longest stop, and `</think>`
+    // for a chat reply). The +16 covers a run of 0-byte (special) tokens. A draft
     // model or prompt-lookup writes a whole speculative round at once
     // (up to `num_assistant_tokens` + 1 ids), so the window grows by that
     // round too, as sparse-moe's `extra_slack` does. 0 = no decode at all
@@ -207,7 +208,7 @@ pub(crate) fn run_job(
         0
     };
     let tail_tokens = if stop.is_active() && !params.stream_text {
-        stop.max_stop_bytes() + 16 + round_slack
+        stop.window_bytes() + 16 + round_slack
     } else {
         0
     };
@@ -217,7 +218,7 @@ pub(crate) fn run_job(
     let mut arm = VisibleArm::new(&task.prompt, tail_tokens);
     let mut stream = params
         .stream_text
-        .then(|| StreamText::new(&task.prompt, stop.max_stop_bytes()));
+        .then(|| StreamText::new(&task.prompt, stop.window_bytes()));
     let mut polled_tokens: u64 = 0;
     // The count when the poll first saw the cancel (this poll's tokens
     // included): `tokens - tokens_at_signal` is what ran past the signal.
@@ -257,16 +258,28 @@ pub(crate) fn run_job(
                     }
                     // On the current text, not one write late: the stop ends
                     // the generation at the write that completes it. No
-                    // memory (no `push`): a decode can rewrite earlier text,
-                    // and a running copy would keep the rewritten text.
+                    // text memory (no `push`): a decode can rewrite earlier
+                    // text, and a running copy would keep the rewritten text.
+                    // A tail from the reply's first byte decides whether it
+                    // opens in reasoning.
+                    if written.stop_tail_from_start {
+                        stop.see_reply(&written.stop_tail);
+                    }
                     !written.stop_tail.is_empty() && stop.matches_tail(&written.stop_tail)
                 }
-                None => {
-                    tail_tokens > 0
-                        && w.n_tokens > 0
-                        && arm.armed(polled_tokens as usize, w.tail)
-                        && stop.matches_tail(w.tail)
+                None if tail_tokens > 0 && w.n_tokens > 0 => {
+                    let generated = polled_tokens as usize;
+                    let armed = arm.armed(generated, w.tail);
+                    // While the window still covers every generated id, its
+                    // visible text is the reply so far.
+                    if generated <= tail_tokens {
+                        if let Some(reply) = arm.visible_reply(w.tail) {
+                            stop.see_reply(reply);
+                        }
+                    }
+                    armed && stop.matches_tail(w.tail)
                 }
+                None => false,
             };
             if hit {
                 stopped_on_match = true;
@@ -312,7 +325,7 @@ pub(crate) fn run_job(
     // stop. If it doesn't, the stop-text invariant (a window decode is a
     // substring of the final decode) broke: a detokenizer cleanup rule
     // (`clean_up_tokenization_spaces`) can rewrite text based on later tokens.
-    let stop_missing = stopped_on_match && !OneShotStop::new(&task.sampling.stop).push(&visible);
+    let stop_missing = stopped_on_match && !OneShotStop::for_task(task, true).push(&visible);
     // Prefer the tokenizer's count; fall back to perf_metrics' value.
     let completion_tokens = pipe
         .count_tokens(&visible)

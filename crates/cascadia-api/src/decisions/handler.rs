@@ -498,6 +498,7 @@ async fn run_passes(
             decision: Some(pass.readout.clone()),
             // One final chunk carrying the readout; nothing is streamed.
             client_streams: false,
+            reply_opens_in_reasoning: false,
         };
         let started = std::time::Instant::now();
         let mut stream = match runner.run_pass(task).await {

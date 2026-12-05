@@ -155,11 +155,6 @@ pub struct AppState {
     /// Special-token message framing to translate back into text delimiters
     /// (Inkling). See [`MarkerDialect`].
     pub marker_dialect: Option<MarkerDialect>,
-    /// The chat template writes a `<think>` block (Qwen3, GLM, R1-distill):
-    /// a thinking-on reply may reason, so its `stop` strings are kept from the
-    /// engine's own early stop and matched by the API on the answer only (see
-    /// `chat_completions`).
-    pub reasoning_template: bool,
     /// Pipeline readiness for `/health`. Starts `true`; a completion that fails
     /// with a 5xx (e.g. the distributed pipeline dropped a peer link) flips it
     /// `false`, a success flips it back `true` — so `/health` reflects the real
@@ -942,11 +937,6 @@ fn make_router_inner(
         engine_applies_template: cfg.engine_applies_template,
         effort_words: false,
         marker_dialect: cfg.marker_dialect.clone(),
-        reasoning_template: cfg
-            .chat_template
-            .template
-            .as_deref()
-            .is_some_and(|t| t.contains(THINK_OPEN)),
         ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         decisions: cfg.decisions.clone(),
         decision_dump,
@@ -3335,21 +3325,22 @@ async fn chat_completions(
             .into_response();
     }
     // `stop` matches the answer only, never the reasoning (see `StopMatcher`).
-    // A reply that may reason keeps its stops from the engine: an engine's own
-    // early stop (the one-shot engines' `OneShotStop`, llama-server's stop
-    // words) sees reasoning and answer as one text and would end the reply
-    // inside the reasoning. The API's matcher still ends it at the answer's
-    // stop. sycl-llama's template is not seen here, so any thinking-on reply
-    // may reason; llama-server sends that reasoning as `reasoning_content`,
-    // which never reaches the text, so the matcher sees the answer only.
-    // A marker-dialect model (Inkling) reasons even thinking off: its engine
-    // runs no stop check of its own (the CLI's `engine_stop_check`).
+    // A one-shot engine (ov-genai, sparse-moe) gets the stops and checks them
+    // itself, to end the generation early instead of running to `max_tokens`;
+    // its check (`OneShotStop`) waits for the end of the reasoning by this
+    // same rule, told by `reply_opens_in_reasoning` whether the prompt opened
+    // it (it can't see a prompt it renders itself). The API's matcher still
+    // makes the cut. sycl-llama's stops are withheld for a thinking-on reply:
+    // llama-server's stop words see reasoning and answer as one text and
+    // would end it inside the reasoning, and its template is not seen here.
+    // llama-server sends that reasoning as `reasoning_content`, which never
+    // reaches the text, so the matcher sees the answer only. A marker-dialect
+    // model (Inkling) reasons even thinking off: its engine runs no stop
+    // check of its own (the CLI's `engine_stop_check`).
     let opens_in_reasoning = reply_opens_in_reasoning(&state, &req, enable_thinking, &prompt);
     let mut sampling = req.sampling_params(&state.generation_defaults);
     let reply_stops = sampling.stop.clone();
-    if opens_in_reasoning
-        || (enable_thinking && (state.reasoning_template || state.engine_applies_template))
-    {
+    if enable_thinking && state.engine_applies_template {
         sampling.stop.clear();
     }
     let task = GenerationTask {
@@ -3388,6 +3379,7 @@ async fn chat_completions(
         decision: None,
         // A non-streamed client gets the engine's exact final text.
         client_streams: req.stream,
+        reply_opens_in_reasoning: opens_in_reasoning,
     };
 
     // Acquire a request slot before touching the engine. Contended streams
@@ -3665,6 +3657,9 @@ async fn completions(
         decision: None,
         // A non-streamed client gets the engine's exact final text.
         client_streams: req.stream,
+        // A raw prompt is never read as opening reasoning (the API's matcher
+        // here is `StopMatcher::new`).
+        reply_opens_in_reasoning: false,
     };
 
     let permit = match state.permits.clone().try_acquire_owned() {
@@ -13890,11 +13885,13 @@ level={{ effort_map[eff] }}";
         }
     }
 
-    /// A reply that may reason keeps its stops from the engine (whose own
-    /// early stop can't tell reasoning from answer); every other request
-    /// hands them over as before.
+    /// The engine gets the stops, and the task says whether the prompt opened
+    /// the reasoning, so a one-shot engine's own check waits for the answer
+    /// as the API's matcher does. Only an engine that renders the template
+    /// itself (sycl-llama, whose stop words see reasoning and answer as one
+    /// text) loses them for a thinking-on reply.
     #[tokio::test]
-    async fn stops_reach_the_engine_only_when_the_reply_cannot_reason() {
+    async fn stops_reach_the_engine_unless_it_renders_a_thinking_reply() {
         // Writes `<think>`: thinking on may reason, thinking off renders the
         // closed empty block.
         const THINKING: &str = "{{ messages[0].content }}\
@@ -13904,25 +13901,27 @@ level={{ effort_map[eff] }}";
         const PLAIN: &str = "{{ messages[0].content }}";
         let stop = serde_json::json!({"stop": ["5"]});
         let off = serde_json::json!({"stop": ["5"], "enable_thinking": false});
-        // The last field: the engine renders the template (sycl-llama), so
-        // any thinking-on reply may reason.
-        for (chat, extra, template, kept, engine_renders) in [
-            (true, &stop, Some(THINKING), false, false),
-            (true, &off, Some(THINKING), true, false),
-            (true, &off, Some(OPENS), false, false),
-            (true, &stop, Some(PLAIN), true, false),
-            (true, &stop, None, true, false),
-            (false, &stop, Some(THINKING), true, false),
-            (true, &stop, Some(PLAIN), false, true),
-            (true, &off, Some(PLAIN), true, true),
-            (false, &stop, Some(PLAIN), true, true),
+        // `engine_renders`: the engine renders the template (sycl-llama).
+        // `kept`: the engine gets the stops; `opens`: the task's
+        // `reply_opens_in_reasoning`.
+        for (chat, extra, template, engine_renders, kept, opens) in [
+            (true, &stop, Some(THINKING), false, true, false),
+            (true, &off, Some(THINKING), false, true, false),
+            (true, &stop, Some(OPENS), false, true, true),
+            (true, &off, Some(OPENS), false, true, true),
+            (true, &stop, Some(PLAIN), false, true, false),
+            (true, &stop, None, false, true, false),
+            (false, &stop, Some(THINKING), false, true, false),
+            (false, &stop, Some(OPENS), false, true, false),
+            (true, &stop, Some(PLAIN), true, false, false),
+            (true, &off, Some(PLAIN), true, true, false),
+            (false, &stop, Some(PLAIN), true, true, false),
         ] {
             let t = captured_task_templated(chat, extra.clone(), template, engine_renders).await;
             let want: Vec<String> = if kept { vec!["5".into()] } else { vec![] };
-            assert_eq!(
-                t.sampling.stop, want,
-                "chat={chat} {extra} {template:?} engine_renders={engine_renders}"
-            );
+            let at = format!("chat={chat} {extra} {template:?} engine_renders={engine_renders}");
+            assert_eq!(t.sampling.stop, want, "{at}");
+            assert_eq!(t.reply_opens_in_reasoning, opens, "{at}");
         }
     }
 

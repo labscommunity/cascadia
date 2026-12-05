@@ -3737,6 +3737,79 @@ mod tests {
         (out, consumed)
     }
 
+    /// [`run_stateful`] for a chat reply (`messages` set): `opens` is the
+    /// task's `reply_opens_in_reasoning`.
+    fn run_stateful_chat(
+        toks: &[&str],
+        stops: &[&str],
+        opens: bool,
+        stream: bool,
+    ) -> (Vec<Chunk>, usize) {
+        let st = Arc::new(Mutex::new(StatefulState::default()));
+        st.lock().unwrap().pieces = pieces(toks);
+        let mut e = stateful_engine_with(&st, |b| {
+            b.with_engine_stop_check(true).stream_writes(stream)
+        });
+        let mut t = stop_task("t1", 64, stops);
+        t.prompt = "<|user|>count<|assistant|>".into();
+        t.messages = vec![cascadia_types::ChatTurn {
+            role: "user".into(),
+            content: "count".into(),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        }];
+        t.reply_opens_in_reasoning = opens;
+        e.submit(t).unwrap();
+        let out = until_final(&mut e);
+        let consumed = st.lock().unwrap().consumed;
+        (out, consumed)
+    }
+
+    /// A chat reply's stop inside the reasoning does not end the generation,
+    /// streaming or not; the first one after `</think>` does.
+    #[test]
+    fn stateful_chat_stop_waits_for_the_end_of_the_reasoning() {
+        let toks = ["<think>", "1", "\n", "2", "</think>", "a", "\n", "b"];
+        for stream in MODES {
+            let (c, consumed) = run_stateful_chat(&toks, &["\n"], false, stream);
+            assert_eq!(consumed, 7, "{stream}");
+            assert_eq!(joined(&c), "<think>1\n2</think>a\n", "{stream}");
+            assert_eq!(c.last().unwrap().finish_reason, Some(FinishReason::Stop));
+        }
+    }
+
+    /// The prompt opened the reasoning: no `<think>` in the reply, and the
+    /// stop still waits for `</think>`; without the flag the same text is
+    /// answer from its first byte.
+    #[test]
+    fn stateful_chat_prompt_opened_reasoning() {
+        let toks = ["1", "\n", "</think>", "a", "\n", "b"];
+        for stream in MODES {
+            assert_eq!(
+                run_stateful_chat(&toks, &["\n"], true, stream).1,
+                5,
+                "{stream}"
+            );
+            assert_eq!(
+                run_stateful_chat(&toks, &["\n"], false, stream).1,
+                2,
+                "{stream}"
+            );
+        }
+    }
+
+    /// A reasoning that never closes is never stopped by the engine.
+    #[test]
+    fn stateful_chat_unclosed_reasoning_runs_to_the_end() {
+        let mut toks = vec!["<think>"];
+        toks.extend(std::iter::repeat_n("\n", 30));
+        for stream in MODES {
+            let (_, consumed) = run_stateful_chat(&toks, &["\n"], false, stream);
+            assert_eq!(consumed, toks.len(), "{stream}");
+        }
+    }
+
     /// The text before the first `stop`: what the API's cut leaves.
     fn cut_at<'a>(text: &'a str, stop: &str) -> &'a str {
         text.split(stop).next().unwrap_or(text)

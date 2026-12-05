@@ -3510,6 +3510,7 @@ async fn cmd_worker(args: WorkerArgs) -> Result<()> {
             decision: None,
             // Printed chunk by chunk as it arrives.
             client_streams: true,
+            reply_opens_in_reasoning: false,
         };
         // `generate_async`, not `generate`: this loop runs on the tokio
         // runtime, and the sync path would block a worker on the engine

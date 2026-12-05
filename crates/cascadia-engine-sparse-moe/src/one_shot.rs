@@ -12,7 +12,7 @@
 use std::sync::Arc;
 
 use cascadia_engine::{InflightCancel, OneShotStop, VisibleArm};
-use cascadia_types::{Chunk, FinishReason, TaskId};
+use cascadia_types::{Chunk, FinishReason, GenerationTask, TaskId};
 use tracing::warn;
 
 /// Ids decoded past the longest stop's byte length, so a run of 0-byte
@@ -51,15 +51,20 @@ pub(crate) enum PollEnd {
 
 /// The `should_stop` decision of one task, generic over the runner's id type.
 ///
-/// [`Self::should_stop`] is true once the task is cancelled, or (with the
-/// check on and a stop active) once a decode of the last
-/// `max_stop_bytes() + TAIL_SLACK_IDS + extra_slack` generated ids holds a
+/// [`Self::should_stop`] is true once the task is cancelled, or (with a stop
+/// active) once a decode of the last
+/// `window_bytes() + TAIL_SLACK_IDS + extra_slack` generated ids holds a
 /// stop. `extra_slack` is how many ids one poll interval can add beyond one
 /// (a speculative round: `draft_k + 1`), so they can't push a stop out of the
 /// window; 0 for a runner polled per token. `decode`
 /// must use the tokenizer and options of the engine's final decode: a decode of
 /// a suffix of the ids is then a substring of the final text (OneShotStop's
 /// input contract). With no active stop nothing is decoded.
+///
+/// A chat reply's stop ([`OneShotStop::for_task`]) matches only after the
+/// reasoning: while the window still covers every generated id, its visible
+/// text is the reply so far and decides whether the reply opens with
+/// `<think>` ([`OneShotStop::see_reply`]).
 pub(crate) struct OneShotPoll<'a, T> {
     inflight: &'a InflightCancel,
     stop: OneShotStop,
@@ -72,20 +77,16 @@ pub(crate) struct OneShotPoll<'a, T> {
 }
 
 impl<'a, T> OneShotPoll<'a, T> {
+    /// `stop`: the task's check, [`OneShotStop::for_task`] (none with the
+    /// engine's `engine_stop_check` off).
     pub(crate) fn new(
         inflight: &'a InflightCancel,
-        stops: &[String],
-        engine_stop_check: bool,
+        stop: OneShotStop,
         extra_slack: usize,
         decode: impl Fn(&[T]) -> Option<String> + 'a,
     ) -> Self {
-        let stop = if engine_stop_check {
-            OneShotStop::new(stops)
-        } else {
-            OneShotStop::new(&[])
-        };
         let window = if stop.is_active() {
-            stop.max_stop_bytes() + TAIL_SLACK_IDS + extra_slack
+            stop.window_bytes() + TAIL_SLACK_IDS + extra_slack
         } else {
             0
         };
@@ -121,7 +122,13 @@ impl<'a, T> OneShotPoll<'a, T> {
         if self.window > 0 && !generated.is_empty() {
             let tail = &generated[generated.len().saturating_sub(self.window)..];
             if let Some(text) = (self.decode)(tail) {
-                if self.arm.armed(generated.len(), &text) && self.stop.matches_tail(&text) {
+                let armed = self.arm.armed(generated.len(), &text);
+                if generated.len() <= self.window {
+                    if let Some(reply) = self.arm.visible_reply(&text) {
+                        self.stop.see_reply(reply);
+                    }
+                }
+                if armed && self.stop.matches_tail(&text) {
                     self.ended = Some(PollEnd::Stopped);
                     return true;
                 }
@@ -136,18 +143,18 @@ impl<'a, T> OneShotPoll<'a, T> {
     }
 }
 
-/// After an engine stop: warns when the returned text holds no stop. The check
-/// armed only on text that text keeps, so this means the stop-text invariant
-/// broke (a detokenizer cleanup rule rewrote text based on later tokens); the
-/// hardware check fails on that line.
-pub(crate) fn check_text_after_stop(task_id: &TaskId, stops: &[String], text: &str) {
-    if !has_stop(stops, text) {
-        warn_d8_invariant(task_id);
+/// After an engine stop: warns when the returned text holds no stop (in its
+/// answer, for a chat reply). The check armed only on text that text keeps, so
+/// this means the stop-text invariant broke (a detokenizer cleanup rule
+/// rewrote text based on later tokens); the hardware check fails on that line.
+pub(crate) fn check_text_after_stop(task: &GenerationTask, text: &str) {
+    if !has_stop(task, text) {
+        warn_d8_invariant(&task.task_id);
     }
 }
 
-fn has_stop(stops: &[String], text: &str) -> bool {
-    OneShotStop::new(stops).push(text)
+fn has_stop(task: &GenerationTask, text: &str) -> bool {
+    OneShotStop::for_task(task, true).push(text)
 }
 
 fn warn_d8_invariant(task_id: &TaskId) {
@@ -171,11 +178,34 @@ mod tests {
         s.iter().map(|s| s.to_string()).collect()
     }
 
+    /// The check of a prompt-only task (no reasoning gate) with `stops`.
+    fn raw_stop(stops: &[String], check: bool) -> OneShotStop {
+        let mut t = GenerationTask::new("t", "p");
+        t.sampling.stop = stops.to_vec();
+        OneShotStop::for_task(&t, check)
+    }
+
+    /// The check of a chat reply with `stops`; `opens`: the prompt opened the
+    /// reasoning.
+    fn chat_stop(stops_: &[&str], opens: bool) -> OneShotStop {
+        let mut t = GenerationTask::new("t", "<|user|>count<|assistant|>");
+        t.sampling.stop = stops(stops_);
+        t.messages = vec![cascadia_types::ChatTurn {
+            role: "user".into(),
+            content: "count".into(),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        }];
+        t.reply_opens_in_reasoning = opens;
+        OneShotStop::for_task(&t, true)
+    }
+
     #[test]
     fn no_stop_and_no_cancel_never_stops_and_never_decodes() {
         let h = InflightCancel::new();
         let calls = std::cell::Cell::new(0);
-        let mut p = OneShotPoll::new(&h, &[], true, 0, |ids: &[u32]| {
+        let mut p = OneShotPoll::new(&h, raw_stop(&[], true), 0, |ids: &[u32]| {
             calls.set(calls.get() + 1);
             Some(letters(ids))
         });
@@ -192,7 +222,7 @@ mod tests {
         let h = InflightCancel::new();
         let id = TaskId::from("t");
         assert!(!h.begin(&id));
-        let mut p = OneShotPoll::new(&h, &stops(&["zz"]), true, 0, |ids: &[u32]| {
+        let mut p = OneShotPoll::new(&h, raw_stop(&stops(&["zz"]), true), 0, |ids: &[u32]| {
             Some(letters(ids))
         });
         assert!(!p.should_stop(&[0, 1]));
@@ -209,7 +239,7 @@ mod tests {
         let id = TaskId::from("t");
         h.begin(&id);
         h.cancel(&id);
-        let mut p = OneShotPoll::new(&h, &[], true, 0, |_: &[i64]| None);
+        let mut p = OneShotPoll::new(&h, raw_stop(&[], true), 0, |_: &[i64]| None);
         assert!(p.should_stop(&[]));
     }
 
@@ -217,7 +247,7 @@ mod tests {
     fn a_stop_in_the_decoded_tail_stops() {
         let h = InflightCancel::new();
         // "cd" = ids [2, 3].
-        let mut p = OneShotPoll::new(&h, &stops(&["cd"]), true, 0, |ids: &[u32]| {
+        let mut p = OneShotPoll::new(&h, raw_stop(&stops(&["cd"]), true), 0, |ids: &[u32]| {
             Some(letters(ids))
         });
         assert!(!p.should_stop(&[0]));
@@ -231,10 +261,15 @@ mod tests {
     fn the_window_is_the_longest_stop_plus_slack() {
         let h = InflightCancel::new();
         let seen = std::cell::RefCell::new(Vec::new());
-        let mut p = OneShotPoll::new(&h, &stops(&["x", "abc"]), true, 0, |ids: &[u32]| {
-            seen.borrow_mut().push(ids.len());
-            Some(letters(ids))
-        });
+        let mut p = OneShotPoll::new(
+            &h,
+            raw_stop(&stops(&["x", "abc"]), true),
+            0,
+            |ids: &[u32]| {
+                seen.borrow_mut().push(ids.len());
+                Some(letters(ids))
+            },
+        );
         let ids: Vec<u32> = vec![25; 100];
         assert!(!p.should_stop(&ids));
         assert_eq!(*seen.borrow(), vec![3 + TAIL_SLACK_IDS]);
@@ -247,10 +282,15 @@ mod tests {
     fn extra_slack_widens_the_window() {
         let h = InflightCancel::new();
         let seen = std::cell::RefCell::new(Vec::new());
-        let mut p = OneShotPoll::new(&h, &stops(&["abc"]), true, 4 + 1, |ids: &[u32]| {
-            seen.borrow_mut().push(ids.len());
-            Some(letters(ids))
-        });
+        let mut p = OneShotPoll::new(
+            &h,
+            raw_stop(&stops(&["abc"]), true),
+            4 + 1,
+            |ids: &[u32]| {
+                seen.borrow_mut().push(ids.len());
+                Some(letters(ids))
+            },
+        );
         assert!(!p.should_stop(&[25; 100]));
         assert_eq!(*seen.borrow(), vec![3 + TAIL_SLACK_IDS + 5]);
     }
@@ -259,7 +299,7 @@ mod tests {
     fn a_stop_pushed_out_of_the_window_is_missed() {
         // Only latency: the API still cuts at the end.
         let h = InflightCancel::new();
-        let mut p = OneShotPoll::new(&h, &stops(&["a"]), true, 0, |ids: &[u32]| {
+        let mut p = OneShotPoll::new(&h, raw_stop(&stops(&["a"]), true), 0, |ids: &[u32]| {
             Some(letters(ids))
         });
         let mut ids = vec![0u32];
@@ -272,7 +312,7 @@ mod tests {
         let h = InflightCancel::new();
         let id = TaskId::from("t");
         h.begin(&id);
-        let mut p = OneShotPoll::new(&h, &stops(&["cd"]), false, 0, |ids: &[u32]| {
+        let mut p = OneShotPoll::new(&h, raw_stop(&stops(&["cd"]), false), 0, |ids: &[u32]| {
             Some(letters(ids))
         });
         assert!(!p.should_stop(&[2, 3]));
@@ -283,16 +323,19 @@ mod tests {
     #[test]
     fn a_failed_decode_is_no_match() {
         let h = InflightCancel::new();
-        let mut p = OneShotPoll::new(&h, &stops(&["cd"]), true, 0, |_: &[u32]| None);
+        let mut p = OneShotPoll::new(&h, raw_stop(&stops(&["cd"]), true), 0, |_: &[u32]| None);
         assert!(!p.should_stop(&[2, 3]));
     }
 
     #[test]
     fn a_replacement_char_stop_is_never_checked() {
         let h = InflightCancel::new();
-        let mut p = OneShotPoll::new(&h, &stops(&["\u{FFFD}"]), true, 0, |_: &[u32]| {
-            Some("\u{FFFD}".to_string())
-        });
+        let mut p = OneShotPoll::new(
+            &h,
+            raw_stop(&stops(&["\u{FFFD}"]), true),
+            0,
+            |_: &[u32]| Some("\u{FFFD}".to_string()),
+        );
         assert!(!p.should_stop(&[1]));
     }
 
@@ -302,7 +345,8 @@ mod tests {
     fn k26_answer(prompt: &str, toks: &[&str], stops_: &[&str], check: bool) -> (String, usize) {
         let h = InflightCancel::new();
         let decode = |ids: &[u32]| Some(ids.iter().map(|&i| toks[i as usize]).collect::<String>());
-        let mut p = OneShotPoll::new(&h, &stops(stops_), check, 0, decode).with_visible_arm(prompt);
+        let mut p = OneShotPoll::new(&h, raw_stop(&stops(stops_), check), 0, decode)
+            .with_visible_arm(prompt);
         let mut ids: Vec<u32> = Vec::new();
         for i in 0..toks.len() as u32 {
             ids.push(i);
@@ -356,5 +400,81 @@ mod tests {
         assert_eq!(n, toks.len());
         assert_eq!(on, "x y x z");
         assert_eq!(on, k26_answer(&prompt, &toks, &["x"], false).0);
+    }
+
+    /// A chat reply over a token table, polled per id as the runner does:
+    /// how many ids ran when the engine stopped on a match, `None` for no stop.
+    fn chat_run(toks: &[&str], stops_: &[&str], opens: bool) -> Option<usize> {
+        let h = InflightCancel::new();
+        let decode = |ids: &[u32]| Some(ids.iter().map(|&i| toks[i as usize]).collect::<String>());
+        let mut p = OneShotPoll::new(&h, chat_stop(stops_, opens), 0, decode)
+            .with_visible_arm("<|user|>count<|assistant|>");
+        let mut ids: Vec<u32> = Vec::new();
+        for i in 0..toks.len() as u32 {
+            ids.push(i);
+            if p.should_stop(&ids) {
+                assert!(p.stopped_on_match());
+                return Some(ids.len());
+            }
+        }
+        None
+    }
+
+    /// The window covers `</think>` whole even for a one-byte stop.
+    #[test]
+    fn a_chat_window_covers_the_close() {
+        let h = InflightCancel::new();
+        let seen = std::cell::RefCell::new(Vec::new());
+        let mut p = OneShotPoll::new(&h, chat_stop(&["x"], false), 0, |ids: &[u32]| {
+            seen.borrow_mut().push(ids.len());
+            Some(letters(ids))
+        });
+        assert!(!p.should_stop(&[25; 100]));
+        assert_eq!(*seen.borrow(), vec!["</think>".len() + TAIL_SLACK_IDS]);
+    }
+
+    #[test]
+    fn a_chat_stop_in_the_reasoning_runs_on_to_the_answer() {
+        let toks = ["<think>", "1", "\n", "2", "</think>", "a", "\n", "b"];
+        assert_eq!(chat_run(&toks, &["\n"], false), Some(7));
+        // No reasoning: the first stop ends it.
+        let toks = ["1", "\n", "2"];
+        assert_eq!(chat_run(&toks, &["\n"], false), Some(2));
+    }
+
+    #[test]
+    fn a_chat_prompt_that_opened_the_reasoning() {
+        let toks = ["1", "\n", "</think>", "a", "\n", "b"];
+        assert_eq!(chat_run(&toks, &["\n"], true), Some(5));
+        // The same text from a prompt that did not open it is answer.
+        assert_eq!(chat_run(&toks, &["\n"], false), Some(2));
+    }
+
+    #[test]
+    fn a_chat_reasoning_that_never_closes_never_stops() {
+        let mut toks = vec!["<think>"];
+        toks.extend(std::iter::repeat_n("\n", 60));
+        assert_eq!(chat_run(&toks, &["\n"], false), None);
+    }
+
+    /// Reasoning longer than the window: the close is found in a later
+    /// window, and the answer's stop long after it scrolled out still ends it.
+    #[test]
+    fn a_chat_close_and_stop_past_the_window() {
+        let mut toks = vec!["<think>"];
+        toks.extend(std::iter::repeat_n("\n", 40));
+        toks.extend(["</think>", "a"]);
+        toks.extend(std::iter::repeat_n("y", 40));
+        toks.extend(["\n", "z"]);
+        assert_eq!(chat_run(&toks, &["\n"], false), Some(toks.len() - 1));
+    }
+
+    /// A stop that starts in the reasoning and ends after `</think>`.
+    #[test]
+    fn a_chat_stop_straddling_the_close_is_not_matched() {
+        let toks = ["<think>", "x", "</think>", "a", "b"];
+        assert_eq!(chat_run(&toks, &["k>a"], false), None);
+        let toks = ["<think>", "x", "</think>", "a", "b", " k>a"];
+        assert_eq!(chat_run(&toks, &["k>a"], false), Some(6));
     }
 }
