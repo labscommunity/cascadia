@@ -28,6 +28,12 @@ use cascadia_types::{
 use futures::stream;
 use tracing::{info, warn};
 
+/// GenAI 2026.5's `GenerationConfig::validate()` rejects more draft tokens per
+/// round, at generate time; refuse them at load on every SDK instead (older ones
+/// drafted that many, which never pays off). Only with a draft model: without
+/// one `--spec-k` is ignored.
+const MAX_SPECULATIVE_K: u32 = 100;
+
 #[derive(Default)]
 pub struct OvGenaiBuilder {
     pub model_path: String,
@@ -222,6 +228,13 @@ impl Builder for OvGenaiBuilder {
                  GenerationConfig.num_assistant_tokens). Use one."
                     .into(),
             ));
+        }
+        if self.draft_model_path.is_some() && self.speculative_k > MAX_SPECULATIVE_K {
+            return Err(EngineError::InvalidConfig(format!(
+                "--spec-k {} is above the limit of {MAX_SPECULATIVE_K} draft tokens per round \
+                 (GenerationConfig.num_assistant_tokens)",
+                self.speculative_k
+            )));
         }
         if self.continuous_batching.is_some()
             && (self.draft_model_path.is_some() || self.prompt_lookup_ngram > 0)
@@ -1733,6 +1746,33 @@ mod tests {
         let shard = ShardSpec::single_stage("model", "CPU");
         let res = b.load(shard).await;
         assert!(matches!(res, Err(EngineError::InvalidConfig(_))));
+    }
+
+    #[tokio::test]
+    async fn rejects_spec_k_above_limit() {
+        let mut b = OvGenaiBuilder::new("/missing", "CPU").with_draft("/draft/missing", "CPU", 101);
+        let err = b
+            .load(ShardSpec::single_stage("model", "CPU"))
+            .await
+            .err()
+            .expect("must reject");
+        let msg = err.to_string();
+        assert!(
+            matches!(err, EngineError::InvalidConfig(_))
+                && msg.contains("--spec-k 101")
+                && msg.contains("100"),
+            "{msg}"
+        );
+
+        // At the limit, or with no draft model to use it, it passes this check and fails later
+        // on the missing model.
+        let mut b = OvGenaiBuilder::new("/missing", "CPU").with_draft("/draft/missing", "CPU", 100);
+        let res = b.load(ShardSpec::single_stage("model", "CPU")).await;
+        assert!(matches!(res, Err(EngineError::ModelNotFound(_))));
+        let mut b = OvGenaiBuilder::new("/missing", "CPU");
+        b.speculative_k = 101;
+        let res = b.load(ShardSpec::single_stage("model", "CPU")).await;
+        assert!(matches!(res, Err(EngineError::ModelNotFound(_))));
     }
 
     #[tokio::test]
