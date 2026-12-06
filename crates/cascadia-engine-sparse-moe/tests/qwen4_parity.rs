@@ -54,6 +54,22 @@ fn find_python_with_torch() -> Option<PathBuf> {
     None
 }
 
+/// Python with torch for the reference export, or `None` to skip the test.
+/// With `CASCADIA_REQUIRE_TORCH_PARITY=1` (set in CI) a missing torch fails
+/// the test instead, so the parity suite cannot pass by skipping.
+fn torch_python_or_skip(test: &str) -> Option<PathBuf> {
+    let py = find_python_with_torch();
+    if py.is_none() {
+        assert!(
+            std::env::var("CASCADIA_REQUIRE_TORCH_PARITY").as_deref() != Ok("1"),
+            "{test}: CASCADIA_REQUIRE_TORCH_PARITY=1 but no python with torch+safetensors+numpy \
+             (set CASCADIA_TEST_PYTHON)"
+        );
+        eprintln!("skipping {test}: no python with torch+safetensors+numpy");
+    }
+    py
+}
+
 fn export_tiny_fixture(dir: &Path, ple_format: &str, experts_format: &str) -> Option<TinyRef> {
     let py = find_python_with_torch()?;
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/export_qwen4.py");
@@ -85,10 +101,13 @@ fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
 
 #[test]
 fn qwen4_tiny_matches_pytorch_reference_dense_and_sparse_across_ple_formats() {
-    let Some(_) = find_python_with_torch() else {
-        eprintln!("skipping qwen4 reference parity test: no python with torch+safetensors");
+    if torch_python_or_skip(
+        "qwen4_tiny_matches_pytorch_reference_dense_and_sparse_across_ple_formats",
+    )
+    .is_none()
+    {
         return;
-    };
+    }
 
     for ple_fmt in ["bf16", "int8", "int4"] {
         let tmp = tempfile::tempdir().unwrap();
@@ -140,9 +159,11 @@ fn qwen4_tiny_matches_pytorch_reference_dense_and_sparse_across_ple_formats() {
 
 #[test]
 fn qwen4_two_stage_pipeline_matches_single_stage_with_zero_ple_on_stage1() {
-    let Some(_) = find_python_with_torch() else {
+    if torch_python_or_skip("qwen4_two_stage_pipeline_matches_single_stage_with_zero_ple_on_stage1")
+        .is_none()
+    {
         return;
-    };
+    }
     let tmp = tempfile::tempdir().unwrap();
     let ref_data = export_tiny_fixture(tmp.path(), "int4", "int4_bin").unwrap();
 
@@ -314,9 +335,9 @@ async fn qwen4_two_rank_over_real_tcp_transport_matches_reference() {
     use std::sync::Arc;
     use tokio::sync::Mutex;
 
-    let Some(_) = find_python_with_torch() else {
+    if torch_python_or_skip("qwen4_two_rank_over_real_tcp_transport_matches_reference").is_none() {
         return;
-    };
+    }
     let tmp = tempfile::tempdir().unwrap();
     let ref_data = export_tiny_fixture(tmp.path(), "int4", "bf16_st").unwrap();
 
@@ -425,10 +446,9 @@ async fn qwen4_two_rank_over_real_tcp_transport_matches_reference() {
 
 #[test]
 fn qwen4_batched_prefill_matches_per_token_prefill_bit_exact() {
-    let Some(_) = find_python_with_torch() else {
-        eprintln!("SKIP: python3 with torch+safetensors not available");
+    if torch_python_or_skip("qwen4_batched_prefill_matches_per_token_prefill_bit_exact").is_none() {
         return;
-    };
+    }
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("tiny_batch_vs_tok");
     let Some(ref_data) = export_tiny_fixture(&dir, "int4", "int4_bin") else {
@@ -472,10 +492,11 @@ fn qwen4_batched_prefill_matches_per_token_prefill_bit_exact() {
 
 #[test]
 fn qwen4_int4_shells_batched_is_bit_exact_and_matches_bf16_reference() {
-    let Some(_) = find_python_with_torch() else {
-        eprintln!("SKIP: python3 with torch+safetensors not available");
+    if torch_python_or_skip("qwen4_int4_shells_batched_is_bit_exact_and_matches_bf16_reference")
+        .is_none()
+    {
         return;
-    };
+    }
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("tiny_int4_shells");
     let Some(ref_data) = export_tiny_fixture(&dir, "int4", "int4_bin") else {
