@@ -330,7 +330,12 @@ def _ref_forward(
         sh = F.linear(F.silu(F.linear(mixed_m, m["sh_g"])) * F.linear(mixed_m, m["sh_u"]), m["sh_d"])
         sh = torch.sigmoid(F.linear(mixed_m, m["sh_gate"])) * sh
         r_probs = F.softmax(F.linear(mixed_m, m["router"]), dim=-1, dtype=torch.float32)
-        tk_w, tk_i = torch.topk(r_probs, cfg["num_experts_per_tok"], dim=-1)
+        # The bf16 router linear yields exactly tied logits, and torch.topk breaks
+        # ties in an implementation-defined order. A stable descending sort keeps
+        # tied experts in id order (lowest id first), the engine's tie rule.
+        tk_w, tk_i = torch.sort(r_probs, dim=-1, descending=True, stable=True)
+        tk_w = tk_w[..., : cfg["num_experts_per_tok"]]
+        tk_i = tk_i[..., : cfg["num_experts_per_tok"]]
         tk_w = (tk_w / tk_w.sum(dim=-1, keepdim=True)).to(torch.bfloat16)
         routed = torch.zeros_like(mixed_m)
         for t in range(T):
