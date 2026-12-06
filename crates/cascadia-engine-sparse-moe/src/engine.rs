@@ -29,6 +29,7 @@ use tokenizers::Tokenizer;
 use tokio::sync::Mutex as TokioMutex;
 use tracing::{info, warn};
 
+use crate::dist::{close_injected_links_on_latch, reattach_target};
 use crate::dist::{
     forward_reset, recv_forward_batch_body_server, recv_forward_body_server, recv_key_body_server,
     recv_kind_client, recv_kind_server, recv_stream_close_body_server,
@@ -559,6 +560,94 @@ impl Builder for SparseMoEBuilder {
         Ok(())
     }
 
+    /// Issue #76: wire this stage up with already-connected byte streams instead
+    /// of dialing/listening. Mirrors `connect`'s three roles — an expert worker
+    /// accepts the driver's one link; an expert-parallel driver takes one link
+    /// per worker and runs as a single stage; a plain pipeline stage takes its
+    /// upstream/downstream per rank/total. `configure_listen` is ignored on this
+    /// path — the streams arrive connected. Streams must satisfy the contract on
+    /// `cascadia_transport::InjectedStream`.
+    async fn connect_streams(&mut self, links: cascadia_engine::StreamLinks) -> EngineResult<()> {
+        // ---- Expert worker: one injected link from the driver, no pipeline. ----
+        if let Some((index, count)) = self.config.ep_worker {
+            // Same guard `connect` enforces in its expert-worker branch: a
+            // worker is never also a pipeline stage or a driver.
+            if self.config.total > 1 || !self.config.ep_workers.is_empty() {
+                return Err(EngineError::InvalidConfig(
+                    "an expert worker cannot also be a pipeline stage or a driver".into(),
+                ));
+            }
+            cascadia_engine::check_connect_streams(
+                cascadia_engine::LinkShape::ep_driver(),
+                &links,
+            )?;
+            let driver = links.ep_driver.ok_or_else(|| {
+                EngineError::Backend("connect_streams: validated ep_driver link missing".into())
+            })?;
+            info!(index, count, "expert worker: driver stream injected");
+            self.ep_server = Some(Arc::new(TokioMutex::new(ActivationServer::from_stream(
+                driver,
+            ))));
+            return Ok(());
+        }
+        // ---- Expert-parallel driver: one injected link per worker, in order. ----
+        if !self.config.ep_workers.is_empty() {
+            // Same guard `connect` enforces in its expert-parallel driver
+            // branch: the driver runs as a single stage (`--total 1`); for
+            // total == 1 there are no pipeline links, so the stage shape
+            // carries only `ep_workers`.
+            if self.config.total > 1 {
+                return Err(EngineError::InvalidConfig(
+                    "--ep-workers runs the driver as a single stage (--total 1)".into(),
+                ));
+            }
+            cascadia_engine::check_connect_streams(
+                cascadia_engine::LinkShape::ep_workers(self.config.ep_workers.len()),
+                &links,
+            )?;
+            for (i, stream) in links.ep_workers.into_iter().enumerate() {
+                let stream = stream.ok_or_else(|| {
+                    EngineError::Backend(format!(
+                        "connect_streams: validated ep_workers[{i}] link missing"
+                    ))
+                })?;
+                info!(worker = i, "expert worker stream injected");
+                self.ep_clients
+                    .push(Arc::new(TokioMutex::new(ActivationClient::from_stream(
+                        stream,
+                    ))));
+            }
+            return Ok(());
+        }
+        // ---- Plain pipeline stage. ----
+        // Role from rank/total exactly as the CLI derives its PeerLayout
+        // (cascadia-cli/src/lib.rs): a single stage has no peers; otherwise
+        // upstream iff not rank 0, downstream iff not the last rank.
+        let total = self.config.total;
+        let (stage_upstream, stage_downstream) = if total <= 1 {
+            (false, false)
+        } else {
+            let rank = self.config.rank.min(total - 1);
+            (rank != 0, rank != total - 1)
+        };
+        cascadia_engine::check_connect_streams(
+            cascadia_engine::LinkShape::pipeline(stage_upstream, stage_downstream),
+            &links,
+        )?;
+        // Pre-connected: no bind, no dial, no accept. Store each handle where
+        // `connect` stores its TCP one, so `build()` sees an identical state.
+        if let Some(up) = links.upstream {
+            self.transport.upstream =
+                Some(Arc::new(TokioMutex::new(ActivationServer::from_stream(up))));
+        }
+        if let Some(down) = links.downstream {
+            self.transport.downstream = Some(Arc::new(TokioMutex::new(
+                ActivationClient::from_stream(down),
+            )));
+        }
+        Ok(())
+    }
+
     async fn load(&mut self, shard: ShardSpec) -> EngineResult<LoadStream> {
         crate::init_thread_pool();
         let mut plugin = PluginConfig::new();
@@ -970,7 +1059,11 @@ impl Builder for SparseMoEBuilder {
                 total,
                 // No per-rank KV-prefix cache on this family yet (follow-up).
                 None,
-            );
+            )
+            // Issue #76: the EP driver's worker links — the same Arcs `load`
+            // handed `EpClient::new` — so reattach_streams can swap a dead
+            // worker's stream in place. Empty when not an EP driver.
+            .with_ep_links(self.ep_clients.clone());
             // `CASCADIA_STREAMS=N`: decode up to N requests together, on a
             // single stage or across the pipeline. Every rank must set the
             // same N. Off by default.
@@ -1154,50 +1247,16 @@ impl Builder for SparseMoEBuilder {
                 );
             }
         }
-        // Snapshot the holder mirror before the struct literal moves `runner` / `kv_prefix_cache`
-        // (fingerprint()/capacity() are `&self`; the struct-literal field shorthands below would
-        // otherwise move them first).
-        #[cfg(feature = "kv_coord")]
-        let kv_share = std::sync::Arc::new(std::sync::Mutex::new(
-            crate::kv_coordination::SparseHolderState::new(
-                kv_prefix_cache.capacity(),
-                runner.fingerprint(),
-            ),
-        ));
-        Ok(Box::new(SparseMoEEngine {
+        Ok(Box::new(SparseMoEEngine::new(
             runner,
-            tokenizer: self.tokenizer,
-            pending: VecDeque::new(),
-            peer_disconnected: false,
-            upstream_seen: false,
-            frame_kind: None,
-            transport: self.transport,
+            self.tokenizer,
+            self.transport,
             runtime_handle,
             rank,
             total,
-            last_rank_history: Vec::new(),
-            last_rank_rng: 0,
-            last_rank_rng_seeded: false,
             spec_decode_k,
             kv_prefix_cache,
-            #[cfg(feature = "kv_coord")]
-            kv_offers: crate::kv_coordination::KvOfferStash::new(
-                crate::kv_coordination::KV_MAX_OFFERS,
-                crate::kv_coordination::KV_MAX_OFFER_BYTES,
-                crate::kv_prefix_cache::KvSnapshot::approx_bytes,
-            ),
-            #[cfg(feature = "kv_coord")]
-            kv_capture: std::collections::HashMap::new(),
-            #[cfg(feature = "kv_coord")]
-            kv_downstream: std::collections::HashMap::new(),
-            #[cfg(feature = "kv_coord")]
-            kv_share,
-            #[cfg(feature = "kv_coord")]
-            kv_handoff_mailbox: std::sync::Arc::new(
-                cascadia_engine::kv_handoff::KvHandoffMailbox::new(),
-            ),
-            active: None,
-        }))
+        )))
     }
 }
 
@@ -1406,7 +1465,9 @@ fn classify_worker_recv(
 /// disconnect as a connection-fatal `Err` this call: yes exactly once, on the
 /// first step after the link drops. After that the one-shot is spent so a
 /// re-poll (the relay loop has already exited on the first one) doesn't flood.
-/// Workers never report: they re-link in place. Pure, for testing.
+/// Workers never use it: over TCP/UDS they re-link in place, and over injected
+/// links (#76) they report every step instead (see `worker_step`). Pure, for
+/// testing.
 fn worker_should_report_disconnect(peer_disconnected: bool, already_reported: bool) -> bool {
     peer_disconnected && !already_reported
 }
@@ -1533,6 +1594,27 @@ fn relink_worker_step(
     }
 }
 
+/// A worker rank's `step()` result over an injected upstream (#76), once its
+/// frame (if any) is served. Nothing re-links an injected link in place (the
+/// embedder owns it and re-attaches a fresh one), so while the upstream link is
+/// latched dead every step returns the same connection-fatal `Err`, at once and
+/// without serving or sleeping. The relay loop (`run_relay_loop`, a worker's
+/// only driver) parks on it until a re-attach; a wake with the link still dead
+/// (a rejected re-attach) gets the error again and parks again, instead of
+/// backing off under the engine lock and returning `Ok(empty)` forever. TCP/UDS
+/// workers never come here: they re-link in place (`relink_worker`). Pure, for
+/// testing.
+fn worker_step(
+    peer_disconnected: bool,
+    produced: Vec<(TaskId, Chunk)>,
+) -> EngineResult<Vec<(TaskId, Chunk)>> {
+    if peer_disconnected {
+        Err(EngineError::NotConnected)
+    } else {
+        Ok(produced)
+    }
+}
+
 /// Rank 0, before a task's RESET: re-dial a downstream that was dropped, or
 /// that reads EOF or data while idle (the next rank re-linked or restarted;
 /// it never sends unsolicited bytes). `Ok(true)` when it dialed.
@@ -1540,6 +1622,15 @@ async fn relink_idle_downstream(
     down: &TokioMutex<ActivationClient>,
 ) -> cascadia_transport::TransportResult<bool> {
     let mut cli = down.lock().await;
+    // An injected link (#76) cannot be peeked and is never dialed: the embedder
+    // watches it and re-attaches a fresh one, so only a dropped one fails here.
+    if cli.is_injected() {
+        return if cli.is_connected() {
+            Ok(false)
+        } else {
+            Err(cascadia_transport::TransportError::NotConnected)
+        };
+    }
     // Timing out means nothing to read: idle and alive.
     let dead = !cli.is_connected()
         || tokio::time::timeout(Duration::from_millis(1), cli.wait_readable())
@@ -1698,14 +1789,22 @@ pub struct SparseMoEEngine {
     runtime_handle: tokio::runtime::Handle,
     rank: u32,
     total: u32,
-    /// Set on a worker rank when the upstream socket closes cleanly or a
-    /// once-seen upstream link is lost; the next step re-links in place.
+    /// Set on a worker rank when its upstream link is dead: a clean close, a
+    /// once-seen link the transport dropped, or a frame failure that drops the
+    /// links. Over TCP/UDS the next step re-links in place (`relink_worker`).
+    /// Over an injected upstream (#76) every `step()` returns a
+    /// connection-fatal `Err` at once (see `worker_step`) until
+    /// `reattach_streams` clears it.
     peer_disconnected: bool,
     /// Set once a frame has arrived from the previous rank: after that, a
     /// `NotConnected` upstream is a dropped link, not a rank that has yet to dial in.
+    /// Starts set for an injected upstream (#76), which arrives connected.
     upstream_seen: bool,
     /// The frame `handle_one_frame` is serving, for `step_worker`'s failure rule.
     frame_kind: Option<FrameKind>,
+    /// Issue #76: the upstream is an injected stream (fixed at connect), so a
+    /// latched link waits for a re-attach instead of re-linking in place.
+    upstream_injected: bool,
     /// Last-rank only: tokens this rank has sampled since the last
     /// `Reset`. Used as the `history` argument to `sampling::sample` so
     /// the repetition penalty has the recent local emit-stream to
@@ -1768,6 +1867,67 @@ pub struct SparseMoEEngine {
 }
 
 impl SparseMoEEngine {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        runner: Runner,
+        tokenizer: Option<Tokenizer>,
+        transport: StageTransport,
+        runtime_handle: tokio::runtime::Handle,
+        rank: u32,
+        total: u32,
+        spec_decode_k: Option<u32>,
+        kv_prefix_cache: KvPrefixCache,
+    ) -> Self {
+        // Snapshot the holder mirror before the struct literal moves `runner` / `kv_prefix_cache`
+        // (fingerprint()/capacity() are `&self`; the struct-literal field shorthands below would
+        // otherwise move them first).
+        #[cfg(feature = "kv_coord")]
+        let kv_share = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::kv_coordination::SparseHolderState::new(
+                kv_prefix_cache.capacity(),
+                runner.fingerprint(),
+            ),
+        ));
+        // An injected upstream (#76) arrives connected: `NotConnected` on it is a
+        // dropped link, never a previous rank that has yet to dial in.
+        let upstream_injected = transport.injected_sides().0;
+        SparseMoEEngine {
+            runner,
+            tokenizer,
+            pending: VecDeque::new(),
+            peer_disconnected: false,
+            upstream_seen: upstream_injected,
+            frame_kind: None,
+            upstream_injected,
+            transport,
+            runtime_handle,
+            rank,
+            total,
+            last_rank_history: Vec::new(),
+            last_rank_rng: 0,
+            last_rank_rng_seeded: false,
+            spec_decode_k,
+            kv_prefix_cache,
+            #[cfg(feature = "kv_coord")]
+            kv_offers: crate::kv_coordination::KvOfferStash::new(
+                crate::kv_coordination::KV_MAX_OFFERS,
+                crate::kv_coordination::KV_MAX_OFFER_BYTES,
+                crate::kv_prefix_cache::KvSnapshot::approx_bytes,
+            ),
+            #[cfg(feature = "kv_coord")]
+            kv_capture: std::collections::HashMap::new(),
+            #[cfg(feature = "kv_coord")]
+            kv_downstream: std::collections::HashMap::new(),
+            #[cfg(feature = "kv_coord")]
+            kv_share,
+            #[cfg(feature = "kv_coord")]
+            kv_handoff_mailbox: std::sync::Arc::new(
+                cascadia_engine::kv_handoff::KvHandoffMailbox::new(),
+            ),
+            active: None,
+        }
+    }
+
     /// Bridge sync `Engine::step` code to an async transport future.
     /// Delegates to `cascadia_runner::run_async`, which consults the
     /// thread-local `BlockingContextGuard` flag — set by
@@ -1902,11 +2062,28 @@ impl Engine for SparseMoEEngine {
         if self.rank == 0 {
             return Ok(self.step_first());
         }
-        // Worker rank: a latched disconnect re-links in place (see
+        // Worker rank over TCP/UDS: a latched disconnect re-links in place (see
         // `relink_worker`), so it is never surfaced as a connection-fatal
         // Err: that would end run_relay_loop, and nothing rebuilds an
         // embedded stage.
-        Ok(self.step_worker())
+        if !self.upstream_injected {
+            return Ok(self.step_worker());
+        }
+        // Over an injected upstream (#76) nothing re-links in place: `worker_step`
+        // reports a latched link on every step, so the relay parks for a re-attach.
+        let was_latched = self.peer_disconnected;
+        let produced = if was_latched {
+            Vec::new()
+        } else {
+            self.step_worker()
+        };
+        close_injected_links_on_latch(
+            was_latched,
+            self.peer_disconnected,
+            &self.transport,
+            &self.runtime_handle,
+        );
+        worker_step(self.peer_disconnected, produced)
     }
 
     #[cfg(feature = "kv_coord")]
@@ -1932,6 +2109,30 @@ impl Engine for SparseMoEEngine {
     fn kv_handoff(&self) -> Option<std::sync::Arc<dyn cascadia_engine::KvWarmHandoff>> {
         Some(std::sync::Arc::clone(&self.kv_handoff_mailbox)
             as std::sync::Arc<dyn cascadia_engine::KvWarmHandoff>)
+    }
+
+    /// Issue #76: replace one or both pipeline streams after a link failure and
+    /// return to a clean between-requests state. A `None` link keeps that side.
+    fn reattach_streams(&mut self, links: cascadia_engine::StreamLinks) -> EngineResult<()> {
+        // Validate the pipeline shape + swap each supplied side in place.
+        // Every error from here (`PeerRejected`, or `Backend` if a validated
+        // handle were missing) is raised before any swap; nothing below fails.
+        self.transport.reattach(&self.runtime_handle, links)?;
+        // Clean between-requests state — unconditionally, never via cancel().
+        self.peer_disconnected = false;
+        // An attached upstream arrives connected (see `new`), and a kept one was
+        // checked live; either way it waits for a re-attach, not a re-link.
+        self.upstream_injected = self.transport.injected_sides().0;
+        self.upstream_seen = true;
+        self.active = None;
+        self.runner.reset_kv();
+        #[cfg(feature = "kv_coord")]
+        {
+            // A slice parked by the dead session's plane commit must not be
+            // applied to the fresh one; it has no epoch to self-evict.
+            self.kv_handoff_mailbox.discard_any();
+        }
+        Ok(())
     }
 
     fn close(&mut self) {
@@ -3366,7 +3567,6 @@ impl SparseMoEEngine {
             None => {
                 warn!("worker rank has no upstream peer");
                 self.peer_disconnected = true;
-                std::thread::sleep(WORKER_BACKOFF);
                 return Vec::new();
             }
         };
@@ -3566,7 +3766,9 @@ impl SparseMoEEngine {
                 return Ok(());
             }
             WorkerRecv::LinkLost(e) => {
-                // Latch: the next step() drops both links and re-accepts.
+                // Latch: the next step() drops both links and re-accepts
+                // (TCP/UDS), or reports the link dead so the relay parks for a
+                // re-attach (an injected link, #76).
                 warn!(
                     rank = self.rank,
                     "worker upstream link lost: {e}; re-linking"
@@ -4063,12 +4265,20 @@ pub struct OvMoeEngine {
     runtime_handle: tokio::runtime::Handle,
     rank: u32,
     total: u32,
-    /// Set on a worker rank when the upstream socket closes cleanly or a
-    /// once-seen upstream link is lost; the next step re-links in place.
+    /// Set on a worker rank when its upstream link is dead: a clean close, a
+    /// once-seen link the transport dropped, or a frame failure that drops the
+    /// links. Over TCP/UDS the next step re-links in place (`relink_worker`).
+    /// Over an injected upstream (#76) every `step()` returns a
+    /// connection-fatal `Err` at once (see `worker_step`) until
+    /// `reattach_streams` clears it.
     peer_disconnected: bool,
     /// Set once a frame has arrived from the previous rank: after that, a
     /// `NotConnected` upstream is a dropped link, not a rank that has yet to dial in.
+    /// Starts set for an injected upstream (#76), which arrives connected.
     upstream_seen: bool,
+    /// Issue #76: the upstream is an injected stream (fixed at connect), so a
+    /// latched link waits for a re-attach instead of re-linking in place.
+    upstream_injected: bool,
     /// Last-rank only: tokens this rank has sampled since the last `Reset`,
     /// used as the repetition-penalty `history`. Like the K2.6 path, prompt
     /// tokens are not mirrored here (they flow only as hidden states), so
@@ -4133,6 +4343,8 @@ impl OvMoeEngine {
                 runner.fingerprint(),
             ),
         ));
+        // See `SparseMoEEngine::new`.
+        let upstream_injected = transport.injected_sides().0;
         Self {
             runner,
             tokenizer,
@@ -4142,7 +4354,8 @@ impl OvMoeEngine {
             rank,
             total,
             peer_disconnected: false,
-            upstream_seen: false,
+            upstream_seen: upstream_injected,
+            upstream_injected,
             last_rank_history: Vec::new(),
             last_rank_rng: 0,
             last_rank_rng_seeded: false,
@@ -5102,7 +5315,9 @@ impl OvMoeEngine {
                 return Vec::new();
             }
             WorkerRecv::LinkLost(e) => {
-                // Latch: the next step() drops both links and re-accepts.
+                // Latch: the next step() drops both links and re-accepts
+                // (TCP/UDS), or reports the link dead so the relay parks for a
+                // re-attach (an injected link, #76).
                 warn!("worker upstream link lost: {e}; re-linking");
                 self.peer_disconnected = true;
                 return Vec::new();
@@ -5314,8 +5529,43 @@ impl Engine for OvMoeEngine {
         if self.rank == 0 {
             return Ok(self.step_first());
         }
-        // A latched disconnect re-links in place, as SparseMoEEngine::step's does.
-        Ok(self.step_worker())
+        // Worker rank over TCP/UDS: a latched disconnect re-links in place, as
+        // SparseMoEEngine::step's does.
+        if !self.upstream_injected {
+            return Ok(self.step_worker());
+        }
+        // Over an injected upstream (#76): `worker_step` reports a latched link on
+        // every step, so the relay parks for a re-attach.
+        let was_latched = self.peer_disconnected;
+        let produced = if was_latched {
+            Vec::new()
+        } else {
+            self.step_worker()
+        };
+        close_injected_links_on_latch(
+            was_latched,
+            self.peer_disconnected,
+            &self.transport,
+            &self.runtime_handle,
+        );
+        worker_step(self.peer_disconnected, produced)
+    }
+
+    /// Issue #76: see `SparseMoEEngine::reattach_streams`. OvMoe resets KV via
+    /// `OvMoeRunner::reset` (the same call its Reset-frame handler uses).
+    fn reattach_streams(&mut self, links: cascadia_engine::StreamLinks) -> EngineResult<()> {
+        self.transport.reattach(&self.runtime_handle, links)?;
+        self.peer_disconnected = false;
+        // See `SparseMoEEngine::reattach_streams`.
+        self.upstream_injected = self.transport.injected_sides().0;
+        self.upstream_seen = true;
+        self.active_ov = None;
+        self.runner.reset();
+        #[cfg(feature = "kv_coord")]
+        {
+            self.kv_handoff_mailbox.discard_any();
+        }
+        Ok(())
     }
 
     #[cfg(feature = "kv_coord")]
@@ -5562,10 +5812,19 @@ pub struct PipelineEngine<R: StagedRunner> {
     runtime_handle: tokio::runtime::Handle,
     rank: u32,
     total: u32,
+    /// Set on a worker rank when its upstream link is dead (a clean close, a
+    /// link the transport dropped, or a protocol violation escalated to one).
+    /// Over TCP/UDS the next step re-links in place (`relink_worker`). Over an
+    /// injected upstream (#76) every `step()` returns a connection-fatal `Err`
+    /// at once (see `worker_step`) until `reattach_streams` clears it.
     peer_disconnected: bool,
     /// Set once a frame has arrived from the previous rank: after that, a
     /// `NotConnected` upstream is a dropped link, not a rank that has yet to dial in.
+    /// Starts set for an injected upstream (#76), which arrives connected.
     upstream_seen: bool,
+    /// Issue #76: the upstream is an injected stream (fixed at connect), so a
+    /// latched link waits for a re-attach instead of re-linking in place.
+    upstream_injected: bool,
     /// Rank 0 only: earliest time for the next downstream re-dial while the
     /// link is down (see `redial_downstream`).
     redial_next: Option<Instant>,
@@ -5621,6 +5880,11 @@ pub struct PipelineEngine<R: StagedRunner> {
     stream_log: (u64, Duration, u64),
     /// Per-window time account of this rank (`CASCADIA_STAGE_PROFILE_SECS`).
     stage_profile: Option<StageProfile>,
+    /// Issue #76: the EP driver's per-worker connections — a clone of the same
+    /// `ep_clients` Vec handed to `EpClient::new` at build, so `reattach_streams`
+    /// can swap a dead worker's link inside the `Arc` the `EpClient` holds.
+    /// Empty on every non-EP-driver stage.
+    ep_links: Vec<Arc<TokioMutex<ActivationClient>>>,
 }
 
 /// Per-slot sampling state on the last rank (the driver keeps the tokens).
@@ -5939,6 +6203,9 @@ impl<R: StagedRunner> PipelineEngine<R> {
         total: u32,
         prefix_cap: Option<usize>,
     ) -> Self {
+        // An injected upstream (#76) arrives connected: `NotConnected` on it
+        // is a dropped link, never a previous rank that has yet to dial in.
+        let upstream_injected = transport.injected_sides().0;
         Self {
             runner,
             tokenizer,
@@ -5948,7 +6215,8 @@ impl<R: StagedRunner> PipelineEngine<R> {
             rank,
             total,
             peer_disconnected: false,
-            upstream_seen: false,
+            upstream_seen: upstream_injected,
+            upstream_injected,
             redial_next: None,
             link_busy: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             link_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -5977,7 +6245,19 @@ impl<R: StagedRunner> PipelineEngine<R> {
             stream_admit_per_step: 1,
             stream_log: (0, Duration::ZERO, 0),
             stage_profile: None,
+            ep_links: Vec::new(),
         }
+    }
+
+    /// Issue #76: the EP driver's worker links, so `reattach_streams` can swap
+    /// a dead worker's stream in place: the same Arcs `load` handed
+    /// `EpClient::new`. Unset on every other stage.
+    pub(crate) fn with_ep_links(
+        mut self,
+        ep_links: Vec<Arc<TokioMutex<ActivationClient>>>,
+    ) -> Self {
+        self.ep_links = ep_links;
+        self
     }
 
     /// Enable multi-stream decode with up to `n` concurrent tasks, on a single
@@ -5985,6 +6265,22 @@ impl<R: StagedRunner> PipelineEngine<R> {
     /// configured (0 if the runner cannot batch streams).
     pub fn enable_streams(&mut self, n: usize) -> usize {
         if n == 0 {
+            return 0;
+        }
+        // The multi-stream relay and the rank-0 link keeper peek a link for
+        // readiness and re-dial it over TCP; an injected stream (#76) can do
+        // neither, and the embedder, not this engine, re-attaches it, which
+        // `reattach_streams` refuses while streams are on.
+        let (up, down) = self.transport.injected_sides();
+        let ep = self
+            .ep_links
+            .iter()
+            .any(|l| l.try_lock().is_ok_and(|c| c.is_injected()));
+        if up || down || ep {
+            warn!(
+                requested = n,
+                "multi-stream decode does not run over injected streams; using 0"
+            );
             return 0;
         }
         if !self.runner.configure_streams(n) {
@@ -6694,7 +6990,7 @@ impl<R: StagedRunner> PipelineEngine<R> {
             return false;
         };
         self.block_on(async {
-            let c = down.lock().await;
+            let mut c = down.lock().await;
             // Timing out means nothing to read: idle and alive.
             tokio::time::timeout(Duration::from_millis(1), c.wait_readable())
                 .await
@@ -7703,7 +7999,7 @@ impl<R: StagedRunner> PipelineEngine<R> {
         }
         let Some(upstream) = self.transport.upstream.clone() else {
             warn!("worker rank has no upstream socket");
-            std::thread::sleep(WORKER_BACKOFF);
+            self.peer_disconnected = true;
             return Vec::new();
         };
         let downstream = self.transport.downstream.clone();
@@ -7794,7 +8090,9 @@ impl<R: StagedRunner> PipelineEngine<R> {
                 return Vec::new();
             }
             Err(e) if worker_recv_failure_is_fatal(&e, self.upstream_seen) => {
-                // Latch: the next step() drops both links and re-accepts.
+                // Latch: the next step() drops both links and re-accepts
+                // (TCP/UDS), or reports the link dead so the relay parks for a
+                // re-attach (an injected link, #76).
                 warn!("worker upstream link lost: {e}; re-linking");
                 self.peer_disconnected = true;
                 return Vec::new();
@@ -7900,7 +8198,8 @@ impl<R: StagedRunner> PipelineEngine<R> {
                 // closes and rank 0 reads EOF now instead of waiting out its
                 // reply deadline.
                 self.peer_disconnected = true;
-            } else {
+            } else if !self.peer_disconnected {
+                // A latched link needs no cool-off: `step` reports it at once.
                 std::thread::sleep(WORKER_BACKOFF);
             }
         }
@@ -8557,6 +8856,102 @@ impl<R: StagedRunner> Engine for PipelineEngine<R> {
         self.note_link_busy();
     }
 
+    /// Issue #76: replace one or more links after a link failure and return to a
+    /// clean between-requests state. A `None` pipeline link (or `None` / absent
+    /// `ep_workers` entry) keeps that link. Validates the combined pipeline +
+    /// EP-worker shape itself — an EP driver (`total == 1`) carries its worker
+    /// links here, not on `StageTransport` — then swaps each supplied side in
+    /// place via the shared helpers. EP dispatch is stateless per frame (one
+    /// ExpertDispatch in, one result out; no KV) and the driver keeps no EP
+    /// latch — a dead worker's link is closed on timeout (`EpClient::round_trip`)
+    /// and the request fails — so there is nothing to reset for EP beyond the
+    /// pipeline-engine reset below.
+    fn reattach_streams(&mut self, mut links: cascadia_engine::StreamLinks) -> EngineResult<()> {
+        // Multi-stream decode never runs over injected streams (see
+        // `enable_streams`), and its open streams and in-flight frames are
+        // not part of the clean state restored below.
+        if self.stream_cap > 0 {
+            return Err(EngineError::InvalidConfig(
+                "reattach_streams: not supported with multi-stream decode (CASCADIA_STREAMS)"
+                    .into(),
+            ));
+        }
+        // Combined shape: pipeline links this stage has + one slot per EP worker
+        // the driver holds (empty on a non-driver). Validation first, so a
+        // rejection (PeerRejected) leaves the engine untouched.
+        let mut stage = cascadia_engine::LinkShape::pipeline(
+            self.transport.upstream.is_some(),
+            self.transport.downstream.is_some(),
+        );
+        stage.ep_workers = self.ep_links.len();
+        cascadia_engine::check_reattach_streams(stage, &links)?;
+        self.transport
+            .check_closed_links_replaced(&self.runtime_handle, &links)?;
+        // A kept EP worker link must be live too (an empty `ep_workers` keeps
+        // them all).
+        let kept_ep: Vec<(usize, Arc<TokioMutex<ActivationClient>>)> = self
+            .ep_links
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| links.ep_workers.get(*i).is_none_or(|s| s.is_none()))
+            .map(|(i, l)| (i, Arc::clone(l)))
+            .collect();
+        if let Some(i) = cascadia_runner::run_async(&self.runtime_handle, async move {
+            for (i, l) in kept_ep {
+                if !l.lock().await.is_connected() {
+                    return Some(i);
+                }
+            }
+            None
+        }) {
+            return Err(cascadia_engine::kept_link_dead(&format!("ep_workers[{i}]")));
+        }
+        // Resolve every swap target before swapping anything, so even a
+        // (validation-excluded) missing handle fails with nothing swapped.
+        let up = match links.upstream.take() {
+            Some(s) => Some((reattach_target(&self.transport.upstream, "upstream")?, s)),
+            None => None,
+        };
+        let down = match links.downstream.take() {
+            Some(s) => Some((
+                reattach_target(&self.transport.downstream, "downstream")?,
+                s,
+            )),
+            None => None,
+        };
+        // `check_reattach_streams` guarantees `ep_workers` is empty (keep all)
+        // or exactly `self.ep_links.len()` long; a `None` entry keeps that
+        // worker's stream.
+        let ep = self.ep_links.iter().zip(links.ep_workers);
+        // Swap in place through the shared transport helpers.
+        cascadia_runner::run_async(&self.runtime_handle, async move {
+            if let Some((srv, s)) = up {
+                cascadia_transport::attach_server(srv, s).await;
+            }
+            if let Some((cli, s)) = down {
+                cascadia_transport::attach_client(cli, s).await;
+            }
+            for (slot, stream) in ep {
+                if let Some(stream) = stream {
+                    cascadia_transport::attach_client(slot, stream).await;
+                }
+            }
+        });
+        // Clean between-requests state — unconditionally, never via cancel().
+        self.peer_disconnected = false;
+        // The attached upstream arrived connected (see `new`); see
+        // `SparseMoEEngine::reattach_streams`.
+        self.upstream_injected = self.transport.injected_sides().0;
+        self.upstream_seen = true;
+        self.active = None;
+        // The rank-0 head holds the KV-prefix index; clearing it stops a
+        // restarted worker's next prefix hit from latching "kv-prefix cache
+        // diverged" forever. Worker ranks keep an empty index (no-op there).
+        self.prefix_index.clear();
+        self.runner.reset();
+        Ok(())
+    }
+
     fn step(&mut self) -> EngineResult<Vec<(TaskId, Chunk)>> {
         if self.total <= 1 {
             if self.stream_cap > 0 {
@@ -8619,10 +9014,28 @@ impl<R: StagedRunner> Engine for PipelineEngine<R> {
             }
             return Ok(self.step_first());
         }
-        // Worker rank: a latched disconnect (a dropped upstream, or a protocol
-        // violation escalated to one in handle_forward) re-links in place (see
-        // `relink_worker`), so it is never surfaced as a connection-fatal Err.
-        Ok(self.step_worker())
+        // Worker rank over TCP/UDS: a latched disconnect (a dropped upstream, or
+        // a protocol violation escalated to one in handle_forward) re-links in
+        // place (see `relink_worker`), so it is never surfaced as a
+        // connection-fatal Err.
+        if !self.upstream_injected {
+            return Ok(self.step_worker());
+        }
+        // Over an injected upstream (#76): `worker_step` reports a latched link on
+        // every step, so the relay parks for a re-attach.
+        let was_latched = self.peer_disconnected;
+        let produced = if was_latched {
+            Vec::new()
+        } else {
+            self.step_worker()
+        };
+        close_injected_links_on_latch(
+            was_latched,
+            self.peer_disconnected,
+            &self.transport,
+            &self.runtime_handle,
+        );
+        worker_step(self.peer_disconnected, produced)
     }
 }
 
@@ -8746,6 +9159,36 @@ mod tests {
         }
         fn head_logits(&self, _hidden: &[f32]) -> Vec<f32> {
             vec![0.0]
+        }
+    }
+
+    /// A worker on an injected upstream (#76) never re-links in place: once the
+    /// embedder's end is gone, every step reports the dead link as
+    /// connection-fatal, promptly, so the relay parks for a re-attach instead
+    /// of retrying an accept that an injected server always refuses.
+    #[test]
+    fn an_injected_worker_reports_its_dead_upstream_on_every_step() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (near, far) = tokio::io::duplex(64);
+        let transport = StageTransport {
+            upstream: Some(Arc::new(TokioMutex::new(ActivationServer::from_stream(
+                Box::new(near),
+            )))),
+            downstream: None,
+        };
+        let mut eng =
+            PipelineEngine::new(StubRunner, None, transport, rt.handle().clone(), 1, 2, None);
+        assert!(eng.upstream_injected && eng.upstream_seen);
+        drop(far);
+        for i in 0..3 {
+            let t0 = Instant::now();
+            let r = eng.step();
+            assert!(
+                matches!(&r, Err(e) if e.is_connection_fatal()),
+                "step {i}: got {:?}",
+                r.map(|v| v.len())
+            );
+            assert!(t0.elapsed() < WORKER_BACKOFF, "step {i} must not back off");
         }
     }
 
@@ -8972,16 +9415,24 @@ mod tests {
     /// exactly once. The Err step() emits (EngineError::NotConnected) must be
     /// recognized as fatal.
     #[test]
-    fn worker_disconnect_reports_fatal_once() {
-        // Connected: nothing to report.
+    fn rank0_stream_disconnect_reports_fatal_once() {
         assert!(!worker_should_report_disconnect(false, false));
-        // First step after the link drops: report.
         assert!(worker_should_report_disconnect(true, false));
-        // Already reported: suppressed (don't flood if re-polled).
         assert!(!worker_should_report_disconnect(true, true));
-        // The Err step() returns on that one report is connection-fatal, so
-        // run_relay_loop exits ConnectionFatal.
         assert!(EngineError::NotConnected.is_connection_fatal());
+    }
+
+    /// A latched disconnect on an injected worker (#76) surfaces a
+    /// connection-fatal Err on every step, not once: the stream-mode relay
+    /// parks on each, including after a wake that left the link dead. (TCP/UDS
+    /// workers never reach `worker_step`: they re-link in place.)
+    #[test]
+    fn worker_step_reports_a_latched_disconnect_every_time() {
+        assert_eq!(worker_step(false, Vec::new()).unwrap().len(), 0);
+        for _ in 0..2 {
+            let e = worker_step(true, Vec::new()).unwrap_err();
+            assert!(e.is_connection_fatal(), "{e:?}");
+        }
     }
 
     /// The last rank has no downstream to select on, so a dropped upstream
@@ -9178,6 +9629,28 @@ mod tests {
         assert!(down.lock().await.is_connected());
     }
 
+    /// An injected downstream (#76) is neither probed nor dialed before a task: a
+    /// live one is kept as is, a dropped one fails the task for a re-attach.
+    #[tokio::test]
+    async fn rank0_never_redials_an_injected_downstream() {
+        let (near, far) = tokio::io::duplex(1 << 16);
+        let down = TokioMutex::new(ActivationClient::from_stream(Box::new(near)));
+        assert!(!relink_idle_downstream(&down).await.unwrap());
+        assert!(down.lock().await.is_connected(), "the live stream is kept");
+        let mut worker = ActivationServer::from_stream(Box::new(far));
+        send_reset(&down).await.unwrap();
+        let kb = worker.recv_raw(4).await.unwrap();
+        assert_eq!(
+            u32::from_be_bytes([kb[0], kb[1], kb[2], kb[3]]),
+            FrameKind::Reset as u32
+        );
+        down.lock().await.close().await;
+        assert!(matches!(
+            relink_idle_downstream(&down).await,
+            Err(cascadia_transport::TransportError::NotConnected)
+        ));
+    }
+
     // -------- batched-prefill reply deadline (regression for the unbounded
     // recv_kind_client/recv_token_body_client pair — see `prefill_reply_budget`
     // and its two call sites in `handle_forward_batch_prefill` /
@@ -9345,6 +9818,1344 @@ mod tests {
         assert_eq!(
             dial_stage_from_loopback("0.0.0.0", "127.0.0.1").await,
             (true, false)
+        );
+    }
+
+    // ---- injected streams: connect_streams (#76) ----
+    //
+    // connect_streams never touches the filesystem (unlike load/connect's TCP
+    // dance), so a dummy model dir is fine and no manifest is written — and the
+    // EP paths need neither load() nor build() (both require real weights/IR), so
+    // these drive connect_streams alone and read the builder's private fields.
+
+    fn injected_builder(rank: u32, total: u32) -> SparseMoEBuilder {
+        SparseMoEBuilder::new(
+            SparseMoEBuilderConfig::new("/nonexistent", "CPU").with_rank(rank, total),
+        )
+    }
+
+    fn duplex_byte_stream() -> cascadia_engine::ByteStream {
+        Box::new(tokio::io::duplex(64).0)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn connect_streams_wires_a_middle_stage_both_sides() {
+        let mut b = injected_builder(1, 3); // middle: upstream + downstream
+        b.connect_streams(cascadia_engine::StreamLinks::pipeline(
+            Some(duplex_byte_stream()),
+            Some(duplex_byte_stream()),
+        ))
+        .await
+        .expect("a middle stage accepts both streams");
+        assert!(b.transport.upstream.is_some());
+        assert!(b.transport.downstream.is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn connect_streams_wires_head_downstream_only() {
+        let mut b = injected_builder(0, 2); // head (rank 0): downstream only
+        b.connect_streams(cascadia_engine::StreamLinks::pipeline(
+            None,
+            Some(duplex_byte_stream()),
+        ))
+        .await
+        .expect("a head accepts a downstream stream");
+        assert!(b.transport.upstream.is_none());
+        assert!(b.transport.downstream.is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn connect_streams_wires_tail_upstream_only() {
+        let mut b = injected_builder(1, 2); // tail (rank total-1): upstream only
+        b.connect_streams(cascadia_engine::StreamLinks::pipeline(
+            Some(duplex_byte_stream()),
+            None,
+        ))
+        .await
+        .expect("a tail accepts an upstream stream");
+        assert!(b.transport.upstream.is_some());
+        assert!(b.transport.downstream.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn connect_streams_standalone_takes_no_streams() {
+        let mut b = injected_builder(0, 1); // single stage
+        b.connect_streams(cascadia_engine::StreamLinks::default())
+            .await
+            .expect("a standalone stage wires nothing");
+        assert!(b.transport.upstream.is_none());
+        assert!(b.transport.downstream.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn connect_streams_rejects_pipeline_shape_mismatch() {
+        // Head given an upstream it does not have.
+        let mut b = injected_builder(0, 2);
+        assert!(matches!(
+            b.connect_streams(cascadia_engine::StreamLinks::pipeline(
+                Some(duplex_byte_stream()),
+                Some(duplex_byte_stream()),
+            ))
+            .await,
+            Err(EngineError::PeerRejected(_))
+        ));
+        // Middle missing its downstream.
+        let mut b = injected_builder(1, 3);
+        assert!(matches!(
+            b.connect_streams(cascadia_engine::StreamLinks::pipeline(
+                Some(duplex_byte_stream()),
+                None,
+            ))
+            .await,
+            Err(EngineError::PeerRejected(_))
+        ));
+        // Standalone handed a stream.
+        let mut b = injected_builder(0, 1);
+        assert!(matches!(
+            b.connect_streams(cascadia_engine::StreamLinks::pipeline(
+                None,
+                Some(duplex_byte_stream()),
+            ))
+            .await,
+            Err(EngineError::PeerRejected(_))
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn connect_streams_wires_an_expert_worker_driver_link() {
+        // An EP worker (ep_worker set, total == 1) accepts exactly one driver
+        // link via `ep_driver` and stores an injected ActivationServer.
+        let mut cfg = SparseMoEBuilderConfig::new("/nonexistent", "CPU");
+        cfg.ep_worker = Some((0, 1));
+        let mut b = SparseMoEBuilder::new(cfg);
+        b.connect_streams(cascadia_engine::StreamLinks::ep_driver(duplex_byte_stream()))
+            .await
+            .expect("an expert worker accepts a driver link");
+        assert!(
+            b.ep_server.is_some(),
+            "the driver link is stored as ep_server"
+        );
+        assert!(b.transport.upstream.is_none() && b.transport.downstream.is_none());
+        assert!(b.ep_clients.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn connect_streams_wires_expert_driver_worker_links_in_order() {
+        // An EP driver (ep_workers non-empty, total == 1) takes one link per
+        // worker, in order, as injected ActivationClients.
+        let mut cfg = SparseMoEBuilderConfig::new("/nonexistent", "CPU");
+        cfg.ep_workers = vec![("a".into(), 1), ("b".into(), 2)];
+        let mut b = SparseMoEBuilder::new(cfg);
+        b.connect_streams(cascadia_engine::StreamLinks::ep_workers(vec![
+            Some(duplex_byte_stream()),
+            Some(duplex_byte_stream()),
+        ]))
+        .await
+        .expect("an expert driver accepts one link per worker");
+        assert_eq!(
+            b.ep_clients.len(),
+            2,
+            "one injected client per worker, in order"
+        );
+        assert!(b.ep_server.is_none());
+        assert!(b.transport.upstream.is_none() && b.transport.downstream.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn connect_streams_rejects_ep_shape_mismatches() {
+        // Driver with 2 workers handed the wrong count.
+        let mut cfg = SparseMoEBuilderConfig::new("/nonexistent", "CPU");
+        cfg.ep_workers = vec![("a".into(), 1), ("b".into(), 2)];
+        let mut b = SparseMoEBuilder::new(cfg);
+        assert!(matches!(
+            b.connect_streams(cascadia_engine::StreamLinks::ep_workers(vec![Some(
+                duplex_byte_stream()
+            )]))
+            .await,
+            Err(EngineError::PeerRejected(_))
+        ));
+        assert!(b.ep_clients.is_empty(), "a rejected connect wires nothing");
+
+        // Driver with a None entry in ep_workers (every entry must be Some).
+        let mut cfg = SparseMoEBuilderConfig::new("/nonexistent", "CPU");
+        cfg.ep_workers = vec![("a".into(), 1), ("b".into(), 2)];
+        let mut b = SparseMoEBuilder::new(cfg);
+        assert!(matches!(
+            b.connect_streams(cascadia_engine::StreamLinks::ep_workers(vec![
+                Some(duplex_byte_stream()),
+                None
+            ]))
+            .await,
+            Err(EngineError::PeerRejected(_))
+        ));
+
+        // An EP link on a plain pipeline stage.
+        let mut b = injected_builder(0, 2); // head: downstream only
+        assert!(matches!(
+            b.connect_streams({
+                let mut l =
+                    cascadia_engine::StreamLinks::pipeline(None, Some(duplex_byte_stream()));
+                l.ep_driver = Some(duplex_byte_stream());
+                l
+            })
+            .await,
+            Err(EngineError::PeerRejected(_))
+        ));
+
+        // A pipeline link on an EP worker.
+        let mut cfg = SparseMoEBuilderConfig::new("/nonexistent", "CPU");
+        cfg.ep_worker = Some((0, 1));
+        let mut b = SparseMoEBuilder::new(cfg);
+        assert!(matches!(
+            b.connect_streams({
+                let mut l =
+                    cascadia_engine::StreamLinks::pipeline(Some(duplex_byte_stream()), None);
+                l.ep_driver = Some(duplex_byte_stream());
+                l
+            })
+            .await,
+            Err(EngineError::PeerRejected(_))
+        ));
+        assert!(b.ep_server.is_none(), "a rejected connect wires nothing");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn connect_streams_keeps_ep_invalidconfig_guards() {
+        // An expert worker cannot also be a pipeline stage (total > 1): the
+        // guard fires before any shape check, so the links are irrelevant.
+        let mut cfg = SparseMoEBuilderConfig::new("/nonexistent", "CPU").with_rank(0, 2);
+        cfg.ep_worker = Some((0, 1));
+        let mut b = SparseMoEBuilder::new(cfg);
+        assert!(matches!(
+            b.connect_streams(cascadia_engine::StreamLinks::default())
+                .await,
+            Err(EngineError::InvalidConfig(_))
+        ));
+
+        // An expert-parallel driver runs as a single stage (total == 1).
+        let mut cfg = SparseMoEBuilderConfig::new("/nonexistent", "CPU").with_rank(0, 2);
+        cfg.ep_workers = vec![("127.0.0.1".into(), 9000)];
+        let mut b = SparseMoEBuilder::new(cfg);
+        assert!(matches!(
+            b.connect_streams(cascadia_engine::StreamLinks::default())
+                .await,
+            Err(EngineError::InvalidConfig(_))
+        ));
+    }
+
+    // ---- injected streams: reattach_streams (#76) ----
+    //
+    // PipelineEngine takes a weight-free StubRunner; SparseMoEEngine and
+    // OvMoeEngine get weightless runners (see the dead-link section below).
+    // The shared swap logic is also covered by dist.rs's `reattach_tests`.
+    //
+    // reattach_streams is SYNC and block_on's internally via the stored runtime
+    // handle; a plain #[test] with a multi-thread `Runtime::new()` handle makes
+    // run_async take its `handle.block_on` branch (no current runtime on this
+    // thread) without deadlock. A #[tokio::test] would deadlock re-entering its
+    // own runtime — the same pattern tests/sparse_streaming.rs uses.
+
+    #[test]
+    fn pipeline_reattach_swaps_downstream_in_place_and_clears_state() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (near, far) = tokio::io::duplex(1 << 16);
+        let down = Arc::new(TokioMutex::new(ActivationClient::from_stream(Box::new(
+            near,
+        ))));
+        let down_clone = Arc::clone(&down); // what a PipeActive holds
+        let mut eng = PipelineEngine::new(
+            StubRunner,
+            None,
+            StageTransport {
+                upstream: None,
+                downstream: Some(down),
+            },
+            rt.handle().clone(),
+            0, // head: downstream only
+            2,
+            None,
+        );
+        // Dirty, post-outage state.
+        eng.peer_disconnected = true;
+        eng.prefix_index.push((vec![1, 2, 3], 7));
+        drop(far); // old link dead (contract item 3)
+
+        let (near2, far2) = tokio::io::duplex(1 << 16);
+        eng.reattach_streams(cascadia_engine::StreamLinks::pipeline(
+            None,
+            Some(Box::new(near2)),
+        ))
+        .expect("downstream-only reattach on a head");
+
+        assert!(!eng.peer_disconnected);
+        assert!(eng.prefix_index.is_empty(), "head must clear prefix_index");
+        assert!(
+            Arc::ptr_eq(&down_clone, eng.transport.downstream.as_ref().unwrap()),
+            "the Arc must be swapped in place, never replaced"
+        );
+        rt.block_on(async {
+            let mut peer = cascadia_transport::ActivationServer::from_stream(Box::new(far2));
+            let t = cascadia_transport::Tensor::from_2d(
+                cascadia_transport::DType::F32,
+                1,
+                2,
+                vec![0, 0, 128, 63, 0, 0, 0, 64],
+            );
+            down_clone.lock().await.send(&t).await.unwrap();
+            let (got, _) = peer.recv().await.unwrap();
+            assert_eq!(got.data, t.data);
+        });
+    }
+
+    #[test]
+    fn pipeline_reattach_rejects_bad_shape_without_touching_state() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (near, _far) = tokio::io::duplex(64);
+        let mut eng = PipelineEngine::new(
+            StubRunner,
+            None,
+            StageTransport {
+                upstream: None,
+                downstream: Some(Arc::new(TokioMutex::new(ActivationClient::from_stream(
+                    Box::new(near),
+                )))),
+            },
+            rt.handle().clone(),
+            0,
+            2,
+            None,
+        );
+        eng.peer_disconnected = true; // sentinel: must survive a rejected call
+                                      // Replacing nothing.
+        assert!(matches!(
+            eng.reattach_streams(cascadia_engine::StreamLinks::default()),
+            Err(EngineError::PeerRejected(_))
+        ));
+        // An upstream this head lacks.
+        assert!(matches!(
+            eng.reattach_streams(cascadia_engine::StreamLinks::pipeline(
+                Some(Box::new(tokio::io::duplex(64).0)),
+                None,
+            )),
+            Err(EngineError::PeerRejected(_))
+        ));
+        // An EP worker link a plain pipeline stage does not have.
+        assert!(matches!(
+            eng.reattach_streams(cascadia_engine::StreamLinks::ep_workers(vec![Some(
+                Box::new(tokio::io::duplex(64).0)
+            )])),
+            Err(EngineError::PeerRejected(_))
+        ));
+        assert!(
+            eng.peer_disconnected,
+            "a rejected reattach must leave engine state untouched"
+        );
+    }
+
+    /// The EP driver is a single-stage `PipelineEngine` whose `ep_links` is a
+    /// clone of the same `ep_clients` Vec `EpClient::new` was handed at build.
+    /// Re-attaching a worker link must reach the `ActivationClient` the EpClient
+    /// dispatches through.
+    #[test]
+    fn ep_driver_reattach_reaches_the_arc_epclient_holds() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (near, far) = tokio::io::duplex(1 << 16);
+        // One EP worker connection. The EpClient (held inside the inkling runner)
+        // and the driver PipelineEngine's `ep_links` are BOTH clones of this same
+        // Arc — exactly as `build()` wires them: EpClient::new(ep_clients.clone())
+        // in `load`, ep_links = ep_clients.clone() in `build`.
+        let worker0 = Arc::new(TokioMutex::new(ActivationClient::from_stream(Box::new(
+            near,
+        ))));
+        let probe = Arc::clone(&worker0); // third clone, to drive I/O after the swap
+        let ep = crate::inkling::ep::EpClient::new(
+            vec![Arc::clone(&worker0)],
+            rt.handle().clone(),
+            8, // hidden
+            1, // n_routed
+            0, // n_shared
+        );
+        assert_eq!(ep.n_workers(), 1);
+        let mut eng = PipelineEngine::new(
+            StubRunner,
+            None,
+            StageTransport {
+                upstream: None,
+                downstream: None,
+            },
+            rt.handle().clone(),
+            0, // the driver runs as a single stage
+            1,
+            None,
+        )
+        .with_ep_links(vec![worker0]); // moves the Arc; probe + ep keep clones
+        eng.peer_disconnected = true;
+        drop(far); // the dead worker link's far end (contract item 3)
+
+        let (near2, far2) = tokio::io::duplex(1 << 16);
+        eng.reattach_streams(cascadia_engine::StreamLinks::ep_workers(vec![Some(
+            Box::new(near2),
+        )]))
+        .expect("ep-driver reattach of worker 0");
+
+        assert!(!eng.peer_disconnected);
+        assert!(
+            Arc::ptr_eq(&probe, &eng.ep_links[0]),
+            "the worker Arc must be swapped in place, never replaced"
+        );
+        // The swap reached the shared ActivationClient (the one the EpClient also
+        // holds): drive the fresh stream through `probe` and read it on far2.
+        rt.block_on(async {
+            let mut peer = cascadia_transport::ActivationServer::from_stream(Box::new(far2));
+            let t = cascadia_transport::Tensor::from_2d(
+                cascadia_transport::DType::F32,
+                1,
+                2,
+                vec![0, 0, 128, 63, 0, 0, 0, 64],
+            );
+            probe.lock().await.send(&t).await.unwrap();
+            let (got, _) = peer.recv().await.unwrap();
+            assert_eq!(got.data, t.data);
+        });
+        drop(ep); // keep the EpClient alive until here so the shared wiring is explicit
+    }
+
+    // ---- injected streams: dead-link latching + engine-level re-attach (#76) ----
+    //
+    // Weightless engines: `Runner::weightless_for_test` / `OvMoeRunner::
+    // weightless_for_test` build runners with no compiled graphs, enough for
+    // every path that never runs a forward (step latching, re-attach). Same
+    // plain-#[test] + `Runtime::new()` pattern as the reattach tests above.
+
+    /// A stream whose reads fail with an I/O kind the transport does not
+    /// recognise as a dead link (an opaque p2p stream reporting peer death as
+    /// `Other`). The injected handle normalizes that to `StreamFailed`.
+    struct FailingStream;
+
+    impl tokio::io::AsyncRead for FailingStream {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Err(std::io::Error::other("p2p link lost")))
+        }
+    }
+
+    impl tokio::io::AsyncWrite for FailingStream {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    fn injected_server(s: cascadia_engine::ByteStream) -> Arc<TokioMutex<ActivationServer>> {
+        Arc::new(TokioMutex::new(ActivationServer::from_stream(s)))
+    }
+
+    fn injected_client(s: cascadia_engine::ByteStream) -> Arc<TokioMutex<ActivationClient>> {
+        Arc::new(TokioMutex::new(ActivationClient::from_stream(s)))
+    }
+
+    fn duplex() -> (tokio::io::DuplexStream, tokio::io::DuplexStream) {
+        tokio::io::duplex(1 << 16)
+    }
+
+    /// The pipeline transport of rank `rank` of `total`, each link an injected
+    /// duplex end. Returns the far ends (upstream, downstream) so the test
+    /// controls when each link dies.
+    fn injected_transport(
+        rank: u32,
+        total: u32,
+    ) -> (
+        StageTransport,
+        Option<tokio::io::DuplexStream>,
+        Option<tokio::io::DuplexStream>,
+    ) {
+        let (mut t, mut far_up, mut far_down) = (StageTransport::default(), None, None);
+        if rank > 0 {
+            let (near, far) = duplex();
+            t.upstream = Some(injected_server(Box::new(near)));
+            far_up = Some(far);
+        }
+        if rank + 1 < total {
+            let (near, far) = duplex();
+            t.downstream = Some(injected_client(Box::new(near)));
+            far_down = Some(far);
+        }
+        (t, far_up, far_down)
+    }
+
+    fn sparse_engine(
+        rt: &tokio::runtime::Runtime,
+        transport: StageTransport,
+        rank: u32,
+        total: u32,
+    ) -> SparseMoEEngine {
+        SparseMoEEngine::new(
+            Runner::weightless_for_test(),
+            None,
+            transport,
+            rt.handle().clone(),
+            rank,
+            total,
+            None,
+            KvPrefixCache::new(0),
+        )
+    }
+
+    fn ov_engine(
+        rt: &tokio::runtime::Runtime,
+        transport: StageTransport,
+        rank: u32,
+        total: u32,
+    ) -> OvMoeEngine {
+        OvMoeEngine::new(
+            OvMoeRunner::weightless_for_test(2, 0),
+            None,
+            transport,
+            rt.handle().clone(),
+            rank,
+            total,
+            crate::ov_kv_cache::OvMoeKvPrefixCache::new(0),
+        )
+    }
+
+    fn pipeline_engine(
+        rt: &tokio::runtime::Runtime,
+        transport: StageTransport,
+        rank: u32,
+        total: u32,
+    ) -> PipelineEngine<StubRunner> {
+        PipelineEngine::new(
+            StubRunner,
+            None,
+            transport,
+            rt.handle().clone(),
+            rank,
+            total,
+            None,
+        )
+    }
+
+    /// Every step on a dead upstream link must return a connection-fatal
+    /// error, promptly. A stream-mode relay parks on that error; a later wake
+    /// with the link still dead (a rejected re-attach bumps the generation)
+    /// must park again rather than sleep `WORKER_BACKOFF` holding the engine
+    /// lock and return `Ok(empty)` forever.
+    fn assert_steps_fail_fast_and_fatal(
+        mut step: impl FnMut() -> EngineResult<Vec<(TaskId, Chunk)>>,
+    ) {
+        for i in 0..3 {
+            let t0 = Instant::now();
+            let r = step();
+            let took = t0.elapsed();
+            assert!(
+                matches!(&r, Err(e) if e.is_connection_fatal()),
+                "step {i} on a dead upstream link must be connection-fatal, got {:?}",
+                r.map(|v| v.len())
+            );
+            assert!(
+                took < WORKER_BACKOFF,
+                "step {i} must not back off while the link is latched dead (took {took:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn sparse_worker_keeps_failing_fast_after_upstream_eof() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (t, far_up, _far_down) = injected_transport(1, 2);
+        let mut eng = sparse_engine(&rt, t, 1, 2);
+        drop(far_up); // the head closed its end
+        assert_steps_fail_fast_and_fatal(|| eng.step());
+    }
+
+    #[test]
+    fn ov_moe_worker_keeps_failing_fast_after_upstream_eof() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (t, far_up, _far_down) = injected_transport(1, 2);
+        let mut eng = ov_engine(&rt, t, 1, 2);
+        drop(far_up);
+        assert_steps_fail_fast_and_fatal(|| eng.step());
+    }
+
+    #[test]
+    fn pipeline_worker_keeps_failing_fast_after_upstream_eof() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (t, far_up, _far_down) = injected_transport(1, 2);
+        let mut eng = pipeline_engine(&rt, t, 1, 2);
+        drop(far_up);
+        assert_steps_fail_fast_and_fatal(|| eng.step());
+    }
+
+    /// An injected upstream that fails without a clean EOF (the transport
+    /// normalizes the error to `StreamFailed` and drops the stream, so every
+    /// later recv is `NotConnected`) is just as dead: the worker must latch it
+    /// and park, not warn-and-retry forever.
+    #[test]
+    fn workers_latch_a_failed_injected_upstream() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let upstream = || StageTransport {
+            upstream: Some(injected_server(Box::new(FailingStream))),
+            downstream: None,
+        };
+        let mut sparse = sparse_engine(&rt, upstream(), 1, 2);
+        assert_steps_fail_fast_and_fatal(|| sparse.step());
+        let mut ov = ov_engine(&rt, upstream(), 1, 2);
+        assert_steps_fail_fast_and_fatal(|| ov.step());
+        let mut pipe = pipeline_engine(&rt, upstream(), 1, 2);
+        assert_steps_fail_fast_and_fatal(|| pipe.step());
+    }
+
+    /// An injected upstream arrives connected, so `NotConnected` on it before
+    /// any frame is a dropped link, not a previous rank that has yet to dial
+    /// in (the TCP case `worker_recv_failure_is_fatal` waits out).
+    #[test]
+    fn pipeline_worker_latches_an_injected_upstream_dropped_before_any_frame() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (t, _far_up, _far_down) = injected_transport(1, 2);
+        let up = t.upstream.clone().unwrap();
+        rt.block_on(async { up.lock().await.close().await });
+        let mut eng = pipeline_engine(&rt, t, 1, 2);
+        assert!(eng.upstream_seen);
+        assert_steps_fail_fast_and_fatal(|| eng.step());
+
+        // A re-attach hands over a connected upstream too.
+        let (t, _far_up, _far_down) = injected_transport(1, 2);
+        let mut eng = pipeline_engine(&rt, t, 1, 2);
+        eng.upstream_seen = false;
+        let (fresh, _fresh_far) = duplex();
+        eng.reattach_streams(cascadia_engine::StreamLinks::pipeline(
+            Some(Box::new(fresh)),
+            None,
+        ))
+        .unwrap();
+        assert!(eng.upstream_seen);
+    }
+
+    /// A staged runner that can batch streams, so `enable_streams` reaches
+    /// its link checks.
+    struct StreamingStubRunner;
+    impl StagedRunner for StreamingStubRunner {
+        fn arch_name(&self) -> &'static str {
+            "stub"
+        }
+        fn hidden_size(&self) -> usize {
+            8
+        }
+        fn max_seq(&self) -> usize {
+            32
+        }
+        fn eos_token_ids(&self) -> &[u32] {
+            &[]
+        }
+        fn reset(&mut self) {}
+        fn embed_token(&self, _token: u32) -> Vec<f32> {
+            vec![0.0; 8]
+        }
+        fn forward_layers(
+            &mut self,
+            hidden: Vec<f32>,
+            _pos: usize,
+            _token: Option<u32>,
+        ) -> Vec<f32> {
+            hidden
+        }
+        fn head_logits(&self, _hidden: &[f32]) -> Vec<f32> {
+            vec![0.0]
+        }
+        fn stream_capacity(&self) -> usize {
+            4
+        }
+        fn configure_streams(&mut self, _n: usize) -> bool {
+            true
+        }
+    }
+
+    /// Multi-stream decode peeks its links and re-dials them over TCP, so it
+    /// stays off on any injected link (pipeline or EP worker) and on when no
+    /// link is injected.
+    #[test]
+    fn multi_stream_decode_stays_off_on_injected_links() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let streaming = |t: StageTransport, rank: u32, total: u32| {
+            PipelineEngine::new(
+                StreamingStubRunner,
+                None,
+                t,
+                rt.handle().clone(),
+                rank,
+                total,
+                None,
+            )
+        };
+        let mut single = streaming(StageTransport::default(), 0, 1);
+        assert_eq!(single.enable_streams(4), 4, "no injected link: on");
+
+        for (rank, total) in [(0, 2), (1, 2), (1, 3)] {
+            let (t, _far_up, _far_down) = injected_transport(rank, total);
+            let mut eng = streaming(t, rank, total);
+            assert_eq!(eng.enable_streams(4), 0, "rank {rank} of {total}");
+            assert_eq!(eng.stream_cap, 0);
+            assert!(
+                eng.link_keeper.is_none(),
+                "no TCP re-dial of an injected link"
+            );
+        }
+
+        let (near, _far) = duplex();
+        let mut driver = streaming(StageTransport::default(), 0, 1)
+            .with_ep_links(vec![injected_client(Box::new(near))]);
+        assert_eq!(driver.enable_streams(4), 0, "injected EP worker link");
+    }
+
+    /// A multi-stream engine's open streams are not part of the clean state a
+    /// re-attach restores, so it refuses before touching anything.
+    #[test]
+    fn reattach_refuses_while_multi_stream_decode_is_on() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (t, _far_up, _far_down) = injected_transport(1, 2);
+        let up = t.upstream.clone().unwrap();
+        let mut eng = pipeline_engine(&rt, t, 1, 2);
+        eng.stream_cap = 2;
+        eng.peer_disconnected = true; // sentinel: must survive the refusal
+        let (fresh, _fresh_far) = duplex();
+        assert!(matches!(
+            eng.reattach_streams(cascadia_engine::StreamLinks::pipeline(
+                Some(Box::new(fresh)),
+                None,
+            )),
+            Err(EngineError::InvalidConfig(_))
+        ));
+        assert!(eng.peer_disconnected);
+        assert!(
+            rt.block_on(async { up.lock().await.is_connected() }),
+            "the upstream was not swapped"
+        );
+    }
+
+    /// Asserts `far` sees EOF promptly: the near end was closed.
+    fn assert_far_end_sees_eof(rt: &tokio::runtime::Runtime, far: &mut tokio::io::DuplexStream) {
+        use tokio::io::AsyncReadExt;
+        let mut buf = [0u8; 1];
+        let n = rt
+            .block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(5), far.read(&mut buf)).await
+            })
+            .expect("the latched worker must close this link, not leave it open")
+            .unwrap();
+        assert_eq!(n, 0, "EOF");
+    }
+
+    /// Asserts `far` sees NO EOF within a short window: the near end is open.
+    fn assert_far_end_stays_open(rt: &tokio::runtime::Runtime, far: &mut tokio::io::DuplexStream) {
+        use tokio::io::AsyncReadExt;
+        let mut buf = [0u8; 1];
+        let res = rt.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_millis(200), far.read(&mut buf)).await
+        });
+        assert!(res.is_err(), "the link must stay open, got {res:?}");
+    }
+
+    /// Stream mode: a worker whose UPSTREAM died latches but leaves its
+    /// healthy downstream open (no cascade to the tail), so a re-attach that
+    /// replaces only the upstream is accepted.
+    #[test]
+    fn a_dead_upstream_latch_leaves_the_downstream_open() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        for which in ["sparse", "ov_moe", "pipeline"] {
+            let (t, far_up, far_down) = injected_transport(1, 3);
+            let mut far_down = far_down.unwrap();
+            let mut eng: Box<dyn Engine> = match which {
+                "sparse" => Box::new(sparse_engine(&rt, t, 1, 3)),
+                "ov_moe" => Box::new(ov_engine(&rt, t, 1, 3)),
+                _ => Box::new(pipeline_engine(&rt, t, 1, 3)),
+            };
+            drop(far_up);
+            assert!(eng.step().is_err(), "{which}: latched");
+            assert_far_end_stays_open(&rt, &mut far_down);
+            let (up, _up_far) = duplex();
+            eng.reattach_streams(cascadia_engine::StreamLinks::pipeline(
+                Some(Box::new(up)),
+                None,
+            ))
+            .unwrap_or_else(|e| panic!("{which}: keeping the healthy downstream: {e}"));
+        }
+    }
+
+    /// Stream mode: a PROTOCOL latch (here a real one: a RestorePrefix for a
+    /// key this rank does not hold, i.e. a diverged prefix cache) leaves the
+    /// links healthy, so the worker closes them: both neighbours see EOF at
+    /// once, and a re-attach that keeps the closed downstream is refused.
+    #[test]
+    fn a_protocol_latch_closes_the_workers_injected_links() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (t, far_up, far_down) = injected_transport(1, 3);
+        let (far_up, mut far_down) = (far_up.unwrap(), far_down.unwrap());
+        let mut eng = pipeline_engine(&rt, t, 1, 3);
+        let head = TokioMutex::new(ActivationClient::from_stream(Box::new(far_up)));
+        rt.block_on(crate::dist::send_restore_prefix(&head, 42))
+            .unwrap();
+        assert!(eng.step().is_err(), "a restore miss latches the worker");
+        assert!(eng.peer_disconnected);
+        assert_far_end_sees_eof(&rt, &mut far_down);
+        let up_eof = rt.block_on(async {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                head.lock().await.recv_raw(1),
+            )
+            .await
+        });
+        assert!(
+            matches!(
+                up_eof,
+                Ok(Err(cascadia_transport::TransportError::SocketClosed))
+            ),
+            "the upstream peer sees EOF, got {up_eof:?}"
+        );
+        // Keeping the closed downstream is refused, nothing swapped.
+        let (up, _up_far) = duplex();
+        let res = eng.reattach_streams(cascadia_engine::StreamLinks::pipeline(
+            Some(Box::new(up)),
+            None,
+        ));
+        assert!(
+            matches!(&res, Err(EngineError::PeerRejected(m)) if m.contains("kept downstream link is dead")),
+            "got {res:?}"
+        );
+        assert!(eng.peer_disconnected, "a rejected reattach touches nothing");
+        let (up, _up_far) = duplex();
+        let (down, _down_far) = duplex();
+        eng.reattach_streams(cascadia_engine::StreamLinks::pipeline(
+            Some(Box::new(up)),
+            Some(Box::new(down)),
+        ))
+        .unwrap();
+        assert!(!eng.peer_disconnected);
+    }
+
+    /// An unknown frame kind on an injected worker's live upstream is not
+    /// retried: the rest of the frame would be read as a header, so (as over
+    /// TCP since #187) `classify_worker_recv` takes it as a lost link. The
+    /// upstream is still live, so this is a protocol latch: the worker closes
+    /// both injected links (each neighbour sees EOF), and every step returns
+    /// connection-fatal `NotConnected`, promptly, until a re-attach of both.
+    #[test]
+    fn an_unknown_frame_kind_latches_an_injected_worker_and_closes_its_links() {
+        use tokio::io::AsyncWriteExt;
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let check = |eng: &mut dyn Engine,
+                     mut far_up: tokio::io::DuplexStream,
+                     mut far_down: tokio::io::DuplexStream,
+                     which: &str| {
+            rt.block_on(async {
+                far_up
+                    .write_all(&0xDEAD_BEEFu32.to_be_bytes())
+                    .await
+                    .unwrap();
+                far_up.flush().await.unwrap();
+            });
+            let first = eng.step();
+            assert!(
+                matches!(first, Err(EngineError::NotConnected)),
+                "{which}: an unknown kind latches the worker, got {:?}",
+                first.map(|v| v.len())
+            );
+            assert_far_end_sees_eof(&rt, &mut far_down);
+            assert_far_end_sees_eof(&rt, &mut far_up);
+            assert_steps_fail_fast_and_fatal(|| eng.step());
+            let (up, _up_far) = duplex();
+            let (down, _down_far) = duplex();
+            eng.reattach_streams(cascadia_engine::StreamLinks::pipeline(
+                Some(Box::new(up)),
+                Some(Box::new(down)),
+            ))
+            .unwrap_or_else(|e| panic!("{which}: re-attach of both links: {e}"));
+        };
+        let (t, up, down) = injected_transport(1, 3);
+        let mut sparse = sparse_engine(&rt, t, 1, 3);
+        check(&mut sparse, up.unwrap(), down.unwrap(), "sparse");
+        assert!(
+            !sparse.peer_disconnected,
+            "sparse: re-attach clears the latch"
+        );
+        let (t, up, down) = injected_transport(1, 3);
+        let mut ov = ov_engine(&rt, t, 1, 3);
+        check(&mut ov, up.unwrap(), down.unwrap(), "ov");
+        assert!(!ov.peer_disconnected, "ov: re-attach clears the latch");
+        let (t, up, down) = injected_transport(1, 3);
+        let mut pipe = pipeline_engine(&rt, t, 1, 3);
+        check(&mut pipe, up.unwrap(), down.unwrap(), "pipeline");
+        assert!(
+            !pipe.peer_disconnected,
+            "pipeline: re-attach clears the latch"
+        );
+    }
+
+    /// An EP driver may keep a worker's link only while it is live.
+    #[test]
+    fn keeping_a_dead_ep_worker_link_is_rejected() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (live, _live_far) = duplex();
+        let (dead, _dead_far) = duplex();
+        let dead = injected_client(Box::new(dead));
+        rt.block_on(async { dead.lock().await.close().await });
+        let mut eng = PipelineEngine::new(
+            StubRunner,
+            None,
+            StageTransport::default(),
+            rt.handle().clone(),
+            0,
+            1,
+            None,
+        )
+        .with_ep_links(vec![injected_client(Box::new(live)), dead]);
+        let (fresh, _fresh_far) = duplex();
+        let res = eng.reattach_streams(cascadia_engine::StreamLinks::ep_workers(vec![
+            Some(Box::new(fresh)),
+            None,
+        ]));
+        assert!(
+            matches!(&res, Err(EngineError::PeerRejected(m)) if m.contains("ep_workers[1]")),
+            "got {res:?}"
+        );
+        let (a, _af) = duplex();
+        let (b, _bf) = duplex();
+        eng.reattach_streams(cascadia_engine::StreamLinks::ep_workers(vec![
+            Some(Box::new(a)),
+            Some(Box::new(b)),
+        ]))
+        .unwrap();
+    }
+
+    /// TCP/UDS links are never closed by the latch hook (a TCP worker exits
+    /// and is rebuilt instead).
+    #[test]
+    fn closing_on_latch_leaves_tcp_links_alone() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let t = StageTransport {
+            upstream: None,
+            downstream: Some(Arc::new(TokioMutex::new(ActivationClient::new(
+                "127.0.0.1",
+                1,
+            )))),
+        };
+        assert_eq!(t.close_injected_links(rt.handle()), 0);
+    }
+
+    /// Reads one 4-byte frame kind off `far` after `send` pushes it through
+    /// `near`, proving `near` is live on the stream whose far end is `far`.
+    fn assert_client_reaches(
+        rt: &tokio::runtime::Runtime,
+        near: &Arc<TokioMutex<ActivationClient>>,
+        far: tokio::io::DuplexStream,
+    ) {
+        rt.block_on(async {
+            near.lock()
+                .await
+                .send_raw(&(FrameKind::Reset as u32).to_be_bytes())
+                .await
+                .unwrap();
+            let mut peer = ActivationServer::from_stream(Box::new(far));
+            let kb = peer.recv_raw(4).await.unwrap();
+            assert_eq!(
+                u32::from_be_bytes([kb[0], kb[1], kb[2], kb[3]]),
+                FrameKind::Reset as u32
+            );
+        });
+    }
+
+    /// Same as [`assert_client_reaches`] in the other direction.
+    fn assert_server_reaches(
+        rt: &tokio::runtime::Runtime,
+        near: &Arc<TokioMutex<ActivationServer>>,
+        far: tokio::io::DuplexStream,
+    ) {
+        rt.block_on(async {
+            let mut peer = ActivationClient::from_stream(Box::new(far));
+            peer.send_raw(&(FrameKind::Reset as u32).to_be_bytes())
+                .await
+                .unwrap();
+            let kb = near.lock().await.recv_raw(4).await.unwrap();
+            assert_eq!(
+                u32::from_be_bytes([kb[0], kb[1], kb[2], kb[3]]),
+                FrameKind::Reset as u32
+            );
+        });
+    }
+
+    fn sparse_active(down: Arc<TokioMutex<ActivationClient>>) -> SparseActive {
+        SparseActive {
+            id: "t".into(),
+            downstream: down,
+            cfg: crate::sampling::SamplingConfig::default(),
+            eos: Vec::new(),
+            max_new: 4,
+            started: Instant::now(),
+            history: vec![1, 2],
+            generated: vec![2],
+            emitted: 0,
+            resume_seed_len: 0,
+            seam_check: None,
+            next: 3,
+            prompt_ids: vec![1],
+            tenant: String::new(),
+        }
+    }
+
+    fn ov_active(down: Arc<TokioMutex<ActivationClient>>) -> OvMoeActive {
+        OvMoeActive {
+            id: "t".into(),
+            downstream: down,
+            cfg: crate::sampling::SamplingConfig::default(),
+            eos: Vec::new(),
+            max_new: 4,
+            started: Instant::now(),
+            generated: vec![2],
+            emitted: 0,
+            resume_seed_len: 0,
+            seam_check: None,
+            next: 3,
+            pos: 2,
+            prompt_ids: vec![1],
+            tenant: String::new(),
+        }
+    }
+
+    /// Head: the downstream is swapped inside the Arc the in-flight request
+    /// held, and the engine returns to a clean between-requests state (no
+    /// active request, KV reset, latches cleared).
+    #[test]
+    fn sparse_head_reattach_swaps_in_place_and_resets() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (t, _, far_down) = injected_transport(0, 2);
+        let mut eng = sparse_engine(&rt, t, 0, 2);
+        let down = Arc::clone(eng.transport.downstream.as_ref().unwrap());
+        eng.active = Some(sparse_active(Arc::clone(&down)));
+        eng.runner.push_dirty_kv_layer_for_test(5);
+        eng.peer_disconnected = true;
+        drop(far_down);
+
+        let (near2, far2) = duplex();
+        eng.reattach_streams(cascadia_engine::StreamLinks::pipeline(
+            None,
+            Some(Box::new(near2)),
+        ))
+        .expect("head downstream reattach");
+
+        assert!(eng.active.is_none(), "the in-flight request is dropped");
+        assert_eq!(eng.runner.kv_past_seq_lens(), vec![0], "KV reset");
+        assert!(!eng.peer_disconnected);
+        assert!(Arc::ptr_eq(
+            &down,
+            eng.transport.downstream.as_ref().unwrap()
+        ));
+        assert_client_reaches(&rt, &down, far2);
+    }
+
+    /// Relay: keeping the upstream is rejected (the relay rule) without
+    /// touching anything; replacing both links swaps both in place and resets.
+    #[test]
+    fn sparse_relay_reattach_enforces_the_relay_rule() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (t, _far_up, _far_down) = injected_transport(1, 3);
+        let mut eng = sparse_engine(&rt, t, 1, 3);
+        let up = Arc::clone(eng.transport.upstream.as_ref().unwrap());
+        let down = Arc::clone(eng.transport.downstream.as_ref().unwrap());
+        eng.runner.push_dirty_kv_layer_for_test(5);
+        eng.peer_disconnected = true;
+
+        for links in [
+            cascadia_engine::StreamLinks::default(),
+            cascadia_engine::StreamLinks::pipeline(None, Some(Box::new(duplex().0))),
+            cascadia_engine::StreamLinks::ep_driver(Box::new(duplex().0)),
+        ] {
+            assert!(matches!(
+                eng.reattach_streams(links),
+                Err(EngineError::PeerRejected(_))
+            ));
+        }
+        assert!(eng.peer_disconnected, "a rejected reattach touches nothing");
+        assert_eq!(eng.runner.kv_past_seq_lens(), vec![5]);
+
+        let ((up2, far_up2), (down2, far_down2)) = (duplex(), duplex());
+        eng.reattach_streams(cascadia_engine::StreamLinks::pipeline(
+            Some(Box::new(up2)),
+            Some(Box::new(down2)),
+        ))
+        .expect("relay replaces both links");
+        assert!(!eng.peer_disconnected);
+        assert_eq!(eng.runner.kv_past_seq_lens(), vec![0]);
+        assert!(Arc::ptr_eq(&up, eng.transport.upstream.as_ref().unwrap()));
+        assert!(Arc::ptr_eq(
+            &down,
+            eng.transport.downstream.as_ref().unwrap()
+        ));
+        assert_server_reaches(&rt, &up, far_up2);
+        assert_client_reaches(&rt, &down, far_down2);
+        // Back on a live link: a step blocks on the next frame instead of
+        // failing, so drive one Reset through it.
+        assert_steps_resume_after_reattach(&rt, &mut eng);
+    }
+
+    /// After a successful re-attach the latched worker serves frames again:
+    /// a Reset on the fresh upstream is consumed and relayed downstream.
+    fn assert_steps_resume_after_reattach(rt: &tokio::runtime::Runtime, eng: &mut SparseMoEEngine) {
+        let ((up3, far_up3), (down3, far_down3)) = (duplex(), duplex());
+        eng.reattach_streams(cascadia_engine::StreamLinks::pipeline(
+            Some(Box::new(up3)),
+            Some(Box::new(down3)),
+        ))
+        .expect("second reattach");
+        rt.block_on(async {
+            let mut head = ActivationClient::from_stream(Box::new(far_up3));
+            head.send_raw(&(FrameKind::Reset as u32).to_be_bytes())
+                .await
+                .unwrap();
+        });
+        assert!(eng.step().is_ok(), "a live link serves the frame");
+        rt.block_on(async {
+            let mut tail = ActivationServer::from_stream(Box::new(far_down3));
+            let kb = tail.recv_raw(4).await.unwrap();
+            assert_eq!(
+                u32::from_be_bytes([kb[0], kb[1], kb[2], kb[3]]),
+                FrameKind::Reset as u32
+            );
+        });
+    }
+
+    #[test]
+    fn ov_moe_head_reattach_swaps_in_place_and_resets() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (t, _, far_down) = injected_transport(0, 2);
+        let mut eng = OvMoeEngine::new(
+            OvMoeRunner::weightless_for_test(2, 5),
+            None,
+            t,
+            rt.handle().clone(),
+            0,
+            2,
+            crate::ov_kv_cache::OvMoeKvPrefixCache::new(0),
+        );
+        let down = Arc::clone(eng.transport.downstream.as_ref().unwrap());
+        eng.active_ov = Some(ov_active(Arc::clone(&down)));
+        eng.peer_disconnected = true;
+        drop(far_down);
+
+        let (near2, far2) = duplex();
+        eng.reattach_streams(cascadia_engine::StreamLinks::pipeline(
+            None,
+            Some(Box::new(near2)),
+        ))
+        .expect("head downstream reattach");
+
+        assert!(eng.active_ov.is_none(), "the in-flight request is dropped");
+        assert_eq!(eng.runner.kv_past_seq_len(), 0, "KV reset");
+        assert!(!eng.peer_disconnected);
+        assert!(Arc::ptr_eq(
+            &down,
+            eng.transport.downstream.as_ref().unwrap()
+        ));
+        assert_client_reaches(&rt, &down, far2);
+    }
+
+    #[test]
+    fn ov_moe_relay_reattach_enforces_the_relay_rule() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (t, _far_up, _far_down) = injected_transport(1, 3);
+        let mut eng = OvMoeEngine::new(
+            OvMoeRunner::weightless_for_test(2, 5),
+            None,
+            t,
+            rt.handle().clone(),
+            1,
+            3,
+            crate::ov_kv_cache::OvMoeKvPrefixCache::new(0),
+        );
+        let up = Arc::clone(eng.transport.upstream.as_ref().unwrap());
+        let down = Arc::clone(eng.transport.downstream.as_ref().unwrap());
+        eng.peer_disconnected = true;
+
+        for links in [
+            cascadia_engine::StreamLinks::default(),
+            cascadia_engine::StreamLinks::pipeline(None, Some(Box::new(duplex().0))),
+            cascadia_engine::StreamLinks::ep_workers(vec![Some(Box::new(duplex().0))]),
+        ] {
+            assert!(matches!(
+                eng.reattach_streams(links),
+                Err(EngineError::PeerRejected(_))
+            ));
+        }
+        assert!(eng.peer_disconnected, "a rejected reattach touches nothing");
+        assert_eq!(eng.runner.kv_past_seq_len(), 5);
+
+        let ((up2, far_up2), (down2, far_down2)) = (duplex(), duplex());
+        eng.reattach_streams(cascadia_engine::StreamLinks::pipeline(
+            Some(Box::new(up2)),
+            Some(Box::new(down2)),
+        ))
+        .expect("relay replaces both links");
+        assert!(!eng.peer_disconnected);
+        assert_eq!(eng.runner.kv_past_seq_len(), 0);
+        assert!(Arc::ptr_eq(&up, eng.transport.upstream.as_ref().unwrap()));
+        assert!(Arc::ptr_eq(
+            &down,
+            eng.transport.downstream.as_ref().unwrap()
+        ));
+        assert_server_reaches(&rt, &up, far_up2);
+        assert_client_reaches(&rt, &down, far_down2);
+    }
+
+    /// The PipelineEngine prefix-cache latch: `prefix_index` lives on the head
+    /// and is cleared only by the head's own re-attach. A middle stage cannot
+    /// re-attach its downstream alone — the relay rule forces it to replace
+    /// its upstream too, whose far end is the next stage up, and so on until
+    /// the head re-attaches and clears its index.
+    #[test]
+    fn pipeline_relay_reattach_without_its_upstream_is_rejected() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (t, _far_up, _far_down) = injected_transport(1, 3);
+        let mut eng = pipeline_engine(&rt, t, 1, 3);
+        eng.peer_disconnected = true;
+        let r = eng.reattach_streams(cascadia_engine::StreamLinks::pipeline(
+            None,
+            Some(Box::new(duplex().0)),
+        ));
+        assert!(
+            matches!(&r, Err(EngineError::PeerRejected(m)) if m.contains("upstream")),
+            "a middle stage keeping its upstream must be rejected, got {r:?}"
+        );
+        assert!(eng.peer_disconnected, "a rejected reattach touches nothing");
+        eng.reattach_streams(cascadia_engine::StreamLinks::pipeline(
+            Some(Box::new(duplex().0)),
+            Some(Box::new(duplex().0)),
+        ))
+        .expect("replacing both links is accepted");
+        assert!(!eng.peer_disconnected);
+    }
+
+    /// A TCP worker whose upstream socket the transport dropped (a frame idle
+    /// ceiling, a reset, a mid-frame stall) latches it, but since #187 it
+    /// re-links in place instead of exiting: it keeps its listener and waits
+    /// for the previous rank to dial in again, and `step()` never returns a
+    /// connection-fatal error for the lost socket (an embedded stage has no
+    /// supervisor). A started-but-unaccepted server is that state (listener
+    /// bound, no client), so every recv is `NotConnected`. Before any frame
+    /// arrived that only means the previous rank has not dialed in yet, and
+    /// the worker waits. (An injected upstream is the opposite case: see
+    /// `workers_latch_a_failed_injected_upstream`.)
+    #[test]
+    fn tcp_workers_latch_a_dropped_upstream_socket() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let upstream = || {
+            let mut srv = ActivationServer::new("127.0.0.1", 0);
+            rt.block_on(srv.start()).expect("bind");
+            StageTransport {
+                upstream: Some(Arc::new(TokioMutex::new(srv))),
+                downstream: None,
+            }
+        };
+        fn waits(r: EngineResult<Vec<(TaskId, Chunk)>>, what: &str) {
+            assert!(
+                matches!(&r, Ok(v) if v.is_empty()),
+                "{what}: a TCP worker waits for a dial, never fails the relay, got {:?}",
+                r.map(|v| v.len())
+            );
+        }
+        let mut sparse = sparse_engine(&rt, upstream(), 1, 2);
+        waits(sparse.step(), "sparse before any frame");
+        sparse.upstream_seen = true; // the link carried frames, then dropped
+        waits(sparse.step(), "sparse latch");
+        assert!(
+            sparse.peer_disconnected,
+            "sparse latches the dropped socket"
+        );
+        waits(sparse.step(), "sparse re-accept");
+
+        let mut ov = ov_engine(&rt, upstream(), 1, 2);
+        waits(ov.step(), "ov before any frame");
+        ov.upstream_seen = true;
+        waits(ov.step(), "ov latch");
+        assert!(ov.peer_disconnected, "ov latches the dropped socket");
+        waits(ov.step(), "ov re-accept");
+
+        let mut pipe = pipeline_engine(&rt, upstream(), 1, 2);
+        waits(pipe.step(), "pipeline before any frame");
+        assert!(!pipe.peer_disconnected);
+        pipe.upstream_seen = true;
+        waits(pipe.step(), "pipeline latch");
+        assert!(
+            pipe.peer_disconnected,
+            "pipeline latches the dropped socket"
+        );
+        waits(pipe.step(), "pipeline re-accept");
+    }
+
+    /// A slice the plane parked for the dead session must not survive a
+    /// re-attach: it has no epoch the fresh session will ask for, and applying
+    /// it would warm the new session with the old one's KV. Both engines that
+    /// hold a mailbox discard it (`PipelineEngine` has none).
+    #[cfg(feature = "kv_coord")]
+    #[test]
+    fn reattach_discards_a_parked_kv_slice() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let park = |mailbox: &cascadia_engine::kv_handoff::KvHandoffMailbox| {
+            let snap = crate::ov_kv_cache::OvMoeKvSnapshot {
+                past_seq_len: 0,
+                layers: Vec::new(),
+            };
+            let (m, pl) =
+                crate::ov_kv_coordination::ov_snapshot_to_wire(&[1, 2], &snap, "peer", 7, 0xE0);
+            mailbox.put(0xE0, m, pl);
+        };
+        let both = || {
+            cascadia_engine::StreamLinks::pipeline(
+                Some(Box::new(duplex().0)),
+                Some(Box::new(duplex().0)),
+            )
+        };
+
+        let (t, _far_up, _far_down) = injected_transport(1, 3);
+        let mut sparse = sparse_engine(&rt, t, 1, 3);
+        park(&sparse.kv_handoff_mailbox);
+        // A rejected re-attach touches nothing, the parked slice included.
+        assert!(sparse
+            .reattach_streams(cascadia_engine::StreamLinks::pipeline(
+                None,
+                Some(Box::new(duplex().0))
+            ))
+            .is_err());
+        assert!(sparse.kv_handoff_mailbox.discard_any(), "kept on reject");
+        park(&sparse.kv_handoff_mailbox);
+        sparse.reattach_streams(both()).expect("sparse reattach");
+        assert!(
+            !sparse.kv_handoff_mailbox.discard_any(),
+            "SparseMoE re-attach must discard the parked slice"
+        );
+
+        let (t, _far_up, _far_down) = injected_transport(1, 3);
+        let mut ov = ov_engine(&rt, t, 1, 3);
+        park(&ov.kv_handoff_mailbox);
+        ov.reattach_streams(both()).expect("ov reattach");
+        assert!(
+            !ov.kv_handoff_mailbox.discard_any(),
+            "OvMoe re-attach must discard the parked slice"
         );
     }
 }
