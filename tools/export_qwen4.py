@@ -751,6 +751,23 @@ def _export_ngram_table_from_hf(
                 print(f"  ngram shard {idx+1:3d}/{n_shards} ({time.time()-t0:.1f}s)", flush=True)
 
 
+def _tokenizer_src(model_dir: Path) -> Path:
+    """Directory to copy tokenizer files from; tokenizer-compat/ wins when it has them.
+
+    Rank 0 of the served model cannot start without tokenizer.json, so a checkpoint
+    without one is an export error, not a silent skip. (--tiny goes through
+    export_tiny and ships no tokenizer by design; this is only the --model path.)
+    """
+    compat = model_dir / "tokenizer-compat"
+    for d in (compat, model_dir):
+        if (d / "tokenizer.json").is_file():
+            return compat if compat.is_dir() else model_dir
+    raise FileNotFoundError(
+        f"no tokenizer.json in {model_dir} or {compat}: the exported model's rank 0 "
+        "needs it to load. Add the checkpoint's tokenizer.json and re-run the export."
+    )
+
+
 def export_hf_model(
     model_dir: Path,
     out_dir: Path,
@@ -762,6 +779,8 @@ def export_hf_model(
     workers: int,
 ) -> None:
     t_start = time.time()
+    # Fail before writing anything when the tokenizer is missing.
+    tok_src = _tokenizer_src(model_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     raw_cfg = json.load(open(model_dir / "config.json"))
     tc = raw_cfg.get("text_config", raw_cfg)
@@ -835,7 +854,6 @@ def export_hf_model(
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2))
 
     # Copy tokenizer files (prefer tokenizer-compat/ which ships standard HF tokenizer.json + chat_template.jinja)
-    tok_src = model_dir / "tokenizer-compat" if (model_dir / "tokenizer-compat").is_dir() else model_dir
     for fname in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja"):
         src = tok_src / fname
         if not src.exists():
