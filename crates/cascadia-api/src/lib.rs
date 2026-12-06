@@ -143,6 +143,13 @@ pub struct AppState {
     /// guard stays honest; tools flow through GenerationTask, so the
     /// no-template refusal does not apply.
     pub engine_applies_template: bool,
+    /// ov-genai: when the template refuses a tool-less request
+    /// (`raise_exception`, e.g. Gemma-2 on a system turn, Mistral on
+    /// non-alternating roles), render it again on the last user turn alone
+    /// and serve that, logging the refusal — the single-turn prompt ov-genai
+    /// served before the API rendered its template. Other engines, tool
+    /// requests and a refused single turn keep the 400.
+    pub single_turn_on_template_reject: bool,
     /// The chat template distinguishes OpenAI's `reasoning_effort` words
     /// (probed at load: "low" and "medium" render differently). When true the
     /// caller's own word reaches the template; when false the GLM high/max
@@ -299,6 +306,8 @@ pub struct Config {
     pub defer_template_on_thinking: bool,
     /// See [`AppState::engine_applies_template`]. Set by the CLI for sycl-llama.
     pub engine_applies_template: bool,
+    /// See [`AppState::single_turn_on_template_reject`]. Set by the CLI for ov-genai.
+    pub single_turn_on_template_reject: bool,
     /// See [`MarkerDialect`]; the CLI loads it with [`MarkerDialect::load`].
     pub marker_dialect: Option<MarkerDialect>,
     /// See [`AppState::decisions`]; the CLI loads it with [`decisions::DecisionService::load`].
@@ -320,6 +329,7 @@ impl Default for Config {
             chat_template: ChatTemplateConfig::default(),
             defer_template_on_thinking: false,
             engine_applies_template: false,
+            single_turn_on_template_reject: false,
             marker_dialect: None,
             decisions: None,
             decision_dump: None,
@@ -709,6 +719,7 @@ fn make_router_inner(
         eos_token: Arc::from(cfg.chat_template.eos_token.clone().unwrap_or_default()),
         defer_template_on_thinking: cfg.defer_template_on_thinking,
         engine_applies_template: cfg.engine_applies_template,
+        single_turn_on_template_reject: cfg.single_turn_on_template_reject,
         effort_words: false,
         marker_dialect: cfg.marker_dialect.clone(),
         ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
@@ -2124,18 +2135,48 @@ fn render_prompt(
         }
         return Ok(render_prompt_legacy(messages));
     }
-    render_or_fallback(
-        state.chat_env.as_deref(),
-        messages,
-        &state.bos_token,
-        &state.eos_token,
-        enable_thinking,
-        EffortArgs {
-            template_words: state.effort_words,
-            ..effort
-        },
-        tools,
-    )
+    let effort = EffortArgs {
+        template_words: state.effort_words,
+        ..effort
+    };
+    let render = |msgs: &[ChatMessage]| {
+        render_or_fallback(
+            state.chat_env.as_deref(),
+            msgs,
+            &state.bos_token,
+            &state.eos_token,
+            enable_thinking,
+            effort,
+            tools,
+        )
+    };
+    match render(messages) {
+        Err(PromptRenderError::Rejected(why))
+            if state.single_turn_on_template_reject && !tools.is_some_and(|t| !t.is_empty()) =>
+        {
+            // The turn render_prompt_legacy picks: the last user message, else
+            // the last message.
+            let last = messages
+                .iter()
+                .rev()
+                .find(|m| m.role == "user")
+                .or_else(|| messages.last());
+            match last.map(|m| render(std::slice::from_ref(m))) {
+                Some(Ok(prompt)) => {
+                    warn!(
+                        refusal = %why,
+                        "chat template refused the request; serving the last user turn alone \
+                         (earlier turns and the system prompt are dropped)"
+                    );
+                    Ok(prompt)
+                }
+                // The single turn is refused too: the original refusal is the
+                // caller's 400.
+                _ => Err(PromptRenderError::Rejected(why)),
+            }
+        }
+        other => other,
+    }
 }
 
 /// Decide the response message + finish_reason from accumulated text.
@@ -9188,6 +9229,131 @@ level={{ effort_map[eff] }}";
             }
             other => panic!("expected Rejected, got {other:?}"),
         }
+    }
+
+    /// A router over the mock engine (which echoes its prompt's words) whose
+    /// template raises like Gemma-2's on a system turn — or, with
+    /// `always_raise`, on any request.
+    async fn make_rejecting_app(single_turn_on_reject: bool, always_raise: bool) -> Router {
+        let mut runner = Runner::new(Box::new(MockBuilder::new()));
+        runner
+            .start(
+                PeerLayout::single_stage(),
+                ShardSpec::single_stage("mock-model", "CPU"),
+            )
+            .await
+            .unwrap();
+        let template = if always_raise {
+            "{{ raise_exception('Conversation roles must alternate') }}"
+        } else {
+            "{% if tools %}{{ tools | tojson }}{% endif %}\
+             {% for m in messages %}{% if m.role == 'system' %}\
+             {{ raise_exception('System role not supported') }}{% endif %}\
+             TURN-{{ m.role }} {{ m.content }} {% endfor %}"
+        };
+        let cfg = Config {
+            chat_template: ChatTemplateConfig {
+                template: Some(template.into()),
+                bos_token: None,
+                eos_token: None,
+            },
+            single_turn_on_template_reject: single_turn_on_reject,
+            ..Config::default()
+        };
+        make_router_with_config(Arc::new(runner), "mock-model", cfg)
+    }
+
+    fn system_then_user(tools: bool) -> serde_json::Value {
+        let mut v = serde_json::json!({
+            "model": "mock-model",
+            "messages": [
+                {"role": "system", "content": "SYSTEMTEXT be brief"},
+                {"role": "user", "content": "first question"},
+                {"role": "assistant", "content": "first answer"},
+                {"role": "user", "content": "LASTUSER capital of France"}
+            ],
+            "max_tokens": 64,
+            "stream": false
+        });
+        if tools {
+            v["tools"] =
+                serde_json::json!([{"type": "function", "function": {"name": "get_weather"}}]);
+        }
+        v
+    }
+
+    // ov-genai (flag on): a template refusal falls back to the template on the
+    // last user turn alone — what ov-genai served before the API rendered.
+    #[tokio::test]
+    async fn template_refusal_serves_the_last_user_turn_when_enabled() {
+        let (status, v) = post_chat(
+            make_rejecting_app(true, false).await,
+            system_then_user(false),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let content = v["choices"][0]["message"]["content"].as_str().unwrap();
+        assert!(
+            content.contains("TURN-user"),
+            "rendered through the template: {content}"
+        );
+        assert!(content.contains("LASTUSER"), "{content}");
+        assert!(
+            !content.contains("SYSTEMTEXT"),
+            "single turn only: {content}"
+        );
+        assert!(!content.contains("first"), "single turn only: {content}");
+    }
+
+    #[tokio::test]
+    async fn template_refusal_with_tools_stays_400_when_enabled() {
+        let (status, v) = post_chat(
+            make_rejecting_app(true, false).await,
+            system_then_user(true),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap()
+                .contains("System role not supported"),
+            "{v}"
+        );
+    }
+
+    #[tokio::test]
+    async fn template_refusal_stays_400_for_other_engines() {
+        let (status, v) = post_chat(
+            make_rejecting_app(false, false).await,
+            system_then_user(false),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap()
+                .contains("System role not supported"),
+            "{v}"
+        );
+    }
+
+    #[tokio::test]
+    async fn template_refusal_of_the_single_turn_too_stays_400() {
+        let (status, v) = post_chat(
+            make_rejecting_app(true, true).await,
+            system_then_user(false),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap()
+                .contains("Conversation roles must alternate"),
+            "{v}"
+        );
     }
 
     #[tokio::test]

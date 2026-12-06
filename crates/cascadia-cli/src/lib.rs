@@ -2940,6 +2940,9 @@ async fn cmd_worker(args: WorkerArgs) -> Result<()> {
         // template loaded; build_builder mirrors this via with_prompt_pretemplated
         // so ov-genai skips its own single-turn template apply.
         cfg.defer_template_on_thinking = false;
+        // ...and when that template refuses a tool-less request, serve the
+        // last user turn alone, as ov-genai did before (see the field).
+        cfg.single_turn_on_template_reject = matches!(args.engine, EngineKind::OvGenai);
         // sycl-llama's child renders the GGUF template itself (the engine
         // forwards the structured turns + tools); the API-side render is
         // only a placeholder so tool requests are not refused here
