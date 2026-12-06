@@ -526,7 +526,7 @@ pub struct Qwen36Builder {
     emb_recipe: Option<StageRecipe>,
     stage_recipes: Vec<StageRecipe>,
     tokenizer: Option<Tokenizer>,
-    eos: Option<u32>,
+    eos: Vec<u32>,
     last_logits_only: bool,
     /// Activation width from the manifest (set by `load`).
     hidden: usize,
@@ -627,7 +627,7 @@ impl Qwen36Builder {
             emb_recipe: None,
             stage_recipes: Vec::new(),
             tokenizer: None,
-            eos: None,
+            eos: Vec::new(),
             last_logits_only: false,
             hidden: LEGACY_HIDDEN,
             kv_cache_precision: None,
@@ -651,13 +651,20 @@ impl Qwen36Builder {
     }
 }
 
-fn read_eos(dir: &Path) -> Option<u32> {
-    let gc = std::fs::read_to_string(dir.join("generation_config.json")).ok()?;
-    let v: serde_json::Value = serde_json::from_str(&gc).ok()?;
+fn read_eos(dir: &Path) -> Vec<u32> {
+    let Ok(gc) = std::fs::read_to_string(dir.join("generation_config.json")) else {
+        return Vec::new();
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&gc) else {
+        return Vec::new();
+    };
     match &v["eos_token_id"] {
-        serde_json::Value::Number(n) => n.as_u64().map(|x| x as u32),
-        serde_json::Value::Array(a) => a.first()?.as_u64().map(|x| x as u32),
-        _ => None,
+        serde_json::Value::Number(n) => n.as_u64().map(|x| x as u32).into_iter().collect(),
+        serde_json::Value::Array(a) => a
+            .iter()
+            .filter_map(|item| item.as_u64().map(|x| x as u32))
+            .collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -1788,7 +1795,7 @@ pub struct Qwen36Engine {
     stages: Vec<OvStage>,
     /// Rank 0 only in pipeline mode.
     tokenizer: Option<Tokenizer>,
-    eos: Option<u32>,
+    eos: Vec<u32>,
     max_tokens_default: u32,
     last_logits_only: bool,
     /// Activation width ([1, T, hidden]) the stage IRs exchange; sizes
@@ -3791,7 +3798,7 @@ impl Qwen36Engine {
                 return self.finalize(FinishReason::Length);
             }
             let next = t.next_token.expect("pipeline decode without pending token");
-            if Some(next) == self.eos {
+            if self.eos.contains(&next) {
                 return self.finalize(FinishReason::Stop);
             }
             let step = t.step;
@@ -4738,7 +4745,7 @@ impl Qwen36Engine {
                 .max_by(|a, b| a.1.total_cmp(b.1))
                 .map(|(i, _)| i as u32)
                 .unwrap_or(0);
-            if Some(next) == self.eos {
+            if self.eos.contains(&next) {
                 return self.finalize(FinishReason::Stop);
             }
             let step = t.step;
@@ -5570,12 +5577,30 @@ mod tests {
         assert_eq!(read_max_ctx(dir.path()), None, "unparseable config.json");
     }
 
+    #[test]
+    fn read_eos_preserves_all_ids_from_array_and_scalar() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(read_eos(dir.path()).is_empty());
+        std::fs::write(
+            dir.path().join("generation_config.json"),
+            r#"{"eos_token_id": [248046, 248044]}"#,
+        )
+        .unwrap();
+        assert_eq!(read_eos(dir.path()), vec![248046, 248044]);
+        std::fs::write(
+            dir.path().join("generation_config.json"),
+            r#"{"eos_token_id": 151645}"#,
+        )
+        .unwrap();
+        assert_eq!(read_eos(dir.path()), vec![151645]);
+    }
+
     fn bare_engine(total: u32, manifest: &str) -> Qwen36Engine {
         Qwen36Engine {
             emb: None,
             stages: Vec::new(),
             tokenizer: None,
-            eos: None,
+            eos: Vec::new(),
             max_tokens_default: 256,
             last_logits_only: false,
             hidden: LEGACY_HIDDEN,

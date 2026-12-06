@@ -22,7 +22,7 @@ env:
   # pre-flights that build, and a version skew would quietly un-mirror it
   # (the `pin-consistency` step in the test job fails if they drift).
   # scripts/ov_sdk.py turns the version into the archive URL.
-  OV_VERSION: "2026.4.1.0"
+  OV_VERSION: "2026.5.0.0"
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
 

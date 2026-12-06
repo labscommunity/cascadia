@@ -28,6 +28,12 @@ use cascadia_types::{
 use futures::stream;
 use tracing::{info, warn};
 
+/// GenAI 2026.5's `GenerationConfig::validate()` rejects more draft tokens per
+/// round, at generate time; refuse them at load on every SDK instead (older ones
+/// drafted that many, which never pays off). Only with a draft model: without
+/// one `--spec-k` is ignored.
+const MAX_SPECULATIVE_K: u32 = 100;
+
 #[derive(Default)]
 pub struct OvGenaiBuilder {
     pub model_path: String,
@@ -222,6 +228,13 @@ impl Builder for OvGenaiBuilder {
                  GenerationConfig.num_assistant_tokens). Use one."
                     .into(),
             ));
+        }
+        if self.draft_model_path.is_some() && self.speculative_k > MAX_SPECULATIVE_K {
+            return Err(EngineError::InvalidConfig(format!(
+                "--spec-k {} is above the limit of {MAX_SPECULATIVE_K} draft tokens per round \
+                 (GenerationConfig.num_assistant_tokens)",
+                self.speculative_k
+            )));
         }
         if self.continuous_batching.is_some()
             && (self.draft_model_path.is_some() || self.prompt_lookup_ngram > 0)
@@ -1031,7 +1044,7 @@ fn build_gen_config(
     prompt_pretemplated: bool,
     max_tokens: u32,
     temperature: f32,
-    enable_thinking: bool,
+    _enable_thinking: bool,
     sampling: &SamplingParams,
 ) -> GenConfig {
     let do_sample = temperature > 0.0;
@@ -1041,11 +1054,10 @@ fn build_gen_config(
         temperature: if do_sample { temperature } else { 0.0 },
         num_assistant_tokens: 0,
         max_ngram_size: 0,
-        // Hybrid: only when the API rendered the template for us — i.e. a
-        // template loaded AND this request is thinking-OFF — do we tell
-        // ov-genai to skip its own apply. Thinking-ON keeps ov-genai's
-        // native templating (the legacy join the API emitted), untouched.
-        skip_chat_template: prompt_pretemplated && !enable_thinking,
+        // When the API rendered the chat template (both thinking-ON and
+        // thinking-OFF, preserving system prompt, multi-turn history, and
+        // tools), tell ov-genai to skip its own single-turn template apply.
+        skip_chat_template: prompt_pretemplated,
         // OpenAI sampling knobs (#14). top_p/top_k take effect in the
         // sampling regime (do_sample, i.e. temperature > 0); penalties and
         // seed are forwarded regardless.
@@ -1737,6 +1749,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rejects_spec_k_above_limit() {
+        let mut b = OvGenaiBuilder::new("/missing", "CPU").with_draft("/draft/missing", "CPU", 101);
+        let err = b
+            .load(ShardSpec::single_stage("model", "CPU"))
+            .await
+            .err()
+            .expect("must reject");
+        let msg = err.to_string();
+        assert!(
+            matches!(err, EngineError::InvalidConfig(_))
+                && msg.contains("--spec-k 101")
+                && msg.contains("100"),
+            "{msg}"
+        );
+
+        // At the limit, or with no draft model to use it, it passes this check and fails later
+        // on the missing model.
+        let mut b = OvGenaiBuilder::new("/missing", "CPU").with_draft("/draft/missing", "CPU", 100);
+        let res = b.load(ShardSpec::single_stage("model", "CPU")).await;
+        assert!(matches!(res, Err(EngineError::ModelNotFound(_))));
+        let mut b = OvGenaiBuilder::new("/missing", "CPU");
+        b.speculative_k = 101;
+        let res = b.load(ShardSpec::single_stage("model", "CPU")).await;
+        assert!(matches!(res, Err(EngineError::ModelNotFound(_))));
+    }
+
+    #[tokio::test]
     async fn rejects_missing_model() {
         let mut b = OvGenaiBuilder::new("/definitely/does/not/exist", "CPU");
         let shard = ShardSpec::single_stage("model", "CPU");
@@ -1866,5 +1905,16 @@ mod tests {
             assert!(err.contains("staged tree"), "{err}");
             assert!(err.contains(&format!("--engine {engine}")), "{err}");
         }
+    }
+
+    #[test]
+    fn build_gen_config_skips_chat_template_when_pretemplated_even_with_thinking() {
+        let sampling = SamplingParams::default();
+        let cfg_think = build_gen_config(0, 0, true, 128, 0.0, true, &sampling);
+        assert!(cfg_think.skip_chat_template);
+        let cfg_nothink = build_gen_config(0, 0, true, 128, 0.0, false, &sampling);
+        assert!(cfg_nothink.skip_chat_template);
+        let cfg_raw = build_gen_config(0, 0, false, 128, 0.0, true, &sampling);
+        assert!(!cfg_raw.skip_chat_template);
     }
 }

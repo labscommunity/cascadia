@@ -117,3 +117,120 @@ fn cb_matches_llm_pipeline_with_and_without_the_chat_template() {
         "CB and LLMPipeline disagree WITHOUT the chat template"
     );
 }
+
+/// The model's BOS text from `tokenizer_config.json` (a plain string or an
+/// `AddedToken` object), or `None` when it declares none (Qwen).
+fn bos_text(model: &str) -> Option<String> {
+    let raw =
+        std::fs::read_to_string(std::path::Path::new(model).join("tokenizer_config.json")).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    match &v["bos_token"] {
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Object(o) => o.get("content")?.as_str().map(str::to_owned),
+        _ => None,
+    }
+    .filter(|s| !s.is_empty())
+}
+
+/// The model path and its BOS text, or `None` (with the reason printed) when
+/// the test has nothing to check.
+fn bos_case() -> Option<(String, String, String)> {
+    let Ok(model) = std::env::var("CASCADIA_CB_TEMPLATE_MODEL") else {
+        eprintln!("CASCADIA_CB_TEMPLATE_MODEL not set; skipping");
+        return None;
+    };
+    let Some(bos) = bos_text(&model) else {
+        eprintln!("{model} declares no bos_token; nothing to double, skipping");
+        return None;
+    };
+    let device = std::env::var("CASCADIA_CB_TEMPLATE_DEVICE").unwrap_or_else(|_| "CPU".into());
+    Some((model, device, bos))
+}
+
+/// Prompts whose greedy output a second BOS visibly changes (gemma-2b on
+/// CPU: both differ with two; "What is the capital of France?" does not, so a
+/// single prompt is not enough to tell).
+const BOS_PROMPTS: [&str; 2] = [
+    "Write one short sentence about a cat.",
+    "Count from 1 to 10.",
+];
+
+// A prompt the API rendered through the model's chat template starts with the
+// template's `{{ bos_token }}` text. GenAI's string overloads encode with
+// special tokens, so before the shim handled it that text plus the encoder's
+// own BOS gave two (gemma-2b: 16 prompt tokens starting [2, 2, 106] where
+// GenAI's own template path gives 15). A prompt with the BOS text must
+// tokenize and generate exactly like the same prompt without it — the encoder
+// adds one BOS to the latter. One test per pipeline: the CB one needs paged
+// attention, which the arm64 macOS CPU plugin cannot build.
+
+#[test]
+fn llm_prompt_starting_with_the_bos_text_gets_one_bos() {
+    let Some((model, device, bos)) = bos_case() else {
+        return;
+    };
+    let llm = LlmPipeline::new(&model, &device, &PluginConfig::new()).expect("llm pipeline");
+    eprintln!("bos text: {bos:?}");
+    for prompt in BOS_PROMPTS {
+        let with_bos = format!("{bos}{prompt}");
+        let count = (llm.count_tokens(&with_bos), llm.count_tokens(prompt));
+        let a = llm.generate(&with_bos, &cfg(true)).expect("llm generate");
+        let b = llm.generate(prompt, &cfg(true)).expect("llm generate");
+        eprintln!("llm count (with bos, plain): {count:?}");
+        eprintln!(
+            "llm text with bos: {:?} ({} tokens)",
+            a.text, a.generated_tokens
+        );
+        eprintln!(
+            "llm text plain:    {:?} ({} tokens)",
+            b.text, b.generated_tokens
+        );
+        assert_eq!(
+            a.text, b.text,
+            "{prompt:?}: the prompt carrying the BOS text generated differently — a second BOS"
+        );
+        assert_eq!(
+            a.generated_tokens, b.generated_tokens,
+            "generated-token counts differ"
+        );
+        assert!(a.generated_tokens > 0, "no generated-token count reported");
+        assert!(count.1.is_some(), "count_tokens returned None");
+        assert_eq!(
+            count.0, count.1,
+            "{prompt:?}: count_tokens counted a second BOS"
+        );
+    }
+}
+
+#[test]
+fn cb_prompt_starting_with_the_bos_text_gets_one_bos() {
+    let Some((model, device, bos)) = bos_case() else {
+        return;
+    };
+    let cb = CbPipeline::new(
+        &model,
+        &device,
+        &CbSchedulerConfig::default(),
+        &PluginConfig::new(),
+    )
+    .expect("cb pipeline");
+    eprintln!("bos text: {bos:?}");
+    for (i, prompt) in BOS_PROMPTS.into_iter().enumerate() {
+        let with_bos = format!("{bos}{prompt}");
+        let count = (cb.count_tokens(&with_bos), cb.count_tokens(prompt));
+        let a = cb_generate(&cb, 2 * i as u64, &with_bos, /*skip=*/ true);
+        let b = cb_generate(&cb, 2 * i as u64 + 1, prompt, /*skip=*/ true);
+        eprintln!("cb count (with bos, plain): {count:?}");
+        eprintln!("cb text with bos: {a:?}");
+        eprintln!("cb text plain:    {b:?}");
+        assert_eq!(
+            a, b,
+            "{prompt:?}: the prompt carrying the BOS text generated differently — a second BOS"
+        );
+        assert!(count.1.is_some(), "count_tokens returned None");
+        assert_eq!(
+            count.0, count.1,
+            "{prompt:?}: count_tokens counted a second BOS"
+        );
+    }
+}

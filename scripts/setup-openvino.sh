@@ -143,6 +143,6 @@ echo
 echo "Done. Next:"
 echo "  1. Fetch the OpenVINO GenAI SDK (2026.2+; releases bundle $OV_VERSION) and set INTEL_OPENVINO_DIR:"
 echo "       export INTEL_OPENVINO_DIR=\"\$(python3 \"$REPO_ROOT/scripts/ov_sdk.py\" fetch $OV_VERSION --dest \"\$HOME/openvino/$OV_VERSION\")\""
-echo "     (any published version works, e.g. 2026.5.0.0beta1 — see INSTALL.md)"
+echo "     (any published version works, e.g. a beta: <version>beta1 — see INSTALL.md)"
 echo "  2. Build:   INTEL_OPENVINO_DIR=... cargo build --release -p cascadia --features openvino"
 echo "  3. Verify:  cascadia doctor   (should list a GPU device, not just CPU)"

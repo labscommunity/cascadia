@@ -101,12 +101,33 @@ pub trait StagedRunner: Send + 'static {
         out
     }
 
+    /// Like [`Self::forward_layers_batch`], but also supplies the prompt token
+    /// ids for Rank-0 stages whose layers depend on raw token ids (e.g.
+    /// `qwen4_moe` Layer-1 PLE N-gram engram). Downstream stages receive
+    /// `tokens = None`. Defaults to [`Self::forward_layers_batch`].
+    fn forward_layers_batch_with_tokens(
+        &mut self,
+        hidden: Vec<f32>,
+        base: usize,
+        rows: usize,
+        _tokens: Option<&[u32]>,
+    ) -> Vec<f32> {
+        self.forward_layers_batch(hidden, base, rows)
+    }
+
     /// Whether [`Self::generate`] may prefill the prompt as one batch via
-    /// [`Self::forward_layers_batch`] (dedup expert loads, one head GEMV). Off by
-    /// default — a backend must opt in, and only when its batched path needs no
-    /// per-position token id (e.g. dsv4 hash gates require the id, so it stays
-    /// per-token). Bit-exact either way.
+    /// [`Self::forward_layers_batch_with_tokens`] (dedup expert loads, one head
+    /// GEMV). Off by default — a backend opts in when its batched path matches
+    /// per-token prefill (including optional per-position prompt token IDs, e.g.
+    /// Qwen4 Layer-1 PLE). Bit-exact either way.
     fn supports_batched_prefill(&self) -> bool {
+        false
+    }
+
+    /// Whether the API/pipeline text decoder should keep non-EOS special tokens
+    /// (e.g. `<think>`, `</think>`, `<tool_call>`, `</tool_call>` which Qwen4's
+    /// tokenizer flags as special). EOS stop tokens are still stripped.
+    fn preserve_special_delimiters(&self) -> bool {
         false
     }
 
@@ -256,7 +277,7 @@ pub trait StagedRunner: Send + 'static {
             for (r, &t) in prompt[..rows].iter().enumerate() {
                 batch[r * hs..(r + 1) * hs].copy_from_slice(&self.embed_token(t));
             }
-            let h = self.forward_layers_batch(batch, 0, rows);
+            let h = self.forward_layers_batch_with_tokens(batch, 0, rows, Some(&prompt[..rows]));
             self.head_logits(&h[(rows - 1) * hs..rows * hs])
         } else {
             // Per-token prefill (backends whose layers need the position's token
