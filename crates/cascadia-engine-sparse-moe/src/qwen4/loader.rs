@@ -208,7 +208,30 @@ pub struct Qwen4StageModel {
     pub rope: RopeCache,
 }
 
-fn load_bf16_from_st(st: &StFile, name: &str) -> Result<MappedBf16OrOwned, LoadError> {
+/// Reject a tensor whose stored shape differs from the shape the manifest implies,
+/// so a short or transposed file fails at load instead of panicking at serve time.
+fn expect_shape(st: &StFile, name: &str, expected: &[usize]) -> Result<(), LoadError> {
+    let got = &st.info(name)?.shape;
+    if got.as_slice() != expected {
+        return Err(LoadError::Manifest(format!(
+            "tensor {name} has shape {got:?}, manifest implies {expected:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// Read a `[out_dim, in_dim]` BF16 matrix after checking its shape.
+fn bf16_2d(st: &StFile, name: &str, out_dim: usize, in_dim: usize) -> Result<Vec<u16>, LoadError> {
+    expect_shape(st, name, &[out_dim, in_dim])?;
+    Ok(st.bf16_bits(name)?.1)
+}
+
+fn load_bf16_from_st(
+    st: &StFile,
+    name: &str,
+    shape: [usize; 2],
+) -> Result<MappedBf16OrOwned, LoadError> {
+    expect_shape(st, name, &shape)?;
     if let Some(m) = st.mapped_bf16(name)? {
         Ok(MappedBf16OrOwned::Mapped(m))
     } else {
@@ -217,9 +240,13 @@ fn load_bf16_from_st(st: &StFile, name: &str) -> Result<MappedBf16OrOwned, LoadE
     }
 }
 
-fn load_bf16_mapped_or_owned(path: &Path, name: &str) -> Result<MappedBf16OrOwned, LoadError> {
+fn load_bf16_mapped_or_owned(
+    path: &Path,
+    name: &str,
+    shape: [usize; 2],
+) -> Result<MappedBf16OrOwned, LoadError> {
     let st = StFile::open_mmap(path)?;
-    load_bf16_from_st(&st, name)
+    load_bf16_from_st(&st, name, shape)
 }
 
 fn load_hc(
@@ -309,9 +336,10 @@ fn load_expert(
         .join(format!("layer_{layer_idx:02}"));
     if m.experts_format == "bf16_st" {
         let st = StFile::open(&dir.join(format!("expert_{eid:03}.safetensors")))?;
-        let (_, wg) = st.bf16_bits("gate_proj.weight")?;
-        let (_, wu) = st.bf16_bits("up_proj.weight")?;
-        let (_, wd) = st.bf16_bits("down_proj.weight")?;
+        let (h, inter) = (m.hidden_size, m.moe_intermediate_size);
+        let wg = bf16_2d(&st, "gate_proj.weight", inter, h)?;
+        let wu = bf16_2d(&st, "up_proj.weight", inter, h)?;
+        let wd = bf16_2d(&st, "down_proj.weight", h, inter)?;
         return Ok(Qwen4Expert::Bf16 { wg, wu, wd });
     }
     let path = dir.join(format!("expert_{eid:03}.bin"));
@@ -454,6 +482,7 @@ pub fn load_stage_model_with_quant(
         Some(load_bf16_mapped_or_owned(
             &model_dir.join("embed.safetensors"),
             "embed.weight",
+            [m.vocab_size, m.hidden_size],
         )?)
     } else {
         None
@@ -521,19 +550,24 @@ pub fn load_stage_model_with_quant(
         let mlp_hc = load_hc(&st, "mlp_hyper_connection", &m, true)?;
 
         let attn = if m.is_qsa(li) {
-            let (_, q_proj) = st.bf16_bits("self_attn.q_proj.weight")?;
-            let (_, k_proj) = st.bf16_bits("self_attn.k_proj.weight")?;
-            let (_, v_proj) = st.bf16_bits("self_attn.v_proj.weight")?;
-            let (_, o_proj) = st.bf16_bits("self_attn.o_proj.weight")?;
-            let (_, q_norm) = st.f32("self_attn.q_norm.weight")?;
-            let (_, k_norm) = st.f32("self_attn.k_norm.weight")?;
-            let (_, idx_qk_proj) = st.bf16_bits("self_attn.indexer.index_qk_proj.weight")?;
-            let (_, idx_q_norm) = st.f32("self_attn.indexer.q_layernorm.weight")?;
-            let (_, idx_k_norm) = st.f32("self_attn.indexer.k_layernorm.weight")?;
             let q_out = m.num_attention_heads * 2 * m.head_dim;
             let kv_out = m.num_key_value_heads * m.head_dim;
             let o_in = m.num_attention_heads * m.head_dim;
             let idx_out = (m.indexer_n_heads + 1) * m.indexer_head_dim;
+            let q_proj = bf16_2d(&st, "self_attn.q_proj.weight", q_out, m.hidden_size)?;
+            let k_proj = bf16_2d(&st, "self_attn.k_proj.weight", kv_out, m.hidden_size)?;
+            let v_proj = bf16_2d(&st, "self_attn.v_proj.weight", kv_out, m.hidden_size)?;
+            let o_proj = bf16_2d(&st, "self_attn.o_proj.weight", m.hidden_size, o_in)?;
+            let (_, q_norm) = st.f32("self_attn.q_norm.weight")?;
+            let (_, k_norm) = st.f32("self_attn.k_norm.weight")?;
+            let idx_qk_proj = bf16_2d(
+                &st,
+                "self_attn.indexer.index_qk_proj.weight",
+                idx_out,
+                m.hidden_size,
+            )?;
+            let (_, idx_q_norm) = st.f32("self_attn.indexer.q_layernorm.weight")?;
+            let (_, idx_k_norm) = st.f32("self_attn.indexer.k_layernorm.weight")?;
             AttnKind::Qsa(QsaLayer::new(QsaWeights {
                 q_proj: QLinear::from_bf16_vec(q_proj, q_out, m.hidden_size, shell_quant),
                 k_proj: QLinear::from_bf16_vec(k_proj, kv_out, m.hidden_size, shell_quant),
@@ -560,18 +594,24 @@ pub fn load_stage_model_with_quant(
                 eps: m.rms_norm_eps,
             }))
         } else {
-            let (_, in_proj_qkv) = st.bf16_bits("linear_attn.in_proj_qkv.weight")?;
-            let (_, in_proj_z) = st.bf16_bits("linear_attn.in_proj_z.weight")?;
-            let (_, in_proj_a) = st.bf16_bits("linear_attn.in_proj_a.weight")?;
-            let (_, in_proj_b) = st.bf16_bits("linear_attn.in_proj_b.weight")?;
+            let qkv_dim = m.linear_num_key_heads * m.linear_key_head_dim * 2
+                + m.linear_num_value_heads * m.linear_value_head_dim;
+            let v_dim = m.linear_num_value_heads * m.linear_value_head_dim;
+            let hv = m.linear_num_value_heads;
+            let in_proj_qkv = bf16_2d(
+                &st,
+                "linear_attn.in_proj_qkv.weight",
+                qkv_dim,
+                m.hidden_size,
+            )?;
+            let in_proj_z = bf16_2d(&st, "linear_attn.in_proj_z.weight", v_dim, m.hidden_size)?;
+            let in_proj_a = bf16_2d(&st, "linear_attn.in_proj_a.weight", hv, m.hidden_size)?;
+            let in_proj_b = bf16_2d(&st, "linear_attn.in_proj_b.weight", hv, m.hidden_size)?;
             let (_, conv1d_w) = st.f32("linear_attn.conv1d.weight")?;
             let (_, a_log) = st.f32("linear_attn.A_log")?;
             let (_, dt_bias) = st.f32("linear_attn.dt_bias")?;
             let (_, norm) = st.f32("linear_attn.norm.weight")?;
-            let (_, out_proj) = st.bf16_bits("linear_attn.out_proj.weight")?;
-            let qkv_dim = m.linear_num_key_heads * m.linear_key_head_dim * 2
-                + m.linear_num_value_heads * m.linear_value_head_dim;
-            let v_dim = m.linear_num_value_heads * m.linear_value_head_dim;
+            let out_proj = bf16_2d(&st, "linear_attn.out_proj.weight", m.hidden_size, v_dim)?;
             AttnKind::Gdn(GdnLayer::new(GdnWeights {
                 in_proj_qkv: QLinear::from_bf16_vec(
                     in_proj_qkv,
@@ -608,11 +648,12 @@ pub fn load_stage_model_with_quant(
             }))
         };
 
-        let (_, router) = st.bf16_bits("mlp.gate.weight")?;
+        let (h, sh) = (m.hidden_size, m.shared_expert_intermediate_size);
+        let router = bf16_2d(&st, "mlp.gate.weight", m.num_experts, h)?;
         let (_, shared_expert_gate) = st.bf16_bits("mlp.shared_expert_gate.weight")?;
-        let (_, shared_wg) = st.bf16_bits("mlp.shared_expert.gate_proj.weight")?;
-        let (_, shared_wu) = st.bf16_bits("mlp.shared_expert.up_proj.weight")?;
-        let (_, shared_wd) = st.bf16_bits("mlp.shared_expert.down_proj.weight")?;
+        let shared_wg = bf16_2d(&st, "mlp.shared_expert.gate_proj.weight", sh, h)?;
+        let shared_wu = bf16_2d(&st, "mlp.shared_expert.up_proj.weight", sh, h)?;
+        let shared_wd = bf16_2d(&st, "mlp.shared_expert.down_proj.weight", h, sh)?;
         let mut experts = Vec::with_capacity(m.num_experts);
         for eid in 0..m.num_experts {
             experts.push(load_expert(model_dir, li, eid, &m, mode)?);
@@ -666,7 +707,8 @@ pub fn load_stage_model_with_quant(
         // mapping to ~286 MiB and release the 1 GiB mapping immediately.
         let st = StFile::open_mmap(&head_path)?;
         let mixer = load_hc(&st, "hyper_connection_mixer", &m, false)?;
-        let lm_head = match load_bf16_from_st(&st, "lm_head.weight")? {
+        let lm_head = match load_bf16_from_st(&st, "lm_head.weight", [m.vocab_size, m.hidden_size])?
+        {
             MappedBf16OrOwned::Mapped(mm) => {
                 QLinear::from_mapped_bf16(mm, m.vocab_size, m.hidden_size, shell_quant)
             }
@@ -699,4 +741,74 @@ pub fn load_stage_model_with_quant(
         head,
         rope,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Write a one-tensor BF16 safetensors file with the given shape (zeros).
+    fn write_bf16_st(path: &Path, name: &str, shape: &[usize]) {
+        let n: usize = shape.iter().product();
+        let header = serde_json::json!({
+            name: {"dtype": "BF16", "shape": shape, "data_offsets": [0, n * 2]}
+        })
+        .to_string();
+        let mut buf = (header.len() as u64).to_le_bytes().to_vec();
+        buf.extend_from_slice(header.as_bytes());
+        buf.extend(std::iter::repeat_n(0u8, n * 2));
+        std::fs::write(path, buf).unwrap();
+    }
+
+    fn write_manifest(dir: &Path, vocab: usize, hidden: usize) {
+        let m = serde_json::json!({
+            "arch": "qwen4_moe", "num_layers": 1, "hidden_size": hidden,
+            "vocab_size": vocab, "eos_token_ids": [0], "max_position_embeddings": 64,
+            "hc_count": 2, "hc_lowrank": 2, "rms_norm_eps": 1e-6,
+            "full_attention_interval": 4, "layer_types": ["linear_attention"],
+            "linear_num_key_heads": 1, "linear_key_head_dim": 4,
+            "linear_num_value_heads": 1, "linear_value_head_dim": 4,
+            "linear_conv_kernel_dim": 4, "num_attention_heads": 1,
+            "num_key_value_heads": 1, "head_dim": 4, "partial_rotary_factor": 0.5,
+            "rope_theta": 10000.0, "indexer_n_heads": 1, "indexer_kv_heads": 1,
+            "indexer_head_dim": 4, "indexer_budget": 4, "indexer_compress_ratio": 1,
+            "num_experts": 2, "num_experts_per_tok": 1, "moe_intermediate_size": 4,
+            "shared_expert_intermediate_size": 4
+        });
+        std::fs::write(dir.join("manifest.json"), m.to_string()).unwrap();
+    }
+
+    #[test]
+    fn short_embed_is_a_load_error_not_a_serve_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let (vocab, hidden) = (16, 8);
+        write_manifest(dir.path(), vocab, hidden);
+        // One row short of [vocab, hidden].
+        write_bf16_st(
+            &dir.path().join("embed.safetensors"),
+            "embed.weight",
+            &[vocab - 1, hidden],
+        );
+        let err = match load_stage_model(dir.path(), 64, 0, 1, true, false, ExpertsMode::Eager) {
+            Ok(_) => panic!("short embed.weight loaded"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            err.contains("embed.weight") && err.contains("[15, 8]") && err.contains("[16, 8]"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn short_lm_head_is_a_load_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("head.safetensors");
+        write_bf16_st(&path, "lm_head.weight", &[15, 8]);
+        let st = StFile::open_mmap(&path).unwrap();
+        let err = match load_bf16_from_st(&st, "lm_head.weight", [16, 8]) {
+            Ok(_) => panic!("short lm_head.weight loaded"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("lm_head.weight"), "unexpected error: {err}");
+    }
 }
