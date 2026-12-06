@@ -321,6 +321,11 @@ fn qwen4_two_stage_pipeline_matches_single_stage_with_zero_ple_on_stage1() {
     // Also verify SliceHybridCache::restore_prefix
     single.reset();
     assert_eq!(single.restore_prefix(0xdeadbeef), Some(prefix_len));
+    assert_eq!(
+        single.snapshot_state().to_bytes(),
+        snap_bytes,
+        "SliceHybridCache::restore_prefix must restore the cached hybrid state exactly"
+    );
 }
 
 #[tokio::test]
@@ -487,6 +492,21 @@ fn qwen4_batched_prefill_matches_per_token_prefill_bit_exact() {
         r_tok.snapshot_state().to_bytes(),
         r_bat.snapshot_state().to_bytes(),
         "batched prefill hybrid state must be bit-identical to per-token prefill state"
+    );
+
+    // 3. Eager int4_bin experts (the default for <= 32 experts) must match mmap.
+    let mut r_eager =
+        Qwen4Runner::load_staged(&dir, Some(128), 0, 1, 0, 0, Some("eager".into()), Some(0))
+            .expect("load eager-experts runner");
+    let mut ebatch = vec![0.0f32; prompt.len() * hs];
+    for (i, &t) in prompt.iter().enumerate() {
+        ebatch[i * hs..(i + 1) * hs].copy_from_slice(&r_eager.embed_token(t));
+    }
+    let h_eager = r_eager.forward_layers_batch_with_tokens(ebatch, 0, prompt.len(), Some(prompt));
+    let logits_eager = r_eager.head_logits(&h_eager[(prompt.len() - 1) * hs..]);
+    assert_eq!(
+        logits_eager, logits_bat,
+        "eager int4_bin expert logits must be bit-identical to mmap int4_bin"
     );
 }
 
