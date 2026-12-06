@@ -504,10 +504,26 @@ fn qwen4_batched_prefill_matches_per_token_prefill_bit_exact() {
     }
     let h_eager = r_eager.forward_layers_batch_with_tokens(ebatch, 0, prompt.len(), Some(prompt));
     let logits_eager = r_eager.head_logits(&h_eager[(prompt.len() - 1) * hs..]);
-    assert_eq!(
-        logits_eager, logits_bat,
-        "eager int4_bin expert logits must be bit-identical to mmap int4_bin"
-    );
+    // On x86_64 the mmap int4 experts also quantize their activations to INT8
+    // (`CASCADIA_QWEN4_Q8_ACT`, default on) while eager experts run in f32, so
+    // the two agree only to quantization error there; elsewhere both run the
+    // same f32 math and must be bit-identical.
+    if cfg!(target_arch = "x86_64") {
+        let max_diff = logits_eager
+            .iter()
+            .zip(&logits_bat)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff <= 2e-2,
+            "eager int4_bin expert logits drift {max_diff} from mmap int4_bin (> 2e-2)"
+        );
+    } else {
+        assert_eq!(
+            logits_eager, logits_bat,
+            "eager int4_bin expert logits must be bit-identical to mmap int4_bin"
+        );
+    }
 }
 
 #[test]
