@@ -63,6 +63,42 @@ serving via Cascadia's `sparse-moe` engine (`--engine sparse-moe`).
    `prev1/prev2`, and QSA `k_cache`/`v_cache`/`idx_k_pool`/`idx_group_buf` for
    both `SliceHybridCache` prefix reuse and binary failover serialization.
 
+### Other runtime knobs
+
+- `CASCADIA_QWEN4_EXPERTS=mmap|eager`: how `int4_bin` routed experts are held.
+  `mmap` keeps each expert file memory-mapped and reads it in place; `eager`
+  reads and dequantizes every expert to f32 at load. Unset or any other value
+  picks `mmap` when the model has more than 32 experts (the real 256-expert
+  model) and `eager` otherwise (tiny test fixtures). The engine's
+  `experts_mode` setting, when given, wins over the variable. `bf16_st`
+  exports ignore it.
+- `CASCADIA_QWEN4_PREFIX_CACHE=<n>`: how many hybrid stage states each rank's
+  `SliceHybridCache` keeps for prefix reuse (least recently used evicted).
+  Default `0`, which turns the prefix cache off; a value that is not a whole
+  number is ignored (also `0`). The engine's `prefix_cache_depth` setting,
+  when given, wins over the variable.
+
+### The real-model default is lossy, and differs by CPU architecture
+
+On real-sized models the defaults trade exactness for speed:
+
+- `CASCADIA_QWEN4_SHELL_QUANT=auto` (the default) quantizes the shell
+  projections and `lm_head` to INT4 at load (`hidden_size >= 512`); tiny
+  fixtures stay BF16. Routed experts are INT4 in the `int4_bin` export itself.
+- On x86_64 hosts with AVX2 or AVX-512, `CASCADIA_QWEN4_Q8_ACT` (default `1`)
+  also quantizes the activations of every INT4 matmul (shells, `lm_head` and
+  routed experts) to per-32-group INT8. The variable exists only on x86_64:
+  arm64 always multiplies INT4 weights by f32 activations.
+
+So by default an x86_64 head rank and an arm64 head rank produce slightly
+different logits for the same prompt, and greedy output can diverge after a
+near-tie. To remove the INT8 activation step, set `CASCADIA_QWEN4_Q8_ACT=0` on
+x86_64 ranks: both architectures then run the same INT4 x f32 math. To remove
+the INT4 shell loss as well, set `CASCADIA_QWEN4_SHELL_QUANT=bf16` on every
+rank (more RAM, slower). Even then the results match only to f32 rounding,
+not bit for bit: x86_64 sums BF16 dot products with AVX2 and arm64 with a
+scalar loop, in a different order.
+
 ## Measured Performance (`Qwen/Qwen4-35B-A3B`)
 
 | Topology | Load | Peak RAM | Pure Decode | Prefill (507 tok) | Prefill (2,761 tok NIAH) |
