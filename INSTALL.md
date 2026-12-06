@@ -26,13 +26,13 @@ The binary is not installed on your PATH — run it as `./cascadia` from the unp
 
 Every bundle carries one OpenVINO GenAI release. The default is the newest **stable** release validated on our fleet — the `OV_VERSION` pin in `.github/workflows/release.yml` (currently 2026.5.0.0). `cascadia doctor` prints it under `OpenVINO GenAI`, together with the runtime build string the loader actually picked up.
 
-Because OpenVINO's C++ ABI is not stable across releases, the runtime cannot be swapped underneath a binary: a bundle built for 2026.4.1 will not load 2026.5 libraries. Picking a different OpenVINO version therefore means picking a bundle (or a source build) made for it:
+Because OpenVINO's C++ ABI is not stable across releases, the runtime cannot be swapped underneath a binary: a bundle built for 2026.5 will not load 2026.4.1 libraries. Picking a different OpenVINO version therefore means picking a bundle (or a source build) made for it:
 
-- **Variant bundles.** A release may ship extra bundles named `cascadia-<ver>-<os>-x86_64-ov<openvino-version>.*` (for example `…-ov2026.5.0.0beta1.zip`) next to the default ones. They are the same cascadia built against that SDK — pick one when you need a newer or pre-release OpenVINO (a model family that only loads on a beta, say). Maintainers publish them by setting the repository variable `OV_EXTRA_VERSIONS` (comma-separated versions) before a release.
+- **Variant bundles.** A release may ship extra bundles named `cascadia-<ver>-<os>-x86_64-ov<openvino-version>.*` (for example `…-ov<version>beta1.zip` for a beta) next to the default ones. They are the same cascadia built against that SDK — pick one when you need a newer or pre-release OpenVINO (a model family that only loads on a beta, say). Maintainers publish them by setting the repository variable `OV_EXTRA_VERSIONS` (comma-separated versions) before a release.
 - **A one-off build.** Maintainers can run the `release` workflow by hand (Actions → release → *Run workflow*) with `ov_version` set to any version Intel has published, and `dry_run` ticked to get the bundles as workflow artifacts without touching a release.
 - **From source.** `python3 scripts/ov_sdk.py fetch <version> --dest <dir>` downloads and verifies any published SDK (stable, `…beta1`, or a `….devYYYYMMDD` nightly) and prints the directory to use as `INTEL_OPENVINO_DIR`; see "OpenVINO GenAI SDK" below.
 
-Version strings are Intel's archive versions exactly as they appear in the file names on <https://storage.openvinotoolkit.org/repositories/openvino_genai/packages/>: `2026.4.1.0`, `2026.5.0.0beta1`, `2026.5.0.0.dev20260925`.
+Version strings are Intel's archive versions exactly as they appear in the file names on <https://storage.openvinotoolkit.org/repositories/openvino_genai/packages/>: `2026.5.0.0` (stable), `<version>beta1` (beta), `2026.5.0.0.dev20260925` (nightly).
 
 Python is not needed for inference. It is needed only for `cascadia shard` — which works from the prebuilt binary too: the Python exporters are compiled into it and extracted at run time (see "Export-time Python" below).
 
@@ -127,6 +127,7 @@ Or let the repo's resolver do it — it knows Intel's archive layout (stable, `b
 
 ```bash
 export INTEL_OPENVINO_DIR="$(python3 scripts/ov_sdk.py fetch 2026.5.0.0 --dest "$HOME/openvino/2026.5.0.0")"
+#                                       or a beta (<version>beta1) / nightly (<version>.devYYYYMMDD)
 ```
 
 (`--os`/`--dist` default to this host; pass `--dist ubuntu22|ubuntu24|ubuntu26` on other Linux flavours. On Windows: `python scripts\ov_sdk.py fetch 2026.5.0.0 --dest C:\openvino\2026.5.0.0`.) The release bundles are built the same way from the `OV_VERSION` pin in `.github/workflows/release.yml`.

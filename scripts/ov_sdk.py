@@ -7,12 +7,12 @@ used by release.yml / ci.yml (so the bundled runtime version is a single
 string, not two hand-copied URLs) and by people building from source who
 want a specific SDK, including a beta:
 
-    python3 scripts/ov_sdk.py resolve 2026.4.1.0 --os linux --dist ubuntu24
-    python3 scripts/ov_sdk.py fetch   2026.5.0.0beta1 --dest ~/openvino
-    export INTEL_OPENVINO_DIR="$(python3 scripts/ov_sdk.py fetch 2026.5.0.0beta1 --dest ~/openvino)"
+    python3 scripts/ov_sdk.py resolve 2026.5.0.0 --os linux --dist ubuntu24
+    python3 scripts/ov_sdk.py fetch   2026.5.0.0 --dest ~/openvino
+    export INTEL_OPENVINO_DIR="$(python3 scripts/ov_sdk.py fetch 2026.5.0.0 --dest ~/openvino)"
 
 Version strings are Intel's archive versions, exactly as they appear in the
-file names: ``2026.4.1.0`` (stable), ``2026.5.0.0beta1`` (beta, published
+file names: ``2026.5.0.0`` (stable), ``<version>beta1`` (beta, published
 under ``packages/beta/``), ``2026.5.0.0.dev20260925`` (nightly, under
 ``packages/nightly/``). Stable directories drop trailing ``.0`` components
 (``2026.4.1.0`` lives in ``packages/2026.4.1/``), but not consistently —
@@ -91,7 +91,7 @@ def candidate_urls(version: str, os_name: str, dist: str | None) -> list[str]:
     if not VERSION_RE.match(version):
         raise ValueError(
             f"{version!r} does not look like an OpenVINO GenAI archive version "
-            "(e.g. 2026.4.1.0, 2026.5.0.0beta1, 2026.5.0.0.dev20260925)"
+            "(e.g. 2026.5.0.0, <version>beta1, 2026.5.0.0.dev20260925)"
         )
     name = archive_name(version, os_name, dist)
     ch = channel(version)
@@ -276,7 +276,7 @@ def main(argv: list[str] | None = None) -> int:
     sub = p.add_subparsers(dest="cmd", required=True)
 
     def common(sp: argparse.ArgumentParser) -> None:
-        sp.add_argument("version", help="archive version, e.g. 2026.4.1.0 or 2026.5.0.0beta1")
+        sp.add_argument("version", help="archive version, e.g. 2026.5.0.0 or a beta (<version>beta1)")
         sp.add_argument("--os", dest="os_name", choices=["linux", "windows", "macos"], default=None,
                         help="target OS (default: this host)")
         sp.add_argument("--dist", default=None,
