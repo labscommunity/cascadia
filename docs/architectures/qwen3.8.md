@@ -208,7 +208,7 @@ the Intel directory served by the same binary:
 The chat template is not the problem on Cascadia's path (the API renders it
 itself). So, with a shim built against a pre-2026.4 GenAI SDK, serve
 Intel's IR after one command with the *installed* openvino-tokenizers (release
-bundles now pin 2026.4.1.0, which this table has not been re-measured on):
+bundles now pin 2026.5.0.0, which this table has not been re-measured on):
 
 ```bash
 convert_tokenizer /path/to/Qwen3.8-27B-int4-ov --with-detokenizer -o /path/to/Qwen3.8-27B-int4-ov
