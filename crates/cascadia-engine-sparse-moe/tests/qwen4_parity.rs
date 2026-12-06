@@ -96,7 +96,96 @@ fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
     a.iter()
         .zip(b)
         .map(|(x, y)| (x - y).abs())
-        .fold(0.0f32, f32::max)
+        // `f32::max` drops NaN; keep it so a NaN logit fails `diff < LOGIT_TOL`.
+        .fold(0.0f32, |m, d| {
+            if m.is_nan() || d.is_nan() {
+                f32::NAN
+            } else {
+                m.max(d)
+            }
+        })
+}
+
+/// Max abs logit difference allowed between the engine and the PyTorch BF16
+/// reference (and between eager and mmap experts on x86_64).
+const LOGIT_TOL: f32 = 2e-2;
+
+/// Compares greedy tokens `got` (engine) with `want` (PyTorch reference),
+/// treating a near-tie step as a tie rather than a mismatch.
+///
+/// Why: BF16 rounding order differs across platforms and kernels, so where the
+/// top two logits are within rounding noise a correct implementation's argmax
+/// is platform-dependent (PyTorch itself picks different tokens on x86 Linux
+/// and Windows from byte-identical weights). At the first differing step `k`,
+/// `logits_at(k)` must return the engine's logits for that step (with the
+/// shared prefix `want[..k]` fed). If `logit[got[k]] - logit[want[k]]` is at
+/// most `2 * LOGIT_TOL` the step is a near-tie: later tokens follow a
+/// different prefix and cannot be compared, so the comparison stops and
+/// passes. A larger gap is a real mismatch. A negative gap is a mismatch too:
+/// the engine's pick is the argmax of its own logits, so the reference token
+/// can only outscore it if `logits_at` disagrees with what the engine actually
+/// ran (e.g. a batched-prefill bug the per-token recompute doesn't share).
+fn check_greedy_tokens(
+    label: &str,
+    got: &[u32],
+    want: &[u32],
+    logits_at: impl FnOnce(usize) -> Vec<f32>,
+) -> Result<(), String> {
+    let Some(k) = got.iter().zip(want).position(|(g, w)| g != w) else {
+        return if got.len() == want.len() {
+            Ok(())
+        } else {
+            Err(format!(
+                "{label}: engine generated {} tokens, reference {}",
+                got.len(),
+                want.len()
+            ))
+        };
+    };
+    let (a, b) = (got[k], want[k]);
+    let logits = logits_at(k);
+    let gap = logits[a as usize] - logits[b as usize];
+    let max_gap = 2.0 * LOGIT_TOL;
+    if (0.0..=max_gap).contains(&gap) {
+        eprintln!(
+            "{label}: near-tie at step {k}: engine tok {a} vs ref tok {b}, gap {gap} \
+             (<= {max_gap}), stopping token comparison"
+        );
+        Ok(())
+    } else {
+        Err(format!(
+            "{label}: greedy mismatch at step {k}: engine tok {a} vs ref tok {b}, logit gap \
+             {gap} outside [0, {max_gap}] (engine {got:?}, reference {want:?})"
+        ))
+    }
+}
+
+#[test]
+fn check_greedy_tokens_passes_near_tie_and_fails_real_mismatch() {
+    let logits_with_gap = |gap: f32| {
+        move |k: usize| {
+            assert_eq!(k, 2, "logits must be requested at the first differing step");
+            let mut lg = vec![0.0f32; 8];
+            lg[5] = 1.0 + gap; // engine token
+            lg[7] = 1.0; // reference token
+            lg
+        }
+    };
+    let got = [1, 2, 5, 3];
+    let want = [1, 2, 7, 4];
+    assert!(check_greedy_tokens("t", &got, &want, logits_with_gap(0.01)).is_ok());
+    let err = check_greedy_tokens("t", &got, &want, logits_with_gap(0.5)).unwrap_err();
+    assert!(
+        err.contains("step 2") && err.contains("engine tok 5 vs ref tok 7"),
+        "{err}"
+    );
+    // The reference token outscoring the engine's own pick means the logits
+    // checked are not the ones the engine decided on: never a tie.
+    assert!(check_greedy_tokens("t", &got, &want, logits_with_gap(-0.01)).is_err());
+    assert!(check_greedy_tokens("t", &got, &want, logits_with_gap(f32::NAN)).is_err());
+    assert!(max_abs_diff(&[0.0, f32::NAN], &[0.0, 0.0]).is_nan());
+    assert!(check_greedy_tokens("t", &want, &want, |_| unreachable!()).is_ok());
+    assert!(check_greedy_tokens("t", &want[..3], &want, |_| unreachable!()).is_err());
 }
 
 #[test]
@@ -127,14 +216,23 @@ fn qwen4_tiny_matches_pytorch_reference_dense_and_sparse_across_ple_formats() {
         let logits_short = runner.head_logits(&h);
         let diff_short = max_abs_diff(&logits_short, &ref_data.short_first_logits);
         assert!(
-            diff_short < 2e-2,
+            diff_short < LOGIT_TOL,
             "[{ple_fmt}] short prompt max logit diff {diff_short} exceeds tolerance"
         );
         let gen_short = runner.generate_argmax(&ref_data.short_prompt, ref_data.short_gen.len());
-        assert_eq!(
-            gen_short, ref_data.short_gen,
-            "[{ple_fmt}] short greedy generation mismatch vs PyTorch ref"
-        );
+        check_greedy_tokens(
+            &format!("[{ple_fmt}] short greedy generation vs PyTorch ref"),
+            &gen_short,
+            &ref_data.short_gen,
+            |k| {
+                logits_after(
+                    &mut runner,
+                    &ref_data.short_prompt,
+                    &ref_data.short_gen[..k],
+                )
+            },
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
 
         // 2. Long prompt (sparse QSA indexer path: len=26 > budget=16 + mid-prompt EOS PLE reset)
         runner.reset();
@@ -146,15 +244,29 @@ fn qwen4_tiny_matches_pytorch_reference_dense_and_sparse_across_ple_formats() {
         let logits_long = runner.head_logits(&h_long);
         let diff_long = max_abs_diff(&logits_long, &ref_data.long_first_logits);
         assert!(
-            diff_long < 2e-2,
+            diff_long < LOGIT_TOL,
             "[{ple_fmt}] long sparse-QSA prompt max logit diff {diff_long} exceeds tolerance"
         );
         let gen_long = runner.generate_argmax(&ref_data.long_prompt, ref_data.long_gen.len());
-        assert_eq!(
-            gen_long, ref_data.long_gen,
-            "[{ple_fmt}] long sparse-QSA greedy generation mismatch vs PyTorch ref"
-        );
+        check_greedy_tokens(
+            &format!("[{ple_fmt}] long sparse-QSA greedy generation vs PyTorch ref"),
+            &gen_long,
+            &ref_data.long_gen,
+            |k| logits_after(&mut runner, &ref_data.long_prompt, &ref_data.long_gen[..k]),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
     }
+}
+
+/// Engine logits after a reset and per-token feed of `prompt` then `prefix`.
+fn logits_after(runner: &mut Qwen4Runner, prompt: &[u32], prefix: &[u32]) -> Vec<f32> {
+    runner.reset();
+    let mut h = Vec::new();
+    for (pos, &tok) in prompt.iter().chain(prefix).enumerate() {
+        let emb = runner.embed_token(tok);
+        h = runner.forward_layers(emb, pos, Some(tok));
+    }
+    runner.head_logits(&h)
 }
 
 #[test]
@@ -394,6 +506,14 @@ async fn qwen4_two_rank_over_real_tcp_transport_matches_reference() {
     send_t.await.unwrap();
     let h1 = r1.forward_layers_batch(hw, base as usize, rows as usize);
     let lg0 = r1.head_logits(&h1[(rows as usize - 1) * hs..]);
+    // The token check below tolerates a near-tie, so the first logits must
+    // also match the reference: otherwise a wrong engine that happens to land
+    // within 2 * LOGIT_TOL of the reference token at a mismatch would pass.
+    let diff0 = max_abs_diff(&lg0, &ref_data.long_first_logits);
+    assert!(
+        diff0 < LOGIT_TOL,
+        "2-rank real TCP transport: first logit diff {diff0} exceeds tolerance {LOGIT_TOL}"
+    );
     let tok0 = lg0
         .iter()
         .enumerate()
@@ -415,6 +535,7 @@ async fn qwen4_two_rank_over_real_tcp_transport_matches_reference() {
 
     // 2. Autoregressive decode over real TCP transport
     let mut got = vec![nxt];
+    let mut step_logits = vec![lg0];
     for step in 1..ref_data.long_gen.len() {
         let pos = prompt.len() + step - 1;
         let emb = r0.embed_token(nxt);
@@ -441,12 +562,18 @@ async fn qwen4_two_rank_over_real_tcp_transport_matches_reference() {
             .unwrap()
             .0 as u32;
         got.push(nxt);
+        step_logits.push(lg);
     }
 
-    assert_eq!(
-        got, ref_data.long_gen,
-        "2-rank real TCP transport output diverged from PyTorch BF16 reference!"
-    );
+    // Steps before the first mismatch fed the reference prefix, so the
+    // engine's logits at that step are the ones recorded on the way.
+    check_greedy_tokens(
+        "2-rank real TCP transport vs PyTorch BF16 reference",
+        &got,
+        &ref_data.long_gen,
+        |k| step_logits.swap_remove(k),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
 }
 
 #[test]
@@ -515,8 +642,8 @@ fn qwen4_batched_prefill_matches_per_token_prefill_bit_exact() {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
         assert!(
-            max_diff <= 2e-2,
-            "eager int4_bin expert logits drift {max_diff} from mmap int4_bin (> 2e-2)"
+            max_diff <= LOGIT_TOL,
+            "eager int4_bin expert logits drift {max_diff} from mmap int4_bin (> {LOGIT_TOL})"
         );
     } else {
         assert_eq!(
