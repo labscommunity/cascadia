@@ -131,6 +131,40 @@ fn detect_available_ram_bytes() -> Option<u64> {
     }
 }
 
+/// Default window for a multi-rank pipeline when neither `--max-seq` nor
+/// `CASCADIA_QWEN4_MAX_SEQ` is set. Rank 0 admits prompts against its own
+/// `max_seq` and no frame carries it downstream, so every rank must resolve the
+/// same value; sizing from each machine's own RAM would let rank 0 admit a
+/// window a smaller downstream rank rejects mid-request.
+pub const QWEN4_MULTI_RANK_DEFAULT_MAX_SEQ: usize = 32_768;
+
+/// The stage's `max_seq`: explicit value, then `CASCADIA_QWEN4_MAX_SEQ`, then a
+/// default (RAM-sized single-rank, fixed multi-rank), capped at the native window.
+pub fn resolve_max_seq(
+    m: &Qwen4Manifest,
+    lo: usize,
+    hi: usize,
+    total: u32,
+    configured: Option<usize>,
+    env: Option<String>,
+    available_ram: impl FnOnce() -> Option<u64>,
+) -> usize {
+    configured
+        .filter(|&n| n > 0)
+        .or_else(|| {
+            env.and_then(|s| s.trim().parse::<usize>().ok())
+                .filter(|&n| n > 0)
+        })
+        .unwrap_or_else(|| {
+            if total > 1 {
+                QWEN4_MULTI_RANK_DEFAULT_MAX_SEQ
+            } else {
+                recommended_max_seq(m, lo, hi, available_ram())
+            }
+        })
+        .min(m.max_position_embeddings.max(1))
+}
+
 /// Compute a generous, max-fitting context window up to the model's native
 /// `max_position_embeddings` (`1,048,576`) without artificially capping at 128K.
 ///
@@ -257,16 +291,15 @@ impl Qwen4Runner {
         let is_first = rank == 0;
         let is_last = rank + 1 == total;
 
-        let max_seq = configured_max_seq
-            .filter(|&n| n > 0)
-            .or_else(|| {
-                std::env::var("CASCADIA_QWEN4_MAX_SEQ")
-                    .ok()
-                    .and_then(|s| s.trim().parse::<usize>().ok())
-                    .filter(|&n| n > 0)
-            })
-            .unwrap_or_else(|| recommended_max_seq(&m, lo, hi, detect_available_ram_bytes()))
-            .min(m.max_position_embeddings.max(1));
+        let max_seq = resolve_max_seq(
+            &m,
+            lo,
+            hi,
+            total,
+            configured_max_seq,
+            std::env::var("CASCADIA_QWEN4_MAX_SEQ").ok(),
+            detect_available_ram_bytes,
+        );
 
         let mode = match experts_mode
             .or_else(|| std::env::var("CASCADIA_QWEN4_EXPERTS").ok())
@@ -821,6 +854,34 @@ mod tests {
         // Extreme 20 stages (not block-divisible): rank 0 STILL owns layers 0..2 (includes PLE L1!)
         let s20_0 = qwen4_layer_split(&m, 0, 20).unwrap();
         assert_eq!(s20_0, (0, 2));
+    }
+
+    #[test]
+    fn multi_rank_max_seq_is_the_same_on_every_rank_regardless_of_ram() {
+        let m = qwen4_35b_manifest();
+        // Two ranks with very different RAM resolve the same window by default.
+        let big = resolve_max_seq(&m, 0, 20, 2, None, None, || Some(24 << 30));
+        let small = resolve_max_seq(&m, 20, 40, 2, None, None, || None);
+        assert_eq!(big, QWEN4_MULTI_RANK_DEFAULT_MAX_SEQ);
+        assert_eq!(small, QWEN4_MULTI_RANK_DEFAULT_MAX_SEQ);
+        // Explicit value wins over env, env wins over the default; all capped at native.
+        assert_eq!(
+            resolve_max_seq(&m, 0, 20, 2, Some(65_536), Some("8192".into()), || None),
+            65_536
+        );
+        assert_eq!(
+            resolve_max_seq(&m, 0, 20, 2, None, Some("8192".into()), || None),
+            8192
+        );
+        assert_eq!(
+            resolve_max_seq(&m, 0, 20, 2, Some(4_000_000), None, || None),
+            1_048_576
+        );
+        // Single rank keeps the RAM-sized window.
+        assert_eq!(
+            resolve_max_seq(&m, 0, 40, 1, None, None, || Some(48 << 30)),
+            1_048_576
+        );
     }
 
     #[test]

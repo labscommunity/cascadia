@@ -25,12 +25,12 @@ serving via Cascadia's `sparse-moe` engine (`--engine sparse-moe`).
    (multiples of 4). Downstream stages `1..N-1` never open `ple/` and require
    zero PLE disk, RAM, or VRAM, and `input_ids` never cross the wire.
 2. **Lazy max-fitting context window:** QSA KV caches grow lazily in chunks
-   (zero upfront allocation). When `--max-seq` is omitted, `Qwen4Runner`
-   automatically sizes the context cap from available host RAM up to the native
-   `1,048,576` window (never artificially capped at 4K or 128K). On
-   heterogeneous multi-PC pipelines where ranks have different RAM capacities,
-   pass the same explicit `--max-seq` on every rank so Rank 0 enforces the
-   cluster-wide limit upfront.
+   (zero upfront allocation). When `--max-seq` and `CASCADIA_QWEN4_MAX_SEQ`
+   are both unset, a single-rank `Qwen4Runner` sizes the context cap from
+   available host RAM up to the native `1,048,576` window. A multi-rank
+   pipeline (`--total > 1`) defaults to `32,768` on every rank instead, because
+   Rank 0 admits prompts against its own cap and no frame carries it
+   downstream; pass the same larger `--max-seq` on every rank to raise it.
 3. **INT4 shells + `u4 × s8` tiled SIMD GEMM (`qlinear.rs`):** On real-sized
    models (`hidden_size >= 512`), `Qwen4Runner` performs a one-shot parallel
    INT4 group-32 quantization of `lm_head`, GDN (`in_proj_qkv/z/out_proj`),
