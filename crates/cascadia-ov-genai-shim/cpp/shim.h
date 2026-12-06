@@ -215,6 +215,13 @@ void cascadia_cb_handle_destroy(cascadia_cb_handle_t* handle);
 int32_t cascadia_cb_count_tokens(
     cascadia_cb_pipeline_t* handle, const char* text, uint32_t* out_count);
 
+/// Tokens cascadia_cb_add_request will hand the scheduler for `text` under a
+/// config whose apply_chat_template is `apply_chat_template` (0/1): the
+/// rendered template when it applies one, else what it encodes.
+int32_t cascadia_cb_count_request_tokens(
+    cascadia_cb_pipeline_t* handle, const char* text, int32_t apply_chat_template,
+    uint32_t* out_count);
+
 // ---- Tokenizer (workaround for missing C API) -----------------------------
 
 /// Borrow the pipeline's tokenizer. The returned handle is heap-allocated

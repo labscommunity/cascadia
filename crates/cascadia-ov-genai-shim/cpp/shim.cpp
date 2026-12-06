@@ -269,6 +269,33 @@ uint32_t prompt_token_count(ov::genai::Tokenizer& tok, const std::string& text) 
     const auto& shape = ids.get_shape();
     return shape.empty() ? 0 : static_cast<uint32_t>(shape.back());
 }
+
+// The ids cascadia_cb_add_request hands the CB pipeline for `prompt`, or
+// nullopt when it uses the string overload (which encodes with special tokens).
+// cascadia_cb_count_request_tokens counts through this too, so the engine's
+// prompt limit sees exactly the tokens the scheduler will.
+//
+// ContinuousBatchingPipeline's string add_request() overload does NOT honour
+// GenerationConfig::apply_chat_template — verified on OV GenAI 2026.2 by an A/B
+// against LLMPipeline, where the same flag through the same GenerationConfig
+// changes the output and here it changed nothing. So when the caller asked for
+// templating it is rendered here; otherwise the untouched string overload keeps
+// its exact behaviour.
+std::optional<ov::genai::TokenizedInputs> cb_request_inputs(
+    ov::genai::Tokenizer& tok, const std::string& prompt, bool apply_chat_template) {
+    if (apply_chat_template && !tok.get_chat_template().empty()) {
+        ov::genai::ChatHistory history(std::vector<ov::AnyMap>{
+            {{"role", std::string("user")}, {"content", prompt}}});
+        const std::string rendered =
+            tok.apply_chat_template(history, /*add_generation_prompt=*/true);
+        // The rendered template already carries BOS. Encoding it again with
+        // special tokens would prepend a second one — a silently degraded
+        // prompt, invisible in the output unless compared side by side.
+        return tok.encode(rendered, ov::AnyMap{{"add_special_tokens", false}});
+    }
+    // The API rendered the template: its BOS text is already there.
+    return encode_bos_rendered(tok, prompt);
+}
 }  // namespace
 struct cascadia_tokenizer_t {
     ov::genai::Tokenizer tok;
@@ -669,29 +696,10 @@ int32_t cascadia_cb_add_request(
     }
     try {
         auto h = std::make_unique<cascadia_cb_handle_t>();
-        // ContinuousBatchingPipeline's string add_request() overload does NOT
-        // honour GenerationConfig::apply_chat_template — verified on OV GenAI
-        // 2026.2 by an A/B against LLMPipeline, where the same flag through the
-        // same GenerationConfig changes the output and here it changed nothing.
-        // So when the caller asked for templating we render it ourselves;
-        // otherwise the untouched string overload keeps its exact behaviour.
         // The request's config plus the model's stop tokens (see merge_genconfig).
         const auto eff_cfg = merge_genconfig(handle->pipe->get_config(), cfg);
-        const bool want_template =
-            eff_cfg.apply_chat_template && !handle->tok->get_chat_template().empty();
-        if (want_template) {
-            ov::genai::ChatHistory history(std::vector<ov::AnyMap>{
-                {{"role", std::string("user")}, {"content", std::string(prompt)}}});
-            const std::string rendered =
-                handle->tok->apply_chat_template(history, /*add_generation_prompt=*/true);
-            // The rendered template already carries BOS. Encoding it again with
-            // special tokens would prepend a second one — a silently degraded
-            // prompt, invisible in the output unless compared side by side.
-            auto enc = handle->tok->encode(
-                rendered, ov::AnyMap{{"add_special_tokens", false}});
-            h->handle = handle->pipe->add_request(request_id, enc.input_ids, eff_cfg);
-        } else if (auto enc = encode_bos_rendered(*handle->tok, std::string(prompt))) {
-            // The API rendered the template: its BOS text is already there.
+        if (auto enc = cb_request_inputs(
+                *handle->tok, std::string(prompt), eff_cfg.apply_chat_template)) {
             h->handle = handle->pipe->add_request(request_id, enc->input_ids, eff_cfg);
         } else {
             h->handle =
@@ -874,6 +882,30 @@ int32_t cascadia_cb_count_tokens(
         return 1;
     } catch (...) {
         set_last_error("unknown C++ exception in cb_count_tokens");
+        return 1;
+    }
+}
+
+int32_t cascadia_cb_count_request_tokens(
+    cascadia_cb_pipeline_t* handle, const char* text, int32_t apply_chat_template,
+    uint32_t* out_count) {
+    if (!handle || !handle->tok || !text || !out_count) {
+        set_last_error("null arg in cb_count_request_tokens");
+        return 1;
+    }
+    try {
+        const std::string prompt(text);
+        auto enc = cb_request_inputs(*handle->tok, prompt, apply_chat_template != 0);
+        // nullopt: add_request takes the string overload, which encodes like this.
+        const auto& ids = enc ? enc->input_ids : handle->tok->encode(prompt).input_ids;
+        const auto& shape = ids.get_shape();
+        *out_count = shape.empty() ? 0 : static_cast<uint32_t>(shape.back());
+        return 0;
+    } catch (const std::exception& e) {
+        set_last_error(e);
+        return 1;
+    } catch (...) {
+        set_last_error("unknown C++ exception in cb_count_request_tokens");
         return 1;
     }
 }
