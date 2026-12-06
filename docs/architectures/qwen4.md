@@ -83,21 +83,23 @@ serving via Cascadia's `sparse-moe` engine (`--engine sparse-moe`).
 On real-sized models the defaults trade exactness for speed:
 
 - `CASCADIA_QWEN4_SHELL_QUANT=auto` (the default) quantizes the shell
-  projections and `lm_head` to INT4 at load (`hidden_size >= 512`); tiny
+  projections and `lm_head` to INT4 at load (`hidden_size >= 512` and a
+  multiple of 32); tiny
   fixtures stay BF16. Routed experts are INT4 in the `int4_bin` export itself.
 - On x86_64 hosts with AVX2 or AVX-512, `CASCADIA_QWEN4_Q8_ACT` (default `1`)
-  also quantizes the activations of every INT4 matmul (shells, `lm_head` and
-  routed experts) to per-32-group INT8. The variable exists only on x86_64:
+  also quantizes the activations of every INT4 matmul (shells, `lm_head`, and
+  routed experts held as `mmap`) to per-32-group INT8. The variable exists only on x86_64:
   arm64 always multiplies INT4 weights by f32 activations.
 
 So by default an x86_64 head rank and an arm64 head rank produce slightly
 different logits for the same prompt, and greedy output can diverge after a
 near-tie. To remove the INT8 activation step, set `CASCADIA_QWEN4_Q8_ACT=0` on
-x86_64 ranks: both architectures then run the same INT4 x f32 math. To remove
-the INT4 shell loss as well, set `CASCADIA_QWEN4_SHELL_QUANT=bf16` on every
-rank (more RAM, slower). Even then the results match only to f32 rounding,
-not bit for bit: x86_64 sums BF16 dot products with AVX2 and arm64 with a
-scalar loop, in a different order.
+x86_64 ranks: both architectures then run INT4 x f32 math. To remove the INT4
+shell loss as well, set `CASCADIA_QWEN4_SHELL_QUANT=bf16` on every rank (more
+RAM, slower); the routed experts stay INT4 either way. Even then the results
+match only to f32 rounding, not bit for bit: the SIMD kernels (AVX2, AVX-512)
+and arm64's scalar loops sum the INT4 and BF16 dot products in a different
+order.
 
 ## Measured Performance (`Qwen/Qwen4-35B-A3B`)
 
