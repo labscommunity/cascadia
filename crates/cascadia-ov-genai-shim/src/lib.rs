@@ -394,8 +394,9 @@ unsafe fn native_genconfig(cfg: &GenConfig) -> Result<*mut sys::cascadia_genconf
     );
     // OpenAI-compatible sampling knobs (#14). top_p / penalties take
     // their OV defaults (1.0 / 0.0) when unset; top_k=0 and seed=None
-    // leave the model's generation_config.json defaults intact when
-    // merged in the shim (forward only when explicitly chosen).
+    // keep the GenerationConfig defaults (forward only when explicitly
+    // chosen). The shim takes only the model's stop tokens from
+    // generation_config.json, never its sampling defaults.
     sys::cascadia_genconfig_set_top_p(raw_cfg, cfg.top_p);
     if cfg.top_k > 0 {
         sys::cascadia_genconfig_set_top_k(raw_cfg, cfg.top_k);

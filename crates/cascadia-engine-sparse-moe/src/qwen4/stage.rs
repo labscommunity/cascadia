@@ -9,9 +9,10 @@
 //! 2. **Generous / max-fitting context window (`recommended_max_seq`):**
 //!    Because QSA KV caches grow lazily (0 bytes upfront) and cost only
 //!    ~2.1 KiB/tok per QSA layer (~10.5 KiB/tok per stage in a 2-stage split),
-//!    we never artificially cap context at 4K or 128K — we size up to the
-//!    model's native `max_position_embeddings` (`1,048,576`) bounded only by
-//!    actual host memory budget or an explicit `--max-seq` override.
+//!    a single-rank runner sizes context up to the model's native
+//!    `max_position_embeddings` (`1,048,576`) bounded by the host memory
+//!    budget. A multi-rank pipeline defaults to the same fixed window on every
+//!    rank (`QWEN4_MULTI_RANK_DEFAULT_MAX_SEQ`); `--max-seq` overrides either.
 //! 3. **Batched prefill + distributed hybrid prefix caching:**
 //!    Rank 0 runs `forward_layers_batch_with_tokens` (passing prompt tokens to
 //!    Layer-1 PLE and deduplicating MoE expert loads), sending one wire frame
