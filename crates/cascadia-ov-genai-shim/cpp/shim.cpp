@@ -237,9 +237,11 @@ ov::genai::GenerationConfig merge_genconfig(
 // add_special_tokens=true, which prepends a second BOS (gemma-2b: 16 prompt
 // tokens starting [2, 2, 106] where GenAI's own template path gives 15). Such
 // a prompt is encoded here without special tokens and the caller generates
-// from the ids. Any other prompt — raw /v1/completions text, a BOS-less
-// template (Qwen), a model whose tokenizer names no BOS — returns nullopt and
-// keeps the string overload, which adds BOS exactly once. Only for prompts the
+// from the ids. Any other prompt — raw /v1/completions text, a template that
+// never emits the BOS text (Qwen: its tokenizer names `<|endoftext|>` but
+// neither the template nor encode() puts it first), a model whose tokenizer
+// names no BOS — returns nullopt and keeps the string overload, which adds
+// BOS exactly once if the tokenizer adds one at all. Only for prompts the
 // engine does not template itself: GenAI's own template path already encodes
 // without special tokens.
 std::optional<ov::genai::TokenizedInputs> encode_bos_rendered(
