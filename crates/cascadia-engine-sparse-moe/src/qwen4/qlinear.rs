@@ -1216,6 +1216,8 @@ mod tests {
         }
     }
 
+    // `use_q8_activations` exists only on x86_64.
+    #[cfg(target_arch = "x86_64")]
     #[test]
     #[ignore]
     fn bench_qlinear_int4_vs_q8() {
