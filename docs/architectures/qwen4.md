@@ -40,7 +40,8 @@ serving via Cascadia's `sparse-moe` engine (`--engine sparse-moe`).
    `CASCADIA_QWEN4_SHELL_QUANT=bf16|int4|auto` (default `auto`). Activations
    are dynamically quantized per-32-group to signed INT8 (`Q8Tile`, toggle via
    `CASCADIA_QWEN4_Q8_ACT=1|0`, default `1`) and multiplied against unsigned
-   4-bit nibbles via 256-bit AVX-512-VNNI (`_mm256_dpbusd_epi32`) or AVX2
+   4-bit nibbles via 256-bit AVX-512-VNNI (`_mm256_dpbusd_epi32`), AVX-VNNI
+   on AVX2-only CPUs (`_mm256_dpbusd_avx_epi32`, e.g. Lunar Lake), or AVX2
    (`_mm256_maddubs_epi16` + `_mm256_madd_epi16`) in 8-token register tiles
    (zero nibble-shuffle unpack, **1.76×–1.88× faster** on Intel Core Ultra 9
    285H AVX2 and **+25% faster prefill** on AMD Ryzen 7 255 AVX-512-VNNI,
@@ -85,7 +86,8 @@ serving via Cascadia's `sparse-moe` engine (`--engine sparse-moe`).
   experts, shared expert), the head (final mixer, OV head, CPU `lm_head`, with
   call counts), `QLinear` GEMV calls and expert read-ahead hints per token, and
   the OV head's cumulative stats when one is attached.
-  Batched prefill is not timed.
+  Batched prefill is not timed, except its final head call (shown in the
+  head's call count).
 
 ### The real-model default is lossy, and differs by CPU architecture
 

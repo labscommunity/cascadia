@@ -16,10 +16,12 @@
 //!   * the head (`head_logits`): final HC mixer, OV head call, CPU `lm_head`
 //!     (outside `WALL`; the call counts say which head path ran);
 //!   * `QLinear::forward_vec` calls (each one rayon-dispatched GEMV for the
-//!     shell projections, shared expert and `lm_head`; mmap routed experts and
-//!     the router GEMV are not counted).
+//!     shell projections, router, shared expert and `lm_head`; mmap routed
+//!     experts are not counted).
 //!
-//! Batched prefill (`forward_batch_impl` with `rows > 1`) is NOT timed; a
+//! Batched prefill (`forward_batch_impl` with `rows > 1`) is NOT timed, except
+//! the head call that turns its last row into logits: that call is timed (and
+//! shows in the head's `[n=..]` count) but is not counted as a token. A
 //! one-row prefill goes through the decode path and is counted as a token.
 //!
 //! Output: one `QWEN4_PROF ...` line on stderr per window — every

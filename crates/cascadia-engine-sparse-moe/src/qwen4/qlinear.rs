@@ -1,5 +1,5 @@
 //! Quantized (INT4 group-32) and BF16 linear projections with runtime-dispatched
-//! AVX-512 / AVX2+FMA / scalar GEMV and multi-token tiled GEMM.
+//! AVX-512 / AVX-VNNI / AVX2+FMA / scalar GEMV and multi-token tiled GEMM.
 //!
 //! Why this exists for Qwen4-35B-A3B:
 //! - In BF16, `lm_head` (`248,320 x 2048` = `1,017 MB`) and the 40 attention +
