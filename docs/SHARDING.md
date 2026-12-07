@@ -208,7 +208,12 @@ gemma4's stage hand-off, which otherwise sends f32 to avoid f16 rounding.
 **It is lossy.** Each 128-channel block is rotated and quantized to int8
 (row 0 travels verbatim). Measured on one small model (Qwen2.5-0.5B split
 at layer 12): greedy output matched `raw` on 5 prompts x 96 tokens, NMSE
-~3.5e-5. That is one small model, not a guarantee. While it is on, a warm
+~3.5e-5. That is one small model, not a guarantee, and the noise adds up
+with every compressed hop: on two machines, 2-stage Gemma-4, Qwen3.6 and
+Llama-3.1-8B pipelines (one compressed hop) matched `raw` exactly, while a
+4-stage Qwen3-1.7B dist-spec pipeline with three compressed hops gave a
+different (still coherent) reply after ~20 tokens on one of two prompts.
+Expect wording to drift more often as stages are added. While it is on, a warm
 resume is not bit-equivalent to a cold re-prefill, and warm-vs-cold parity
 diagnostics will show the codec noise.
 
