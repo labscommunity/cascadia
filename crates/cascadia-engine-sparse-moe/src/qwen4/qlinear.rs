@@ -455,6 +455,72 @@ impl Q8Tile {
     }
 }
 
+/// One single-token activation vector prepared for INT4 group-32 rows, exactly
+/// as `int4_gemv_raw` prepares it: the runtime ISA, plus the per-32-group Q8
+/// quantization of `x` when the `u4 x s8` path is active (x86_64 SIMD with
+/// `CASCADIA_QWEN4_Q8_ACT` on). Every row computed through [`Int4Act::row`] is
+/// bit-identical to the matching `int4_gemv_raw` output row, because
+/// `int4_gemv_raw` itself computes each row through it.
+pub(crate) struct Int4Act<'a> {
+    isa: Int4Isa,
+    x: &'a [f32],
+    in_dim: usize,
+    #[cfg(target_arch = "x86_64")]
+    q8: Option<Q8Tile>,
+}
+
+impl<'a> Int4Act<'a> {
+    pub(crate) fn prepare(x: &'a [f32], in_dim: usize) -> Self {
+        assert!(
+            in_dim > 0 && in_dim.is_multiple_of(INT4_GROUP_SIZE),
+            "Int4Act: in_dim={in_dim} must be > 0 and multiple of {INT4_GROUP_SIZE}"
+        );
+        assert_eq!(x.len(), in_dim);
+        let isa = detect_int4_isa();
+        #[cfg(target_arch = "x86_64")]
+        let q8 = if !matches!(isa, Int4Isa::Scalar) && use_q8_activations() {
+            Some(Q8Tile::quantize(x, in_dim, 1))
+        } else {
+            None
+        };
+        Self {
+            isa,
+            x,
+            in_dim,
+            #[cfg(target_arch = "x86_64")]
+            q8,
+        }
+    }
+
+    /// Rows per rayon task `int4_gemv_raw` uses for this activation (32 on the
+    /// `u4 x s8` path, 16 otherwise).
+    fn gemv_chunk(&self) -> usize {
+        #[cfg(target_arch = "x86_64")]
+        if self.q8.is_some() {
+            return 32;
+        }
+        16
+    }
+
+    /// One output row: `dot(W[r], x)` over a packed row (`in_dim / 2` bytes) and
+    /// its bf16-LE scale row (`in_dim / 32 * 2` bytes), bf16-rounded if asked.
+    #[inline]
+    pub(crate) fn row(&self, p_row: &[u8], s_row: &[u8], round_bf16: bool) -> f32 {
+        let mut v = [0.0f32; 1];
+        #[cfg(target_arch = "x86_64")]
+        if let Some(q8) = &self.q8 {
+            int4_q8_dot_tile_with_isa(self.isa, p_row, s_row, q8, self.in_dim, 1, &mut v);
+            return if round_bf16 { to_bf16(v[0]) } else { v[0] };
+        }
+        int4_dot_tile_with_isa(self.isa, p_row, s_row, self.x, self.in_dim, 1, &mut v);
+        if round_bf16 {
+            to_bf16(v[0])
+        } else {
+            v[0]
+        }
+    }
+}
+
 /// Raw INT4 group-32 GEMV (`y[r] = dot(W[r], x)`). Uses AVX-512-VNNI / AVX2
 /// `u4 x s8` (default on x86_64), AVX-512 / AVX2 `u4 x f32`, or scalar.
 pub fn int4_gemv_raw(
@@ -477,35 +543,15 @@ pub fn int4_gemv_raw(
     assert_eq!(x.len(), in_dim);
     assert_eq!(y.len(), out_dim);
 
-    let isa = detect_int4_isa();
-    #[cfg(target_arch = "x86_64")]
-    if !matches!(isa, Int4Isa::Scalar) && use_q8_activations() {
-        let q8 = Q8Tile::quantize(x, in_dim, 1);
-        const CHUNK: usize = 32;
-        y.par_chunks_mut(CHUNK).enumerate().for_each(|(ci, out)| {
-            let r0 = ci * CHUNK;
-            for (off, slot) in out.iter_mut().enumerate() {
-                let r = r0 + off;
-                let p_row = &packed[r * ps..(r + 1) * ps];
-                let s_row = &scales[r * ss..(r + 1) * ss];
-                let mut v = [0.0f32; 1];
-                int4_q8_dot_tile_with_isa(isa, p_row, s_row, &q8, in_dim, 1, &mut v);
-                *slot = if round_bf16 { to_bf16(v[0]) } else { v[0] };
-            }
-        });
-        return;
-    }
-
-    const CHUNK: usize = 16;
-    y.par_chunks_mut(CHUNK).enumerate().for_each(|(ci, out)| {
-        let r0 = ci * CHUNK;
+    let act = Int4Act::prepare(x, in_dim);
+    let chunk = act.gemv_chunk();
+    y.par_chunks_mut(chunk).enumerate().for_each(|(ci, out)| {
+        let r0 = ci * chunk;
         for (off, slot) in out.iter_mut().enumerate() {
             let r = r0 + off;
             let p_row = &packed[r * ps..(r + 1) * ps];
             let s_row = &scales[r * ss..(r + 1) * ss];
-            let mut v = [0.0f32; 1];
-            int4_dot_tile_with_isa(isa, p_row, s_row, x, in_dim, 1, &mut v);
-            *slot = if round_bf16 { to_bf16(v[0]) } else { v[0] };
+            *slot = act.row(p_row, s_row, round_bf16);
         }
     });
 }
@@ -1056,6 +1102,80 @@ unsafe fn bf16_dot_tile_avx2_k<const B: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `int4_gemv_raw` before the `Int4Act` refactor, verbatim, as the
+    /// reference the refactored version must match bit for bit.
+    fn int4_gemv_raw_pre_refactor(
+        packed: &[u8],
+        scales: &[u8],
+        in_dim: usize,
+        x: &[f32],
+        y: &mut [f32],
+        round_bf16: bool,
+    ) {
+        let ps = in_dim / 2;
+        let ss = (in_dim / INT4_GROUP_SIZE) * 2;
+        let isa = detect_int4_isa();
+        #[cfg(target_arch = "x86_64")]
+        if !matches!(isa, Int4Isa::Scalar) && use_q8_activations() {
+            let q8 = Q8Tile::quantize(x, in_dim, 1);
+            for (r, slot) in y.iter_mut().enumerate() {
+                let mut v = [0.0f32; 1];
+                int4_q8_dot_tile_with_isa(
+                    isa,
+                    &packed[r * ps..(r + 1) * ps],
+                    &scales[r * ss..(r + 1) * ss],
+                    &q8,
+                    in_dim,
+                    1,
+                    &mut v,
+                );
+                *slot = if round_bf16 { to_bf16(v[0]) } else { v[0] };
+            }
+            return;
+        }
+        for (r, slot) in y.iter_mut().enumerate() {
+            let mut v = [0.0f32; 1];
+            int4_dot_tile_with_isa(
+                isa,
+                &packed[r * ps..(r + 1) * ps],
+                &scales[r * ss..(r + 1) * ss],
+                x,
+                in_dim,
+                1,
+                &mut v,
+            );
+            *slot = if round_bf16 { to_bf16(v[0]) } else { v[0] };
+        }
+    }
+
+    #[test]
+    fn int4_gemv_raw_matches_pre_refactor_bitwise() {
+        let mut seed = 0x0bad_5eed_0000_0042u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((seed >> 40) as f32 / 16777216.0 - 0.5) * 0.4
+        };
+        for (out_dim, in_dim) in [(1usize, 32usize), (37, 64), (100, 160), (512, 256)] {
+            let w: Vec<u16> = (0..out_dim * in_dim)
+                .map(|_| bf16::from_f32(next()).to_bits())
+                .collect();
+            let (packed, scales) = quantize_bf16_to_int4(&w, out_dim, in_dim);
+            let x: Vec<f32> = (0..in_dim).map(|_| next() * 3.0).collect();
+            for round_bf16 in [true, false] {
+                let mut got = vec![0.0f32; out_dim];
+                int4_gemv_raw(&packed, &scales, out_dim, in_dim, &x, &mut got, round_bf16);
+                let mut want = vec![0.0f32; out_dim];
+                int4_gemv_raw_pre_refactor(&packed, &scales, in_dim, &x, &mut want, round_bf16);
+                let gb: Vec<u32> = got.iter().map(|v| v.to_bits()).collect();
+                let wb: Vec<u32> = want.iter().map(|v| v.to_bits()).collect();
+                assert_eq!(
+                    gb, wb,
+                    "out_dim={out_dim} in_dim={in_dim} round={round_bf16}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn int4_gemv_and_gemm_are_bit_exact_and_accurate() {

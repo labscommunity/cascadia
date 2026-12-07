@@ -12,13 +12,15 @@
 //!   BF16 on tiny fixtures), while the tiny router and `shared_expert_gate`
 //!   stay BF16 to preserve exact routing decisions.
 
+use rayon::prelude::*;
+
 use crate::dsv4::expert_mmap::MmapExpert;
 use crate::dsv4::math::{dot_bf16w, to_bf16};
 use crate::glm::ffn::{swiglu, swiglu_f32w};
 
 use super::math::sigmoid;
 use super::prof;
-use super::qlinear::{int4_gemm_raw, QLinear, INT4_GROUP_SIZE};
+use super::qlinear::{int4_gemm_raw, Int4Act, QLinear, INT4_GROUP_SIZE};
 
 #[inline]
 fn ffn_silu(x: f32) -> f32 {
@@ -32,29 +34,32 @@ fn int4_section_bytes(out_dim: usize, in_dim: usize) -> (usize, usize) {
     (packed, scales)
 }
 
-fn swiglu_mmap_batch(
-    m: &MmapExpert,
-    xs: &[f32],
-    rows: usize,
+/// Packed + scale sections of one `int4_bin` expert: w1 (gate) and w3 (up)
+/// `[inter, hidden]`, w2 (down) `[hidden, inter]`.
+struct MmapSections<'a> {
+    w1_p: &'a [u8],
+    w1_s: &'a [u8],
+    w3_p: &'a [u8],
+    w3_s: &'a [u8],
+    w2_p: &'a [u8],
+    w2_s: &'a [u8],
+}
+
+fn mmap_sections<'a>(
+    m: &'a MmapExpert,
     hidden: usize,
     inter: usize,
-) -> Vec<f32> {
-    assert_eq!(
-        m.dim(),
-        hidden,
-        "swiglu_mmap_batch: MmapExpert dim mismatch"
-    );
-    assert_eq!(
-        m.inter, inter,
-        "swiglu_mmap_batch: MmapExpert inter mismatch"
-    );
+    who: &str,
+) -> MmapSections<'a> {
+    assert_eq!(m.dim(), hidden, "{who}: MmapExpert dim mismatch");
+    assert_eq!(m.inter, inter, "{who}: MmapExpert inter mismatch");
     assert!(
         hidden > 0 && hidden.is_multiple_of(INT4_GROUP_SIZE),
-        "swiglu_mmap_batch: hidden={hidden} must be > 0 and multiple of {INT4_GROUP_SIZE}"
+        "{who}: hidden={hidden} must be > 0 and multiple of {INT4_GROUP_SIZE}"
     );
     assert!(
         inter > 0 && inter.is_multiple_of(INT4_GROUP_SIZE),
-        "swiglu_mmap_batch: inter={inter} must be > 0 and multiple of {INT4_GROUP_SIZE}"
+        "{who}: inter={inter} must be > 0 and multiple of {INT4_GROUP_SIZE}"
     );
     let data = m.raw_bytes();
     let (w1_p_len, w1_s_len) = int4_section_bytes(inter, hidden);
@@ -63,26 +68,120 @@ fn swiglu_mmap_batch(
     let (w2_p_len, w2_s_len) = int4_section_bytes(hidden, inter);
     assert!(
         data.len() >= w2_off + w2_p_len + w2_s_len,
-        "swiglu_mmap_batch: expert bin too small ({} < {})",
+        "{who}: expert bin too small ({} < {})",
         data.len(),
         w2_off + w2_p_len + w2_s_len
     );
-    let w1_p = &data[0..w1_p_len];
-    let w1_s = &data[w1_p_len..sec13];
-    let w3_p = &data[sec13..sec13 + w1_p_len];
-    let w3_s = &data[sec13 + w1_p_len..2 * sec13];
-    let w2_p = &data[w2_off..w2_off + w2_p_len];
-    let w2_s = &data[w2_off + w2_p_len..w2_off + w2_p_len + w2_s_len];
+    MmapSections {
+        w1_p: &data[0..w1_p_len],
+        w1_s: &data[w1_p_len..sec13],
+        w3_p: &data[sec13..sec13 + w1_p_len],
+        w3_s: &data[sec13 + w1_p_len..2 * sec13],
+        w2_p: &data[w2_off..w2_off + w2_p_len],
+        w2_s: &data[w2_off + w2_p_len..w2_off + w2_p_len + w2_s_len],
+    }
+}
+
+fn swiglu_mmap_batch(
+    m: &MmapExpert,
+    xs: &[f32],
+    rows: usize,
+    hidden: usize,
+    inter: usize,
+) -> Vec<f32> {
+    let w = mmap_sections(m, hidden, inter, "swiglu_mmap_batch");
 
     let mut gate = vec![0.0f32; rows * inter];
-    int4_gemm_raw(w1_p, w1_s, inter, hidden, xs, rows, &mut gate, true);
+    int4_gemm_raw(w.w1_p, w.w1_s, inter, hidden, xs, rows, &mut gate, true);
     let mut up = vec![0.0f32; rows * inter];
-    int4_gemm_raw(w3_p, w3_s, inter, hidden, xs, rows, &mut up, true);
+    int4_gemm_raw(w.w3_p, w.w3_s, inter, hidden, xs, rows, &mut up, true);
     for (g, &u) in gate.iter_mut().zip(&up) {
         *g = ffn_silu(*g) * u;
     }
     let mut out = vec![0.0f32; rows * hidden];
-    int4_gemm_raw(w2_p, w2_s, hidden, inter, &gate, rows, &mut out, true);
+    int4_gemm_raw(w.w2_p, w.w2_s, hidden, inter, &gate, rows, &mut out, true);
+    out
+}
+
+/// Rows per rayon task in [`swiglu_mmap_token_fused`]. `hidden` and `inter`
+/// are multiples of 32 (asserted), so no task straddles two matrices.
+const FUSED_ROW_CHUNK: usize = 32;
+
+/// Single-token SwiGLU over several `int4_bin` experts at once: ONE rayon
+/// region for every expert's gate and up rows, then ONE for every expert's
+/// down rows (instead of three `int4_gemv_raw` regions per expert). Returns
+/// `[n_experts * hidden]`, expert `i`'s output at `i * hidden`.
+///
+/// Bit-identical to `swiglu_mmap_batch(m, x, 1, ..)` per expert: each output
+/// row is computed by the same [`Int4Act::row`] that `int4_gemv_raw` uses,
+/// from the same prepared activation (Q8 tile or f32 slice, same ISA), and the
+/// SwiGLU combine is the same elementwise expression. Only the scheduling of
+/// independent rows across threads changes.
+fn swiglu_mmap_token_fused(
+    experts: &[&MmapExpert],
+    x: &[f32],
+    hidden: usize,
+    inter: usize,
+) -> Vec<f32> {
+    let n = experts.len();
+    let secs: Vec<MmapSections<'_>> = experts
+        .iter()
+        .map(|m| mmap_sections(m, hidden, inter, "swiglu_mmap_token_fused"))
+        .collect();
+    assert!(hidden.is_multiple_of(FUSED_ROW_CHUNK) && inter.is_multiple_of(FUSED_ROW_CHUNK));
+    assert_eq!(x.len(), hidden);
+
+    // Region 1: gate and up rows of every expert. Layout `[expert][gate|up][inter]`.
+    let ps1 = hidden / 2;
+    let ss1 = (hidden / INT4_GROUP_SIZE) * 2;
+    let x_act = Int4Act::prepare(x, hidden);
+    let mut gu = vec![0.0f32; n * 2 * inter];
+    gu.par_chunks_mut(FUSED_ROW_CHUNK)
+        .enumerate()
+        .for_each(|(ci, out)| {
+            let base = ci * FUSED_ROW_CHUNK;
+            let e = base / (2 * inter);
+            let within = base % (2 * inter);
+            let (p, s) = if within < inter {
+                (secs[e].w1_p, secs[e].w1_s)
+            } else {
+                (secs[e].w3_p, secs[e].w3_s)
+            };
+            let r0 = within % inter;
+            for (off, slot) in out.iter_mut().enumerate() {
+                let r = r0 + off;
+                *slot = x_act.row(&p[r * ps1..(r + 1) * ps1], &s[r * ss1..(r + 1) * ss1], true);
+            }
+        });
+
+    // SwiGLU combine per expert, exactly as `swiglu_mmap_batch`; the result
+    // lands in each expert's gate half.
+    for e in 0..n {
+        let (gate, up) = gu[e * 2 * inter..(e + 1) * 2 * inter].split_at_mut(inter);
+        for (g, &u) in gate.iter_mut().zip(up.iter()) {
+            *g = ffn_silu(*g) * u;
+        }
+    }
+
+    // Region 2: down rows of every expert. Layout `[expert][hidden]`.
+    let ps2 = inter / 2;
+    let ss2 = (inter / INT4_GROUP_SIZE) * 2;
+    let h_acts: Vec<Int4Act<'_>> = (0..n)
+        .map(|e| Int4Act::prepare(&gu[e * 2 * inter..e * 2 * inter + inter], inter))
+        .collect();
+    let mut out = vec![0.0f32; n * hidden];
+    out.par_chunks_mut(FUSED_ROW_CHUNK)
+        .enumerate()
+        .for_each(|(ci, dst)| {
+            let base = ci * FUSED_ROW_CHUNK;
+            let e = base / hidden;
+            let r0 = base % hidden;
+            let (p, s) = (secs[e].w2_p, secs[e].w2_s);
+            for (off, slot) in dst.iter_mut().enumerate() {
+                let r = r0 + off;
+                *slot = h_acts[e].row(&p[r * ps2..(r + 1) * ps2], &s[r * ss2..(r + 1) * ss2], true);
+            }
+        });
     out
 }
 
@@ -222,6 +321,43 @@ impl Qwen4Moe {
         sh
     }
 
+    /// Weighted sum of the routed experts' outputs for one token. `selected`
+    /// must be sorted by ascending expert id; outputs are accumulated in that
+    /// order. When every selected expert is an `int4_bin` mmap expert, all of
+    /// them run in two rayon regions ([`swiglu_mmap_token_fused`]); otherwise
+    /// each expert runs on its own. Both are bit-identical.
+    fn routed_token(&self, x: &[f32], selected: &[(usize, f32)]) -> Vec<f32> {
+        let h = self.hidden_size;
+        let mut out = vec![0.0f32; h];
+        let mmaps: Option<Vec<&MmapExpert>> = selected
+            .iter()
+            .map(|&(eid, _)| match &self.experts[eid] {
+                Qwen4Expert::Mmap(m) => Some(m),
+                _ => None,
+            })
+            .collect();
+        match mmaps {
+            Some(ms) if !ms.is_empty() => {
+                let ys = swiglu_mmap_token_fused(&ms, x, h, self.moe_inter);
+                for (i, &(_, weight)) in selected.iter().enumerate() {
+                    let y = &ys[i * h..(i + 1) * h];
+                    for d in 0..h {
+                        out[d] += y[d] * weight;
+                    }
+                }
+            }
+            _ => {
+                for &(eid, weight) in selected {
+                    let y = self.experts[eid].forward(x, h, self.moe_inter);
+                    for d in 0..h {
+                        out[d] += y[d] * weight;
+                    }
+                }
+            }
+        }
+        out
+    }
+
     pub fn forward_token(&self, x: &[f32]) -> Vec<f32> {
         let mut t = prof::start();
         let mut selected = self.route(x);
@@ -232,13 +368,7 @@ impl Qwen4Moe {
         for &(eid, _) in &selected {
             self.experts[eid].prefetch();
         }
-        let mut out = vec![0.0f32; self.hidden_size];
-        for &(eid, weight) in &selected {
-            let y = self.experts[eid].forward(x, self.hidden_size, self.moe_inter);
-            for d in 0..self.hidden_size {
-                out[d] += y[d] * weight;
-            }
-        }
+        let mut out = self.routed_token(x, &selected);
         prof::lap(prof::EXPERTS, &mut t);
         let sh = self.shared_forward(x);
         prof::lap(prof::SHARED, &mut t);
@@ -313,5 +443,148 @@ impl Qwen4Moe {
             out[d] = to_bf16(to_bf16(out[d]) + sh_all[d]);
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::qwen4::qlinear::ShellQuant;
+    use half::bf16;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next_u32(&mut self) -> u32 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (self.0 >> 32) as u32
+        }
+        /// Uniform in `[-1, 1)`.
+        fn f(&mut self) -> f32 {
+            (self.next_u32() >> 8) as f32 / 8_388_608.0 - 1.0
+        }
+    }
+
+    /// Writes a random `int4_bin` expert (w1, w3, w2: packed nibbles then
+    /// bf16-LE scales) and opens it.
+    fn random_mmap_expert(
+        dir: &std::path::Path,
+        idx: usize,
+        hidden: usize,
+        inter: usize,
+        rng: &mut Rng,
+    ) -> MmapExpert {
+        let mut bytes = Vec::new();
+        for (out_dim, in_dim) in [(inter, hidden), (inter, hidden), (hidden, inter)] {
+            let (p_len, s_len) = int4_section_bytes(out_dim, in_dim);
+            bytes.extend((0..p_len).map(|_| rng.next_u32() as u8));
+            for _ in 0..s_len / 2 {
+                let s = bf16::from_f32(0.002 + 0.02 * rng.f().abs());
+                bytes.extend_from_slice(&s.to_le_bytes());
+            }
+        }
+        let path = dir.join(format!("expert_{idx:03}.bin"));
+        std::fs::write(&path, &bytes).unwrap();
+        MmapExpert::open(&path, hidden, inter).unwrap()
+    }
+
+    fn bits(v: &[f32]) -> Vec<u32> {
+        v.iter().map(|x| x.to_bits()).collect()
+    }
+
+    /// The fused two-region path must equal, bit for bit, running each expert
+    /// through `swiglu_mmap_batch` (three `int4_gemv_raw` calls) on its own.
+    #[test]
+    fn fused_token_experts_match_per_expert_bitwise() {
+        // inter = 96 so a 32-row chunk boundary never aligns with 2 * inter
+        // trivially; hidden = 160 is not a power of two.
+        let (hidden, inter) = (160, 96);
+        let dir = tempfile::tempdir().unwrap();
+        let mut rng = Rng(0x5eed_1234_abcd_0001);
+        let experts: Vec<MmapExpert> = (0..8)
+            .map(|i| random_mmap_expert(dir.path(), i, hidden, inter, &mut rng))
+            .collect();
+        for trial in 0..4 {
+            let x: Vec<f32> = (0..hidden)
+                .map(|_| rng.f() * (1.0 + trial as f32))
+                .collect();
+            for n in [1usize, 3, 8] {
+                let refs: Vec<&MmapExpert> = experts.iter().take(n).collect();
+                let fused = swiglu_mmap_token_fused(&refs, &x, hidden, inter);
+                assert_eq!(fused.len(), n * hidden);
+                for (e, m) in refs.iter().enumerate() {
+                    let want = swiglu_mmap_batch(m, &x, 1, hidden, inter);
+                    assert_eq!(
+                        bits(&fused[e * hidden..(e + 1) * hidden]),
+                        bits(&want),
+                        "trial {trial}, n {n}: expert {e} differs from per-expert path"
+                    );
+                }
+            }
+        }
+    }
+
+    /// `forward_token` (fused when all selected experts are mmap) must equal
+    /// the old sequential loop over `Qwen4Expert::forward`, bit for bit.
+    #[test]
+    fn forward_token_routed_sum_matches_sequential_loop_bitwise() {
+        let (hidden, inter, n_exp, top_k) = (128, 64, 12, 8);
+        let dir = tempfile::tempdir().unwrap();
+        let mut rng = Rng(0x0dd_ba11_cafe_f00d);
+        let bf16w = |n: usize, rng: &mut Rng| -> Vec<u16> {
+            (0..n)
+                .map(|_| bf16::from_f32(rng.f() * 0.1).to_bits())
+                .collect()
+        };
+        let router = QLinear::from_bf16_vec(
+            bf16w(n_exp * hidden, &mut rng),
+            n_exp,
+            hidden,
+            ShellQuant::Bf16,
+        );
+        let shared = |rng: &mut Rng, o: usize, i: usize| {
+            QLinear::from_bf16_vec(bf16w(o * i, rng), o, i, ShellQuant::Bf16)
+        };
+        let moe = Qwen4Moe {
+            router,
+            shared_expert_gate: bf16w(hidden, &mut rng),
+            shared_wg: shared(&mut rng, inter, hidden),
+            shared_wu: shared(&mut rng, inter, hidden),
+            shared_wd: shared(&mut rng, hidden, inter),
+            experts: (0..n_exp)
+                .map(|i| {
+                    Qwen4Expert::Mmap(random_mmap_expert(dir.path(), i, hidden, inter, &mut rng))
+                })
+                .collect(),
+            hidden_size: hidden,
+            moe_inter: inter,
+            shared_inter: inter,
+            top_k,
+        };
+        for _ in 0..6 {
+            let x: Vec<f32> = (0..hidden).map(|_| rng.f()).collect();
+            let mut selected = moe.route(&x);
+            selected.sort_unstable_by_key(|&(eid, _)| eid);
+            assert_eq!(selected.len(), top_k);
+
+            // The pre-fusion code, verbatim.
+            let mut want = vec![0.0f32; hidden];
+            for &(eid, weight) in &selected {
+                let y = moe.experts[eid].forward(&x, hidden, inter);
+                for d in 0..hidden {
+                    want[d] += y[d] * weight;
+                }
+            }
+            assert_eq!(bits(&moe.routed_token(&x, &selected)), bits(&want));
+
+            // Whole-token output still matches the batched prefill path.
+            let tok = moe.forward_token(&x);
+            let mut xs2 = x.clone();
+            xs2.extend((0..hidden).map(|_| rng.f()));
+            let bat = moe.forward_batch(&xs2, 2);
+            assert_eq!(bits(&tok), bits(&bat[..hidden]));
+        }
     }
 }
