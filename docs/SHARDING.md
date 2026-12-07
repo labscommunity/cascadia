@@ -190,6 +190,39 @@ This re-runs only stage 1 against the same source weights. The
 `pipeline_config.json` is overwritten each invocation but should be
 identical.
 
+## Compressing inter-stage activations
+
+Set `CASCADIA_ACTIVATION_COMPRESSION` on a node to compress the prefill
+hidden states it sends to the next stage. Values (case-insensitive):
+`raw` (default; also `none` / `off`) and `int8_rot_had128`. An unknown
+value logs a warning and stays `raw`.
+
+**What is compressed**: only hidden-state sends of shape
+`[1, S >= 64, H]` with `H` a multiple of 128, at the OpenVINO pipeline
+send sites: prefill chunks and dist-spec FORWARD windows of 64+ tokens.
+Decode steps (`S = 1`), KV frames, logits and masks are never compressed.
+Links to a Unix socket, `localhost` or a loopback IP stay raw (a
+hostname that merely resolves to loopback is not detected). It also applies to
+gemma4's stage hand-off, which otherwise sends f32 to avoid f16 rounding.
+
+**It is lossy.** Each 128-channel block is rotated and quantized to int8
+(row 0 travels verbatim). Measured on one small model (Qwen2.5-0.5B split
+at layer 12): greedy output matched `raw` on 5 prompts x 96 tokens, NMSE
+~3.5e-5. That is one small model, not a guarantee. While it is on, a warm
+resume is not bit-equivalent to a cold re-prefill, and warm-vs-cold parity
+diagnostics will show the codec noise.
+
+**When it helps**: slow links between stages (relayed or WAN, ~1 Gbit/s
+or slower), where it cuts f16 payloads ~2x and f32 ~4x. On faster links
+the encode + decode CPU time (tens of ms per S=2048 hop) can exceed the
+transfer time saved; leave it `raw`.
+
+**Rollout**: deploy a build that decodes it (wire dtype codes 16/17) to
+every rank first, then set the variable on the senders. An older
+receiver drops the link with `MalformedFrame`. The mode is read once (on
+the first eligible send) and kept for the life of the process, so
+enabling or disabling it needs a restart.
+
 ## Troubleshooting
 
 **"NNCF not installed" warning on INT4 export**: the script falls back to

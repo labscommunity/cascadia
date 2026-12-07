@@ -60,7 +60,7 @@ Engine-agnostic core types (serde-serializable): generation tasks and chunks, sh
 
 ## `cascadia-transport`
 
-TCP activation relay between pipeline stages. Wire format: 20-byte header (`payload_len`, `dtype`, `dim0`, `dim1`, `dim2`) then row-major payload. dtype codes: `0=f32, 1=f16, 2=i8, 3=i32, 4=i64`. Caps incoming payloads at 256 MiB and applies a 60 s read timeout per recv.
+TCP activation relay between pipeline stages. Wire format: 20-byte header (`payload_len`, `dtype`, `dim0`, `dim1`, `dim2`) then row-major payload. dtype codes: `0=f32, 1=f16, 2=i8, 3=i32, 4=i64`, plus the wire-only codes `16` and `17`: `int8_rot_had128`-compressed forms of f16 and f32 prefill hidden states, decoded back to `f16`/`f32` on receive. Their payload is row 0 verbatim in the target dtype, then for each later token and each 128-channel block a little-endian FP16 scale followed by 128 int8 values; `payload_len` is that compressed length. The byte format behind 16/17 is frozen: a format change needs a new code. Opt-in via `CASCADIA_ACTIVATION_COMPRESSION` (see [SHARDING.md](SHARDING.md#compressing-inter-stage-activations)). Caps incoming payloads at 256 MiB and applies a 60 s read timeout per recv.
 
 ## `cascadia-topology`
 
