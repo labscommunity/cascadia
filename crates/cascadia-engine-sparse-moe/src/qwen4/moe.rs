@@ -223,9 +223,14 @@ impl Qwen4Expert {
         }
     }
 
-    pub fn prefetch(&self) {
+    /// Ask the OS to read an mmap-backed expert ahead. Returns whether a hint
+    /// was sent (eager experts are already in memory and send none).
+    pub fn prefetch(&self) -> bool {
         if let Self::Mmap(m) = self {
             m.prefetch();
+            true
+        } else {
+            false
         }
     }
 }
@@ -433,8 +438,7 @@ impl Qwen4Moe {
         let tick = self.prefetch_gate.next_tick();
         let mut hinted = 0u64;
         for &(eid, _) in &selected {
-            if self.prefetch_gate.should_hint(eid, tick) {
-                self.experts[eid].prefetch();
+            if self.prefetch_gate.should_hint(eid, tick) && self.experts[eid].prefetch() {
                 hinted += 1;
             }
         }
