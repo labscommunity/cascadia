@@ -83,8 +83,8 @@ serving via Cascadia's `sparse-moe` engine (`--engine sparse-moe`).
   reset, with ms per token and % of the layer loop (`WALL`) for PLE, HC mixes,
   GDN, QSA, inject/residual, MoE (router, expert prefetch hints, routed
   experts, shared expert), the head (final mixer, OV head, CPU `lm_head`, with
-  call counts), `QLinear` GEMV calls per token, and the OV head's cumulative
-  stats when one is attached.
+  call counts), `QLinear` GEMV calls and expert read-ahead hints per token, and
+  the OV head's cumulative stats when one is attached.
   Batched prefill is not timed.
 
 ### The real-model default is lossy, and differs by CPU architecture

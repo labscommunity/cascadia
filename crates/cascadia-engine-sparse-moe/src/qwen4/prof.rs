@@ -78,6 +78,7 @@ pub struct Prof {
     calls: [AtomicU64; N],
     tokens: AtomicU64,
     gemv: AtomicU64,
+    hints: AtomicU64,
 }
 
 /// A window's counters, taken (and cleared) by [`Prof::take`].
@@ -87,6 +88,7 @@ pub struct Window {
     pub calls: [u64; N],
     pub tokens: u64,
     pub gemv: u64,
+    pub hints: u64,
 }
 
 impl Prof {
@@ -96,6 +98,7 @@ impl Prof {
             calls: [const { AtomicU64::new(0) }; N],
             tokens: AtomicU64::new(0),
             gemv: AtomicU64::new(0),
+            hints: AtomicU64::new(0),
         }
     }
 
@@ -118,6 +121,10 @@ impl Prof {
         self.gemv.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub fn note_hints(&self, n: u64) {
+        self.hints.fetch_add(n, Ordering::Relaxed);
+    }
+
     pub fn tokens(&self) -> u64 {
         self.tokens.load(Ordering::Relaxed)
     }
@@ -131,6 +138,7 @@ impl Prof {
         }
         w.tokens = self.tokens.swap(0, Ordering::Relaxed);
         w.gemv = self.gemv.swap(0, Ordering::Relaxed);
+        w.hints = self.hints.swap(0, Ordering::Relaxed);
         w
     }
 }
@@ -185,6 +193,15 @@ pub fn note_gemv() {
     }
 }
 
+/// Count `n` routed-expert read-ahead hints issued in decode (no-op when
+/// disabled).
+#[inline]
+pub fn note_hints(n: u64) {
+    if enabled() {
+        GLOBAL.note_hints(n);
+    }
+}
+
 /// Print and clear the window once it holds [`DUMP_EVERY`] tokens.
 pub fn maybe_dump(ov: Option<OvHeadStats>) {
     if enabled() && GLOBAL.tokens() >= DUMP_EVERY {
@@ -223,10 +240,11 @@ pub fn format_line(reason: &str, w: &Window, ov: Option<OvHeadStats>) -> String 
     let other = w.ns[WALL].saturating_sub(parts);
     let _ = write!(
         s,
-        " other={:.2}ms({:.1}%) gemv={:.0}/tok",
+        " other={:.2}ms({:.1}%) gemv={:.0}/tok hints={:.1}/tok",
         ms_tok(other),
         pct(other),
-        w.gemv as f64 / toks
+        w.gemv as f64 / toks,
+        w.hints as f64 / toks
     );
     if let Some(o) = ov {
         let mean = if o.calls > 0 {

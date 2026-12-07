@@ -24,7 +24,7 @@ use crate::inkling::ov_head::OvHead;
 use super::gdn::{GdnLayer, GdnWeights};
 use super::hc::HcBlock;
 use super::math::RopeCache;
-use super::moe::{Qwen4Expert, Qwen4Moe};
+use super::moe::{PrefetchGate, Qwen4Expert, Qwen4Moe};
 use super::ple::{NgramTable, PleLayer, PleState};
 use super::qlinear::{QLinear, ShellQuant};
 use super::qsa::{QsaLayer, QsaWeights};
@@ -696,6 +696,7 @@ pub fn load_stage_model_with_quant(
                 moe_inter: m.moe_intermediate_size,
                 shared_inter: m.shared_expert_intermediate_size,
                 top_k: m.num_experts_per_tok,
+                prefetch_gate: PrefetchGate::new(m.num_experts),
             },
         });
     }
