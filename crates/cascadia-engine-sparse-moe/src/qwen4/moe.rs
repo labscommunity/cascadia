@@ -364,6 +364,7 @@ impl Qwen4Moe {
         for &(eid, _) in &selected {
             self.experts[eid].prefetch();
         }
+        prof::lap(prof::PREFETCH, &mut t);
         let mut out = self.routed_token(x, &selected);
         prof::lap(prof::EXPERTS, &mut t);
         let sh = self.shared_forward(x);

@@ -10,8 +10,9 @@
 //!   * single-token decode (`forward_one_token_impl`): PLE, attention-side HC
 //!     mix, GDN layers, QSA layers, HC inject/residual (attention + MLP side),
 //!     MLP-side HC mix, MoE total, and the whole layer loop (`WALL`);
-//!   * inside the MoE (`forward_token`): router (route + sort), routed experts
-//!     (prefetch + expert loop), shared expert — subsets of the MoE total;
+//!   * inside the MoE (`forward_token`): router (route + sort), the
+//!     per-expert prefetch hints, the routed-expert compute, and the shared
+//!     expert — subsets of the MoE total;
 //!   * the head (`head_logits`): final HC mixer, OV head call, CPU `lm_head`
 //!     (outside `WALL`; the call counts say which head path ran);
 //!   * `QLinear::forward_vec` calls (each one rayon-dispatched GEMV for the
@@ -42,11 +43,12 @@ pub const MOE: usize = 6;
 pub const ROUTER: usize = 7; // subset of MOE
 pub const EXPERTS: usize = 8; // subset of MOE
 pub const SHARED: usize = 9; // subset of MOE
-pub const FINAL_MIX: usize = 10; // head, outside WALL
-pub const OV_HEAD: usize = 11; // head, outside WALL
-pub const LM_HEAD: usize = 12; // head, outside WALL
-pub const WALL: usize = 13; // whole layer loop of one token — the denominator
-const N: usize = 14;
+pub const PREFETCH: usize = 10; // subset of MOE: the routed experts' prefetch hints
+pub const FINAL_MIX: usize = 11; // head, outside WALL
+pub const OV_HEAD: usize = 12; // head, outside WALL
+pub const LM_HEAD: usize = 13; // head, outside WALL
+pub const WALL: usize = 14; // whole layer loop of one token — the denominator
+const N: usize = 15;
 const NAMES: [&str; N] = [
     "ple",
     "attn_mix",
@@ -58,6 +60,7 @@ const NAMES: [&str; N] = [
     "router",
     "experts",
     "shared",
+    "prefetch",
     "final_mix",
     "ov_head",
     "lm_head",
