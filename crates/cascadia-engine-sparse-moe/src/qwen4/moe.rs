@@ -113,7 +113,7 @@ const FUSED_ROW_CHUNK: usize = 32;
 /// `[n_experts * hidden]`, expert `i`'s output at `i * hidden`.
 ///
 /// Bit-identical to `swiglu_mmap_batch(m, x, 1, ..)` per expert: each output
-/// row is computed by the same [`Int4Act::row`] that `int4_gemv_raw` uses,
+/// row is computed by the same [`Int4Act::rows`] that `int4_gemv_raw` uses,
 /// from the same prepared activation (Q8 tile or f32 slice, same ISA), and the
 /// SwiGLU combine is the same elementwise expression. Only the scheduling of
 /// independent rows across threads changes.
@@ -148,10 +148,8 @@ fn swiglu_mmap_token_fused(
                 (secs[e].w3_p, secs[e].w3_s)
             };
             let r0 = within % inter;
-            for (off, slot) in out.iter_mut().enumerate() {
-                let r = r0 + off;
-                *slot = x_act.row(&p[r * ps1..(r + 1) * ps1], &s[r * ss1..(r + 1) * ss1], true);
-            }
+            let r1 = r0 + out.len();
+            x_act.rows(&p[r0 * ps1..r1 * ps1], &s[r0 * ss1..r1 * ss1], true, out);
         });
 
     // SwiGLU combine per expert, exactly as `swiglu_mmap_batch`; the result
@@ -177,10 +175,8 @@ fn swiglu_mmap_token_fused(
             let e = base / hidden;
             let r0 = base % hidden;
             let (p, s) = (secs[e].w2_p, secs[e].w2_s);
-            for (off, slot) in dst.iter_mut().enumerate() {
-                let r = r0 + off;
-                *slot = h_acts[e].row(&p[r * ps2..(r + 1) * ps2], &s[r * ss2..(r + 1) * ss2], true);
-            }
+            let r1 = r0 + dst.len();
+            h_acts[e].rows(&p[r0 * ps2..r1 * ps2], &s[r0 * ss2..r1 * ss2], true, dst);
         });
     out
 }

@@ -24,6 +24,10 @@ use super::math::linear_bf16_w_f32_out;
 pub const INT4_GROUP_SIZE: usize = 32;
 const MAX_TILE_AVX512: usize = 8;
 const MAX_TILE_AVX2: usize = 4;
+/// Rows of one token the `u4 x s8` decode kernel computes per pass
+/// ([`Int4Act::rows`]): enough independent FMA chains to hide the FMA latency
+/// while every accumulator stays in a YMM register on 16-register AVX2.
+const INT4_DECODE_ROWS: usize = 4;
 
 /// Quantization mode for Qwen4 shell projections and `lm_head`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -350,6 +354,10 @@ enum Int4Isa {
     Avx512Vnni,
     #[cfg(target_arch = "x86_64")]
     Avx512,
+    /// AVX2 + FMA + AVX-VNNI (VEX `vpdpbusd`) without AVX-512: Alder Lake and
+    /// later client cores (Meteor / Lunar / Arrow Lake). Same results as `Avx2`.
+    #[cfg(target_arch = "x86_64")]
+    AvxVnni,
     #[cfg(target_arch = "x86_64")]
     Avx2,
     Scalar,
@@ -368,6 +376,9 @@ fn detect_int4_isa() -> Int4Isa {
                     return Int4Isa::Avx512Vnni;
                 }
                 return Int4Isa::Avx512;
+            }
+            if is_x86_feature_detected!("avxvnni") {
+                return Int4Isa::AvxVnni;
             }
             return Int4Isa::Avx2;
         }
@@ -458,9 +469,10 @@ impl Q8Tile {
 /// One single-token activation vector prepared for INT4 group-32 rows, exactly
 /// as `int4_gemv_raw` prepares it: the runtime ISA, plus the per-32-group Q8
 /// quantization of `x` when the `u4 x s8` path is active (x86_64 SIMD with
-/// `CASCADIA_QWEN4_Q8_ACT` on). Every row computed through [`Int4Act::row`] is
-/// bit-identical to the matching `int4_gemv_raw` output row, because
-/// `int4_gemv_raw` itself computes each row through it.
+/// `CASCADIA_QWEN4_Q8_ACT` on). Every row computed through [`Int4Act::row`] or
+/// [`Int4Act::rows`] is bit-identical to the matching `int4_gemv_raw` output
+/// row, because `int4_gemv_raw` itself computes its rows through `rows`, and
+/// `rows` equals `row` on every row (same per-row operations and order).
 pub(crate) struct Int4Act<'a> {
     isa: Int4Isa,
     x: &'a [f32],
@@ -471,18 +483,31 @@ pub(crate) struct Int4Act<'a> {
 
 impl<'a> Int4Act<'a> {
     pub(crate) fn prepare(x: &'a [f32], in_dim: usize) -> Self {
+        let isa = detect_int4_isa();
+        #[cfg(target_arch = "x86_64")]
+        let use_q8 = !matches!(isa, Int4Isa::Scalar) && use_q8_activations();
+        #[cfg(not(target_arch = "x86_64"))]
+        let use_q8 = false;
+        Self::with_isa(x, in_dim, isa, use_q8)
+    }
+
+    /// [`Int4Act::prepare`] with the ISA and the `u4 x s8` choice given instead
+    /// of detected (tests and benchmarks compare ISAs on one host). `isa` must
+    /// be supported by the CPU; `use_q8` is ignored off x86_64 and with `Scalar`.
+    fn with_isa(x: &'a [f32], in_dim: usize, isa: Int4Isa, use_q8: bool) -> Self {
         assert!(
             in_dim > 0 && in_dim.is_multiple_of(INT4_GROUP_SIZE),
             "Int4Act: in_dim={in_dim} must be > 0 and multiple of {INT4_GROUP_SIZE}"
         );
         assert_eq!(x.len(), in_dim);
-        let isa = detect_int4_isa();
         #[cfg(target_arch = "x86_64")]
-        let q8 = if !matches!(isa, Int4Isa::Scalar) && use_q8_activations() {
+        let q8 = if !matches!(isa, Int4Isa::Scalar) && use_q8 {
             Some(Q8Tile::quantize(x, in_dim, 1))
         } else {
             None
         };
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = use_q8;
         Self {
             isa,
             x,
@@ -519,6 +544,63 @@ impl<'a> Int4Act<'a> {
             v[0]
         }
     }
+
+    /// `out.len()` consecutive output rows: `p_rows` / `s_rows` hold exactly
+    /// that many packed / scale rows back to back. Bit-identical to calling
+    /// [`Int4Act::row`] on each row; on the `u4 x s8` path it runs
+    /// [`INT4_DECODE_ROWS`] rows per kernel pass (shared activation loads,
+    /// independent FMA chains), the rest of the rows and every other path go
+    /// through `row`.
+    #[inline]
+    pub(crate) fn rows(&self, p_rows: &[u8], s_rows: &[u8], round_bf16: bool, out: &mut [f32]) {
+        self.rows_with::<INT4_DECODE_ROWS, true>(p_rows, s_rows, round_bf16, out);
+    }
+
+    /// [`Int4Act::rows`] with the rows per pass (`R`) and the scale decode
+    /// (`VEC_SCALES`) chosen by the caller, for tests and benchmarks.
+    #[inline]
+    fn rows_with<const R: usize, const VEC_SCALES: bool>(
+        &self,
+        p_rows: &[u8],
+        s_rows: &[u8],
+        round_bf16: bool,
+        out: &mut [f32],
+    ) {
+        let n = out.len();
+        let ps = self.in_dim / 2;
+        let ss = (self.in_dim / INT4_GROUP_SIZE) * 2;
+        assert_eq!(p_rows.len(), n * ps, "Int4Act::rows: packed length");
+        assert_eq!(s_rows.len(), n * ss, "Int4Act::rows: scales length");
+        #[allow(unused_mut)]
+        let mut done = 0;
+        #[cfg(target_arch = "x86_64")]
+        if let Some(q8) = &self.q8 {
+            while done + R <= n {
+                let dst = &mut out[done..done + R];
+                int4_q8_rows_with_isa::<R, VEC_SCALES>(
+                    self.isa,
+                    &p_rows[done * ps..(done + R) * ps],
+                    &s_rows[done * ss..(done + R) * ss],
+                    q8,
+                    self.in_dim,
+                    dst,
+                );
+                if round_bf16 {
+                    for v in dst.iter_mut() {
+                        *v = to_bf16(*v);
+                    }
+                }
+                done += R;
+            }
+        }
+        for (i, slot) in out.iter_mut().enumerate().skip(done) {
+            *slot = self.row(
+                &p_rows[i * ps..(i + 1) * ps],
+                &s_rows[i * ss..(i + 1) * ss],
+                round_bf16,
+            );
+        }
+    }
 }
 
 /// Raw INT4 group-32 GEMV (`y[r] = dot(W[r], x)`). Uses AVX-512-VNNI / AVX2
@@ -547,12 +629,13 @@ pub fn int4_gemv_raw(
     let chunk = act.gemv_chunk();
     y.par_chunks_mut(chunk).enumerate().for_each(|(ci, out)| {
         let r0 = ci * chunk;
-        for (off, slot) in out.iter_mut().enumerate() {
-            let r = r0 + off;
-            let p_row = &packed[r * ps..(r + 1) * ps];
-            let s_row = &scales[r * ss..(r + 1) * ss];
-            *slot = act.row(p_row, s_row, round_bf16);
-        }
+        let r1 = r0 + out.len();
+        act.rows(
+            &packed[r0 * ps..r1 * ps],
+            &scales[r0 * ss..r1 * ss],
+            round_bf16,
+            out,
+        );
     });
 }
 
@@ -758,9 +841,21 @@ fn int4_q8_dot_tile_with_isa(
     b: usize,
     out: &mut [f32],
 ) {
+    let ng = in_dim / INT4_GROUP_SIZE;
+    assert!(
+        (1..=MAX_TILE_AVX512).contains(&b)
+            && q8.ng == ng
+            && q8.qx.len() >= b * in_dim
+            && q8.sx.len() >= b * ng
+            && q8.bias_scaled.len() >= b * ng
+            && p_row.len() >= in_dim / 2
+            && s_row.len() >= ng * 2
+            && out.len() >= b,
+        "int4_q8_dot_tile: bad shapes (b={b}, in_dim={in_dim})"
+    );
     match isa {
         Int4Isa::Avx512Vnni => unsafe {
-            // SAFETY: AVX-512F/BW/VL/VNNI verified by `detect_int4_isa`; slice bounds validated by caller.
+            // SAFETY: AVX-512F/BW/VL/VNNI verified by `detect_int4_isa`; slice bounds asserted above.
             match b {
                 1 => int4_q8_dot_tile_avx512vnni_k::<1>(p_row, s_row, q8, in_dim, out),
                 2 => int4_q8_dot_tile_avx512vnni_k::<2>(p_row, s_row, q8, in_dim, out),
@@ -773,8 +868,22 @@ fn int4_q8_dot_tile_with_isa(
                 _ => unreachable!(),
             }
         },
+        Int4Isa::AvxVnni => unsafe {
+            // SAFETY: AVX2+FMA+AVX-VNNI verified by `detect_int4_isa`; slice bounds asserted above.
+            match b {
+                1 => int4_q8_dot_tile_avxvnni_k::<1>(p_row, s_row, q8, in_dim, out),
+                2 => int4_q8_dot_tile_avxvnni_k::<2>(p_row, s_row, q8, in_dim, out),
+                3 => int4_q8_dot_tile_avxvnni_k::<3>(p_row, s_row, q8, in_dim, out),
+                4 => int4_q8_dot_tile_avxvnni_k::<4>(p_row, s_row, q8, in_dim, out),
+                5 => int4_q8_dot_tile_avxvnni_k::<5>(p_row, s_row, q8, in_dim, out),
+                6 => int4_q8_dot_tile_avxvnni_k::<6>(p_row, s_row, q8, in_dim, out),
+                7 => int4_q8_dot_tile_avxvnni_k::<7>(p_row, s_row, q8, in_dim, out),
+                8 => int4_q8_dot_tile_avxvnni_k::<8>(p_row, s_row, q8, in_dim, out),
+                _ => unreachable!(),
+            }
+        },
         Int4Isa::Avx512 | Int4Isa::Avx2 => unsafe {
-            // SAFETY: AVX2+FMA verified by `detect_int4_isa`; slice bounds validated by caller.
+            // SAFETY: AVX2+FMA verified by `detect_int4_isa`; slice bounds asserted above.
             match b {
                 1 => int4_q8_dot_tile_avx2_k::<1>(p_row, s_row, q8, in_dim, out),
                 2 => int4_q8_dot_tile_avx2_k::<2>(p_row, s_row, q8, in_dim, out),
@@ -791,102 +900,300 @@ fn int4_q8_dot_tile_with_isa(
     }
 }
 
-/// AVX-512-VNNI `u4 x s8` tiled dot product (256-bit `_mm256_dpbusd_epi32` —
-/// avoids Zen 4 512-bit double-pumping and cross-lane insert stalls),
-/// zero nibble-shuffle unpack (matches `Q8Tile`'s even/odd split layout),
-/// zero inner horizontal sums, 1 YMM accumulator per token (B=1..=8 in registers).
+/// `R` consecutive rows of one token (`B = 1`) through the `u4 x s8` path in
+/// one pass: `p_rows` / `s_rows` hold at least `R` packed / scale rows back to
+/// back, `out[..R]` gets one value per row (not bf16-rounded). Each row's value
+/// is bit-identical to `int4_q8_dot_tile_with_isa(isa, .., 1, ..)` on that row:
+/// see [`int4_q8_rows_avx2_k`]. `VEC_SCALES` decodes bf16 scales 8 groups at a
+/// time (same f32 values as `half::bf16::to_f32`).
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
-unsafe fn int4_q8_dot_tile_avx512vnni_k<const B: usize>(
-    p_row: &[u8],
-    s_row: &[u8],
+#[inline]
+fn int4_q8_rows_with_isa<const R: usize, const VEC_SCALES: bool>(
+    isa: Int4Isa,
+    p_rows: &[u8],
+    s_rows: &[u8],
     q8: &Q8Tile,
     in_dim: usize,
     out: &mut [f32],
 ) {
-    use core::arch::x86_64::*;
-    let ng = q8.ng;
-    let lo_mask = _mm_set1_epi8(0x0F);
-    let zero_i = _mm256_setzero_si256();
-    let mut acc = [_mm256_setzero_ps(); B];
-    let mut bias_acc = [0.0f32; B];
-    let qxp = q8.qx.as_ptr();
-    let sxp = q8.sx.as_ptr();
-    let bsp = q8.bias_scaled.as_ptr();
-    for g in 0..ng {
-        let sw = half::bf16::from_le_bytes([s_row[g * 2], s_row[g * 2 + 1]]).to_f32();
-        let pk = _mm_loadu_si128(p_row.as_ptr().add(g * 16) as *const __m128i);
-        let lo = _mm_and_si128(pk, lo_mask);
-        let hi = _mm_and_si128(_mm_srli_epi16::<4>(pk), lo_mask);
-        let u32v = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(lo), hi);
-        let base = g * INT4_GROUP_SIZE;
-        for k in 0..B {
-            let qx = _mm256_loadu_si256(qxp.add(k * in_dim + base) as *const __m256i);
-            let p32 = _mm256_dpbusd_epi32(zero_i, u32v, qx);
-            let sv = _mm256_set1_ps(sw * *sxp.add(k * ng + g));
-            acc[k] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p32), sv, acc[k]);
-            bias_acc[k] = sw.mul_add(*bsp.add(k * ng + g), bias_acc[k]);
-        }
-    }
-    for k in 0..B {
-        let s128 = _mm_add_ps(
-            _mm256_castps256_ps128(acc[k]),
-            _mm256_extractf128_ps::<1>(acc[k]),
-        );
-        let shuf = _mm_movehdup_ps(s128);
-        let sums = _mm_add_ps(s128, shuf);
-        let shuf2 = _mm_movehl_ps(shuf, sums);
-        out[k] = _mm_cvtss_f32(_mm_add_ss(sums, shuf2)) - bias_acc[k];
+    let ng = in_dim / INT4_GROUP_SIZE;
+    assert!(
+        R > 0
+            && in_dim > 0
+            && in_dim.is_multiple_of(INT4_GROUP_SIZE)
+            && q8.ng == ng
+            && q8.qx.len() >= in_dim
+            && q8.sx.len() >= ng
+            && q8.bias_scaled.len() >= ng
+            && p_rows.len() >= R * (in_dim / 2)
+            && s_rows.len() >= R * ng * 2
+            && out.len() >= R,
+        "int4_q8_rows: bad shapes (R={R}, in_dim={in_dim})"
+    );
+    match isa {
+        Int4Isa::Avx512Vnni => unsafe {
+            // SAFETY: AVX-512F/BW/VL/VNNI verified by `detect_int4_isa`; slice bounds asserted above.
+            int4_q8_rows_avx512vnni_k::<R, VEC_SCALES>(p_rows, s_rows, q8, in_dim, out)
+        },
+        Int4Isa::AvxVnni => unsafe {
+            // SAFETY: AVX2+FMA+AVX-VNNI verified by `detect_int4_isa`; slice bounds asserted above.
+            int4_q8_rows_avxvnni_k::<R, VEC_SCALES>(p_rows, s_rows, q8, in_dim, out)
+        },
+        Int4Isa::Avx512 | Int4Isa::Avx2 => unsafe {
+            // SAFETY: AVX2+FMA verified by `detect_int4_isa`; slice bounds asserted above.
+            int4_q8_rows_avx2_k::<R, VEC_SCALES>(p_rows, s_rows, q8, in_dim, out)
+        },
+        Int4Isa::Scalar => unreachable!("Q8 path only dispatched on x86_64 SIMD"),
     }
 }
 
-/// AVX2+FMA `u4 x s8` tiled dot product (`_mm256_maddubs_epi16` + `_mm256_madd_epi16`):
-/// runs on every AVX2 CPU (Intel Core Ultra Arrow Lake/Meteor Lake, AMD Ryzen Zen 2/3/4/5)
-/// with zero nibble-shuffle unpack, zero inner horizontal sums, and 1 YMM accumulator per token.
+/// `u4 x s8` group dot product, AVX2: `vpmaddubsw` then `vpmaddwd` with ones.
+/// `u` holds nibbles (0..=15) and `q` int8 in -127..=127, so each `vpmaddubsw`
+/// pair sum is at most `2 * 15 * 127` and never saturates: the i32 lanes are
+/// the exact sums of 4 products.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn int4_q8_dot_tile_avx2_k<const B: usize>(
-    p_row: &[u8],
-    s_row: &[u8],
-    q8: &Q8Tile,
-    in_dim: usize,
-    out: &mut [f32],
-) {
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn u4s8_dot_avx2(
+    u: core::arch::x86_64::__m256i,
+    q: core::arch::x86_64::__m256i,
+) -> core::arch::x86_64::__m256i {
     use core::arch::x86_64::*;
-    let ng = q8.ng;
-    let lo_mask = _mm_set1_epi8(0x0F);
-    let ones16 = _mm256_set1_epi16(1);
-    let mut acc = [_mm256_setzero_ps(); B];
-    let mut bias_acc = [0.0f32; B];
-    let qxp = q8.qx.as_ptr();
-    let sxp = q8.sx.as_ptr();
-    let bsp = q8.bias_scaled.as_ptr();
-    for g in 0..ng {
-        let sw = half::bf16::from_le_bytes([s_row[g * 2], s_row[g * 2 + 1]]).to_f32();
-        let pk = _mm_loadu_si128(p_row.as_ptr().add(g * 16) as *const __m128i);
-        let lo = _mm_and_si128(pk, lo_mask);
-        let hi = _mm_and_si128(_mm_srli_epi16::<4>(pk), lo_mask);
-        let u32v = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(lo), hi);
-        let base = g * INT4_GROUP_SIZE;
-        for k in 0..B {
-            let qx = _mm256_loadu_si256(qxp.add(k * in_dim + base) as *const __m256i);
-            let p16 = _mm256_maddubs_epi16(u32v, qx);
-            let p32 = _mm256_madd_epi16(p16, ones16);
-            let sv = _mm256_set1_ps(sw * *sxp.add(k * ng + g));
-            acc[k] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p32), sv, acc[k]);
-            bias_acc[k] = sw.mul_add(*bsp.add(k * ng + g), bias_acc[k]);
+    _mm256_madd_epi16(_mm256_maddubs_epi16(u, q), _mm256_set1_epi16(1))
+}
+
+/// `u4 x s8` group dot product, AVX-VNNI (VEX `vpdpbusd`): the exact i32 sum of
+/// 4 products per lane, the same values [`u4s8_dot_avx2`] gives because that
+/// one never saturates.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avxvnni")]
+#[inline]
+unsafe fn u4s8_dot_avxvnni(
+    u: core::arch::x86_64::__m256i,
+    q: core::arch::x86_64::__m256i,
+) -> core::arch::x86_64::__m256i {
+    use core::arch::x86_64::*;
+    _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), u, q)
+}
+
+/// `u4 x s8` group dot product, AVX-512-VNNI (EVEX 256-bit `vpdpbusd`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+#[inline]
+unsafe fn u4s8_dot_avx512vnni(
+    u: core::arch::x86_64::__m256i,
+    q: core::arch::x86_64::__m256i,
+) -> core::arch::x86_64::__m256i {
+    use core::arch::x86_64::*;
+    _mm256_dpbusd_epi32(_mm256_setzero_si256(), u, q)
+}
+
+/// 8 bf16-LE scales at `p` (16 bytes) as f32, exactly as `half::bf16::to_f32`
+/// converts each: `bits << 16`, with a NaN (`bits & 0x7FFF > 0x7F80`) also
+/// getting its quiet bit (`| 0x0040`) first.
+///
+/// # Safety
+/// AVX2 must be available and `p..p + 16` readable.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn bf16x8_to_f32_avx2(p: *const u8) -> core::arch::x86_64::__m256 {
+    use core::arch::x86_64::*;
+    let w = _mm256_cvtepu16_epi32(_mm_loadu_si128(p as *const __m128i));
+    let nan = _mm256_cmpgt_epi32(
+        _mm256_and_si256(w, _mm256_set1_epi32(0x7FFF)),
+        _mm256_set1_epi32(0x7F80),
+    );
+    let w = _mm256_or_si256(w, _mm256_and_si256(nan, _mm256_set1_epi32(0x0040)));
+    _mm256_castsi256_ps(_mm256_slli_epi32::<16>(w))
+}
+
+/// Generates, for one `u4 x s8` group dot product (`$dot`), the token-tiled
+/// kernel (`$tile`, `B` tokens x 1 row) and the multi-row decode kernel
+/// (`$rows`, 1 token x `R` rows).
+///
+/// Both compute every (row, token) pair with the same operations in the same
+/// order: per group `g`, `sw = bf16 scale`, `p32 = $dot(nibbles, qx)`,
+/// `acc = fma(cvt(p32), set1(sw * sx[g]), acc)` and
+/// `bias = sw.mul_add(bias_scaled[g], bias)` on one accumulator pair per
+/// (row, token), then the same horizontal sum minus `bias`. The multi-row
+/// kernel only interleaves the `R` independent chains (so the FMAs overlap
+/// instead of waiting on each other) and loads each group's `qx` once for all
+/// `R` rows, so every row is bit-identical to the `B = 1` tile kernel.
+macro_rules! int4_q8_kernels {
+    (
+        $(#[$tile_doc:meta])*
+        tile: $tile:ident,
+        $(#[$rows_doc:meta])*
+        rows: $rows:ident,
+        features: $feat:literal,
+        dot: $dot:ident $(,)?
+    ) => {
+        $(#[$tile_doc])*
+        #[cfg(target_arch = "x86_64")]
+        #[target_feature(enable = $feat)]
+        unsafe fn $tile<const B: usize>(
+            p_row: &[u8],
+            s_row: &[u8],
+            q8: &Q8Tile,
+            in_dim: usize,
+            out: &mut [f32],
+        ) {
+            use core::arch::x86_64::*;
+            let ng = q8.ng;
+            let lo_mask = _mm_set1_epi8(0x0F);
+            let mut acc = [_mm256_setzero_ps(); B];
+            let mut bias_acc = [0.0f32; B];
+            let qxp = q8.qx.as_ptr();
+            let sxp = q8.sx.as_ptr();
+            let bsp = q8.bias_scaled.as_ptr();
+            for g in 0..ng {
+                let sw = half::bf16::from_le_bytes([s_row[g * 2], s_row[g * 2 + 1]]).to_f32();
+                let pk = _mm_loadu_si128(p_row.as_ptr().add(g * 16) as *const __m128i);
+                let lo = _mm_and_si128(pk, lo_mask);
+                let hi = _mm_and_si128(_mm_srli_epi16::<4>(pk), lo_mask);
+                let u32v = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(lo), hi);
+                let base = g * INT4_GROUP_SIZE;
+                for k in 0..B {
+                    let qx = _mm256_loadu_si256(qxp.add(k * in_dim + base) as *const __m256i);
+                    let p32 = $dot(u32v, qx);
+                    let sv = _mm256_set1_ps(sw * *sxp.add(k * ng + g));
+                    acc[k] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p32), sv, acc[k]);
+                    bias_acc[k] = sw.mul_add(*bsp.add(k * ng + g), bias_acc[k]);
+                }
+            }
+            for k in 0..B {
+                let s128 = _mm_add_ps(
+                    _mm256_castps256_ps128(acc[k]),
+                    _mm256_extractf128_ps::<1>(acc[k]),
+                );
+                let shuf = _mm_movehdup_ps(s128);
+                let sums = _mm_add_ps(s128, shuf);
+                let shuf2 = _mm_movehl_ps(shuf, sums);
+                out[k] = _mm_cvtss_f32(_mm_add_ss(sums, shuf2)) - bias_acc[k];
+            }
         }
-    }
-    for k in 0..B {
-        let s128 = _mm_add_ps(
-            _mm256_castps256_ps128(acc[k]),
-            _mm256_extractf128_ps::<1>(acc[k]),
-        );
-        let shuf = _mm_movehdup_ps(s128);
-        let sums = _mm_add_ps(s128, shuf);
-        let shuf2 = _mm_movehl_ps(shuf, sums);
-        out[k] = _mm_cvtss_f32(_mm_add_ss(sums, shuf2)) - bias_acc[k];
-    }
+
+        $(#[$rows_doc])*
+        #[cfg(target_arch = "x86_64")]
+        #[target_feature(enable = $feat)]
+        unsafe fn $rows<const R: usize, const VEC_SCALES: bool>(
+            p_rows: &[u8],
+            s_rows: &[u8],
+            q8: &Q8Tile,
+            in_dim: usize,
+            out: &mut [f32],
+        ) {
+            use core::arch::x86_64::*;
+            let ng = q8.ng;
+            let ps = in_dim / 2;
+            let ss = ng * 2;
+            let lo_mask = _mm_set1_epi8(0x0F);
+            let mut acc = [_mm256_setzero_ps(); R];
+            let mut bias_acc = [0.0f32; R];
+            let pp = p_rows.as_ptr();
+            let sp = s_rows.as_ptr();
+            let qxp = q8.qx.as_ptr();
+            let sxp = q8.sx.as_ptr();
+            let bsp = q8.bias_scaled.as_ptr();
+            let mut g = 0usize;
+            if VEC_SCALES {
+                // Per row, 8 groups' `sw` and `sw * sx[g]` decoded at once; the
+                // products are the same scalar f32 multiplies, lane by lane.
+                let mut sw_blk = [[0.0f32; 8]; R];
+                let mut sv_blk = [[0.0f32; 8]; R];
+                while g + 8 <= ng {
+                    let sx8 = _mm256_loadu_ps(sxp.add(g));
+                    for j in 0..R {
+                        let sw8 = bf16x8_to_f32_avx2(sp.add(j * ss + g * 2));
+                        _mm256_storeu_ps(sw_blk[j].as_mut_ptr(), sw8);
+                        _mm256_storeu_ps(sv_blk[j].as_mut_ptr(), _mm256_mul_ps(sw8, sx8));
+                    }
+                    for i in 0..8 {
+                        let gg = g + i;
+                        let qx = _mm256_loadu_si256(
+                            qxp.add(gg * INT4_GROUP_SIZE) as *const __m256i
+                        );
+                        let bs = *bsp.add(gg);
+                        for j in 0..R {
+                            let pk = _mm_loadu_si128(pp.add(j * ps + gg * 16) as *const __m128i);
+                            let lo = _mm_and_si128(pk, lo_mask);
+                            let hi = _mm_and_si128(_mm_srli_epi16::<4>(pk), lo_mask);
+                            let u32v =
+                                _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(lo), hi);
+                            let p32 = $dot(u32v, qx);
+                            let sv = _mm256_broadcast_ss(&sv_blk[j][i]);
+                            acc[j] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p32), sv, acc[j]);
+                            bias_acc[j] = sw_blk[j][i].mul_add(bs, bias_acc[j]);
+                        }
+                    }
+                    g += 8;
+                }
+            }
+            while g < ng {
+                let qx = _mm256_loadu_si256(qxp.add(g * INT4_GROUP_SIZE) as *const __m256i);
+                let sx = *sxp.add(g);
+                let bs = *bsp.add(g);
+                for j in 0..R {
+                    let so = j * ss + g * 2;
+                    let sw = half::bf16::from_le_bytes([*sp.add(so), *sp.add(so + 1)]).to_f32();
+                    let pk = _mm_loadu_si128(pp.add(j * ps + g * 16) as *const __m128i);
+                    let lo = _mm_and_si128(pk, lo_mask);
+                    let hi = _mm_and_si128(_mm_srli_epi16::<4>(pk), lo_mask);
+                    let u32v = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(lo), hi);
+                    let p32 = $dot(u32v, qx);
+                    let sv = _mm256_set1_ps(sw * sx);
+                    acc[j] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p32), sv, acc[j]);
+                    bias_acc[j] = sw.mul_add(bs, bias_acc[j]);
+                }
+                g += 1;
+            }
+            for j in 0..R {
+                let s128 = _mm_add_ps(
+                    _mm256_castps256_ps128(acc[j]),
+                    _mm256_extractf128_ps::<1>(acc[j]),
+                );
+                let shuf = _mm_movehdup_ps(s128);
+                let sums = _mm_add_ps(s128, shuf);
+                let shuf2 = _mm_movehl_ps(shuf, sums);
+                out[j] = _mm_cvtss_f32(_mm_add_ss(sums, shuf2)) - bias_acc[j];
+            }
+        }
+    };
+}
+
+int4_q8_kernels! {
+    /// AVX-512-VNNI `u4 x s8` tiled dot product (256-bit `_mm256_dpbusd_epi32` —
+    /// avoids Zen 4 512-bit double-pumping and cross-lane insert stalls),
+    /// zero nibble-shuffle unpack (matches `Q8Tile`'s even/odd split layout),
+    /// zero inner horizontal sums, 1 YMM accumulator per token (B=1..=8 in registers).
+    tile: int4_q8_dot_tile_avx512vnni_k,
+    /// AVX-512-VNNI multi-row `B = 1` decode kernel (see `int4_q8_kernels!`).
+    rows: int4_q8_rows_avx512vnni_k,
+    features: "avx512f,avx512bw,avx512vl,avx512vnni",
+    dot: u4s8_dot_avx512vnni,
+}
+
+int4_q8_kernels! {
+    /// AVX-VNNI `u4 x s8` tiled dot product (VEX 256-bit `vpdpbusd`, Alder Lake
+    /// and later incl. Lunar / Arrow Lake): one instruction where AVX2 needs
+    /// `vpmaddubsw + vpmaddwd`, with identical i32 sums.
+    tile: int4_q8_dot_tile_avxvnni_k,
+    /// AVX-VNNI multi-row `B = 1` decode kernel (see `int4_q8_kernels!`).
+    rows: int4_q8_rows_avxvnni_k,
+    features: "avx2,fma,avxvnni",
+    dot: u4s8_dot_avxvnni,
+}
+
+int4_q8_kernels! {
+    /// AVX2+FMA `u4 x s8` tiled dot product (`_mm256_maddubs_epi16` + `_mm256_madd_epi16`):
+    /// runs on every AVX2 CPU (Intel Core Ultra Arrow Lake/Meteor Lake, AMD Ryzen Zen 2/3/4/5)
+    /// with zero nibble-shuffle unpack, zero inner horizontal sums, and 1 YMM accumulator per token.
+    tile: int4_q8_dot_tile_avx2_k,
+    /// AVX2+FMA multi-row `B = 1` decode kernel (see `int4_q8_kernels!`).
+    rows: int4_q8_rows_avx2_k,
+    features: "avx2,fma",
+    dot: u4s8_dot_avx2,
 }
 
 #[inline]
@@ -916,7 +1223,7 @@ fn int4_dot_tile_with_isa(
             }
         },
         #[cfg(target_arch = "x86_64")]
-        Int4Isa::Avx2 => unsafe {
+        Int4Isa::AvxVnni | Int4Isa::Avx2 => unsafe {
             // SAFETY: AVX2+FMA verified by `detect_int4_isa`; slice bounds validated by caller.
             match b {
                 1 => int4_dot_tile_avx2_k::<1>(p_row, s_row, x_tile, in_dim, out),
@@ -1310,7 +1617,7 @@ mod tests {
                     let s_row = &scales[o * ss..(o + 1) * ss];
                     let mut got = [0.0f32; 5];
                     int4_q8_dot_tile_with_isa(isa, p_row, s_row, &q8, in_dim, b, &mut got);
-                    for k in 0..b {
+                    for (k, &got_k) in got.iter().enumerate().take(b) {
                         let mut ref_sum = 0.0f32;
                         for g in 0..q8.ng {
                             let sw = bf16::from_le_bytes([s_row[g * 2], s_row[g * 2 + 1]]).to_f32();
@@ -1327,9 +1634,455 @@ mod tests {
                             ref_sum += (gi as f32) * sw * sx;
                         }
                         assert!(
-                            (got[k] - ref_sum).abs() < 1e-4,
-                            "Q8 SIMD vs scalar u4*s8 mismatch row={o} k={k}: got={} ref={ref_sum}",
-                            got[k]
+                            (got_k - ref_sum).abs() < 1e-4,
+                            "Q8 SIMD vs scalar u4*s8 mismatch row={o} k={k}: got={got_k} ref={ref_sum}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Tiny deterministic generator for the kernel tests and benchmark.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0 ^ (self.0 >> 29)
+        }
+
+        /// Uniform in `[-1, 1)`.
+        fn unit(&mut self) -> f32 {
+            ((self.next_u64() >> 40) as f32 / 16777216.0) * 2.0 - 1.0
+        }
+
+        fn bytes(&mut self, n: usize) -> Vec<u8> {
+            let mut v = vec![0u8; n];
+            for c in v.chunks_mut(8) {
+                let r = self.next_u64().to_le_bytes();
+                c.copy_from_slice(&r[..c.len()]);
+            }
+            v
+        }
+
+        /// `n` bf16-LE scales, signed, magnitudes spread over 1e-4..1e2.
+        fn scales(&mut self, n: usize) -> Vec<u8> {
+            let mut v = Vec::with_capacity(n * 2);
+            for _ in 0..n {
+                let mag = 10f32.powf(-4.0 + 6.0 * (self.unit() * 0.5 + 0.5));
+                let s = if self.next_u64() & 1 == 0 { mag } else { -mag };
+                v.extend_from_slice(&bf16::from_f32(s).to_le_bytes());
+            }
+            v
+        }
+
+        /// Activations with magnitudes `10^e` per element, `e` in -3..=5, plus
+        /// one large spike, so Q8 groups see both tiny and huge `amax`.
+        fn activations(&mut self, n: usize) -> Vec<f32> {
+            let mut x: Vec<f32> = (0..n)
+                .map(|_| {
+                    let e = (self.next_u64() % 9) as i32 - 3;
+                    self.unit() * 10f32.powi(e)
+                })
+                .collect();
+            let spike = (self.next_u64() as usize) % n;
+            x[spike] = 3.0e6;
+            x
+        }
+    }
+
+    /// A rows kernel under test: `(act, p_rows, s_rows, round_bf16, out)`.
+    type RowsFn = fn(&Int4Act<'_>, &[u8], &[u8], bool, &mut [f32]);
+
+    fn bits_of(v: &[f32]) -> Vec<u32> {
+        v.iter().map(|x| x.to_bits()).collect()
+    }
+
+    /// Every Int4Act configuration this host can run: `(isa, use_q8)`.
+    fn host_act_configs() -> Vec<(Int4Isa, bool)> {
+        #[allow(unused_mut)]
+        let mut v = vec![(Int4Isa::Scalar, false)];
+        #[cfg(target_arch = "x86_64")]
+        for isa in host_q8_isas() {
+            v.push((isa, true));
+            v.push((isa, false));
+        }
+        v
+    }
+
+    /// Every SIMD ISA this host supports (not only the one `detect_int4_isa`
+    /// picks), so one run covers e.g. both `AvxVnni` and `Avx2`.
+    #[cfg(target_arch = "x86_64")]
+    fn host_q8_isas() -> Vec<Int4Isa> {
+        let mut v = Vec::new();
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            v.push(Int4Isa::Avx2);
+            if is_x86_feature_detected!("avxvnni") {
+                v.push(Int4Isa::AvxVnni);
+            }
+            if is_x86_feature_detected!("avx512f")
+                && is_x86_feature_detected!("avx512bw")
+                && is_x86_feature_detected!("avx512vl")
+            {
+                v.push(Int4Isa::Avx512);
+                if is_x86_feature_detected!("avx512vnni") {
+                    v.push(Int4Isa::Avx512Vnni);
+                }
+            }
+        }
+        v
+    }
+
+    /// `Int4Act::rows` (and every `R` / scale-decode variant, with tails) must
+    /// equal `Int4Act::row` on each row, bit for bit, on every ISA the host has.
+    #[test]
+    fn multi_row_kernel_matches_single_row_bitwise() {
+        let mut rng = Lcg(0x6d75_6c74_6972_6f77);
+        // in_dim: 1 group, 5 groups (tail only), 8 (one block), 9 (block +
+        // tail), 16 and 64 (the expert shapes 512 / 2048).
+        let shapes = [
+            (1usize, 32usize),
+            (3, 160),
+            (4, 256),
+            (7, 288),
+            (13, 512),
+            (37, 2048),
+            (64, 256),
+        ];
+        let configs = host_act_configs();
+        eprintln!("multi_row_kernel_matches_single_row_bitwise: configs {configs:?}");
+        for &(out_dim, in_dim) in &shapes {
+            let ps = in_dim / 2;
+            let ss = (in_dim / INT4_GROUP_SIZE) * 2;
+            let packed = rng.bytes(out_dim * ps);
+            let scales = rng.scales(out_dim * ss / 2);
+            for trial in 0..3 {
+                let x = if trial == 0 {
+                    (0..in_dim).map(|_| rng.unit()).collect::<Vec<f32>>()
+                } else {
+                    rng.activations(in_dim)
+                };
+                for &(isa, use_q8) in &configs {
+                    let act = Int4Act::with_isa(&x, in_dim, isa, use_q8);
+                    for round_bf16 in [false, true] {
+                        let want: Vec<f32> = (0..out_dim)
+                            .map(|r| {
+                                act.row(
+                                    &packed[r * ps..(r + 1) * ps],
+                                    &scales[r * ss..(r + 1) * ss],
+                                    round_bf16,
+                                )
+                            })
+                            .collect();
+                        let ctx = format!(
+                            "isa={isa:?} q8={use_q8} out={out_dim} in={in_dim} trial={trial} round={round_bf16}"
+                        );
+                        let mut got = vec![f32::NAN; out_dim];
+                        act.rows(&packed, &scales, round_bf16, &mut got);
+                        assert_eq!(bits_of(&got), bits_of(&want), "rows: {ctx}");
+                        let variants: [(&str, RowsFn); 7] = [
+                            ("1v", |a, p, s, r, o| a.rows_with::<1, true>(p, s, r, o)),
+                            ("2v", |a, p, s, r, o| a.rows_with::<2, true>(p, s, r, o)),
+                            ("3s", |a, p, s, r, o| a.rows_with::<3, false>(p, s, r, o)),
+                            ("4s", |a, p, s, r, o| a.rows_with::<4, false>(p, s, r, o)),
+                            ("4v", |a, p, s, r, o| a.rows_with::<4, true>(p, s, r, o)),
+                            ("5v", |a, p, s, r, o| a.rows_with::<5, true>(p, s, r, o)),
+                            ("8v", |a, p, s, r, o| a.rows_with::<8, true>(p, s, r, o)),
+                        ];
+                        for (name, f) in variants {
+                            let mut got = vec![f32::NAN; out_dim];
+                            f(&act, &packed, &scales, round_bf16, &mut got);
+                            assert_eq!(bits_of(&got), bits_of(&want), "rows_with {name}: {ctx}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// `int4_gemv_raw` (now built on `Int4Act::rows`) still equals one `row`
+    /// per output, including chunk tails (out_dim not a multiple of 32 or 4).
+    #[test]
+    fn int4_gemv_raw_matches_row_by_row_bitwise() {
+        let mut rng = Lcg(0x6765_6d76_7461_696c);
+        for (out_dim, in_dim) in [(1usize, 64usize), (35, 288), (66, 512), (97, 2048)] {
+            let ps = in_dim / 2;
+            let ss = (in_dim / INT4_GROUP_SIZE) * 2;
+            let packed = rng.bytes(out_dim * ps);
+            let scales = rng.scales(out_dim * ss / 2);
+            let x = rng.activations(in_dim);
+            let act = Int4Act::prepare(&x, in_dim);
+            for round_bf16 in [false, true] {
+                let mut got = vec![0.0f32; out_dim];
+                int4_gemv_raw(&packed, &scales, out_dim, in_dim, &x, &mut got, round_bf16);
+                let want: Vec<f32> = (0..out_dim)
+                    .map(|r| {
+                        act.row(
+                            &packed[r * ps..(r + 1) * ps],
+                            &scales[r * ss..(r + 1) * ss],
+                            round_bf16,
+                        )
+                    })
+                    .collect();
+                assert_eq!(bits_of(&got), bits_of(&want), "out={out_dim} in={in_dim}");
+            }
+        }
+    }
+
+    /// The vectorized bf16 scale decode equals `half::bf16::to_f32` for all
+    /// 65,536 bit patterns (NaN quieting included).
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn bf16x8_decode_matches_half_for_every_bit_pattern() {
+        if !is_x86_feature_detected!("avx2") {
+            eprintln!(
+                "bf16x8_decode_matches_half_for_every_bit_pattern: no AVX2 on this host, skipped"
+            );
+            return;
+        }
+        let all: Vec<u8> = (0..=u16::MAX).flat_map(|b| b.to_le_bytes()).collect();
+        let mut got = [0.0f32; 8];
+        for (c, chunk) in all.chunks_exact(16).enumerate() {
+            // SAFETY: AVX2 detected above; `chunk` is exactly 16 readable bytes.
+            unsafe {
+                let v = bf16x8_to_f32_avx2(chunk.as_ptr());
+                core::arch::x86_64::_mm256_storeu_ps(got.as_mut_ptr(), v);
+            }
+            for (i, g) in got.iter().enumerate() {
+                let b = (c * 8 + i) as u16;
+                assert_eq!(
+                    g.to_bits(),
+                    bf16::from_bits(b).to_f32().to_bits(),
+                    "bf16 bits {b:#06x}"
+                );
+            }
+        }
+    }
+
+    /// Every VNNI `u4 x s8` kernel (AVX-VNNI, AVX-512-VNNI) equals the AVX2
+    /// `vpmaddubsw + vpmaddwd` kernel bit for bit: tile kernels for B = 1..=8
+    /// and the multi-row kernels. Runs only where a VNNI ISA is detected.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn vnni_kernels_match_avx2_bitwise() {
+        let isas = host_q8_isas();
+        let vnni: Vec<Int4Isa> = isas
+            .iter()
+            .copied()
+            .filter(|i| matches!(i, Int4Isa::AvxVnni | Int4Isa::Avx512Vnni))
+            .collect();
+        if vnni.is_empty() {
+            eprintln!("vnni_kernels_match_avx2_bitwise: no AVX-VNNI / AVX-512-VNNI on this host ({isas:?}), skipped");
+            return;
+        }
+        eprintln!("vnni_kernels_match_avx2_bitwise: comparing {vnni:?} against Avx2");
+        let mut rng = Lcg(0x766e_6e69_6176_7832);
+        for (out_dim, in_dim) in [(9usize, 160usize), (16, 512), (11, 2048)] {
+            let ps = in_dim / 2;
+            let ss = (in_dim / INT4_GROUP_SIZE) * 2;
+            let packed = rng.bytes(out_dim * ps);
+            let scales = rng.scales(out_dim * ss / 2);
+            let xs = rng.activations(MAX_TILE_AVX512 * in_dim);
+            for b in 1..=MAX_TILE_AVX512 {
+                let q8 = Q8Tile::quantize(&xs[..b * in_dim], in_dim, b);
+                for r in 0..out_dim {
+                    let (p_row, s_row) =
+                        (&packed[r * ps..(r + 1) * ps], &scales[r * ss..(r + 1) * ss]);
+                    let mut want = [0.0f32; MAX_TILE_AVX512];
+                    int4_q8_dot_tile_with_isa(
+                        Int4Isa::Avx2,
+                        p_row,
+                        s_row,
+                        &q8,
+                        in_dim,
+                        b,
+                        &mut want,
+                    );
+                    for &isa in &vnni {
+                        let mut got = [0.0f32; MAX_TILE_AVX512];
+                        int4_q8_dot_tile_with_isa(isa, p_row, s_row, &q8, in_dim, b, &mut got);
+                        assert_eq!(
+                            bits_of(&got[..b]),
+                            bits_of(&want[..b]),
+                            "{isa:?} tile b={b} row={r} in={in_dim}"
+                        );
+                    }
+                }
+            }
+            let x = &xs[..in_dim];
+            let avx2 = Int4Act::with_isa(x, in_dim, Int4Isa::Avx2, true);
+            let mut want = vec![0.0f32; out_dim];
+            avx2.rows(&packed, &scales, false, &mut want);
+            for &isa in &vnni {
+                let act = Int4Act::with_isa(x, in_dim, isa, true);
+                let mut got = vec![0.0f32; out_dim];
+                act.rows(&packed, &scales, false, &mut got);
+                assert_eq!(bits_of(&got), bits_of(&want), "{isa:?} rows in={in_dim}");
+            }
+        }
+    }
+
+    /// Old single-row decode (`Int4Act::row` per row) vs the multi-row kernel
+    /// (`R` = 1/2/4/8, scalar or 8-wide bf16 scale decode), per SIMD ISA the
+    /// host has, at 1 thread and at the rayon default. Shapes: `lm_head`
+    /// (248320 x 2048, f32 out) and an expert-shaped DRAM-resident set (320
+    /// distinct 512 x 2048 plus 320 distinct 2048 x 512 matrices, far beyond
+    /// L3, each read once per iteration in two rayon regions like
+    /// `swiglu_mmap_token_fused`). Every kernel's output is checked bit for bit
+    /// against the old path. One `BENCH ` line per case:
+    /// `cargo test --release -p cascadia-engine-sparse-moe --lib bench_int4_decode_kernels -- --ignored --nocapture`
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[ignore]
+    fn bench_int4_decode_kernels() {
+        use std::time::Instant;
+
+        type Kern = RowsFn;
+        fn k_row(a: &Int4Act<'_>, p: &[u8], s: &[u8], round: bool, out: &mut [f32]) {
+            let ps = a.in_dim / 2;
+            let ss = (a.in_dim / INT4_GROUP_SIZE) * 2;
+            for (i, slot) in out.iter_mut().enumerate() {
+                *slot = a.row(&p[i * ps..(i + 1) * ps], &s[i * ss..(i + 1) * ss], round);
+            }
+        }
+        fn k_rows<const R: usize, const VS: bool>(
+            a: &Int4Act<'_>,
+            p: &[u8],
+            s: &[u8],
+            round: bool,
+            out: &mut [f32],
+        ) {
+            a.rows_with::<R, VS>(p, s, round, out);
+        }
+        let kernels: [(&str, Kern); 7] = [
+            ("row_old", k_row),
+            ("rows1_vecscale", k_rows::<1, true>),
+            ("rows2_vecscale", k_rows::<2, true>),
+            ("rows4_scalarscale", k_rows::<4, false>),
+            ("rows4_vecscale(prod)", k_rows::<4, true>),
+            ("rows8_scalarscale", k_rows::<8, false>),
+            ("rows8_vecscale", k_rows::<8, true>),
+        ];
+
+        /// One GEMV region exactly like `int4_gemv_raw` on the Q8 path:
+        /// 32-row rayon tasks over the whole (stacked) matrix.
+        fn region(
+            a: &Int4Act<'_>,
+            packed: &[u8],
+            scales: &[u8],
+            round: bool,
+            y: &mut [f32],
+            k: Kern,
+        ) {
+            let ps = a.in_dim / 2;
+            let ss = (a.in_dim / INT4_GROUP_SIZE) * 2;
+            y.par_chunks_mut(32).enumerate().for_each(|(ci, out)| {
+                let r0 = ci * 32;
+                let r1 = r0 + out.len();
+                k(
+                    a,
+                    &packed[r0 * ps..r1 * ps],
+                    &scales[r0 * ss..r1 * ss],
+                    round,
+                    out,
+                );
+            });
+        }
+
+        struct Mat {
+            packed: Vec<u8>,
+            scales: Vec<u8>,
+            rows: usize,
+            in_dim: usize,
+        }
+        let mut rng = Lcg(0x6265_6e63_6864_6563);
+        let mut mat = |rows: usize, in_dim: usize| Mat {
+            packed: rng.bytes(rows * in_dim / 2),
+            scales: rng.scales(rows * in_dim / INT4_GROUP_SIZE),
+            rows,
+            in_dim,
+        };
+        // name, regions run back to back per iteration, round_bf16
+        let cases: Vec<(&str, Vec<Mat>, bool)> = vec![
+            ("lm_head_248320x2048", vec![mat(248_320, 2048)], false),
+            (
+                "experts_320x(512x2048)+320x(2048x512)",
+                vec![mat(320 * 512, 2048), mat(320 * 2048, 512)],
+                true,
+            ),
+        ];
+        let x2048: Vec<f32> = (0..2048).map(|i| ((i % 97) as f32 - 48.0) * 0.02).collect();
+        let x512: Vec<f32> = (0..512).map(|i| ((i % 89) as f32 - 44.0) * 0.03).collect();
+
+        let isas = host_q8_isas();
+        let pool1 = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        eprintln!(
+            "BENCH host detected={:?} simd_isas={isas:?} rayon_default_threads={}",
+            detect_int4_isa(),
+            rayon::current_num_threads()
+        );
+        for &isa in isas.iter().filter(|i| !matches!(i, Int4Isa::Avx512)) {
+            for (case, mats, round) in &cases {
+                let bytes: usize = mats.iter().map(|m| m.packed.len() + m.scales.len()).sum();
+                let acts: Vec<Int4Act<'_>> = mats
+                    .iter()
+                    .map(|m| {
+                        let x = if m.in_dim == 2048 {
+                            &x2048[..]
+                        } else {
+                            &x512[..]
+                        };
+                        Int4Act::with_isa(x, m.in_dim, isa, true)
+                    })
+                    .collect();
+                let mut ys: Vec<Vec<f32>> = mats.iter().map(|m| vec![0.0f32; m.rows]).collect();
+                let run = |k: Kern, ys: &mut [Vec<f32>]| {
+                    for ((m, a), y) in mats.iter().zip(&acts).zip(ys.iter_mut()) {
+                        region(a, &m.packed, &m.scales, *round, y, k);
+                    }
+                };
+                let mut reference: Vec<Vec<u32>> = Vec::new();
+                for (tname, single) in [("1", true), ("default", false)] {
+                    let mut base_ms = 0.0f64;
+                    for (ki, &(kname, k)) in kernels.iter().enumerate() {
+                        let mut time_it = || {
+                            run(k, &mut ys); // warm-up
+                            let t = Instant::now();
+                            let mut iters = 0u32;
+                            while iters < 3 || (t.elapsed().as_secs_f64() < 1.0 && iters < 50) {
+                                run(k, &mut ys);
+                                iters += 1;
+                            }
+                            t.elapsed().as_secs_f64() * 1e3 / iters as f64
+                        };
+                        let ms = if single {
+                            pool1.install(time_it)
+                        } else {
+                            time_it()
+                        };
+                        let got: Vec<Vec<u32>> = ys.iter().map(|y| bits_of(y)).collect();
+                        if reference.is_empty() {
+                            reference = got;
+                        } else {
+                            assert!(
+                                got == reference,
+                                "{isa:?} {case} {kname}: output differs from row_old"
+                            );
+                        }
+                        if ki == 0 {
+                            base_ms = ms;
+                        }
+                        eprintln!(
+                            "BENCH isa={isa:?} case={case} threads={tname} kernel={kname} ms={ms:.3} GB/s={:.2} speedup_vs_row_old={:.2}x",
+                            bytes as f64 / (ms * 1e-3) / 1e9,
+                            base_ms / ms
                         );
                     }
                 }
