@@ -448,9 +448,15 @@ async fn send_forward(
     );
     send_tensor(sock, &attn_tensor).await.map_err(io_err)?;
     let hidden_tensor = WireTensor::new(WireDType::F16, hidden_shape, hidden_data);
-    send_prefill_hidden(sock, &hidden_tensor)
-        .await
-        .map_err(io_err)?;
+    // In-host (loopback) links stay raw: compression only pays off off-host.
+    let in_host = sock.peer_addr().is_ok_and(|a| a.ip().is_loopback());
+    if in_host {
+        send_tensor(sock, &hidden_tensor).await.map_err(io_err)?;
+    } else {
+        send_prefill_hidden(sock, &hidden_tensor)
+            .await
+            .map_err(io_err)?;
+    }
     Ok(())
 }
 

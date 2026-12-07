@@ -267,6 +267,15 @@ impl TransportAddr {
         matches!(self, TransportAddr::Unix(_))
     }
 
+    /// True when the address never leaves this host: a Unix socket, or TCP to `localhost` or a
+    /// loopback IP. Prefill activation compression is skipped on such links (no bandwidth to save).
+    pub fn is_in_host(&self) -> bool {
+        match self {
+            TransportAddr::Unix(_) => true,
+            TransportAddr::Tcp { host, .. } => is_loopback_host(host),
+        }
+    }
+
     /// Reject an address [`from_host_port`](Self::from_host_port) accepts
     /// but no socket can use: an empty unix path (`unix:`). Without this a
     /// client would retry the ENOENT for its whole connect timeout.
@@ -278,6 +287,15 @@ impl TransportAddr {
             _ => Ok(()),
         }
     }
+}
+
+/// `localhost` or a loopback IP literal (`127.0.0.0/8`, `::1`, optionally `[::1]`).
+fn is_loopback_host(host: &str) -> bool {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// The single unix-vs-TCP classification rule (#17): `unix:`-prefixed,
@@ -2035,11 +2053,17 @@ impl ActivationClient {
     }
 
     /// Send an inter-stage hidden-state activation, opting into prefill-only `int8_rot_had128`
-    /// compression when enabled (`CASCADIA_ACTIVATION_COMPRESSION=int8_rot_had128`). Never use for
-    /// KV frames, logits, or control tensors.
+    /// compression when enabled (`CASCADIA_ACTIVATION_COMPRESSION=int8_rot_had128`) and the
+    /// target is off-host; Unix-socket and loopback targets always get the raw frame (same as
+    /// [`send`](Self::send)). Never use for KV frames, logits, or control tensors.
     pub async fn send_prefill_hidden(&mut self, tensor: &Tensor) -> TransportResult<TransferStats> {
+        let in_host = self.target.is_in_host();
         let sock = self.sock.as_mut().ok_or(TransportError::NotConnected)?;
-        let res = send_prefill_hidden(sock, tensor).await;
+        let res = if in_host {
+            send_tensor(sock, tensor).await
+        } else {
+            send_prefill_hidden(sock, tensor).await
+        };
         if res.is_err() {
             self.poison().await;
         }
@@ -3104,6 +3128,23 @@ mod tests {
         assert!(TransportAddr::from_str("unix:").is_err());
         assert!(TransportAddr::from_str("justahost").is_err());
         assert!(TransportAddr::from_str("host:notaport").is_err());
+    }
+
+    #[test]
+    fn transport_addr_is_in_host_only_for_unix_and_loopback() {
+        let tcp = |h: &str| TransportAddr::from_host_port(h, 9100);
+        assert!(TransportAddr::Unix(PathBuf::from("/tmp/stage-1.sock")).is_in_host());
+        assert!(tcp("unix:/tmp/stage-1.sock").is_in_host());
+        assert!(tcp("127.0.0.1").is_in_host());
+        assert!(tcp("127.1.2.3").is_in_host());
+        assert!(tcp("::1").is_in_host());
+        assert!(tcp("[::1]").is_in_host());
+        assert!(tcp("localhost").is_in_host());
+        assert!(tcp("LOCALHOST").is_in_host());
+        assert!(!tcp("192.168.1.20").is_in_host());
+        assert!(!tcp("100.64.0.7").is_in_host());
+        assert!(!tcp("0.0.0.0").is_in_host());
+        assert!(!tcp("cascadia-matias-03").is_in_host());
     }
 
     #[test]

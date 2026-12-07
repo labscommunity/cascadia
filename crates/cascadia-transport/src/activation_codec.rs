@@ -24,6 +24,11 @@ pub const MIN_PREFILL_SEQ_LEN: u32 = 64;
 /// Wire-only `dtype_code` values for `int8_rot_had128`-compressed tensors. An older peer's
 /// `DType::from_code` maps unknown codes to `F32` and rejects the frame on `payload_len != raw_len`
 /// (`TransportError::MalformedFrame`).
+///
+/// The byte format behind codes 16/17 is frozen once released (pinned by the
+/// `wire_format_golden_vectors` test). Any change to signs, seed, scale encoding, rounding or
+/// layout must use a new code: an old receiver's length check would accept a same-length frame
+/// in the changed format and misdecode it silently.
 pub(crate) const WIRE_DTYPE_F16_INT8_ROT_HAD128: u32 = 16;
 pub(crate) const WIRE_DTYPE_F32_INT8_ROT_HAD128: u32 = 17;
 
@@ -56,8 +61,9 @@ static ACTIVATION_COMPRESSION_OVERRIDE: AtomicU8 = AtomicU8::new(0);
 /// Cached parse of `CASCADIA_ACTIVATION_COMPRESSION` so hot send paths never call `std::env::var`.
 static ACTIVATION_COMPRESSION_ENV: OnceLock<ActivationCompression> = OnceLock::new();
 
-/// Set the inter-stage activation compression mode from node config; takes precedence over
-/// `CASCADIA_ACTIVATION_COMPRESSION`. Pass `None` to clear the override back to env/default.
+/// Programmatic override of the inter-stage activation compression mode, for tests and
+/// embedders; takes precedence over `CASCADIA_ACTIVATION_COMPRESSION`. There is no node-config
+/// key for it yet. Pass `None` to clear the override back to env/default.
 pub fn set_activation_compression(mode: Option<ActivationCompression>) {
     let v = match mode {
         None => 0,
@@ -76,6 +82,19 @@ pub fn activation_compression() -> ActivationCompression {
         _ => *ACTIVATION_COMPRESSION_ENV.get_or_init(|| {
             match std::env::var("CASCADIA_ACTIVATION_COMPRESSION") {
                 Ok(v) => match ActivationCompression::parse(&v) {
+                    Some(ActivationCompression::Int8RotHad128) => {
+                        tracing::info!(
+                            mode = "int8_rot_had128",
+                            wire_dtype_codes = "16,17",
+                            in_host_links = "raw",
+                            "CASCADIA_ACTIVATION_COMPRESSION: inter-stage prefill hidden states \
+                             are lossily compressed; every downstream rank must run a build that \
+                             decodes wire dtype codes 16/17 (an older peer drops the link with \
+                             MalformedFrame); loopback/UDS links stay raw; changing this needs a \
+                             process restart"
+                        );
+                        ActivationCompression::Int8RotHad128
+                    }
                     Some(m) => m,
                     None => {
                         tracing::warn!(
@@ -268,6 +287,9 @@ fn store_block(dtype: DType, src: &[f32; HAD128_BLOCK], out: &mut Vec<u8>) {
     match dtype {
         DType::F16 => {
             for &v in src {
+                // Clamp to the largest finite f16 so quantization overshoot near saturation
+                // (e.g. an input of 65504) never decodes to +-inf.
+                let v = v.clamp(-65504.0, 65504.0);
                 out.extend_from_slice(&f32_to_f16_bits(v).to_le_bytes());
             }
         }
@@ -598,6 +620,70 @@ mod tests {
             assert!(nmse < 2e-4, "{dtype:?} NMSE too high: {nmse}");
         }
     }
+
+    fn encode_raw(dtype: DType, vals: &[f32]) -> Vec<u8> {
+        match dtype {
+            DType::F16 => vals
+                .iter()
+                .flat_map(|&v| f32_to_f16_bits(v).to_le_bytes())
+                .collect(),
+            DType::F32 => vals.iter().flat_map(|&v| v.to_le_bytes()).collect(),
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn f16_decode_near_saturation_stays_finite() {
+        let (s, h) = (64usize, 128usize);
+        let mut vals: Vec<f32> = sample_values(s * h, 4242)
+            .into_iter()
+            .map(|v| v * 100.0)
+            .collect();
+        for t in 1..s {
+            vals[t * h + (t * 7) % h] = 65504.0;
+        }
+        let raw = encode_raw(DType::F16, &vals);
+        let (code, wire) =
+            try_encode(DType::F16, [1, s as u32, h as u32], &raw).expect("eligible prefill");
+        assert_eq!(code, WIRE_DTYPE_F16_INT8_ROT_HAD128);
+        let restored = decode(DType::F16, [1, s as u32, h as u32], &wire).expect("decode ok");
+        let non_finite = restored
+            .chunks_exact(2)
+            .filter(|c| !f16_bits_to_f32(u16::from_le_bytes([c[0], c[1]])).is_finite())
+            .count();
+        assert_eq!(non_finite, 0, "decoded F16 values must all be finite");
+    }
+
+    /// Pins the `int8_rot_had128` wire format behind codes 16/17. If this fails, the encoded
+    /// bytes changed: a released format must not change; use a new wire dtype code instead.
+    #[test]
+    fn wire_format_golden_vectors() {
+        fn fnv1a64(bytes: &[u8]) -> u64 {
+            bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
+                (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3)
+            })
+        }
+        let shape = [1u32, 64, 256];
+        let vals = sample_values(64 * 256, 2024);
+        let cases = [
+            (DType::F16, WIRE_DTYPE_F16_INT8_ROT_HAD128, GOLDEN_F16),
+            (DType::F32, WIRE_DTYPE_F32_INT8_ROT_HAD128, GOLDEN_F32),
+        ];
+        for (dtype, want_code, (want_len, want_hash)) in cases {
+            let raw = encode_raw(dtype, &vals);
+            let (code, wire) = try_encode(dtype, shape, &raw).expect("eligible prefill");
+            assert_eq!(code, want_code, "{dtype:?} wire code");
+            assert_eq!(wire.len(), want_len, "{dtype:?} wire length");
+            assert_eq!(
+                fnv1a64(&wire),
+                want_hash,
+                "{dtype:?} wire bytes changed (got {:#018x})",
+                fnv1a64(&wire)
+            );
+        }
+    }
+    const GOLDEN_F16: (usize, u64) = (16_892, 0x6995_68fb_f830_dae2);
+    const GOLDEN_F32: (usize, u64) = (17_404, 0x8582_58f5_4de0_d832);
 
     #[test]
     fn decode_s1_short_seq_non_multiple_128_and_nan_stay_raw() {

@@ -3,8 +3,8 @@
 
 use cascadia_transport::{
     recv_tensor, recv_tensor_reply_prefill, send_prefill_hidden, send_tensor,
-    set_activation_compression, ActivationCompression, DType, Tensor, TransportError, HAD128_BLOCK,
-    HAD128_BLOCK_BYTES,
+    set_activation_compression, ActivationClient, ActivationCompression, ActivationServer, DType,
+    Tensor, TransportError, HAD128_BLOCK, HAD128_BLOCK_BYTES,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
@@ -198,4 +198,33 @@ async fn malformed_compressed_headers_and_bad_scales_are_rejected_while_finite_c
         );
         w_b.await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn activation_client_on_loopback_sends_prefill_hidden_raw_even_when_compression_forced() {
+    let _lock = COMPRESSION_LOCK.lock().await;
+    let _guard = CompressionGuard;
+    set_activation_compression(Some(ActivationCompression::Int8RotHad128));
+
+    let mut server = ActivationServer::new("127.0.0.1", 0);
+    server.start().await.unwrap();
+    let port = server.port();
+    let server_handle = tokio::spawn(async move {
+        server.accept().await.unwrap();
+        server.recv().await.unwrap()
+    });
+
+    // Eligible F32 prefill hidden state [1, 64, 256]: compressed on an off-host link.
+    let raw: Vec<u8> = (0..(64 * 256))
+        .flat_map(|i| (((i % 73) as f32 - 36.0) * 0.05).to_le_bytes())
+        .collect();
+    let tensor = Tensor::new(DType::F32, [1, 64, 256], raw.clone());
+    let mut client = ActivationClient::new("127.0.0.1", port);
+    client.connect().await.unwrap();
+    let stats = client.send_prefill_hidden(&tensor).await.unwrap();
+    let (got, recv_stats) = server_handle.await.unwrap();
+
+    assert_eq!(stats.bytes, 20 + raw.len(), "loopback link must stay raw");
+    assert_eq!(recv_stats.bytes, stats.bytes);
+    assert_eq!(got.data, raw, "raw frame must arrive bit-exact");
 }
