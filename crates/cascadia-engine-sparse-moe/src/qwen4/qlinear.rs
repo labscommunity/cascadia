@@ -1926,6 +1926,353 @@ mod tests {
         }
     }
 
+    /// Frozen copy of `int4_q8_dot_tile_avx2_k` as of 63d0c4288 (the parent of
+    /// the `int4_q8_kernels!` refactor), verbatim but for the name. Do not
+    /// edit: it is the reference the production `u4 x s8` kernels must match
+    /// bit for bit, so a change made the same way in every production kernel
+    /// still fails `kernels_match_frozen_parent_bitwise`.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn frozen_parent_q8_tile_avx2_k<const B: usize>(
+        p_row: &[u8],
+        s_row: &[u8],
+        q8: &Q8Tile,
+        in_dim: usize,
+        out: &mut [f32],
+    ) {
+        use core::arch::x86_64::*;
+        let ng = q8.ng;
+        let lo_mask = _mm_set1_epi8(0x0F);
+        let ones16 = _mm256_set1_epi16(1);
+        let mut acc = [_mm256_setzero_ps(); B];
+        let mut bias_acc = [0.0f32; B];
+        let qxp = q8.qx.as_ptr();
+        let sxp = q8.sx.as_ptr();
+        let bsp = q8.bias_scaled.as_ptr();
+        for g in 0..ng {
+            let sw = half::bf16::from_le_bytes([s_row[g * 2], s_row[g * 2 + 1]]).to_f32();
+            let pk = _mm_loadu_si128(p_row.as_ptr().add(g * 16) as *const __m128i);
+            let lo = _mm_and_si128(pk, lo_mask);
+            let hi = _mm_and_si128(_mm_srli_epi16::<4>(pk), lo_mask);
+            let u32v = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(lo), hi);
+            let base = g * INT4_GROUP_SIZE;
+            for k in 0..B {
+                let qx = _mm256_loadu_si256(qxp.add(k * in_dim + base) as *const __m256i);
+                let p16 = _mm256_maddubs_epi16(u32v, qx);
+                let p32 = _mm256_madd_epi16(p16, ones16);
+                let sv = _mm256_set1_ps(sw * *sxp.add(k * ng + g));
+                acc[k] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p32), sv, acc[k]);
+                bias_acc[k] = sw.mul_add(*bsp.add(k * ng + g), bias_acc[k]);
+            }
+        }
+        for k in 0..B {
+            let s128 = _mm_add_ps(
+                _mm256_castps256_ps128(acc[k]),
+                _mm256_extractf128_ps::<1>(acc[k]),
+            );
+            let shuf = _mm_movehdup_ps(s128);
+            let sums = _mm_add_ps(s128, shuf);
+            let shuf2 = _mm_movehl_ps(shuf, sums);
+            out[k] = _mm_cvtss_f32(_mm_add_ss(sums, shuf2)) - bias_acc[k];
+        }
+    }
+
+    /// Frozen copy of `int4_q8_dot_tile_avx512vnni_k` as of 63d0c4288,
+    /// verbatim but for the name (see [`frozen_parent_q8_tile_avx2_k`]).
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+    unsafe fn frozen_parent_q8_tile_avx512vnni_k<const B: usize>(
+        p_row: &[u8],
+        s_row: &[u8],
+        q8: &Q8Tile,
+        in_dim: usize,
+        out: &mut [f32],
+    ) {
+        use core::arch::x86_64::*;
+        let ng = q8.ng;
+        let lo_mask = _mm_set1_epi8(0x0F);
+        let zero_i = _mm256_setzero_si256();
+        let mut acc = [_mm256_setzero_ps(); B];
+        let mut bias_acc = [0.0f32; B];
+        let qxp = q8.qx.as_ptr();
+        let sxp = q8.sx.as_ptr();
+        let bsp = q8.bias_scaled.as_ptr();
+        for g in 0..ng {
+            let sw = half::bf16::from_le_bytes([s_row[g * 2], s_row[g * 2 + 1]]).to_f32();
+            let pk = _mm_loadu_si128(p_row.as_ptr().add(g * 16) as *const __m128i);
+            let lo = _mm_and_si128(pk, lo_mask);
+            let hi = _mm_and_si128(_mm_srli_epi16::<4>(pk), lo_mask);
+            let u32v = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(lo), hi);
+            let base = g * INT4_GROUP_SIZE;
+            for k in 0..B {
+                let qx = _mm256_loadu_si256(qxp.add(k * in_dim + base) as *const __m256i);
+                let p32 = _mm256_dpbusd_epi32(zero_i, u32v, qx);
+                let sv = _mm256_set1_ps(sw * *sxp.add(k * ng + g));
+                acc[k] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p32), sv, acc[k]);
+                bias_acc[k] = sw.mul_add(*bsp.add(k * ng + g), bias_acc[k]);
+            }
+        }
+        for k in 0..B {
+            let s128 = _mm_add_ps(
+                _mm256_castps256_ps128(acc[k]),
+                _mm256_extractf128_ps::<1>(acc[k]),
+            );
+            let shuf = _mm_movehdup_ps(s128);
+            let sums = _mm_add_ps(s128, shuf);
+            let shuf2 = _mm_movehl_ps(shuf, sums);
+            out[k] = _mm_cvtss_f32(_mm_add_ss(sums, shuf2)) - bias_acc[k];
+        }
+    }
+
+    /// The parent's `int4_q8_dot_tile_with_isa` dispatch onto the frozen
+    /// kernels: AVX-512-VNNI ran its own kernel, every other SIMD ISA (AVX2,
+    /// AVX-512, and AVX-VNNI, which the parent did not know) the AVX2 one.
+    #[cfg(target_arch = "x86_64")]
+    fn frozen_parent_q8_tile(
+        isa: Int4Isa,
+        p_row: &[u8],
+        s_row: &[u8],
+        q8: &Q8Tile,
+        in_dim: usize,
+        b: usize,
+        out: &mut [f32],
+    ) {
+        let ng = in_dim / INT4_GROUP_SIZE;
+        assert!(
+            (1..=MAX_TILE_AVX512).contains(&b)
+                && q8.ng == ng
+                && q8.qx.len() >= b * in_dim
+                && q8.sx.len() >= b * ng
+                && q8.bias_scaled.len() >= b * ng
+                && p_row.len() >= in_dim / 2
+                && s_row.len() >= ng * 2
+                && out.len() >= b,
+            "frozen_parent_q8_tile: bad shapes (b={b}, in_dim={in_dim})"
+        );
+        macro_rules! by_b {
+            ($k:ident) => {
+                match b {
+                    1 => $k::<1>(p_row, s_row, q8, in_dim, out),
+                    2 => $k::<2>(p_row, s_row, q8, in_dim, out),
+                    3 => $k::<3>(p_row, s_row, q8, in_dim, out),
+                    4 => $k::<4>(p_row, s_row, q8, in_dim, out),
+                    5 => $k::<5>(p_row, s_row, q8, in_dim, out),
+                    6 => $k::<6>(p_row, s_row, q8, in_dim, out),
+                    7 => $k::<7>(p_row, s_row, q8, in_dim, out),
+                    8 => $k::<8>(p_row, s_row, q8, in_dim, out),
+                    _ => unreachable!(),
+                }
+            };
+        }
+        match isa {
+            // SAFETY: the caller only passes ISAs from `host_q8_isas`; bounds asserted above.
+            Int4Isa::Avx512Vnni => unsafe { by_b!(frozen_parent_q8_tile_avx512vnni_k) },
+            // SAFETY: as above (AVX2+FMA present for every SIMD ISA).
+            Int4Isa::Avx512 | Int4Isa::AvxVnni | Int4Isa::Avx2 => unsafe {
+                by_b!(frozen_parent_q8_tile_avx2_k)
+            },
+            Int4Isa::Scalar => unreachable!("frozen Q8 kernels are SIMD only"),
+        }
+    }
+
+    /// The frozen parent kernel on one token (`B = 1`) and one row, rounded
+    /// to bf16 when asked, as the parent's `Int4Act::row` did.
+    #[cfg(target_arch = "x86_64")]
+    fn frozen_parent_row(
+        isa: Int4Isa,
+        p_row: &[u8],
+        s_row: &[u8],
+        q8: &Q8Tile,
+        in_dim: usize,
+        round_bf16: bool,
+    ) -> f32 {
+        let mut v = [0.0f32; 1];
+        frozen_parent_q8_tile(isa, p_row, s_row, q8, in_dim, 1, &mut v);
+        if round_bf16 {
+            to_bf16(v[0])
+        } else {
+            v[0]
+        }
+    }
+
+    /// Every production `u4 x s8` path equals the frozen parent kernels (from
+    /// 63d0c4288, before `int4_q8_kernels!`) bit for bit, so "bit-identical
+    /// to the previous kernel" is pinned by a test rather than by reading:
+    /// the B = 1..=8 tile kernel, `Int4Act::row`, `Int4Act::rows` (and its
+    /// `R` / scale-decode variants) on every SIMD ISA the host has, plus
+    /// `int4_gemv_raw` and the B > 1 `int4_gemm_raw` tile path on the detected
+    /// ISA, with and without the final bf16 rounding.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn kernels_match_frozen_parent_bitwise() {
+        let isas = host_q8_isas();
+        if isas.is_empty() {
+            eprintln!("kernels_match_frozen_parent_bitwise: no AVX2+FMA on this host, skipped");
+            return;
+        }
+        let detected = detect_int4_isa();
+        let q8_on = use_q8_activations();
+        eprintln!(
+            "kernels_match_frozen_parent_bitwise: row/rows/tile on {isas:?}; \
+             gemv/gemm on detected {detected:?} (q8 activations: {q8_on})"
+        );
+        if !q8_on {
+            eprintln!(
+                "kernels_match_frozen_parent_bitwise: CASCADIA_QWEN4_Q8_ACT is off, gemv/gemm part skipped"
+            );
+        }
+        let mut rng = Lcg(0x6672_6f7a_656e_5f70);
+        // in_dim 160 / 288: odd group counts (5, 9) for the 8-group scale
+        // blocks' tails; out_dim never a multiple of 4.
+        let shapes = [
+            (5usize, 160usize),
+            (7, 288),
+            (13, 2048),
+            (37, 512),
+            (66, 256),
+        ];
+        for &(out_dim, in_dim) in &shapes {
+            let ps = in_dim / 2;
+            let ss = (in_dim / INT4_GROUP_SIZE) * 2;
+            let packed = rng.bytes(out_dim * ps);
+            let scales = rng.scales(out_dim * ss / 2);
+            for trial in 0..3 {
+                // Plain, spiky (tiny .. 3e6 in one vector), and all-tiny.
+                let xs: Vec<f32> = match trial {
+                    0 => (0..MAX_TILE_AVX512 * in_dim).map(|_| rng.unit()).collect(),
+                    1 => rng.activations(MAX_TILE_AVX512 * in_dim),
+                    _ => (0..MAX_TILE_AVX512 * in_dim)
+                        .map(|_| rng.unit() * 1e-7)
+                        .collect(),
+                };
+                let x = &xs[..in_dim];
+                let q8_1 = Q8Tile::quantize(x, in_dim, 1);
+                let ctx = format!("out={out_dim} in={in_dim} trial={trial}");
+
+                for &isa in &isas {
+                    // Tile kernel, B = 1..=8, against the frozen tile kernel.
+                    for b in 1..=MAX_TILE_AVX512 {
+                        let q8 = Q8Tile::quantize(&xs[..b * in_dim], in_dim, b);
+                        for r in 0..out_dim {
+                            let (p_row, s_row) =
+                                (&packed[r * ps..(r + 1) * ps], &scales[r * ss..(r + 1) * ss]);
+                            let mut want = [0.0f32; MAX_TILE_AVX512];
+                            frozen_parent_q8_tile(isa, p_row, s_row, &q8, in_dim, b, &mut want);
+                            let mut got = [0.0f32; MAX_TILE_AVX512];
+                            int4_q8_dot_tile_with_isa(isa, p_row, s_row, &q8, in_dim, b, &mut got);
+                            assert_eq!(
+                                bits_of(&got[..b]),
+                                bits_of(&want[..b]),
+                                "tile {isa:?} b={b} row={r} {ctx}"
+                            );
+                        }
+                    }
+
+                    let act = Int4Act::with_isa(x, in_dim, isa, true);
+                    for round_bf16 in [false, true] {
+                        let want: Vec<f32> = (0..out_dim)
+                            .map(|r| {
+                                frozen_parent_row(
+                                    isa,
+                                    &packed[r * ps..(r + 1) * ps],
+                                    &scales[r * ss..(r + 1) * ss],
+                                    &q8_1,
+                                    in_dim,
+                                    round_bf16,
+                                )
+                            })
+                            .collect();
+                        let rctx = format!("{isa:?} round={round_bf16} {ctx}");
+                        let got: Vec<f32> = (0..out_dim)
+                            .map(|r| {
+                                act.row(
+                                    &packed[r * ps..(r + 1) * ps],
+                                    &scales[r * ss..(r + 1) * ss],
+                                    round_bf16,
+                                )
+                            })
+                            .collect();
+                        assert_eq!(bits_of(&got), bits_of(&want), "row: {rctx}");
+                        let mut got = vec![f32::NAN; out_dim];
+                        act.rows(&packed, &scales, round_bf16, &mut got);
+                        assert_eq!(bits_of(&got), bits_of(&want), "rows: {rctx}");
+                        let variants: [(&str, RowsFn); 4] = [
+                            ("1v", |a, p, s, r, o| a.rows_with::<1, true>(p, s, r, o)),
+                            ("3s", |a, p, s, r, o| a.rows_with::<3, false>(p, s, r, o)),
+                            ("4s", |a, p, s, r, o| a.rows_with::<4, false>(p, s, r, o)),
+                            ("8v", |a, p, s, r, o| a.rows_with::<8, true>(p, s, r, o)),
+                        ];
+                        for (name, f) in variants {
+                            let mut got = vec![f32::NAN; out_dim];
+                            f(&act, &packed, &scales, round_bf16, &mut got);
+                            assert_eq!(bits_of(&got), bits_of(&want), "rows_with {name}: {rctx}");
+                        }
+                    }
+                }
+
+                if !q8_on {
+                    continue;
+                }
+                for round_bf16 in [false, true] {
+                    let gctx = format!("{detected:?} round={round_bf16} {ctx}");
+                    // int4_gemv_raw on the detected ISA.
+                    let want: Vec<f32> = (0..out_dim)
+                        .map(|r| {
+                            frozen_parent_row(
+                                detected,
+                                &packed[r * ps..(r + 1) * ps],
+                                &scales[r * ss..(r + 1) * ss],
+                                &q8_1,
+                                in_dim,
+                                round_bf16,
+                            )
+                        })
+                        .collect();
+                    let mut got = vec![f32::NAN; out_dim];
+                    int4_gemv_raw(&packed, &scales, out_dim, in_dim, x, &mut got, round_bf16);
+                    assert_eq!(bits_of(&got), bits_of(&want), "gemv: {gctx}");
+
+                    // int4_gemm_raw, B > 1: the parent's tiling (tiles of up
+                    // to 8 tokens, one Q8Tile per tile) through the frozen
+                    // tile kernel, row by row.
+                    for rows in 2..=MAX_TILE_AVX512 {
+                        let xs_r = &xs[..rows * in_dim];
+                        let q8 = Q8Tile::quantize(xs_r, in_dim, rows);
+                        let mut want = vec![0.0f32; rows * out_dim];
+                        for r in 0..out_dim {
+                            let mut acc = [0.0f32; MAX_TILE_AVX512];
+                            frozen_parent_q8_tile(
+                                detected,
+                                &packed[r * ps..(r + 1) * ps],
+                                &scales[r * ss..(r + 1) * ss],
+                                &q8,
+                                in_dim,
+                                rows,
+                                &mut acc,
+                            );
+                            for k in 0..rows {
+                                want[k * out_dim + r] =
+                                    if round_bf16 { to_bf16(acc[k]) } else { acc[k] };
+                            }
+                        }
+                        let mut got = vec![f32::NAN; rows * out_dim];
+                        int4_gemm_raw(
+                            &packed, &scales, out_dim, in_dim, xs_r, rows, &mut got, round_bf16,
+                        );
+                        assert_eq!(bits_of(&got), bits_of(&want), "gemm rows={rows}: {gctx}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// No `u4 x s8` kernels exist off x86_64: say so instead of passing silently.
+    #[cfg(not(target_arch = "x86_64"))]
+    #[test]
+    fn kernels_match_frozen_parent_bitwise() {
+        eprintln!("kernels_match_frozen_parent_bitwise: not x86_64 (no u4 x s8 kernels), skipped");
+    }
+
     /// Old single-row decode (`Int4Act::row` per row) vs the multi-row kernel
     /// (`R` = 1/2/4/8, scalar or 8-wide bf16 scale decode), per SIMD ISA the
     /// host has, at 1 thread and at the rayon default. Shapes: `lm_head`
