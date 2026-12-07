@@ -711,6 +711,7 @@ impl StagedRunner for Qwen4Runner {
                 AttnKind::Gdn(g) => g.reset(),
                 AttnKind::Qsa(q) => q.reset(),
             }
+            layer.moe.prefetch_gate.forget();
         }
     }
 

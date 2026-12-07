@@ -284,6 +284,15 @@ impl PrefetchGate {
     fn mark(&self, eid: usize) {
         self.last[eid].store(self.now().max(1), Ordering::Relaxed);
     }
+
+    /// Forget every hint, so each expert is hinted again on its first use.
+    /// Called at the start of each request: while the server sat idle, the OS
+    /// may have dropped expert pages that were hinted just before.
+    pub fn forget(&self) {
+        for last in &self.last {
+            last.store(0, Ordering::Relaxed);
+        }
+    }
 }
 
 pub struct Qwen4Moe {
@@ -675,5 +684,8 @@ mod tests {
         let g = PrefetchGate::new(2);
         g.mark(0);
         assert!(!g.should_hint(0, g.next_tick()));
+        // A new request forgets the hints: the hot expert is hinted again.
+        g.forget();
+        assert!(g.should_hint(0, g.next_tick()), "hinted again after forget");
     }
 }
