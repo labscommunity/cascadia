@@ -29,6 +29,7 @@ use crate::staged::StagedRunner;
 use super::loader::{
     load_stage_model_with_quant, read_manifest, AttnKind, Qwen4Manifest, Qwen4StageModel,
 };
+use super::prof;
 use super::qlinear::ShellQuant;
 use super::qsa::QsaState;
 use super::state::{LayerStateSnapshot, SliceHybridCache, StageStateSnapshot};
@@ -372,6 +373,15 @@ impl Qwen4Runner {
         })
     }
 
+    /// Cumulative OV head stats for the `QWEN4_PROF` line (`None` without one).
+    fn ov_head_stats(&self) -> Option<crate::inkling::ov_head::OvHeadStats> {
+        self.model
+            .head
+            .as_ref()
+            .and_then(|h| h.ov_head.as_ref())
+            .map(|o| o.stats())
+    }
+
     pub fn layer_range(&self) -> (usize, usize) {
         (self.model.lo, self.model.hi)
     }
@@ -527,6 +537,13 @@ impl Qwen4Runner {
             "qwen4 position {pos} exceeds stage max_seq {}",
             self.max_seq
         );
+        let prof_on = prof::enabled();
+        if prof_on {
+            prof::maybe_dump(self.ov_head_stats());
+            prof::note_token();
+        }
+        let mut t_wall = prof::start_if(prof_on);
+        let mut t = prof::start_if(prof_on);
         let ple_layer_id = self.model.manifest.ple_layer_id;
         for layer in &mut self.model.layers {
             if layer.layer_idx == ple_layer_id {
@@ -535,23 +552,38 @@ impl Qwen4Runner {
                         .expect("qwen4 rank owning PLE layer requires token id during forward");
                     ple.forward_token_inplace(&mut h, tok)
                         .expect("PLE ngram table read failed");
+                    prof::lap(prof::PLE, &mut t);
                 }
             }
             let (mixed_a, inj_a) = layer.attn_hc.mix(&h);
+            prof::lap(prof::ATTN_MIX, &mut t);
             let attn_out = match &mut layer.attn {
-                AttnKind::Gdn(g) => g.forward_token(&mixed_a),
-                AttnKind::Qsa(q) => q.forward_token(&mixed_a, pos, &self.model.rope),
+                AttnKind::Gdn(g) => {
+                    let o = g.forward_token(&mixed_a);
+                    prof::lap(prof::GDN, &mut t);
+                    o
+                }
+                AttnKind::Qsa(q) => {
+                    let o = q.forward_token(&mixed_a, pos, &self.model.rope);
+                    prof::lap(prof::QSA, &mut t);
+                    o
+                }
             };
             layer
                 .attn_hc
                 .inject_residual(&mut h, &attn_out, inj_a.as_deref().unwrap());
+            prof::lap(prof::INJECT, &mut t);
 
             let (mixed_m, inj_m) = layer.mlp_hc.mix(&h);
+            prof::lap(prof::MLP_MIX, &mut t);
             let mlp_out = layer.moe.forward_token(&mixed_m);
+            prof::lap(prof::MOE, &mut t);
             layer
                 .mlp_hc
                 .inject_residual(&mut h, &mlp_out, inj_m.as_deref().unwrap());
+            prof::lap(prof::INJECT, &mut t);
         }
+        prof::lap(prof::WALL, &mut t_wall);
         self.pos += 1;
         h
     }
@@ -669,6 +701,7 @@ impl StagedRunner for Qwen4Runner {
     }
 
     fn reset(&mut self) {
+        prof::dump("reset", self.ov_head_stats());
         self.pos = 0;
         if let Some(ple) = self.model.ple.as_mut() {
             ple.reset();
@@ -738,14 +771,19 @@ impl StagedRunner for Qwen4Runner {
             .head
             .as_ref()
             .expect("head_logits called on non-last Qwen4 stage");
+        let mut t = prof::start();
         let (final_h, _) = head.mixer.mix(hidden);
+        prof::lap(prof::FINAL_MIX, &mut t);
         if let Some(ov) = head.ov_head.as_ref() {
-            if let Some(logits) = ov.logits(&final_h) {
+            let ov_logits = ov.logits(&final_h);
+            prof::lap(prof::OV_HEAD, &mut t);
+            if let Some(logits) = ov_logits {
                 return logits;
             }
         }
         let mut logits = vec![0.0f32; head.vocab_size];
         head.lm_head.forward_vec(&final_h, &mut logits, false);
+        prof::lap(prof::LM_HEAD, &mut t);
         logits
     }
 

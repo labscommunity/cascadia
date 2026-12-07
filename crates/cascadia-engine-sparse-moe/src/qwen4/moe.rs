@@ -17,6 +17,7 @@ use crate::dsv4::math::{dot_bf16w, to_bf16};
 use crate::glm::ffn::{swiglu, swiglu_f32w};
 
 use super::math::sigmoid;
+use super::prof;
 use super::qlinear::{int4_gemm_raw, QLinear, INT4_GROUP_SIZE};
 
 #[inline]
@@ -222,10 +223,12 @@ impl Qwen4Moe {
     }
 
     pub fn forward_token(&self, x: &[f32]) -> Vec<f32> {
+        let mut t = prof::start();
         let mut selected = self.route(x);
         // Sort by ascending expert id and accumulate in f32 so single-token
         // decode is bit-for-bit identical to `forward_batch`.
         selected.sort_unstable_by_key(|&(eid, _)| eid);
+        prof::lap(prof::ROUTER, &mut t);
         for &(eid, _) in &selected {
             self.experts[eid].prefetch();
         }
@@ -236,7 +239,9 @@ impl Qwen4Moe {
                 out[d] += y[d] * weight;
             }
         }
+        prof::lap(prof::EXPERTS, &mut t);
         let sh = self.shared_forward(x);
+        prof::lap(prof::SHARED, &mut t);
         for d in 0..self.hidden_size {
             out[d] = to_bf16(to_bf16(out[d]) + sh[d]);
         }

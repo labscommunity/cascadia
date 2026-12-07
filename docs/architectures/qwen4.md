@@ -77,6 +77,14 @@ serving via Cascadia's `sparse-moe` engine (`--engine sparse-moe`).
   Default `0`, which turns the prefix cache off; a value that is not a whole
   number is ignored (also `0`). The engine's `prefix_cache_depth` setting,
   when given, wins over the variable.
+- `CASCADIA_QWEN4_PROFILE=1`: per-token decode profiler (measurement only; off
+  by default, and off for `0`/`false`/`no`/`off`). Each rank prints one
+  `QWEN4_PROF` line on stderr every 64 decoded tokens and at the next request's
+  reset, with ms per token and % of the layer loop (`WALL`) for PLE, HC mixes,
+  GDN, QSA, inject/residual, MoE (router, routed experts, shared expert), the
+  head (final mixer, OV head, CPU `lm_head`, with call counts), `QLinear` GEMV
+  calls per token, and the OV head's cumulative stats when one is attached.
+  Batched prefill is not timed.
 
 ### The real-model default is lossy, and differs by CPU architecture
 

@@ -24,6 +24,7 @@ pub mod loader;
 pub mod math;
 pub mod moe;
 pub mod ple;
+pub mod prof;
 pub mod qlinear;
 pub mod qsa;
 pub mod stage;

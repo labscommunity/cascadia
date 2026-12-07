@@ -156,6 +156,7 @@ impl QLinear {
 
     /// Single-token GEMV: `y[o] = dot(W[o], x)` (optionally BF16-rounded).
     pub fn forward_vec(&self, x: &[f32], y: &mut [f32], round_bf16: bool) {
+        super::prof::note_gemv();
         match &self.0 {
             QLinearInner::Bf16 { w, out_dim, in_dim } => {
                 if round_bf16 {
