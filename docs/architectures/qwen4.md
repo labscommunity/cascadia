@@ -56,6 +56,11 @@ serving via Cascadia's `sparse-moe` engine (`--engine sparse-moe`).
    On Intel Arc 140T 16GB iGPU (OV `2026.5.0.0`), the `248,320 × 2048` head
    runs in **`5.80 ms`** (`83.5 GB/s` effective, **3.8× faster** than 8T CPU)
    with automatic fallback to the CPU `QLinear` head if absent or unavailable.
+   That is the head alone; inside the engine on a Core Ultra 7 258V (Arc 140V,
+   8 threads) the offloaded head measured `~9.4 ms` per token against
+   `8.2–8.6 ms` for the CPU int4 head with the AVX-VNNI kernel, so decode tok/s
+   is the same with and without it there. The CPU head also stays loaded as the
+   fallback, so the offload adds the IR's `~485 MiB` of memory.
 5. **Batched prefill + distributed hybrid prefix caching:** Rank 0 runs
    `forward_layers_batch_with_tokens` (feeding prompt tokens to Layer-1 PLE and
    grouping MoE tokens by expert ID so each active `int4_bin` mmap expert is
