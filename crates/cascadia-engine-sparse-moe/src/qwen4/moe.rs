@@ -525,15 +525,18 @@ impl Qwen4Moe {
         prof::lap(prof::ROUTER, &mut t);
 
         // Issue read-ahead hints for all active experts upfront before compute.
-        let mut hinted = 0u64;
-        for (eid, hits) in by_expert.iter().enumerate() {
-            if !hits.is_empty() {
-                if self.experts[eid].prefetch() {
-                    hinted += 1;
-                }
+        // Each hint is a ~90 µs syscall over the whole expert file, so they
+        // are issued in parallel; hints never change what is computed.
+        let hinted: u64 = by_expert
+            .par_iter()
+            .enumerate()
+            .filter(|(_, hits)| !hits.is_empty())
+            .map(|(eid, _)| {
+                let hinted = u64::from(self.experts[eid].prefetch());
                 self.prefetch_gate.mark(eid);
-            }
-        }
+                hinted
+            })
+            .sum();
         prof::note_hints(hinted);
         prof::lap(prof::PREFETCH, &mut t);
 
@@ -856,6 +859,39 @@ mod tests {
         }
     }
 
+    /// A small random MoE (bf16 shell, mmap experts in `dir`) for prefill tests.
+    fn random_test_moe(
+        dir: &std::path::Path,
+        rng: &mut Rng,
+        (hidden, inter, n_exp, top_k): (usize, usize, usize, usize),
+    ) -> Qwen4Moe {
+        let bf16w = |n: usize, rng: &mut Rng| -> Vec<u16> {
+            (0..n)
+                .map(|_| bf16::from_f32(rng.f() * 0.1).to_bits())
+                .collect()
+        };
+        let router =
+            QLinear::from_bf16_vec(bf16w(n_exp * hidden, rng), n_exp, hidden, ShellQuant::Bf16);
+        let shared = |rng: &mut Rng, o: usize, i: usize| {
+            QLinear::from_bf16_vec(bf16w(o * i, rng), o, i, ShellQuant::Bf16)
+        };
+        Qwen4Moe {
+            router,
+            shared_expert_gate: bf16w(hidden, rng),
+            shared_wg: shared(rng, inter, hidden),
+            shared_wu: shared(rng, inter, hidden),
+            shared_wd: shared(rng, hidden, inter),
+            experts: (0..n_exp)
+                .map(|i| Qwen4Expert::Mmap(random_mmap_expert(dir, i, hidden, inter, rng)))
+                .collect(),
+            hidden_size: hidden,
+            moe_inter: inter,
+            shared_inter: inter,
+            top_k,
+            prefetch_gate: PrefetchGate::new(n_exp),
+        }
+    }
+
     /// Prefill with the routed experts in parallel (and the shared expert
     /// alongside) must equal the old serial loop bit for bit, for row counts
     /// where experts get one hit (GEMV path) and many hits (GEMM path).
@@ -864,37 +900,7 @@ mod tests {
         let (hidden, inter, n_exp, top_k) = (160, 96, 16, 4);
         let dir = tempfile::tempdir().unwrap();
         let mut rng = Rng(0x9a2a_11e1_e4e2_7001);
-        let bf16w = |n: usize, rng: &mut Rng| -> Vec<u16> {
-            (0..n)
-                .map(|_| bf16::from_f32(rng.f() * 0.1).to_bits())
-                .collect()
-        };
-        let router = QLinear::from_bf16_vec(
-            bf16w(n_exp * hidden, &mut rng),
-            n_exp,
-            hidden,
-            ShellQuant::Bf16,
-        );
-        let shared = |rng: &mut Rng, o: usize, i: usize| {
-            QLinear::from_bf16_vec(bf16w(o * i, rng), o, i, ShellQuant::Bf16)
-        };
-        let moe = Qwen4Moe {
-            router,
-            shared_expert_gate: bf16w(hidden, &mut rng),
-            shared_wg: shared(&mut rng, inter, hidden),
-            shared_wu: shared(&mut rng, inter, hidden),
-            shared_wd: shared(&mut rng, hidden, inter),
-            experts: (0..n_exp)
-                .map(|i| {
-                    Qwen4Expert::Mmap(random_mmap_expert(dir.path(), i, hidden, inter, &mut rng))
-                })
-                .collect(),
-            hidden_size: hidden,
-            moe_inter: inter,
-            shared_inter: inter,
-            top_k,
-            prefetch_gate: PrefetchGate::new(n_exp),
-        };
+        let moe = random_test_moe(dir.path(), &mut rng, (hidden, inter, n_exp, top_k));
         let (mut saw_single, mut saw_multi) = (false, false);
         for rows in [2usize, 5, 17, 40] {
             let xs: Vec<f32> = (0..rows * hidden).map(|_| rng.f()).collect();
@@ -934,6 +940,30 @@ mod tests {
             saw_single && saw_multi,
             "both the 1-hit and many-hit paths ran"
         );
+    }
+
+    /// Prefill hints run in parallel but must still mark every active expert
+    /// (and only those) in the gate, so the first decode token skips them.
+    #[test]
+    fn forward_batch_marks_every_active_expert_in_the_gate() {
+        let (hidden, inter, n_exp, top_k) = (160, 96, 16, 4);
+        let dir = tempfile::tempdir().unwrap();
+        let mut rng = Rng(0x51ea_d0c4_7a7e_0002);
+        let moe = random_test_moe(dir.path(), &mut rng, (hidden, inter, n_exp, top_k));
+        let rows = 5;
+        let xs: Vec<f32> = (0..rows * hidden).map(|_| rng.f()).collect();
+        let mut active = vec![false; n_exp];
+        for r in 0..rows {
+            for (eid, _) in moe.route(&xs[r * hidden..(r + 1) * hidden]) {
+                active[eid] = true;
+            }
+        }
+        assert!(active.iter().any(|&a| a) && !active.iter().all(|&a| a));
+        moe.forward_batch(&xs, rows);
+        for (eid, &a) in active.iter().enumerate() {
+            let marked = moe.prefetch_gate.last[eid].load(Ordering::Relaxed) != 0;
+            assert_eq!(marked, a, "expert {eid}: marked {marked}, active {a}");
+        }
     }
 
     #[test]
