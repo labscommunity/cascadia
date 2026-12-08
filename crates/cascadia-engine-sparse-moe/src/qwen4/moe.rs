@@ -459,6 +459,16 @@ impl Qwen4Moe {
     /// tiled multi-token GEMM over each active expert + the shared expert so
     /// every weight matrix is read ONCE per token tile. Bit-exact with calling
     /// `forward_token` per row.
+    ///
+    /// The active experts run in parallel with each other (one rayon task per
+    /// expert), and the shared expert runs alongside them (`rayon::join`).
+    /// Every kernel writes whole output rows with no parallel float
+    /// reduction, so each expert's output does not depend on scheduling; the
+    /// weighted sum into `out` is then done serially in the old order
+    /// (expert id ascending, hits in row order), so the result is bit for bit
+    /// the serial loop's. Cost: every active expert's output is held at once,
+    /// about `rows * top_k * hidden * 4` bytes (547 rows, top-8, hidden 2048:
+    /// ~36 MB) on top of the inputs gathered per expert.
     pub fn forward_batch(&self, xs: &[f32], rows: usize) -> Vec<f32> {
         let h = self.hidden_size;
         assert_eq!(xs.len(), rows * h);
@@ -496,40 +506,68 @@ impl Qwen4Moe {
         prof::note_hints(hinted);
         prof::lap(prof::PREFETCH, &mut t);
 
-        let mut out = vec![0.0f32; rows * h];
-        for (eid, hits) in by_expert.iter().enumerate() {
-            if hits.is_empty() {
-                continue;
-            }
-            if hits.len() == 1 {
-                let (r, weight) = hits[0];
-                let y = self.experts[eid].forward(&xs[r * h..(r + 1) * h], h, self.moe_inter);
-                let dst = &mut out[r * h..(r + 1) * h];
-                for d in 0..h {
-                    dst[d] += y[d] * weight;
-                }
-            } else {
-                let mut sub_xs = vec![0.0f32; hits.len() * h];
-                for (i, &(r, _)) in hits.iter().enumerate() {
-                    sub_xs[i * h..(i + 1) * h].copy_from_slice(&xs[r * h..(r + 1) * h]);
-                }
-                let ys = self.experts[eid].forward_batch(&sub_xs, hits.len(), h, self.moe_inter);
-                for (i, &(r, weight)) in hits.iter().enumerate() {
-                    let y = &ys[i * h..(i + 1) * h];
-                    let dst = &mut out[r * h..(r + 1) * h];
-                    for d in 0..h {
-                        dst[d] += y[d] * weight;
-                    }
-                }
-            }
-        }
+        let (mut out, sh_all) = self.routed_and_shared_batch(xs, rows, &by_expert);
+        // Routed experts and the shared expert now overlap, so their times
+        // can't be split: the joined pass plus the weighted sum is timed as
+        // EXPERTS, and SHARED gets a lap of ~0 (kept so its call count stays).
         prof::lap(prof::EXPERTS, &mut t);
-        let sh_all = self.shared_forward_batch(xs, rows);
         prof::lap(prof::SHARED, &mut t);
         for d in 0..rows * h {
             out[d] = to_bf16(to_bf16(out[d]) + sh_all[d]);
         }
         out
+    }
+
+    /// The routed experts' weighted sum (f32, before any bf16 rounding) and
+    /// the shared expert's output for `rows` rows of `xs`, given each
+    /// expert's `(row, weight)` hits in row order. Active experts run in
+    /// parallel with each other and with the shared expert; the sum is then
+    /// taken serially, expert id ascending and hits in row order.
+    fn routed_and_shared_batch(
+        &self,
+        xs: &[f32],
+        rows: usize,
+        by_expert: &[Vec<(usize, f32)>],
+    ) -> (Vec<f32>, Vec<f32>) {
+        let h = self.hidden_size;
+        let active: Vec<usize> = (0..by_expert.len())
+            .filter(|&eid| !by_expert[eid].is_empty())
+            .collect();
+        let inter = self.moe_inter;
+        let expert_out = |eid: usize| -> Vec<f32> {
+            let hits = &by_expert[eid];
+            if hits.len() == 1 {
+                let r = hits[0].0;
+                self.experts[eid].forward(&xs[r * h..(r + 1) * h], h, inter)
+            } else {
+                let mut sub_xs = vec![0.0f32; hits.len() * h];
+                for (i, &(r, _)) in hits.iter().enumerate() {
+                    sub_xs[i * h..(i + 1) * h].copy_from_slice(&xs[r * h..(r + 1) * h]);
+                }
+                self.experts[eid].forward_batch(&sub_xs, hits.len(), h, inter)
+            }
+        };
+        // The shared expert is the first `join` closure so it runs on this
+        // thread: its `QLinear` GEMMs count into this thread's profiler phase
+        // (prefill). The routed experts' int4 kernels count nothing.
+        let (sh_all, ys_all): (Vec<f32>, Vec<Vec<f32>>) = rayon::join(
+            || self.shared_forward_batch(xs, rows),
+            || active.par_iter().map(|&eid| expert_out(eid)).collect(),
+        );
+
+        // Serial weighted sum in the old order: expert id ascending, then the
+        // expert's hits in row order. Same expressions as the serial loop.
+        let mut out = vec![0.0f32; rows * h];
+        for (&eid, ys) in active.iter().zip(&ys_all) {
+            for (i, &(r, weight)) in by_expert[eid].iter().enumerate() {
+                let y = &ys[i * h..(i + 1) * h];
+                let dst = &mut out[r * h..(r + 1) * h];
+                for d in 0..h {
+                    dst[d] += y[d] * weight;
+                }
+            }
+        }
+        (out, sh_all)
     }
 }
 
@@ -674,6 +712,151 @@ mod tests {
             let bat = moe.forward_batch(&xs2, 2);
             assert_eq!(bits(&tok), bits(&bat[..hidden]));
         }
+    }
+
+    /// What the frozen serial body produced: the per-expert hits, the routed
+    /// f32 sum before bf16 rounding, the shared output and the final output.
+    struct Reference {
+        by_expert: Vec<Vec<(usize, f32)>>,
+        routed_sum: Vec<f32>,
+        shared: Vec<f32>,
+        out: Vec<f32>,
+    }
+
+    /// The serial `Qwen4Moe::forward_batch` body from before the routed
+    /// experts ran in parallel, frozen as the bit-for-bit reference (minus
+    /// the prefetch and profiler lines, which compute nothing).
+    fn forward_batch_reference(moe: &Qwen4Moe, xs: &[f32], rows: usize) -> Reference {
+        let h = moe.hidden_size;
+        assert_eq!(xs.len(), rows * h);
+        let n_exp = moe.experts.len();
+        let mut all_logits = vec![0.0f32; rows * n_exp];
+        moe.router.forward_batch(xs, rows, &mut all_logits, false);
+        let mut by_expert: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n_exp];
+        for r in 0..rows {
+            let logits = &all_logits[r * n_exp..(r + 1) * n_exp];
+            for (eid, weight) in moe.route_from_logits(logits) {
+                by_expert[eid].push((r, weight));
+            }
+        }
+        let mut out = vec![0.0f32; rows * h];
+        for (eid, hits) in by_expert.iter().enumerate() {
+            if hits.is_empty() {
+                continue;
+            }
+            if hits.len() == 1 {
+                let (r, weight) = hits[0];
+                let y = moe.experts[eid].forward(&xs[r * h..(r + 1) * h], h, moe.moe_inter);
+                let dst = &mut out[r * h..(r + 1) * h];
+                for d in 0..h {
+                    dst[d] += y[d] * weight;
+                }
+            } else {
+                let mut sub_xs = vec![0.0f32; hits.len() * h];
+                for (i, &(r, _)) in hits.iter().enumerate() {
+                    sub_xs[i * h..(i + 1) * h].copy_from_slice(&xs[r * h..(r + 1) * h]);
+                }
+                let ys = moe.experts[eid].forward_batch(&sub_xs, hits.len(), h, moe.moe_inter);
+                for (i, &(r, weight)) in hits.iter().enumerate() {
+                    let y = &ys[i * h..(i + 1) * h];
+                    let dst = &mut out[r * h..(r + 1) * h];
+                    for d in 0..h {
+                        dst[d] += y[d] * weight;
+                    }
+                }
+            }
+        }
+        let routed_sum = out.clone();
+        let sh_all = moe.shared_forward_batch(xs, rows);
+        for d in 0..rows * h {
+            out[d] = to_bf16(to_bf16(out[d]) + sh_all[d]);
+        }
+        Reference {
+            by_expert,
+            routed_sum,
+            shared: sh_all,
+            out,
+        }
+    }
+
+    /// Prefill with the routed experts in parallel (and the shared expert
+    /// alongside) must equal the old serial loop bit for bit, for row counts
+    /// where experts get one hit (GEMV path) and many hits (GEMM path).
+    #[test]
+    fn forward_batch_parallel_experts_match_serial_reference_bitwise() {
+        let (hidden, inter, n_exp, top_k) = (160, 96, 16, 4);
+        let dir = tempfile::tempdir().unwrap();
+        let mut rng = Rng(0x9a2a_11e1_e4e2_7001);
+        let bf16w = |n: usize, rng: &mut Rng| -> Vec<u16> {
+            (0..n)
+                .map(|_| bf16::from_f32(rng.f() * 0.1).to_bits())
+                .collect()
+        };
+        let router = QLinear::from_bf16_vec(
+            bf16w(n_exp * hidden, &mut rng),
+            n_exp,
+            hidden,
+            ShellQuant::Bf16,
+        );
+        let shared = |rng: &mut Rng, o: usize, i: usize| {
+            QLinear::from_bf16_vec(bf16w(o * i, rng), o, i, ShellQuant::Bf16)
+        };
+        let moe = Qwen4Moe {
+            router,
+            shared_expert_gate: bf16w(hidden, &mut rng),
+            shared_wg: shared(&mut rng, inter, hidden),
+            shared_wu: shared(&mut rng, inter, hidden),
+            shared_wd: shared(&mut rng, hidden, inter),
+            experts: (0..n_exp)
+                .map(|i| {
+                    Qwen4Expert::Mmap(random_mmap_expert(dir.path(), i, hidden, inter, &mut rng))
+                })
+                .collect(),
+            hidden_size: hidden,
+            moe_inter: inter,
+            shared_inter: inter,
+            top_k,
+            prefetch_gate: PrefetchGate::new(n_exp),
+        };
+        let (mut saw_single, mut saw_multi) = (false, false);
+        for rows in [2usize, 5, 17, 40] {
+            let xs: Vec<f32> = (0..rows * hidden).map(|_| rng.f()).collect();
+            let mut hits = vec![0usize; n_exp];
+            for r in 0..rows {
+                for (eid, _) in moe.route(&xs[r * hidden..(r + 1) * hidden]) {
+                    hits[eid] += 1;
+                }
+            }
+            saw_single |= hits.contains(&1);
+            saw_multi |= hits.iter().any(|&n| n > 1);
+            let want = forward_batch_reference(&moe, &xs, rows);
+            // Repeat: scheduling differs run to run, the bits must not.
+            for run in 0..3 {
+                // The f32 routed sum is checked before bf16 rounding, which
+                // would hide a changed summation order in the final output.
+                let (sum, sh) = moe.routed_and_shared_batch(&xs, rows, &want.by_expert);
+                assert_eq!(
+                    bits(&sum),
+                    bits(&want.routed_sum),
+                    "rows {rows}, run {run}: routed sum"
+                );
+                assert_eq!(
+                    bits(&sh),
+                    bits(&want.shared),
+                    "rows {rows}, run {run}: shared"
+                );
+                let got = moe.forward_batch(&xs, rows);
+                assert_eq!(
+                    bits(&got),
+                    bits(&want.out),
+                    "rows {rows}, run {run}: output"
+                );
+            }
+        }
+        assert!(
+            saw_single && saw_multi,
+            "both the 1-hit and many-hit paths ran"
+        );
     }
 
     #[test]
