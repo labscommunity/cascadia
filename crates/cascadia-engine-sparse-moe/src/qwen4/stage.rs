@@ -655,63 +655,72 @@ impl Qwen4Runner {
         let h_dim = self.model.manifest.hidden_size;
         let hc = self.model.manifest.hc_count;
 
-        for layer in &mut self.model.layers {
-            // 1. Optional Layer-1 PLE (sequential across rows for causal conv1d + ngram history)
-            if layer.layer_idx == ple_layer_id {
-                if let Some(ple) = self.model.ple.as_mut() {
-                    let toks = tokens.expect(
-                        "qwen4 rank owning PLE layer requires prompt tokens for batched prefill",
-                    );
-                    assert_eq!(toks.len(), rows);
-                    for r in 0..rows {
-                        ple.forward_token_inplace(&mut hidden[r * hs..(r + 1) * hs], toks[r])
-                            .expect("PLE ngram table read failed");
+        let model = &mut self.model;
+        let mut layer_loop = || {
+            for layer in &mut model.layers {
+                // 1. Optional Layer-1 PLE (sequential across rows for causal conv1d + ngram history)
+                if layer.layer_idx == ple_layer_id {
+                    if let Some(ple) = model.ple.as_mut() {
+                        let toks = tokens.expect(
+                            "qwen4 rank owning PLE layer requires prompt tokens for batched prefill",
+                        );
+                        assert_eq!(toks.len(), rows);
+                        for r in 0..rows {
+                            ple.forward_token_inplace(&mut hidden[r * hs..(r + 1) * hs], toks[r])
+                                .expect("PLE ngram table read failed");
+                        }
                     }
                 }
-            }
 
-            // 2. Attention HC + batched GDN/QSA (tiled multi-token GEMM for projections,
-            //    L2-resident head-parallel recurrence in GDN, bit-exact with per-token!)
-            let mut attn_inputs = vec![0.0f32; rows * h_dim];
-            let mut attn_injs = vec![0.0f32; rows * hc];
-            for r in 0..rows {
-                let row = &hidden[r * hs..(r + 1) * hs];
-                let (mixed_a, inj_a) = layer.attn_hc.mix(row);
-                attn_inputs[r * h_dim..(r + 1) * h_dim].copy_from_slice(&mixed_a);
-                attn_injs[r * hc..(r + 1) * hc].copy_from_slice(inj_a.as_deref().unwrap());
-            }
-            let attn_outs = match &mut layer.attn {
-                AttnKind::Gdn(g) => g.forward_batch(&attn_inputs, rows),
-                AttnKind::Qsa(q) => q.forward_batch(&attn_inputs, base, rows, &self.model.rope),
-            };
-            for r in 0..rows {
-                let row = &mut hidden[r * hs..(r + 1) * hs];
-                layer.attn_hc.inject_residual(
-                    row,
-                    &attn_outs[r * h_dim..(r + 1) * h_dim],
-                    &attn_injs[r * hc..(r + 1) * hc],
-                );
-            }
+                // 2. Attention HC + batched GDN/QSA (tiled multi-token GEMM for projections,
+                //    L2-resident head-parallel recurrence in GDN, bit-exact with per-token!)
+                let mut attn_inputs = vec![0.0f32; rows * h_dim];
+                let mut attn_injs = vec![0.0f32; rows * hc];
+                for r in 0..rows {
+                    let row = &hidden[r * hs..(r + 1) * hs];
+                    let (mixed_a, inj_a) = layer.attn_hc.mix(row);
+                    attn_inputs[r * h_dim..(r + 1) * h_dim].copy_from_slice(&mixed_a);
+                    attn_injs[r * hc..(r + 1) * hc].copy_from_slice(inj_a.as_deref().unwrap());
+                }
+                let attn_outs = match &mut layer.attn {
+                    AttnKind::Gdn(g) => g.forward_batch(&attn_inputs, rows),
+                    AttnKind::Qsa(q) => q.forward_batch(&attn_inputs, base, rows, &model.rope),
+                };
+                for r in 0..rows {
+                    let row = &mut hidden[r * hs..(r + 1) * hs];
+                    layer.attn_hc.inject_residual(
+                        row,
+                        &attn_outs[r * h_dim..(r + 1) * h_dim],
+                        &attn_injs[r * hc..(r + 1) * hc],
+                    );
+                }
 
-            // 3. MLP HC + batched MoE (groups tokens by expert id -> 1 mmap read per active expert!)
-            let mut mlp_inputs = vec![0.0f32; rows * h_dim];
-            let mut mlp_injs = vec![0.0f32; rows * hc];
-            for r in 0..rows {
-                let row = &hidden[r * hs..(r + 1) * hs];
-                let (mixed_m, inj_m) = layer.mlp_hc.mix(row);
-                mlp_inputs[r * h_dim..(r + 1) * h_dim].copy_from_slice(&mixed_m);
-                mlp_injs[r * hc..(r + 1) * hc].copy_from_slice(inj_m.as_deref().unwrap());
+                // 3. MLP HC + batched MoE (groups tokens by expert id -> 1 mmap read per active expert!)
+                let mut mlp_inputs = vec![0.0f32; rows * h_dim];
+                let mut mlp_injs = vec![0.0f32; rows * hc];
+                for r in 0..rows {
+                    let row = &hidden[r * hs..(r + 1) * hs];
+                    let (mixed_m, inj_m) = layer.mlp_hc.mix(row);
+                    mlp_inputs[r * h_dim..(r + 1) * h_dim].copy_from_slice(&mixed_m);
+                    mlp_injs[r * hc..(r + 1) * hc].copy_from_slice(inj_m.as_deref().unwrap());
+                }
+                let mlp_outs = layer.moe.forward_batch(&mlp_inputs, rows);
+                for r in 0..rows {
+                    let row = &mut hidden[r * hs..(r + 1) * hs];
+                    layer.mlp_hc.inject_residual(
+                        row,
+                        &mlp_outs[r * h_dim..(r + 1) * h_dim],
+                        &mlp_injs[r * hc..(r + 1) * hc],
+                    );
+                }
             }
-            let mlp_outs = layer.moe.forward_batch(&mlp_inputs, rows);
-            for r in 0..rows {
-                let row = &mut hidden[r * hs..(r + 1) * hs];
-                layer.mlp_hc.inject_residual(
-                    row,
-                    &mlp_outs[r * h_dim..(r + 1) * h_dim],
-                    &mlp_injs[r * hc..(r + 1) * hc],
-                );
-            }
-        }
+        };
+        // Same as the decode path: run the layer loop on a rayon pool worker so
+        // its serial code runs on a (pinned, see `crate::init_thread_pool`) fast
+        // core and each parallel region starts from inside the pool. Scheduling
+        // only: every parallel region writes whole output rows, so the output is
+        // unchanged.
+        rayon::scope(|_| layer_loop());
         self.pos += rows;
         hidden
     }
