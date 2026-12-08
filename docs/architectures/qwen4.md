@@ -136,7 +136,7 @@ published `2026-11-30`), which predates upstream `openvino.genai` PR `#5139`
 GenAI release including `qwen4_moe`, `--engine ov-genai` already auto-detects
 VLM-layout exports (`openvino_language_model.xml` -> `VLMPipeline`) and reads
 `text_config.max_position_embeddings`. Note that `OpenVINO/Qwen4-35B-A3B-int4-ov`
-stores its `20.8 GB` FP16 n-gram table alongside the `18.2 GB` INT4 LM
+stores its `20.8 GB` INT8 n-gram table alongside the `18.2 GB` INT4 LM
 (`40.4 GB` total), whereas `--engine sparse-moe` streams the `XE4NGR1` n-gram
 table directly from disk (`0 B` RAM) and splits cleanly across heterogeneous
 16–32 GB machines.
