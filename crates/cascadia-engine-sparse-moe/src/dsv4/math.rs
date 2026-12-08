@@ -414,6 +414,32 @@ unsafe fn dot_bf16w_avx2(w: &[u16], x: &[f32]) -> f32 {
     total
 }
 
+/// The `CASCADIA_BF16_GEMV_ROWS` tile height (1, 2 or 4; default 1), read once.
+#[cfg(target_arch = "x86_64")]
+fn bf16_gemv_rows() -> usize {
+    use std::sync::OnceLock;
+    static ROWS: OnceLock<usize> = OnceLock::new();
+    *ROWS.get_or_init(|| {
+        std::env::var("CASCADIA_BF16_GEMV_ROWS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|r| matches!(r, 1 | 2 | 4))
+            .unwrap_or(1)
+    })
+}
+
+/// True when [`linear_bf16_w`] takes its default untiled path: every output
+/// is `to_bf16(dot_bf16w(row_o, x))`. Callers that run that expression
+/// serially themselves (to batch many tiny GEMVs into one parallel region)
+/// must check this and fall back to [`linear_bf16_w`] when it is false.
+pub(crate) fn bf16_gemv_rows_default() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+        return bf16_gemv_rows() == 1;
+    }
+    true
+}
+
 /// [`linear_bf16`] with bf16-bit-stored weights (half the weight bandwidth).
 /// Used for the attention projections, whose f32 weights dominated decode.
 pub fn linear_bf16_w(x: &[f32], w: &[u16], out_dim: usize, in_dim: usize, y: &mut [f32]) {
@@ -429,16 +455,7 @@ pub fn linear_bf16_w(x: &[f32], w: &[u16], out_dim: usize, in_dim: usize, y: &mu
     // here if a `dot_bf16w_avx512` is ever added.
     #[cfg(target_arch = "x86_64")]
     if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
-        use std::sync::OnceLock;
-        static ROWS: OnceLock<usize> = OnceLock::new();
-        let rows = *ROWS.get_or_init(|| {
-            std::env::var("CASCADIA_BF16_GEMV_ROWS")
-                .ok()
-                .and_then(|s| s.parse::<usize>().ok())
-                .filter(|r| matches!(r, 1 | 2 | 4))
-                .unwrap_or(1)
-        });
-        match rows {
+        match bf16_gemv_rows() {
             2 => {
                 linear_bf16_w_tiled::<2>(x, w, in_dim, y);
                 return;

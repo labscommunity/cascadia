@@ -659,6 +659,14 @@ impl Qwen4Runner {
         let hc = self.model.manifest.hc_count;
 
         let prof_on = prof::enabled();
+        // `HcBlock::mix_batch` is one parallel region over rows, or three GEMV
+        // regions per row when a tiled `CASCADIA_BF16_GEMV_ROWS` forces its
+        // per-row fallback.
+        let mix_batch_regions = if crate::dsv4::math::bf16_gemv_rows_default() {
+            1
+        } else {
+            3 * rows as u64
+        };
         let model = &mut self.model;
         let mut layer_loop = || {
             // Route every lap and count on this thread to the prefill
@@ -684,16 +692,9 @@ impl Qwen4Runner {
 
                 // 2. Attention HC + batched GDN/QSA (tiled multi-token GEMM for projections,
                 //    L2-resident head-parallel recurrence in GDN, bit-exact with per-token!)
-                let mut attn_inputs = vec![0.0f32; rows * h_dim];
-                let mut attn_injs = vec![0.0f32; rows * hc];
-                for r in 0..rows {
-                    let row = &hidden[r * hs..(r + 1) * hs];
-                    let (mixed_a, inj_a) = layer.attn_hc.mix(row);
-                    attn_inputs[r * h_dim..(r + 1) * h_dim].copy_from_slice(&mixed_a);
-                    attn_injs[r * hc..(r + 1) * hc].copy_from_slice(inj_a.as_deref().unwrap());
-                }
-                // Three HC GEMV regions per row, as in decode.
-                prof::note_par(3 * rows as u64);
+                let (attn_inputs, attn_injs) = layer.attn_hc.mix_batch(&hidden[..rows * hs], rows);
+                let attn_injs = attn_injs.expect("attention HC block has inject weights");
+                prof::note_par(mix_batch_regions);
                 prof::lap(prof::ATTN_MIX, &mut t);
                 let attn_outs = match &mut layer.attn {
                     AttnKind::Gdn(g) => {
@@ -718,15 +719,9 @@ impl Qwen4Runner {
                 prof::lap(prof::INJECT, &mut t);
 
                 // 3. MLP HC + batched MoE (groups tokens by expert id -> 1 mmap read per active expert!)
-                let mut mlp_inputs = vec![0.0f32; rows * h_dim];
-                let mut mlp_injs = vec![0.0f32; rows * hc];
-                for r in 0..rows {
-                    let row = &hidden[r * hs..(r + 1) * hs];
-                    let (mixed_m, inj_m) = layer.mlp_hc.mix(row);
-                    mlp_inputs[r * h_dim..(r + 1) * h_dim].copy_from_slice(&mixed_m);
-                    mlp_injs[r * hc..(r + 1) * hc].copy_from_slice(inj_m.as_deref().unwrap());
-                }
-                prof::note_par(3 * rows as u64);
+                let (mlp_inputs, mlp_injs) = layer.mlp_hc.mix_batch(&hidden[..rows * hs], rows);
+                let mlp_injs = mlp_injs.expect("MLP HC block has inject weights");
+                prof::note_par(mix_batch_regions);
                 prof::lap(prof::MLP_MIX, &mut t);
                 let mlp_outs = layer.moe.forward_batch(&mlp_inputs, rows);
                 prof::lap(prof::MOE, &mut t);
