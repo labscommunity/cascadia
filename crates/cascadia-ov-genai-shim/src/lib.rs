@@ -183,6 +183,12 @@ mod sys {
             text: *const c_char,
             out_count: *mut u32,
         ) -> c_int;
+        pub fn cascadia_cb_count_request_tokens(
+            handle: *mut cascadia_cb_pipeline_t,
+            text: *const c_char,
+            apply_chat_template: i32,
+            out_count: *mut u32,
+        ) -> c_int;
 
         pub fn cascadia_pipeline_get_tokenizer(
             handle: *mut cascadia_pipeline_t,
@@ -393,9 +399,10 @@ unsafe fn native_genconfig(cfg: &GenConfig) -> Result<*mut sys::cascadia_genconf
         if cfg.skip_chat_template { 0 } else { 1 },
     );
     // OpenAI-compatible sampling knobs (#14). top_p / penalties take
-    // their OV defaults (1.0 / 0.0) when unset, so setting them is a
-    // no-op; top_k=0 and seed=None mean "disabled" so only forward
-    // when explicitly chosen (OV treats top_k=0 as no truncation).
+    // their OV defaults (1.0 / 0.0) when unset; top_k=0 and seed=None
+    // keep the GenerationConfig defaults (forward only when explicitly
+    // chosen). The shim takes only the model's stop tokens from
+    // generation_config.json, never its sampling defaults.
     sys::cascadia_genconfig_set_top_p(raw_cfg, cfg.top_p);
     if cfg.top_k > 0 {
         sys::cascadia_genconfig_set_top_k(raw_cfg, cfg.top_k);
@@ -688,7 +695,7 @@ impl Drop for LlmPipeline {
 /// `ov::genai::SchedulerConfig`'s own default — the shim simply does not
 /// assign it.
 ///
-/// Those defaults, verified against OV GenAI 2026.2
+/// Those defaults, verified against OV GenAI 2026.5
 /// (`runtime/include/openvino/genai/scheduler_config.hpp`): `max_num_seqs`
 /// 256, `max_num_batched_tokens` 256, `dynamic_split_fuse` on,
 /// `enable_prefix_caching` off, and `cache_size` 0 — which, together with
@@ -997,6 +1004,31 @@ impl CbPipeline {
         } else {
             Some(out)
         }
+    }
+
+    #[cfg(not(feature = "openvino"))]
+    pub fn count_request_tokens(&self, _text: &str, _apply_chat_template: bool) -> Option<u32> {
+        None
+    }
+
+    /// The tokens [`CbPipeline::add_request`] hands the scheduler for `text`
+    /// under a config with `apply_chat_template` (`!GenConfig::skip_chat_template`):
+    /// the rendered chat template when it applies one. The scheduler's
+    /// per-iteration token budget is checked against this length, not the raw
+    /// prompt's. None when the tokenizer fails.
+    #[cfg(feature = "openvino")]
+    pub fn count_request_tokens(&self, text: &str, apply_chat_template: bool) -> Option<u32> {
+        let text_c = cstr(text).ok()?;
+        let mut out: u32 = 0;
+        let rc = unsafe {
+            sys::cascadia_cb_count_request_tokens(
+                self.inner.ptr,
+                text_c.as_ptr(),
+                i32::from(apply_chat_template),
+                &mut out,
+            )
+        };
+        (rc == 0).then_some(out)
     }
 }
 

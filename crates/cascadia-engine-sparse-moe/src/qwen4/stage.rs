@@ -1,0 +1,940 @@
+//! `Qwen4Runner` — `StagedRunner` implementation for `qwen4_moe` (`Qwen4-35B-A3B`).
+//!
+//! Key architectural guarantees:
+//! 1. **PLE-confined, QSA-aligned pipeline stage split (`qwen4_layer_split`):**
+//!    Stage 0 ALWAYS owns `ple_layer_id` (Layer 1), so downstream stages
+//!    `1..total-1` never load or touch the 9.8–38 GiB PLE n-gram table and
+//!    never need `input_ids` over the wire. Boundaries snap to QSA full-attention
+//!    blocks (multiples of 4) whenever possible for balanced GDN/QSA load.
+//! 2. **Generous / max-fitting context window (`recommended_max_seq`):**
+//!    Because QSA KV caches grow lazily (0 bytes upfront) and cost only
+//!    ~2.1 KiB/tok per QSA layer (~10.5 KiB/tok per stage in a 2-stage split),
+//!    a single-rank runner sizes context up to the model's native
+//!    `max_position_embeddings` (`1,048,576`) bounded by the host memory
+//!    budget. A multi-rank pipeline defaults to the same fixed window on every
+//!    rank (`QWEN4_MULTI_RANK_DEFAULT_MAX_SEQ`); `--max-seq` overrides either.
+//! 3. **Batched prefill + distributed hybrid prefix caching:**
+//!    Rank 0 runs `forward_layers_batch_with_tokens` (passing prompt tokens to
+//!    Layer-1 PLE and deduplicating MoE expert loads), sending one wire frame
+//!    downstream; downstream stages run `forward_layers_batch` with `tokens = None`.
+
+use std::path::Path;
+
+use half::bf16;
+use tracing::info;
+
+use crate::dsv4::loader::{ExpertsMode, LoadError};
+use crate::staged::StagedRunner;
+
+use super::loader::{
+    load_stage_model_with_quant, read_manifest, AttnKind, Qwen4Manifest, Qwen4StageModel,
+};
+use super::prof;
+use super::qlinear::ShellQuant;
+use super::qsa::QsaState;
+use super::state::{LayerStateSnapshot, SliceHybridCache, StageStateSnapshot};
+
+/// Floor fallback if host memory probing is unavailable on an exotic target.
+pub const QWEN4_FALLBACK_MAX_SEQ: usize = 262_144;
+
+/// Compute the contiguous layer slice `[lo, hi)` for `rank` of `total`.
+///
+/// Guarantees:
+/// - Rank 0 always starts at layer `0` and ends at `hi > ple_layer_id` (when
+///   `has_ple` is true), confining PLE strictly to Stage 0.
+/// - When `num_layers` is divisible by `full_attention_interval` (4) and
+///   `total <= num_layers / full_attention_interval`, split points snap to
+///   block boundaries (multiples of 4) so every stage ends cleanly on a QSA
+///   layer with balanced GDN/QSA compute.
+/// - Every rank receives at least one layer and all ranges partition `0..num_layers`.
+pub fn qwen4_layer_split(
+    m: &Qwen4Manifest,
+    rank: u32,
+    total: u32,
+) -> Result<(usize, usize), String> {
+    let n = m.num_layers;
+    let total = total.max(1) as usize;
+    let rank = rank as usize;
+    if rank >= total {
+        return Err(format!("rank {rank} out of range for total {total}"));
+    }
+    if total == 1 {
+        return Ok((0, n));
+    }
+    let min_stage0_end = if m.has_ple {
+        (m.ple_layer_id + 1).min(n)
+    } else {
+        1
+    };
+    if n < min_stage0_end + (total - 1) {
+        return Err(format!(
+            "cannot split {n} layers across {total} stages while keeping PLE layer {} on rank 0",
+            m.ple_layer_id
+        ));
+    }
+
+    let block = m.full_attention_interval.max(1);
+    let n_blocks = n / block;
+    let min_s0_blocks = min_stage0_end.div_ceil(block);
+
+    // Block-aligned split (multiples of 4 for Qwen4-35B-A3B) whenever clean.
+    if n.is_multiple_of(block) && total <= n_blocks && n_blocks >= min_s0_blocks + (total - 1) {
+        let mut boundaries = Vec::with_capacity(total + 1);
+        boundaries.push(0usize);
+        // Reserve at least `min_s0_blocks` for stage 0, then distribute remaining blocks evenly.
+        let s0_even = n_blocks / total + usize::from(!n_blocks.is_multiple_of(total));
+        let s0_blocks = s0_even.max(min_s0_blocks);
+        boundaries.push(s0_blocks * block);
+        let rem_blocks = n_blocks - s0_blocks;
+        let rem_stages = total - 1;
+        let mut cur = s0_blocks;
+        for i in 0..rem_stages {
+            let b = rem_blocks / rem_stages + usize::from(i < (rem_blocks % rem_stages));
+            cur += b;
+            boundaries.push(cur * block);
+        }
+        return Ok((boundaries[rank], boundaries[rank + 1]));
+    }
+
+    // General fallback for non-block-divisible layer counts (still keeps PLE on Stage 0).
+    let mut boundaries = Vec::with_capacity(total + 1);
+    boundaries.push(0usize);
+    let s0_even = n / total + usize::from(!n.is_multiple_of(total));
+    let s0 = s0_even.max(min_stage0_end);
+    boundaries.push(s0);
+    let rem = n - s0;
+    let rem_stages = total - 1;
+    let mut cur = s0;
+    for i in 0..rem_stages {
+        let l = rem / rem_stages + usize::from(i < (rem % rem_stages));
+        cur += l;
+        boundaries.push(cur);
+    }
+    Ok((boundaries[rank], boundaries[rank + 1]))
+}
+
+/// Best-effort available host RAM probe (Linux `/proc/meminfo`; returns `None`
+/// on other OSes where we fall back to `QWEN4_FALLBACK_MAX_SEQ`).
+fn detect_available_ram_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let txt = std::fs::read_to_string("/proc/meminfo").ok()?;
+        for line in txt.lines() {
+            if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+                return Some(kb * 1024);
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Default window for a multi-rank pipeline when neither `--max-seq` nor
+/// `CASCADIA_QWEN4_MAX_SEQ` is set. Rank 0 admits prompts against its own
+/// `max_seq` and no frame carries it downstream, so every rank must resolve the
+/// same value; sizing from each machine's own RAM would let rank 0 admit a
+/// window a smaller downstream rank rejects mid-request.
+pub const QWEN4_MULTI_RANK_DEFAULT_MAX_SEQ: usize = 32_768;
+
+/// The stage's `max_seq`: explicit value, then `CASCADIA_QWEN4_MAX_SEQ`, then a
+/// default (RAM-sized single-rank, fixed multi-rank), capped at the native window.
+pub fn resolve_max_seq(
+    m: &Qwen4Manifest,
+    lo: usize,
+    hi: usize,
+    total: u32,
+    configured: Option<usize>,
+    env: Option<String>,
+    available_ram: impl FnOnce() -> Option<u64>,
+) -> usize {
+    configured
+        .filter(|&n| n > 0)
+        .or_else(|| {
+            env.and_then(|s| s.trim().parse::<usize>().ok())
+                .filter(|&n| n > 0)
+        })
+        .unwrap_or_else(|| {
+            if total > 1 {
+                QWEN4_MULTI_RANK_DEFAULT_MAX_SEQ
+            } else {
+                recommended_max_seq(m, lo, hi, available_ram())
+            }
+        })
+        .min(m.max_position_embeddings.max(1))
+}
+
+/// Compute a generous, max-fitting context window up to the model's native
+/// `max_position_embeddings` (`1,048,576`) without artificially capping at 128K.
+///
+/// Accounts for this stage's QSA KV + indexer pool bytes/token and reserves 50%
+/// of available RAM for KV growth (since QSA KV grows lazily on demand, setting
+/// a high cap costs zero upfront memory).
+pub fn recommended_max_seq(
+    m: &Qwen4Manifest,
+    lo: usize,
+    hi: usize,
+    available_mem_bytes: Option<u64>,
+) -> usize {
+    let native = m.max_position_embeddings.max(4096);
+    let stage_qsa_layers = (lo..hi).filter(|&li| m.is_qsa(li)).count();
+    if stage_qsa_layers == 0 {
+        return native;
+    }
+    let per_tok = stage_qsa_layers
+        * QsaState::bytes_per_token(
+            m.num_key_value_heads,
+            m.head_dim,
+            m.indexer_head_dim,
+            m.indexer_compress_ratio,
+        );
+    let Some(avail) = available_mem_bytes else {
+        return native.min(QWEN4_FALLBACK_MAX_SEQ);
+    };
+    // Allow up to 50% of currently available RAM for KV cache growth.
+    let budget = usize::try_from(avail / 2).unwrap_or(usize::MAX);
+    let raw = budget / per_tok.max(1);
+    // Round down to a clean multiple of 4096, floored at 4096 and capped at native 1M.
+    let aligned = (raw / 4096) * 4096;
+    aligned.clamp(4096, native)
+}
+
+pub struct Qwen4Runner {
+    model: Qwen4StageModel,
+    eos: Vec<u32>,
+    hidden_wire: usize, // hc_count * hidden_size (8192)
+    max_seq: usize,
+    pos: usize,
+    prefix_cache: SliceHybridCache,
+    pub rank: u32,
+    pub total: u32,
+}
+
+impl Qwen4Runner {
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_staged(
+        model_dir: &Path,
+        configured_max_seq: Option<usize>,
+        rank: u32,
+        total: u32,
+        layer_start: u32,
+        layer_end: u32,
+        experts_mode: Option<String>,
+        prefix_cache_depth: Option<u32>,
+    ) -> Result<Self, LoadError> {
+        Self::load_staged_with_quant(
+            model_dir,
+            configured_max_seq,
+            rank,
+            total,
+            layer_start,
+            layer_end,
+            experts_mode,
+            prefix_cache_depth,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_staged_with_quant(
+        model_dir: &Path,
+        configured_max_seq: Option<usize>,
+        rank: u32,
+        total: u32,
+        layer_start: u32,
+        layer_end: u32,
+        experts_mode: Option<String>,
+        prefix_cache_depth: Option<u32>,
+        shell_quant_override: Option<ShellQuant>,
+    ) -> Result<Self, LoadError> {
+        let m = read_manifest(model_dir)?;
+        let total = total.max(1);
+        let rank = rank.min(total - 1);
+        if layer_start > 0 && layer_end == 0 {
+            return Err(LoadError::Manifest(format!(
+                "--layer-start {layer_start} requires an explicit --layer-end > {layer_start}"
+            )));
+        }
+        let (lo, hi) = if layer_end > 0 {
+            let (l, h) = (layer_start as usize, layer_end as usize);
+            if rank == 0 && l != 0 {
+                return Err(LoadError::Manifest(format!(
+                    "explicit stage-0 range [{l}, {h}) must start at layer 0"
+                )));
+            }
+            if rank + 1 == total && h != m.num_layers {
+                return Err(LoadError::Manifest(format!(
+                    "explicit last-stage range [{l}, {h}) must end at num_layers={}",
+                    m.num_layers
+                )));
+            }
+            if m.has_ple && rank == 0 && !(l <= m.ple_layer_id && m.ple_layer_id < h) {
+                return Err(LoadError::Manifest(format!(
+                    "explicit stage-0 range [{l}, {h}) excludes PLE layer {}; \
+                     Stage 0 must include layer {} so downstream stages need zero PLE state",
+                    m.ple_layer_id, m.ple_layer_id
+                )));
+            }
+            if m.has_ple && rank > 0 && l <= m.ple_layer_id && m.ple_layer_id < h {
+                return Err(LoadError::Manifest(format!(
+                    "explicit stage-{rank} range [{l}, {h}) includes PLE layer {}; \
+                     keep PLE layer {} on rank 0",
+                    m.ple_layer_id, m.ple_layer_id
+                )));
+            }
+            (l, h)
+        } else {
+            qwen4_layer_split(&m, rank, total).map_err(LoadError::Manifest)?
+        };
+
+        let is_first = rank == 0;
+        let is_last = rank + 1 == total;
+
+        let max_seq = resolve_max_seq(
+            &m,
+            lo,
+            hi,
+            total,
+            configured_max_seq,
+            std::env::var("CASCADIA_QWEN4_MAX_SEQ").ok(),
+            detect_available_ram_bytes,
+        );
+
+        let mode = match experts_mode
+            .or_else(|| std::env::var("CASCADIA_QWEN4_EXPERTS").ok())
+            .as_deref()
+        {
+            Some("eager") => ExpertsMode::Eager,
+            Some("mmap") => ExpertsMode::Mmap,
+            _ if m.num_experts > 32 => ExpertsMode::Mmap,
+            _ => ExpertsMode::Eager,
+        };
+
+        let cache_depth = prefix_cache_depth
+            .map(|d| d as usize)
+            .or_else(|| {
+                std::env::var("CASCADIA_QWEN4_PREFIX_CACHE")
+                    .ok()
+                    .and_then(|s| s.trim().parse::<usize>().ok())
+            })
+            .unwrap_or(0);
+
+        let model = load_stage_model_with_quant(
+            model_dir,
+            max_seq,
+            lo,
+            hi,
+            is_first,
+            is_last,
+            mode,
+            shell_quant_override,
+        )?;
+        let eos = m.eos_token_ids.iter().map(|&e| e as u32).collect();
+        let hidden_wire = m.hc_count * m.hidden_size;
+
+        let gdn_layers = model
+            .layers
+            .iter()
+            .filter(|l| matches!(l.attn, AttnKind::Gdn(_)))
+            .count();
+        let qsa_layers = model.layers.len() - gdn_layers;
+        info!(
+            rank,
+            total,
+            lo,
+            hi,
+            gdn_layers,
+            qsa_layers,
+            has_ple = model.ple.is_some(),
+            shell_quant = ?model.shell_quant,
+            ov_head = model
+                .head
+                .as_ref()
+                .and_then(|h| h.ov_head.as_ref())
+                .map(|o| o.device())
+                .unwrap_or("off"),
+            max_seq,
+            prefix_cache = cache_depth,
+            "qwen4_moe stage loaded"
+        );
+
+        Ok(Self {
+            model,
+            eos,
+            hidden_wire,
+            max_seq,
+            pos: 0,
+            prefix_cache: SliceHybridCache::new(cache_depth),
+            rank,
+            total,
+        })
+    }
+
+    /// Cumulative OV head stats for the `QWEN4_PROF` line (`None` without one).
+    fn ov_head_stats(&self) -> Option<crate::inkling::ov_head::OvHeadStats> {
+        self.model
+            .head
+            .as_ref()
+            .and_then(|h| h.ov_head.as_ref())
+            .map(|o| o.stats())
+    }
+
+    pub fn layer_range(&self) -> (usize, usize) {
+        (self.model.lo, self.model.hi)
+    }
+
+    pub fn has_ple(&self) -> bool {
+        self.model.ple.is_some()
+    }
+
+    pub fn state_bytes_used(&self) -> usize {
+        let ple_b = self
+            .model
+            .ple
+            .as_ref()
+            .map_or(0, |p| p.state.conv_ring.len() * std::mem::size_of::<f32>());
+        let layer_b: usize = self
+            .model
+            .layers
+            .iter()
+            .map(|l| match &l.attn {
+                AttnKind::Gdn(g) => g.state.bytes_used(),
+                AttnKind::Qsa(q) => q.state.bytes_used(),
+            })
+            .sum();
+        ple_b + layer_b
+    }
+
+    /// Capture this stage's full hybrid state (PLE + GDN + QSA KV + indexer pool).
+    pub fn snapshot_state(&self) -> StageStateSnapshot {
+        StageStateSnapshot {
+            pos: self.pos,
+            ple: self.model.ple.as_ref().map(|p| p.snapshot()),
+            layers: self
+                .model
+                .layers
+                .iter()
+                .map(|l| match &l.attn {
+                    AttnKind::Gdn(g) => LayerStateSnapshot::Gdn(g.state.clone()),
+                    AttnKind::Qsa(q) => LayerStateSnapshot::Qsa(q.state.clone()),
+                })
+                .collect(),
+        }
+    }
+
+    /// Restore a previously captured hybrid stage state (for prefix caching or
+    /// KV failover). Validates every dimension and invariant in a read-only pass
+    /// before mutating any state so a rejected snapshot leaves the runner untouched.
+    pub fn restore_state(&mut self, snap: &StageStateSnapshot) -> Result<(), String> {
+        if snap.pos > self.max_seq {
+            return Err(format!(
+                "snapshot pos {} exceeds stage max_seq {}",
+                snap.pos, self.max_seq
+            ));
+        }
+        if snap.layers.len() != self.model.layers.len() {
+            return Err(format!(
+                "snapshot has {} layers, stage expects {}",
+                snap.layers.len(),
+                self.model.layers.len()
+            ));
+        }
+        match (&self.model.ple, &snap.ple) {
+            (Some(ple), Some(p)) => {
+                if p.delay != ple.state.delay
+                    || p.width != ple.state.width
+                    || p.conv_ring.len() != ple.state.conv_ring.len()
+                    || (p.delay == 0 && p.ring_pos != 0)
+                    || (p.delay > 0 && p.ring_pos >= p.delay)
+                {
+                    return Err("snapshot PLE dimensions or ring_pos mismatch stage".into());
+                }
+            }
+            (None, None) => {}
+            _ => return Err("snapshot PLE presence disagrees with stage".into()),
+        }
+        for (layer, sl) in self.model.layers.iter().zip(&snap.layers) {
+            match (&layer.attn, sl) {
+                (AttnKind::Gdn(g), LayerStateSnapshot::Gdn(sg)) => {
+                    if sg.conv_slots != g.state.conv_slots
+                        || sg.qkv_dim != g.state.qkv_dim
+                        || sg.hv != g.state.hv
+                        || sg.dk != g.state.dk
+                        || sg.dv != g.state.dv
+                        || sg.conv_buf.len() != g.state.conv_buf.len()
+                        || sg.s_state.len() != g.state.s_state.len()
+                    {
+                        return Err(format!(
+                            "snapshot GDN layer {} dimensions mismatch stage",
+                            layer.layer_idx
+                        ));
+                    }
+                }
+                (AttnKind::Qsa(q), LayerStateSnapshot::Qsa(sq)) => {
+                    let expected_kv = sq
+                        .len
+                        .checked_mul(sq.hkv)
+                        .and_then(|v| v.checked_mul(sq.head_dim))
+                        .ok_or("snapshot QSA KV length overflow")?;
+                    let expected_pool = (sq.len / sq.idx_compress.max(1))
+                        .checked_mul(sq.idx_d)
+                        .ok_or("snapshot QSA pool length overflow")?;
+                    if sq.len != snap.pos
+                        || sq.hkv != q.state.hkv
+                        || sq.head_dim != q.state.head_dim
+                        || sq.idx_d != q.state.idx_d
+                        || sq.idx_compress != q.state.idx_compress
+                        || sq.idx_compress == 0
+                        || sq.idx_group_fill >= sq.idx_compress
+                        || sq.idx_group_fill != sq.len % sq.idx_compress
+                        || sq.k_cache.len() != expected_kv
+                        || sq.v_cache.len() != expected_kv
+                        || sq.idx_k_pool.len() != expected_pool
+                        || sq.idx_group_buf.len() != q.state.idx_group_buf.len()
+                    {
+                        return Err(format!(
+                            "snapshot QSA layer {} dimensions or invariants mismatch stage",
+                            layer.layer_idx
+                        ));
+                    }
+                }
+                _ => return Err(format!("snapshot layer {} kind mismatch", layer.layer_idx)),
+            }
+        }
+
+        // Validation passed — commit atomically.
+        if let (Some(ple), Some(p)) = (&mut self.model.ple, &snap.ple) {
+            ple.restore(p);
+        }
+        for (layer, sl) in self.model.layers.iter_mut().zip(&snap.layers) {
+            match (&mut layer.attn, sl) {
+                (AttnKind::Gdn(g), LayerStateSnapshot::Gdn(sg)) => g.state = sg.clone(),
+                (AttnKind::Qsa(q), LayerStateSnapshot::Qsa(sq)) => q.state = sq.clone(),
+                _ => unreachable!("validated above"),
+            }
+        }
+        self.pos = snap.pos;
+        Ok(())
+    }
+
+    fn forward_one_token_impl(
+        &mut self,
+        mut h: Vec<f32>,
+        pos: usize,
+        token: Option<u32>,
+    ) -> Vec<f32> {
+        assert_eq!(h.len(), self.hidden_wire, "qwen4 bad wire hidden length");
+        assert_eq!(
+            self.pos, pos,
+            "qwen4 stage position desync (expected {}, got {pos})",
+            self.pos
+        );
+        assert!(
+            pos < self.max_seq,
+            "qwen4 position {pos} exceeds stage max_seq {}",
+            self.max_seq
+        );
+        let prof_on = prof::enabled();
+        if prof_on {
+            prof::maybe_dump(self.ov_head_stats());
+            prof::note_token();
+        }
+        let mut t_wall = prof::start_if(prof_on);
+        let mut t = prof::start_if(prof_on);
+        let ple_layer_id = self.model.manifest.ple_layer_id;
+        for layer in &mut self.model.layers {
+            if layer.layer_idx == ple_layer_id {
+                if let Some(ple) = self.model.ple.as_mut() {
+                    let tok = token
+                        .expect("qwen4 rank owning PLE layer requires token id during forward");
+                    ple.forward_token_inplace(&mut h, tok)
+                        .expect("PLE ngram table read failed");
+                    prof::lap(prof::PLE, &mut t);
+                }
+            }
+            let (mixed_a, inj_a) = layer.attn_hc.mix(&h);
+            prof::lap(prof::ATTN_MIX, &mut t);
+            let attn_out = match &mut layer.attn {
+                AttnKind::Gdn(g) => {
+                    let o = g.forward_token(&mixed_a);
+                    prof::lap(prof::GDN, &mut t);
+                    o
+                }
+                AttnKind::Qsa(q) => {
+                    let o = q.forward_token(&mixed_a, pos, &self.model.rope);
+                    prof::lap(prof::QSA, &mut t);
+                    o
+                }
+            };
+            layer
+                .attn_hc
+                .inject_residual(&mut h, &attn_out, inj_a.as_deref().unwrap());
+            prof::lap(prof::INJECT, &mut t);
+
+            let (mixed_m, inj_m) = layer.mlp_hc.mix(&h);
+            prof::lap(prof::MLP_MIX, &mut t);
+            let mlp_out = layer.moe.forward_token(&mixed_m);
+            prof::lap(prof::MOE, &mut t);
+            layer
+                .mlp_hc
+                .inject_residual(&mut h, &mlp_out, inj_m.as_deref().unwrap());
+            prof::lap(prof::INJECT, &mut t);
+        }
+        prof::lap(prof::WALL, &mut t_wall);
+        self.pos += 1;
+        h
+    }
+
+    fn forward_batch_impl(
+        &mut self,
+        mut hidden: Vec<f32>,
+        base: usize,
+        rows: usize,
+        tokens: Option<&[u32]>,
+    ) -> Vec<f32> {
+        let hs = self.hidden_wire;
+        assert_eq!(hidden.len(), rows * hs, "qwen4 batch: bad hidden length");
+        assert_eq!(
+            self.pos, base,
+            "qwen4 batch position desync (expected {}, got {base})",
+            self.pos
+        );
+        assert!(
+            base.checked_add(rows)
+                .is_some_and(|end| end <= self.max_seq),
+            "qwen4 batch [{base}, {}+{rows}) exceeds stage max_seq {}",
+            base,
+            self.max_seq
+        );
+        if rows == 0 {
+            return hidden;
+        }
+        if rows == 1 {
+            let tok = tokens.map(|t| t[0]);
+            return self.forward_one_token_impl(hidden, base, tok);
+        }
+
+        let ple_layer_id = self.model.manifest.ple_layer_id;
+        let h_dim = self.model.manifest.hidden_size;
+        let hc = self.model.manifest.hc_count;
+
+        for layer in &mut self.model.layers {
+            // 1. Optional Layer-1 PLE (sequential across rows for causal conv1d + ngram history)
+            if layer.layer_idx == ple_layer_id {
+                if let Some(ple) = self.model.ple.as_mut() {
+                    let toks = tokens.expect(
+                        "qwen4 rank owning PLE layer requires prompt tokens for batched prefill",
+                    );
+                    assert_eq!(toks.len(), rows);
+                    for r in 0..rows {
+                        ple.forward_token_inplace(&mut hidden[r * hs..(r + 1) * hs], toks[r])
+                            .expect("PLE ngram table read failed");
+                    }
+                }
+            }
+
+            // 2. Attention HC + batched GDN/QSA (tiled multi-token GEMM for projections,
+            //    L2-resident head-parallel recurrence in GDN, bit-exact with per-token!)
+            let mut attn_inputs = vec![0.0f32; rows * h_dim];
+            let mut attn_injs = vec![0.0f32; rows * hc];
+            for r in 0..rows {
+                let row = &hidden[r * hs..(r + 1) * hs];
+                let (mixed_a, inj_a) = layer.attn_hc.mix(row);
+                attn_inputs[r * h_dim..(r + 1) * h_dim].copy_from_slice(&mixed_a);
+                attn_injs[r * hc..(r + 1) * hc].copy_from_slice(inj_a.as_deref().unwrap());
+            }
+            let attn_outs = match &mut layer.attn {
+                AttnKind::Gdn(g) => g.forward_batch(&attn_inputs, rows),
+                AttnKind::Qsa(q) => q.forward_batch(&attn_inputs, base, rows, &self.model.rope),
+            };
+            for r in 0..rows {
+                let row = &mut hidden[r * hs..(r + 1) * hs];
+                layer.attn_hc.inject_residual(
+                    row,
+                    &attn_outs[r * h_dim..(r + 1) * h_dim],
+                    &attn_injs[r * hc..(r + 1) * hc],
+                );
+            }
+
+            // 3. MLP HC + batched MoE (groups tokens by expert id -> 1 mmap read per active expert!)
+            let mut mlp_inputs = vec![0.0f32; rows * h_dim];
+            let mut mlp_injs = vec![0.0f32; rows * hc];
+            for r in 0..rows {
+                let row = &hidden[r * hs..(r + 1) * hs];
+                let (mixed_m, inj_m) = layer.mlp_hc.mix(row);
+                mlp_inputs[r * h_dim..(r + 1) * h_dim].copy_from_slice(&mixed_m);
+                mlp_injs[r * hc..(r + 1) * hc].copy_from_slice(inj_m.as_deref().unwrap());
+            }
+            let mlp_outs = layer.moe.forward_batch(&mlp_inputs, rows);
+            for r in 0..rows {
+                let row = &mut hidden[r * hs..(r + 1) * hs];
+                layer.mlp_hc.inject_residual(
+                    row,
+                    &mlp_outs[r * h_dim..(r + 1) * h_dim],
+                    &mlp_injs[r * hc..(r + 1) * hc],
+                );
+            }
+        }
+        self.pos += rows;
+        hidden
+    }
+}
+
+impl StagedRunner for Qwen4Runner {
+    fn arch_name(&self) -> &'static str {
+        "qwen4_moe"
+    }
+
+    fn hidden_size(&self) -> usize {
+        self.hidden_wire
+    }
+
+    fn max_seq(&self) -> usize {
+        self.max_seq
+    }
+
+    fn eos_token_ids(&self) -> &[u32] {
+        &self.eos
+    }
+
+    fn reset(&mut self) {
+        prof::dump("reset", self.ov_head_stats());
+        self.pos = 0;
+        if let Some(ple) = self.model.ple.as_mut() {
+            ple.reset();
+        }
+        for layer in &mut self.model.layers {
+            match &mut layer.attn {
+                AttnKind::Gdn(g) => g.reset(),
+                AttnKind::Qsa(q) => q.reset(),
+            }
+            layer.moe.prefetch_gate.forget();
+        }
+    }
+
+    fn embed_token(&self, token: u32) -> Vec<f32> {
+        let emb = self
+            .model
+            .embed
+            .as_ref()
+            .expect("embed_token called on non-first Qwen4 stage")
+            .as_slice();
+        let h = self.model.manifest.hidden_size;
+        let hc = self.model.manifest.hc_count;
+        let tid = token as usize;
+        assert!(
+            tid < self.model.manifest.vocab_size,
+            "token id {tid} out of vocab"
+        );
+        let row = &emb[tid * h..(tid + 1) * h];
+        let mut out = vec![0.0f32; hc * h];
+        for c in 0..hc {
+            let base = c * h;
+            for d in 0..h {
+                out[base + d] = bf16::from_bits(row[d]).to_f32();
+            }
+        }
+        out
+    }
+
+    fn forward_layers(&mut self, hidden: Vec<f32>, pos: usize, token: Option<u32>) -> Vec<f32> {
+        self.forward_one_token_impl(hidden, pos, token)
+    }
+
+    fn forward_layers_batch(&mut self, hidden: Vec<f32>, base: usize, rows: usize) -> Vec<f32> {
+        self.forward_batch_impl(hidden, base, rows, None)
+    }
+
+    fn forward_layers_batch_with_tokens(
+        &mut self,
+        hidden: Vec<f32>,
+        base: usize,
+        rows: usize,
+        tokens: Option<&[u32]>,
+    ) -> Vec<f32> {
+        self.forward_batch_impl(hidden, base, rows, tokens)
+    }
+
+    fn supports_batched_prefill(&self) -> bool {
+        true
+    }
+
+    fn preserve_special_delimiters(&self) -> bool {
+        true
+    }
+
+    fn head_logits(&self, hidden: &[f32]) -> Vec<f32> {
+        let head = self
+            .model
+            .head
+            .as_ref()
+            .expect("head_logits called on non-last Qwen4 stage");
+        let mut t = prof::start();
+        let (final_h, _) = head.mixer.mix(hidden);
+        prof::lap(prof::FINAL_MIX, &mut t);
+        if let Some(ov) = head.ov_head.as_ref() {
+            let ov_logits = ov.logits(&final_h);
+            prof::lap(prof::OV_HEAD, &mut t);
+            if let Some(logits) = ov_logits {
+                return logits;
+            }
+        }
+        let mut logits = vec![0.0f32; head.vocab_size];
+        head.lm_head.forward_vec(&final_h, &mut logits, false);
+        prof::lap(prof::LM_HEAD, &mut t);
+        logits
+    }
+
+    fn prefix_cache_enabled(&self) -> bool {
+        self.prefix_cache.enabled()
+    }
+
+    fn restore_prefix(&mut self, key: u64) -> Option<usize> {
+        let snap = self.prefix_cache.take(key)?;
+        let restored_pos = snap.pos;
+        if self.restore_state(&snap).is_ok() {
+            self.prefix_cache.insert(key, snap);
+            Some(restored_pos)
+        } else {
+            None
+        }
+    }
+
+    fn cache_prefix(&mut self, key: u64) {
+        if self.prefix_cache.enabled() {
+            let snap = self.snapshot_state();
+            self.prefix_cache.insert(key, snap);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn qwen4_35b_manifest() -> Qwen4Manifest {
+        let mut layer_types = Vec::with_capacity(40);
+        for i in 0..40 {
+            layer_types.push(if i % 4 == 3 {
+                "full_attention".to_string()
+            } else {
+                "linear_attention".to_string()
+            });
+        }
+        Qwen4Manifest {
+            arch: "qwen4_moe".into(),
+            num_layers: 40,
+            hidden_size: 2048,
+            vocab_size: 248320,
+            eos_token_ids: vec![248046, 248044],
+            max_position_embeddings: 1_048_576,
+            hc_count: 4,
+            hc_lowrank: 256,
+            rms_norm_eps: 1e-6,
+            full_attention_interval: 4,
+            layer_types,
+            linear_num_key_heads: 16,
+            linear_key_head_dim: 128,
+            linear_num_value_heads: 32,
+            linear_value_head_dim: 128,
+            linear_conv_kernel_dim: 4,
+            num_attention_heads: 16,
+            num_key_value_heads: 2,
+            head_dim: 256,
+            partial_rotary_factor: 0.25,
+            rope_theta: 10_000_000.0,
+            indexer_n_heads: 4,
+            indexer_kv_heads: 1,
+            indexer_head_dim: 128,
+            indexer_budget: 2048,
+            indexer_compress_ratio: 4,
+            num_experts: 256,
+            num_experts_per_tok: 8,
+            moe_intermediate_size: 512,
+            shared_expert_intermediate_size: 512,
+            experts_format: "int4_bin".into(),
+            ple_layer_id: 1,
+            ple_embed_dim: 2048,
+            ple_conv_kernel_size: 4,
+            ple_conv_dilation: 3,
+            ngram_size: 3,
+            heads_per_ngram: 8,
+            has_ple: true,
+        }
+    }
+
+    #[test]
+    fn stage_split_keeps_ple_on_stage0_and_aligns_qsa_blocks() {
+        let m = qwen4_35b_manifest();
+        // 2 stages: [0, 20), [20, 40)
+        assert_eq!(qwen4_layer_split(&m, 0, 2).unwrap(), (0, 20));
+        assert_eq!(qwen4_layer_split(&m, 1, 2).unwrap(), (20, 40));
+
+        // 3 stages: [0, 16), [16, 28), [28, 40) (all multiples of 4, PLE L1 on rank 0)
+        let s3: Vec<_> = (0..3)
+            .map(|r| qwen4_layer_split(&m, r, 3).unwrap())
+            .collect();
+        assert_eq!(s3, vec![(0, 16), (16, 28), (28, 40)]);
+
+        // 4 stages: [0, 12), [12, 24), [24, 32), [32, 40) or even 10-block split
+        let s4: Vec<_> = (0..4)
+            .map(|r| qwen4_layer_split(&m, r, 4).unwrap())
+            .collect();
+        assert_eq!(s4[0].0, 0);
+        assert!(s4[0].1 > m.ple_layer_id);
+        assert_eq!(s4.last().unwrap().1, 40);
+        for w in s4.windows(2) {
+            assert_eq!(w[0].1, w[1].0);
+            assert_eq!(w[0].1 % 4, 0);
+        }
+
+        // Extreme 20 stages (not block-divisible): rank 0 STILL owns layers 0..2 (includes PLE L1!)
+        let s20_0 = qwen4_layer_split(&m, 0, 20).unwrap();
+        assert_eq!(s20_0, (0, 2));
+    }
+
+    #[test]
+    fn multi_rank_max_seq_is_the_same_on_every_rank_regardless_of_ram() {
+        let m = qwen4_35b_manifest();
+        // Two ranks with very different RAM resolve the same window by default.
+        let big = resolve_max_seq(&m, 0, 20, 2, None, None, || Some(24 << 30));
+        let small = resolve_max_seq(&m, 20, 40, 2, None, None, || None);
+        assert_eq!(big, QWEN4_MULTI_RANK_DEFAULT_MAX_SEQ);
+        assert_eq!(small, QWEN4_MULTI_RANK_DEFAULT_MAX_SEQ);
+        // Explicit value wins over env, env wins over the default; all capped at native.
+        assert_eq!(
+            resolve_max_seq(&m, 0, 20, 2, Some(65_536), Some("8192".into()), || None),
+            65_536
+        );
+        assert_eq!(
+            resolve_max_seq(&m, 0, 20, 2, None, Some("8192".into()), || None),
+            8192
+        );
+        assert_eq!(
+            resolve_max_seq(&m, 0, 20, 2, Some(4_000_000), None, || None),
+            1_048_576
+        );
+        // Single rank keeps the RAM-sized window.
+        assert_eq!(
+            resolve_max_seq(&m, 0, 40, 1, None, None, || Some(48 << 30)),
+            1_048_576
+        );
+    }
+
+    #[test]
+    fn recommended_max_seq_scales_past_128k_up_to_1m_native() {
+        let m = qwen4_35b_manifest();
+        // 2-stage split (5 QSA layers = 10,560 B/tok):
+        // With 24 GiB available RAM -> budget 12 GiB -> >1M tokens -> hits full native 1,048,576!
+        let ctx_32g = recommended_max_seq(&m, 0, 20, Some(24 * 1024 * 1024 * 1024));
+        assert_eq!(ctx_32g, 1_048_576);
+
+        // With 10 GiB available RAM -> budget 5 GiB / 10,560 B -> ~508K tokens (> 128K, no artificial cap!)
+        let ctx_16g = recommended_max_seq(&m, 0, 20, Some(10 * 1024 * 1024 * 1024));
+        assert!(ctx_16g >= 450_000, "expected >= 450K, got {ctx_16g}");
+        assert!(ctx_16g <= 1_048_576);
+    }
+}

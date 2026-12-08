@@ -177,6 +177,11 @@ pub struct MmapExpert {
 
 impl MmapExpert {
     pub fn open(path: &Path, dim: usize, inter: usize) -> Result<Self, LoadError> {
+        if dim == 0 || inter == 0 || !dim.is_multiple_of(G) || !inter.is_multiple_of(G) {
+            return Err(LoadError::Manifest(format!(
+                "int4_bin expert dimensions dim={dim}, inter={inter} must be > 0 and multiples of {G}"
+            )));
+        }
         let f = File::open(path)?;
         let len = f.metadata()?.len() as usize;
         let want = 2 * section_bytes(inter, dim) + section_bytes(dim, inter);
@@ -225,6 +230,19 @@ impl MmapExpert {
     #[inline]
     pub fn bin_len(&self) -> usize {
         self.mmap.len()
+    }
+
+    /// Input/output hidden dimension (`dim`) this expert was opened with.
+    #[inline]
+    pub fn dim(&self) -> usize {
+        self.dim
+    }
+
+    /// Raw mapped bytes of this `int4_bin` expert (`w1`, `w3`, `w2` packed
+    /// nibbles + bf16 scales) for tiled multi-token prefill GEMM.
+    #[inline]
+    pub fn raw_bytes(&self) -> &[u8] {
+        &self.mmap
     }
 
     /// This expert's on-disk int4 bin path — for the lookahead prefetch worker to

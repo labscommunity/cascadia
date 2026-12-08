@@ -98,6 +98,11 @@ a given iteration is the scheduler's choice, bounded by `--cb-max-num-seqs` /
 of the batch. Tune with `--cb-cache-size`, `--cb-max-num-seqs`,
 `--cb-max-batched-tokens`, `--cb-dynamic-split-fuse`, `--cb-prefix-caching`
 (zeros/unset keep ov-genai defaults).
+With `--cb-dynamic-split-fuse false`, prompts longer than
+`--cb-max-batched-tokens` (OpenVINO's 256 when unset; counted after the chat
+template) are refused up front
+(HTTP 413), and after any failed scheduler iteration the worker rebuilds the
+pipeline; only 3 failed rebuilds in a row make it refuse work until restarted.
 
 Device note: paged attention is a CPU/GPU-plugin capability. On NPU,
 ov-genai serves the static NPUW pipeline — `--cb` will fail at compile

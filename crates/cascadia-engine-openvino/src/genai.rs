@@ -28,6 +28,12 @@ use cascadia_types::{
 use futures::stream;
 use tracing::{info, warn};
 
+/// GenAI 2026.5's `GenerationConfig::validate()` rejects more draft tokens per
+/// round, at generate time; refuse them at load on every SDK instead (older ones
+/// drafted that many, which never pays off). Only with a draft model: without
+/// one `--spec-k` is ignored.
+const MAX_SPECULATIVE_K: u32 = 100;
+
 #[derive(Default)]
 pub struct OvGenaiBuilder {
     pub model_path: String,
@@ -223,6 +229,13 @@ impl Builder for OvGenaiBuilder {
                     .into(),
             ));
         }
+        if self.draft_model_path.is_some() && self.speculative_k > MAX_SPECULATIVE_K {
+            return Err(EngineError::InvalidConfig(format!(
+                "--spec-k {} is above the limit of {MAX_SPECULATIVE_K} draft tokens per round \
+                 (GenerationConfig.num_assistant_tokens)",
+                self.speculative_k
+            )));
+        }
         if self.continuous_batching.is_some()
             && (self.draft_model_path.is_some() || self.prompt_lookup_ngram > 0)
         {
@@ -340,16 +353,40 @@ impl Builder for OvGenaiBuilder {
             0 => default_prompt_token_limit(&self.device, &self.model_path, &self.ov_properties),
             n => n,
         };
+        // The CB engine rebuilds its pipeline from the same plugin config.
+        let plugin = self.build_plugin_config();
         if let Some(pipe) = self.cb_pipe {
+            let sched = self.continuous_batching.clone().unwrap_or_default();
+            let batch_token_cap = cb_batch_token_cap(&sched);
+            let cb_limit = cb_prompt_token_limit(prompt_token_limit, batch_token_cap);
+            if cb_limit != prompt_token_limit {
+                warn!(
+                    limit = cb_limit,
+                    model_limit = prompt_token_limit,
+                    max_batched_tokens = sched.max_num_batched_tokens,
+                    "ov-genai cb: prompt limit lowered to the scheduler batch size \
+                     (--cb-max-batched-tokens, or OpenVINO's 256 when unset) because \
+                     --cb-dynamic-split-fuse is off; a longer prompt fails the scheduler \
+                     iteration, so it is refused up front instead"
+                );
+            }
+            let (model_path, device) = (self.model_path.clone(), self.device.clone());
+            let rebuild: CbPipeFactory = Box::new(move || {
+                CbPipeline::new(&model_path, &device, &sched, &plugin)
+                    .map(|p| Box::new(p) as Box<dyn CbPipe>)
+            });
             return Ok(Box::new(OvGenaiCbEngine {
                 active: Vec::new(),
-                pipe: Box::new(pipe),
+                pipe: CbPipeSlot::Ready(Box::new(pipe)),
+                rebuild,
                 prompt_pretemplated: self.prompt_pretemplated,
-                prompt_token_limit,
+                prompt_token_limit: cb_limit,
+                batch_token_cap,
                 next_request_id: 0,
                 max_tokens_default: 256,
                 idle_steps: 0,
                 step_failures: 0,
+                rebuild_failures: 0,
             }));
         }
         let pipe = self.pipe.ok_or(EngineError::NotLoaded)?;
@@ -401,6 +438,36 @@ fn default_prompt_token_limit(device: &str, model_path: &str, props: &[(String, 
         .and_then(|c| window(c).or_else(|| window(c.get("text_config")?)))
         .and_then(|n| u32::try_from(n).ok())
         .unwrap_or(0)
+}
+
+/// The CB engine's prompt limit. With dynamic split-fuse off, OpenVINO cannot split a
+/// prefill across scheduler iterations: a prompt longer than `max_num_batched_tokens`
+/// fails the whole iteration ("Sequence length (N) is longer than max number of tokens
+/// in batch"), and GenAI 2026.5 then keeps failing every later request on that
+/// pipeline. Refuse such prompts at submit with the usual 413 instead. 0 means no limit.
+fn cb_prompt_token_limit(limit: u32, batch_token_cap: u32) -> u32 {
+    match (limit, batch_token_cap) {
+        (n, 0) | (0, n) => n,
+        (n, cap) => n.min(cap),
+    }
+}
+
+/// OpenVINO GenAI's own `max_num_batched_tokens`, used when ours is 0 (the shim then
+/// leaves the SDK default in place). 2026.5 `scheduler_config.hpp`: 256.
+const OV_DEFAULT_MAX_NUM_BATCHED_TOKENS: u64 = 256;
+
+/// The most prompt tokens one scheduler iteration accepts: `max_num_batched_tokens`
+/// (or OpenVINO's default when unset) when dynamic split-fuse is off, else 0 (no cap;
+/// the prefill is split).
+fn cb_batch_token_cap(sched: &CbSchedulerConfig) -> u32 {
+    if sched.dynamic_split_fuse != Some(false) {
+        return 0;
+    }
+    let tokens = match sched.max_num_batched_tokens {
+        0 => OV_DEFAULT_MAX_NUM_BATCHED_TOKENS,
+        n => n,
+    };
+    u32::try_from(tokens).unwrap_or(u32::MAX)
 }
 
 /// The `PromptTooLong` message for a prompt over `limit` tokens; None when it fits or
@@ -610,11 +677,13 @@ const WARMUP_MAX_STEPS: usize = 64;
 /// far beyond any supported context, while still terminating.
 const MAX_IDLE_STEPS: u32 = 2048;
 
-/// Consecutive `pipe.step()` failures after which the CB pipeline is treated as
-/// unusable and new work is refused at `submit()`. Low, because a scheduler
-/// iteration failing repeatedly means the device or the paged-attention cache
-/// is gone, not that one request was unlucky.
-const MAX_STEP_FAILURES: u32 = 3;
+/// Consecutive failed pipeline rebuilds after which the CB engine gives up and
+/// refuses new work at `submit()` until the worker restarts. Counts rebuilds,
+/// not failed steps: a step can fail because of what one request sent, and a
+/// successful rebuild recovers from that, so counting steps would let a few
+/// bad requests in a row disable the worker. A rebuild that keeps failing means
+/// the device or its memory is gone.
+const MAX_REBUILD_FAILURES: u32 = 3;
 
 /// The slice of [`CbPipeline`] the continuous-batching engine actually uses.
 ///
@@ -631,7 +700,22 @@ trait CbPipe: Send {
         cfg: &GenConfig,
     ) -> Result<Box<dyn CbReq>, OvError>;
     fn step(&self) -> Result<(), OvError>;
-    fn count_tokens(&self, text: &str) -> Option<u32>;
+    /// The tokens `add_request` hands the scheduler for `text`: with
+    /// `apply_chat_template`, the rendered template's.
+    fn count_tokens(&self, text: &str, apply_chat_template: bool) -> Option<u32>;
+}
+
+/// Builds a fresh CB pipeline from the model path, device, scheduler and plugin
+/// config the engine was loaded with. The engine calls it after a failed scheduler
+/// iteration: GenAI 2026.5 has no reset on `ContinuousBatchingPipeline`, and a
+/// pipeline that failed one iteration keeps failing every later request.
+type CbPipeFactory = Box<dyn FnMut() -> Result<Box<dyn CbPipe>, OvError> + Send>;
+
+/// The CB engine's pipeline: ready to serve, or gone (a rebuild failed, or is under
+/// way) with the reason new work is refused.
+enum CbPipeSlot {
+    Ready(Box<dyn CbPipe>),
+    Unusable(String),
 }
 
 /// One enrolled request, as the engine sees it.
@@ -654,8 +738,8 @@ impl CbPipe for CbPipeline {
     fn step(&self) -> Result<(), OvError> {
         CbPipeline::step(self)
     }
-    fn count_tokens(&self, text: &str) -> Option<u32> {
-        CbPipeline::count_tokens(self, text)
+    fn count_tokens(&self, text: &str, apply_chat_template: bool) -> Option<u32> {
+        CbPipeline::count_request_tokens(self, text, apply_chat_template)
     }
 }
 
@@ -695,16 +779,63 @@ struct ActiveCbTask {
 /// no-progress guard relies on that distinction.
 pub struct OvGenaiCbEngine {
     active: Vec<ActiveCbTask>,
-    pipe: Box<dyn CbPipe>,
+    pipe: CbPipeSlot,
+    /// Replaces `pipe` after a failed scheduler iteration.
+    rebuild: CbPipeFactory,
     prompt_pretemplated: bool,
     prompt_token_limit: u32,
+    /// `max_num_batched_tokens` when split-fuse is off (a longer prompt fails
+    /// the scheduler iteration), else 0.
+    batch_token_cap: u32,
     next_request_id: u64,
     max_tokens_default: u32,
     /// Consecutive iterations in which the whole batch produced nothing.
     idle_steps: u32,
-    /// Consecutive `pipe.step()` failures. Past MAX_STEP_FAILURES the pipeline
-    /// is treated as unusable and `submit()` stops admitting work.
+    /// Consecutive `pipe.step()` failures, for the logs; each one rebuilds the
+    /// pipeline.
     step_failures: u32,
+    /// Consecutive failed rebuilds. At MAX_REBUILD_FAILURES the engine stops
+    /// retrying and `submit()` refuses work until the worker restarts.
+    rebuild_failures: u32,
+}
+
+impl OvGenaiCbEngine {
+    /// Swaps the failed pipeline for a fresh one. The old one is dropped first so
+    /// two KV caches never coexist; every handle on it is already gone (the
+    /// failed step drained `active`). A failed rebuild leaves the slot unusable;
+    /// `submit()` retries it until MAX_REBUILD_FAILURES in a row.
+    ///
+    /// Rebuilds are bounded by the request rate: one runs only after a step
+    /// fails (a step runs only with a request in flight) or when a request
+    /// arrives at an unusable slot, so a client sending bad requests costs a
+    /// rebuild per request, never a loop.
+    fn rebuild_pipe(&mut self) {
+        self.pipe = CbPipeSlot::Unusable("cb pipeline rebuild did not finish".into());
+        let started = Instant::now();
+        match (self.rebuild)() {
+            Ok(pipe) => {
+                warn!(
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    consecutive_step_failures = self.step_failures,
+                    "cb pipeline rebuilt after a failed scheduler iteration"
+                );
+                self.rebuild_failures = 0;
+                self.pipe = CbPipeSlot::Ready(pipe);
+            }
+            Err(err) => {
+                self.rebuild_failures += 1;
+                warn!(
+                    error = %err,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    consecutive = self.rebuild_failures,
+                    "cb pipeline rebuild failed"
+                );
+                self.pipe = CbPipeSlot::Unusable(format!(
+                    "rebuild after a failed scheduler iteration failed: {err}"
+                ));
+            }
+        }
+    }
 }
 
 impl Engine for OvGenaiCbEngine {
@@ -718,8 +849,12 @@ impl Engine for OvGenaiCbEngine {
             /*enable_thinking*/ false,
             &SamplingParams::default(),
         );
+        let CbPipeSlot::Ready(pipe) = &self.pipe else {
+            warn!("ov-genai cb warmup skipped: pipeline unusable");
+            return;
+        };
         // u64::MAX cannot collide with the sequential request-id counter.
-        match self.pipe.add_request(u64::MAX, "Hi", &cfg) {
+        match pipe.add_request(u64::MAX, "Hi", &cfg) {
             Ok(mut handle) => {
                 // Only a terminal status means the pipeline actually served a
                 // request. Reporting "ok" after a failed step told operators
@@ -727,7 +862,7 @@ impl Engine for OvGenaiCbEngine {
                 // native OV message that says why.
                 let mut reached_terminal = false;
                 for _ in 0..WARMUP_MAX_STEPS {
-                    if let Err(err) = self.pipe.step() {
+                    if let Err(err) = pipe.step() {
                         warn!(error = %err, "cb warmup step failed");
                         break;
                     }
@@ -770,18 +905,27 @@ impl Engine for OvGenaiCbEngine {
         if self.active.iter().any(|t| t.task_id == task.task_id) {
             return Ok(());
         }
-        // A pipeline that has failed every recent scheduler iteration will fail
-        // this request too. Admitting it means paying add_request and a step
-        // before returning the same 503, forever, with nothing distinguishing a
-        // transient hiccup from a dead device. Refuse up front instead; a
-        // single successful step clears this.
-        if self.step_failures >= MAX_STEP_FAILURES {
-            return Err(EngineError::Backend(format!(
-                "cb pipeline unusable: {} consecutive scheduler iterations failed; \
-                 restart the worker",
-                self.step_failures
-            )));
+        // A failed rebuild left no pipeline: retry it for this request, until
+        // MAX_REBUILD_FAILURES in a row say the device is gone. Then refuse up
+        // front rather than pay a rebuild per request forever.
+        if matches!(self.pipe, CbPipeSlot::Unusable(_))
+            && self.rebuild_failures < MAX_REBUILD_FAILURES
+        {
+            self.rebuild_pipe();
         }
+        let pipe = match &self.pipe {
+            CbPipeSlot::Ready(pipe) => pipe,
+            CbPipeSlot::Unusable(reason) => {
+                let next = if self.rebuild_failures >= MAX_REBUILD_FAILURES {
+                    "restart the worker"
+                } else {
+                    "retrying on the next request"
+                };
+                return Err(EngineError::Backend(format!(
+                    "cb pipeline unusable: {reason}; {next}"
+                )));
+            }
+        };
         if self.active.len() >= crate::dist_spec::MAX_PENDING_TASKS {
             tracing::warn!(
                 queued = self.active.len(),
@@ -793,7 +937,21 @@ impl Engine for OvGenaiCbEngine {
                 cap: crate::dist_spec::MAX_PENDING_TASKS,
             });
         }
-        let prompt_tokens = self.pipe.count_tokens(&task.prompt);
+        // Count what add_request will hand the scheduler: the shim renders the
+        // chat template itself unless the API already did, and the batch cap
+        // applies to the rendered length.
+        let prompt_tokens = pipe.count_tokens(&task.prompt, !self.prompt_pretemplated);
+        // No count means the tokenizer failed (the real pipeline always has
+        // one), and add_request encodes with the same tokenizer. Without a count
+        // the batch cap cannot be checked, and a prompt over it would fail the
+        // iteration and cost a rebuild, so refuse.
+        if prompt_tokens.is_none() && self.batch_token_cap > 0 {
+            return Err(EngineError::Backend(format!(
+                "cb: could not count the prompt's tokens, and with --cb-dynamic-split-fuse \
+                 false a prompt over --cb-max-batched-tokens ({}) fails the batch",
+                self.batch_token_cap
+            )));
+        }
         refuse_over_limit(&task.task_id, prompt_tokens, self.prompt_token_limit)?;
         let max_tokens = if task.max_tokens > 0 {
             task.max_tokens
@@ -811,8 +969,7 @@ impl Engine for OvGenaiCbEngine {
         );
         let request_id = self.next_request_id;
         self.next_request_id = self.next_request_id.wrapping_add(1);
-        let handle = self
-            .pipe
+        let handle = pipe
             .add_request(request_id, &task.prompt, &cfg)
             .map_err(map_ov_err)?;
         self.active.push(ActiveCbTask {
@@ -843,11 +1000,20 @@ impl Engine for OvGenaiCbEngine {
         if self.active.is_empty() {
             return Ok(Vec::new());
         }
-        if let Err(err) = self.pipe.step() {
+        let stepped = match &self.pipe {
+            CbPipeSlot::Ready(pipe) => pipe.step(),
+            // Unreachable while submit refuses work on an unusable slot; fail
+            // anything in flight rather than step a dropped pipeline.
+            CbPipeSlot::Unusable(reason) => Err(OvError::Native(reason.clone())),
+        };
+        if let Err(err) = stepped {
             // A failed scheduler iteration poisons every in-flight request:
             // fail them all explicitly rather than spinning on a broken batch.
             // Each drained task still gets its own error chunk — that per-task
             // routing is why this returns Ok rather than an engine-level Err.
+            // On GenAI 2026.5 it also poisons the pipeline itself (every later
+            // request fails with the same error), so rebuild it once the
+            // in-flight handles are gone (see rebuild_pipe for the bound).
             self.step_failures += 1;
             warn!(
                 error = %err,
@@ -863,6 +1029,9 @@ impl Engine for OvGenaiCbEngine {
                     (t.task_id, chunk)
                 })
                 .collect();
+            if matches!(self.pipe, CbPipeSlot::Ready(_)) {
+                self.rebuild_pipe();
+            }
             return Ok(failed);
         }
         self.step_failures = 0;
@@ -1031,7 +1200,7 @@ fn build_gen_config(
     prompt_pretemplated: bool,
     max_tokens: u32,
     temperature: f32,
-    enable_thinking: bool,
+    _enable_thinking: bool,
     sampling: &SamplingParams,
 ) -> GenConfig {
     let do_sample = temperature > 0.0;
@@ -1041,11 +1210,10 @@ fn build_gen_config(
         temperature: if do_sample { temperature } else { 0.0 },
         num_assistant_tokens: 0,
         max_ngram_size: 0,
-        // Hybrid: only when the API rendered the template for us — i.e. a
-        // template loaded AND this request is thinking-OFF — do we tell
-        // ov-genai to skip its own apply. Thinking-ON keeps ov-genai's
-        // native templating (the legacy join the API emitted), untouched.
-        skip_chat_template: prompt_pretemplated && !enable_thinking,
+        // When the API rendered the chat template (both thinking-ON and
+        // thinking-OFF, preserving system prompt, multi-turn history, and
+        // tools), tell ov-genai to skip its own single-turn template apply.
+        skip_chat_template: prompt_pretemplated,
         // OpenAI sampling knobs (#14). top_p/top_k take effect in the
         // sampling regime (do_sample, i.e. temperature > 0); penalties and
         // seed are forwarded regardless.
@@ -1130,6 +1298,19 @@ mod tests {
         /// Returned once a request's script runs out.
         default_read: Option<CbRead>,
         step_fails: bool,
+        /// Steps that fail before `step_fails` applies again.
+        fail_next_steps: u32,
+        /// Rebuilds that fail before the factory succeeds again.
+        rebuild_fails_left: u32,
+        rebuilds: usize,
+        /// MockPipes alive now, and the most ever alive at once.
+        live_pipes: usize,
+        max_live_pipes: usize,
+        /// What `count_tokens` reports with the chat template applied; falls
+        /// back to `prompt_tokens` when unset.
+        templated_tokens: Option<u32>,
+        /// Makes `count_tokens` report no count.
+        count_none: bool,
         /// What `count_tokens` reports; 7 when unset.
         prompt_tokens: Option<u32>,
         steps: usize,
@@ -1168,14 +1349,45 @@ mod tests {
         fn step(&self) -> Result<(), OvError> {
             let mut st = self.st.lock().unwrap();
             st.steps += 1;
+            if st.fail_next_steps > 0 {
+                st.fail_next_steps -= 1;
+                return Err(OvError::Native("mock step failure".into()));
+            }
             if st.step_fails {
                 Err(OvError::Native("mock step failure".into()))
             } else {
                 Ok(())
             }
         }
-        fn count_tokens(&self, _text: &str) -> Option<u32> {
-            Some(self.st.lock().unwrap().prompt_tokens.unwrap_or(7))
+        fn count_tokens(&self, _text: &str, apply_chat_template: bool) -> Option<u32> {
+            let st = self.st.lock().unwrap();
+            if st.count_none {
+                return None;
+            }
+            let raw = st.prompt_tokens.unwrap_or(7);
+            Some(if apply_chat_template {
+                st.templated_tokens.unwrap_or(raw)
+            } else {
+                raw
+            })
+        }
+    }
+
+    impl MockPipe {
+        fn new(st: &Arc<Mutex<MockState>>) -> Self {
+            let mut g = st.lock().unwrap();
+            g.live_pipes += 1;
+            g.max_live_pipes = g.max_live_pipes.max(g.live_pipes);
+            Self { st: st.clone() }
+        }
+    }
+
+    impl Drop for MockPipe {
+        fn drop(&mut self) {
+            // Poison-tolerant: a panicking test drops the engine while
+            // unwinding, and a second panic here would abort the whole run.
+            let mut g = self.st.lock().unwrap_or_else(|e| e.into_inner());
+            g.live_pipes -= 1;
         }
     }
 
@@ -1215,13 +1427,31 @@ mod tests {
     fn mock_engine(st: &Arc<Mutex<MockState>>) -> OvGenaiCbEngine {
         OvGenaiCbEngine {
             active: Vec::new(),
-            pipe: Box::new(MockPipe { st: st.clone() }),
+            pipe: CbPipeSlot::Ready(Box::new(MockPipe::new(st))),
+            rebuild: {
+                let st = st.clone();
+                Box::new(move || {
+                    let fails = {
+                        let mut g = st.lock().unwrap();
+                        g.rebuilds += 1;
+                        let fails = g.rebuild_fails_left > 0;
+                        g.rebuild_fails_left = g.rebuild_fails_left.saturating_sub(1);
+                        fails
+                    };
+                    if fails {
+                        return Err(OvError::Native("mock rebuild failure".into()));
+                    }
+                    Ok(Box::new(MockPipe::new(&st)) as Box<dyn CbPipe>)
+                })
+            },
             prompt_pretemplated: false,
             prompt_token_limit: 0,
+            batch_token_cap: 0,
             next_request_id: 0,
             max_tokens_default: 256,
             idle_steps: 0,
             step_failures: 0,
+            rebuild_failures: 0,
         }
     }
 
@@ -1613,21 +1843,220 @@ mod tests {
         assert!(e.active.is_empty());
     }
 
-    /// ...and once it keeps failing, stop admitting work onto a dead pipeline
-    /// instead of 503-ing every new request forever.
+    /// GenAI 2026.5 keeps failing every request on a pipeline whose scheduler
+    /// iteration failed once, so the engine rebuilds it: the in-flight request
+    /// still fails, the next one is served by the new pipeline, and the old
+    /// pipeline is gone before the new one is built (no second KV cache).
     #[test]
-    fn cb_submit_refuses_work_after_repeated_step_failures() {
+    fn cb_step_failure_rebuilds_the_pipeline_and_the_next_request_succeeds() {
         let st = Arc::new(Mutex::new(MockState {
-            step_fails: true,
+            fail_next_steps: 1,
             ..Default::default()
         }));
         let mut e = mock_engine(&st);
-        for i in 0..MAX_STEP_FAILURES {
-            e.submit(task(&format!("t{i}"), 8)).unwrap();
-            let _ = e.step().unwrap();
+        e.submit(task("t1", 8)).unwrap();
+        let out = e.step().unwrap();
+        assert_eq!(out.len(), 1);
+        assert!(out[0].1.error.is_some() && out[0].1.is_final, "{out:?}");
+
+        {
+            let g = st.lock().unwrap();
+            assert_eq!(g.rebuilds, 1, "a failed step must rebuild the pipeline");
+            assert_eq!(g.live_pipes, 1, "the old pipeline must be dropped");
+            assert_eq!(g.max_live_pipes, 1, "dropped before the new one is built");
         }
-        let err = e.submit(task("late", 8)).expect_err("must refuse");
-        assert!(matches!(err, EngineError::Backend(_)), "{err:?}");
+
+        st.lock()
+            .unwrap()
+            .reads
+            .push(VecDeque::from(vec![Ok(read_of(
+                CbStatus::Finished,
+                2,
+                "hi",
+                CbFinish::Stop,
+            ))]));
+        e.submit(task("t2", 8)).unwrap();
+        let out = e.step().unwrap();
+        assert_eq!(out.len(), 1);
+        assert!(out[0].1.error.is_none(), "{out:?}");
+        assert_eq!(out[0].1.text, "hi");
+        assert_eq!(e.step_failures, 0, "a good step clears the failure count");
+    }
+
+    /// A rebuild that fails leaves no pipeline: the next request retries it,
+    /// and after MAX_REBUILD_FAILURES failed rebuilds in a row the engine
+    /// refuses work with the "restart the worker" error and stops rebuilding,
+    /// rather than panicking or touching the dropped pipeline.
+    #[test]
+    fn cb_failed_rebuilds_refuse_new_work_after_the_cap() {
+        let st = Arc::new(Mutex::new(MockState {
+            fail_next_steps: 1,
+            rebuild_fails_left: u32::MAX,
+            ..Default::default()
+        }));
+        let mut e = mock_engine(&st);
+        e.submit(task("t1", 8)).unwrap();
+        let out = e.step().unwrap();
+        assert!(out[0].1.error.is_some());
+        assert_eq!(st.lock().unwrap().live_pipes, 0, "failed pipeline dropped");
+        assert_eq!(st.lock().unwrap().rebuilds, 1);
+
+        // Retries at submit until the cap; each refusal names the reason.
+        for want in 2..=MAX_REBUILD_FAILURES {
+            let err = e
+                .submit(task("t2", 8))
+                .expect_err("no pipeline to serve it");
+            assert!(matches!(err, EngineError::Backend(_)), "{err:?}");
+            assert!(err.to_string().contains("unusable"), "{err}");
+            assert_eq!(st.lock().unwrap().rebuilds, want as usize);
+        }
+        let err = e.submit(task("t3", 8)).expect_err("must refuse");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("unusable") && msg.contains("restart the worker"),
+            "{msg}"
+        );
+        assert_eq!(
+            st.lock().unwrap().rebuilds,
+            MAX_REBUILD_FAILURES as usize,
+            "no rebuild past the cap"
+        );
+        assert!(e.step().unwrap().is_empty(), "nothing left in flight");
+    }
+
+    /// One failed rebuild is not fatal: the next request rebuilds and is served.
+    #[test]
+    fn cb_submit_retries_a_failed_rebuild() {
+        let st = Arc::new(Mutex::new(MockState {
+            fail_next_steps: 1,
+            rebuild_fails_left: 1,
+            ..Default::default()
+        }));
+        let mut e = mock_engine(&st);
+        e.submit(task("t1", 8)).unwrap();
+        let _ = e.step().unwrap();
+        st.lock().unwrap().default_read =
+            Some(read_of(CbStatus::Finished, 2, "hi", CbFinish::Stop));
+        e.submit(task("t2", 8)).expect("rebuilt at submit");
+        assert_eq!(st.lock().unwrap().rebuilds, 2);
+        let out = e.step().unwrap();
+        assert!(out[0].1.error.is_none(), "{out:?}");
+        assert_eq!(e.rebuild_failures, 0);
+    }
+
+    /// A step can fail because of what one request sent. As long as the
+    /// pipeline rebuilds, any number of such failures in a row must not
+    /// disable the worker: the next good request is served.
+    #[test]
+    fn cb_request_caused_step_failures_never_disable_the_worker() {
+        let rounds = MAX_REBUILD_FAILURES + 2;
+        let st = Arc::new(Mutex::new(MockState {
+            fail_next_steps: rounds,
+            ..Default::default()
+        }));
+        let mut e = mock_engine(&st);
+        for i in 0..rounds {
+            e.submit(task(&format!("bad{i}"), 8))
+                .expect("a rebuilt pipeline admits work");
+            let out = e.step().unwrap();
+            assert!(out[0].1.error.is_some(), "{out:?}");
+        }
+        assert_eq!(st.lock().unwrap().rebuilds, rounds as usize);
+        st.lock().unwrap().default_read =
+            Some(read_of(CbStatus::Finished, 2, "hi", CbFinish::Stop));
+        e.submit(task("good", 8)).expect("still serving");
+        let out = e.step().unwrap();
+        assert!(out[0].1.error.is_none(), "{out:?}");
+        assert_eq!(out[0].1.text, "hi");
+    }
+
+    /// With split-fuse off, a prompt longer than max_num_batched_tokens fails the
+    /// scheduler iteration (and on GenAI 2026.5 the pipeline with it), so the CB
+    /// engine's prompt limit drops to the batch size and such a prompt gets the
+    /// usual PromptTooLong (413). With split-fuse on or unset, nothing changes.
+    #[test]
+    fn cb_prompt_limit_is_capped_by_the_batch_when_split_fuse_is_off() {
+        let off = CbSchedulerConfig {
+            max_num_batched_tokens: 64,
+            dynamic_split_fuse: Some(false),
+            ..Default::default()
+        };
+        let cap = cb_batch_token_cap(&off);
+        assert_eq!(cap, 64);
+        assert_eq!(cb_prompt_token_limit(32768, cap), 64);
+        assert_eq!(cb_prompt_token_limit(0, cap), 64, "no model limit");
+        assert_eq!(cb_prompt_token_limit(40, cap), 40, "lower model limit wins");
+        // No --cb-max-batched-tokens: the shim keeps OpenVINO's 256, which still caps
+        // a prompt when split-fuse is off.
+        let unset = CbSchedulerConfig {
+            max_num_batched_tokens: 0,
+            ..off.clone()
+        };
+        assert_eq!(cb_batch_token_cap(&unset), 256);
+        assert_eq!(cb_prompt_token_limit(2048, cb_batch_token_cap(&unset)), 256);
+        for fuse in [None, Some(true)] {
+            let sched = CbSchedulerConfig {
+                dynamic_split_fuse: fuse,
+                ..off.clone()
+            };
+            assert_eq!(cb_batch_token_cap(&sched), 0, "{fuse:?}");
+            assert_eq!(
+                cb_prompt_token_limit(32768, cb_batch_token_cap(&sched)),
+                32768
+            );
+        }
+
+        let st = Arc::new(Mutex::new(MockState {
+            prompt_tokens: Some(65),
+            ..Default::default()
+        }));
+        let mut e = mock_engine(&st);
+        e.batch_token_cap = cap;
+        e.prompt_token_limit = cb_prompt_token_limit(32768, cap);
+        let err = e
+            .submit(task("long", 8))
+            .expect_err("65 > 64 must be refused");
+        assert!(matches!(err, EngineError::PromptTooLong(_)), "{err:?}");
+        st.lock().unwrap().prompt_tokens = Some(64);
+        e.submit(task("fits", 8)).expect("64 fits");
+    }
+
+    /// The batch cap applies to what the scheduler receives. When the shim
+    /// renders the chat template (the API did not), that is the rendered
+    /// prompt, longer than the raw one: count it, not the raw text.
+    #[test]
+    fn cb_limit_counts_the_rendered_template_when_the_shim_applies_it() {
+        let st = Arc::new(Mutex::new(MockState {
+            prompt_tokens: Some(50),
+            templated_tokens: Some(70),
+            ..Default::default()
+        }));
+        let mut e = mock_engine(&st);
+        e.batch_token_cap = 64;
+        e.prompt_token_limit = 64;
+        e.prompt_pretemplated = false;
+        let err = e
+            .submit(task("raw", 8))
+            .expect_err("70 rendered tokens > 64");
+        assert!(matches!(err, EngineError::PromptTooLong(_)), "{err:?}");
+        e.prompt_pretemplated = true;
+        e.submit(task("pre", 8))
+            .expect("pretemplated: the prompt is sent as is, 50 tokens");
+    }
+
+    /// No count with a batch cap in force: refuse, since an uncounted prompt
+    /// over the cap would fail the batch. Without a cap, admit as before.
+    #[test]
+    fn cb_uncounted_prompt_is_refused_only_under_a_batch_cap() {
+        let st = Arc::new(Mutex::new(MockState {
+            count_none: true,
+            ..Default::default()
+        }));
+        let mut e = mock_engine(&st);
+        e.submit(task("no-cap", 8)).expect("no cap: admitted");
+        e.batch_token_cap = 64;
+        let err = e.submit(task("capped", 8)).expect_err("must refuse");
+        assert!(err.to_string().contains("could not count"), "{err}");
     }
 
     #[test]
@@ -1734,6 +2163,33 @@ mod tests {
         let shard = ShardSpec::single_stage("model", "CPU");
         let res = b.load(shard).await;
         assert!(matches!(res, Err(EngineError::InvalidConfig(_))));
+    }
+
+    #[tokio::test]
+    async fn rejects_spec_k_above_limit() {
+        let mut b = OvGenaiBuilder::new("/missing", "CPU").with_draft("/draft/missing", "CPU", 101);
+        let err = b
+            .load(ShardSpec::single_stage("model", "CPU"))
+            .await
+            .err()
+            .expect("must reject");
+        let msg = err.to_string();
+        assert!(
+            matches!(err, EngineError::InvalidConfig(_))
+                && msg.contains("--spec-k 101")
+                && msg.contains("100"),
+            "{msg}"
+        );
+
+        // At the limit, or with no draft model to use it, it passes this check and fails later
+        // on the missing model.
+        let mut b = OvGenaiBuilder::new("/missing", "CPU").with_draft("/draft/missing", "CPU", 100);
+        let res = b.load(ShardSpec::single_stage("model", "CPU")).await;
+        assert!(matches!(res, Err(EngineError::ModelNotFound(_))));
+        let mut b = OvGenaiBuilder::new("/missing", "CPU");
+        b.speculative_k = 101;
+        let res = b.load(ShardSpec::single_stage("model", "CPU")).await;
+        assert!(matches!(res, Err(EngineError::ModelNotFound(_))));
     }
 
     #[tokio::test]
@@ -1866,5 +2322,16 @@ mod tests {
             assert!(err.contains("staged tree"), "{err}");
             assert!(err.contains(&format!("--engine {engine}")), "{err}");
         }
+    }
+
+    #[test]
+    fn build_gen_config_skips_chat_template_when_pretemplated_even_with_thinking() {
+        let sampling = SamplingParams::default();
+        let cfg_think = build_gen_config(0, 0, true, 128, 0.0, true, &sampling);
+        assert!(cfg_think.skip_chat_template);
+        let cfg_nothink = build_gen_config(0, 0, true, 128, 0.0, false, &sampling);
+        assert!(cfg_nothink.skip_chat_template);
+        let cfg_raw = build_gen_config(0, 0, false, 128, 0.0, true, &sampling);
+        assert!(!cfg_raw.skip_chat_template);
     }
 }

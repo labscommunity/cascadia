@@ -34,7 +34,7 @@
 # │ missing paths, so a plain HEAD proves nothing).                            │
 # │ Other versions, without touching this file:                                │
 # │   • workflow_dispatch input `ov_version` builds that SDK instead (e.g. a   │
-# │     beta such as 2026.5.0.0beta1); its bundles are named …-ov<version>.…   │
+# │     beta such as <version>beta1); its bundles are named …-ov<version>.…    │
 # │   • repository variable OV_EXTRA_VERSIONS (comma-separated) adds those     │
 # │     variants to every automatic release, next to the default bundles.     │
 # │   • `dry_run` builds the bundles as workflow artifacts and never touches a │
@@ -56,7 +56,7 @@ on:
         required: true
         type: string
       ov_version:
-        description: "OpenVINO GenAI SDK version to bundle instead of OV_VERSION (e.g. 2026.5.0.0beta1)."
+        description: "OpenVINO GenAI SDK version to bundle instead of OV_VERSION (e.g. a beta, <version>beta1)."
         required: false
         type: string
         default: ""
@@ -73,7 +73,7 @@ on:
         type: string
         default: ""
       ov_version:
-        description: "OpenVINO GenAI SDK version to bundle instead of the pinned stable (e.g. 2026.5.0.0beta1). Empty = OV_VERSION."
+        description: "OpenVINO GenAI SDK version to bundle instead of the pinned stable (e.g. a beta, <version>beta1). Empty = OV_VERSION."
         required: false
         type: string
         default: ""
@@ -99,7 +99,7 @@ env:
   # release validated on the fleet (single source of truth — see the banner
   # above; scripts/ov_sdk.py turns it into the per-OS archive URLs). Keep
   # ci.yml's OV_VERSION identical; its pin-consistency step enforces it.
-  OV_VERSION: "2026.4.1.0"
+  OV_VERSION: "2026.5.0.0"
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
 
@@ -138,7 +138,7 @@ jobs:
             # Shape check: the value reaches shell steps below (via env) and
             # file names, so it must be a plain archive version string.
             if ! printf '%s' "$v" | grep -Eq '^[0-9]{4}\.[0-9]+(\.[0-9]+){0,2}[0-9A-Za-z.]*$'; then
-              echo "::error::not an OpenVINO GenAI archive version: '$v' (want e.g. 2026.4.1.0 or 2026.5.0.0beta1)"
+              echo "::error::not an OpenVINO GenAI archive version: '$v' (want e.g. 2026.5.0.0, <version>beta1 or <version>.devYYYYMMDD)"
               exit 1
             fi
             case " ${versions[*]:-} " in *" $v "*) ;; *) versions+=("$v") ;; esac

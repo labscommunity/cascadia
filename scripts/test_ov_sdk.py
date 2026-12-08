@@ -53,6 +53,19 @@ class Candidates(unittest.TestCase):
             f"{P}/2026.2/linux/openvino_genai_ubuntu22_2026.2.0.0_x86_64.tar.gz",
         )
 
+    def test_2026_5_pin_archive_names(self):
+        self.assertEqual(
+            ov_sdk.candidate_urls("2026.5.0.0", "linux", "ubuntu22"),
+            [
+                f"{P}/2026.5/linux/openvino_genai_ubuntu22_2026.5.0.0_x86_64.tar.gz",
+                f"{P}/2026.5.0.0/linux/openvino_genai_ubuntu22_2026.5.0.0_x86_64.tar.gz",
+            ],
+        )
+        self.assertEqual(
+            ov_sdk.candidate_urls("2026.5.0.0", "windows", None)[0],
+            f"{P}/2026.5/windows/openvino_genai_windows_2026.5.0.0_x86_64.zip",
+        )
+
     def test_beta_lives_under_beta_with_the_full_version(self):
         self.assertEqual(
             ov_sdk.candidate_urls("2026.5.0.0beta1", "windows", None),

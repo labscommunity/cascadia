@@ -1,0 +1,695 @@
+//! Qwen4-35B-A3B MoE block: 256 routed experts (top-8 softmax + renorm) +
+//! 1 sigmoid-gated shared expert.
+//!
+//! Routed `MmapExpert` files stay memory-mapped on disk (~4.5 bits/param).
+//! Both single-token decode and batched prefill run through `qlinear::int4_gemv_raw`
+//! / `int4_gemm_raw` (AVX-512 / AVX2+FMA / scalar) so:
+//! - Batched prefill groups tokens by expert id and runs tiled multi-token GEMM
+//!   directly over each active expert's mmap bytes (reading each expert ONCE for
+//!   the whole batch instead of once per token hit).
+//! - Single-token decode and batched prefill are 100% **bit-exact**.
+//! - Shared expert projections use `QLinear` (INT4 group-32 on real models,
+//!   BF16 on tiny fixtures), while the tiny router and `shared_expert_gate`
+//!   stay BF16 to preserve exact routing decisions.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use rayon::prelude::*;
+
+use crate::dsv4::expert_mmap::MmapExpert;
+use crate::dsv4::math::{dot_bf16w, to_bf16};
+use crate::glm::ffn::{swiglu, swiglu_f32w};
+
+use super::math::sigmoid;
+use super::prof;
+use super::qlinear::{int4_gemm_raw, Int4Act, QLinear, INT4_GROUP_SIZE};
+
+#[inline]
+fn ffn_silu(x: f32) -> f32 {
+    x / (1.0 + (-x).exp())
+}
+
+#[inline]
+fn int4_section_bytes(out_dim: usize, in_dim: usize) -> (usize, usize) {
+    let packed = out_dim * in_dim / 2;
+    let scales = out_dim * (in_dim / INT4_GROUP_SIZE) * 2;
+    (packed, scales)
+}
+
+/// Packed + scale sections of one `int4_bin` expert: w1 (gate) and w3 (up)
+/// `[inter, hidden]`, w2 (down) `[hidden, inter]`.
+struct MmapSections<'a> {
+    w1_p: &'a [u8],
+    w1_s: &'a [u8],
+    w3_p: &'a [u8],
+    w3_s: &'a [u8],
+    w2_p: &'a [u8],
+    w2_s: &'a [u8],
+}
+
+fn mmap_sections<'a>(
+    m: &'a MmapExpert,
+    hidden: usize,
+    inter: usize,
+    who: &str,
+) -> MmapSections<'a> {
+    assert_eq!(m.dim(), hidden, "{who}: MmapExpert dim mismatch");
+    assert_eq!(m.inter, inter, "{who}: MmapExpert inter mismatch");
+    assert!(
+        hidden > 0 && hidden.is_multiple_of(INT4_GROUP_SIZE),
+        "{who}: hidden={hidden} must be > 0 and multiple of {INT4_GROUP_SIZE}"
+    );
+    assert!(
+        inter > 0 && inter.is_multiple_of(INT4_GROUP_SIZE),
+        "{who}: inter={inter} must be > 0 and multiple of {INT4_GROUP_SIZE}"
+    );
+    let data = m.raw_bytes();
+    let (w1_p_len, w1_s_len) = int4_section_bytes(inter, hidden);
+    let sec13 = w1_p_len + w1_s_len;
+    let w2_off = 2 * sec13;
+    let (w2_p_len, w2_s_len) = int4_section_bytes(hidden, inter);
+    assert!(
+        data.len() >= w2_off + w2_p_len + w2_s_len,
+        "{who}: expert bin too small ({} < {})",
+        data.len(),
+        w2_off + w2_p_len + w2_s_len
+    );
+    MmapSections {
+        w1_p: &data[0..w1_p_len],
+        w1_s: &data[w1_p_len..sec13],
+        w3_p: &data[sec13..sec13 + w1_p_len],
+        w3_s: &data[sec13 + w1_p_len..2 * sec13],
+        w2_p: &data[w2_off..w2_off + w2_p_len],
+        w2_s: &data[w2_off + w2_p_len..w2_off + w2_p_len + w2_s_len],
+    }
+}
+
+fn swiglu_mmap_batch(
+    m: &MmapExpert,
+    xs: &[f32],
+    rows: usize,
+    hidden: usize,
+    inter: usize,
+) -> Vec<f32> {
+    let w = mmap_sections(m, hidden, inter, "swiglu_mmap_batch");
+
+    let mut gate = vec![0.0f32; rows * inter];
+    int4_gemm_raw(w.w1_p, w.w1_s, inter, hidden, xs, rows, &mut gate, true);
+    let mut up = vec![0.0f32; rows * inter];
+    int4_gemm_raw(w.w3_p, w.w3_s, inter, hidden, xs, rows, &mut up, true);
+    for (g, &u) in gate.iter_mut().zip(&up) {
+        *g = ffn_silu(*g) * u;
+    }
+    let mut out = vec![0.0f32; rows * hidden];
+    int4_gemm_raw(w.w2_p, w.w2_s, hidden, inter, &gate, rows, &mut out, true);
+    out
+}
+
+/// Rows per rayon task in [`swiglu_mmap_token_fused`]. `hidden` and `inter`
+/// are multiples of 32 (asserted), so no task straddles two matrices.
+const FUSED_ROW_CHUNK: usize = 32;
+
+/// Single-token SwiGLU over several `int4_bin` experts at once: ONE rayon
+/// region for every expert's gate and up rows, then ONE for every expert's
+/// down rows (instead of three `int4_gemv_raw` regions per expert). Returns
+/// `[n_experts * hidden]`, expert `i`'s output at `i * hidden`.
+///
+/// Bit-identical to `swiglu_mmap_batch(m, x, 1, ..)` per expert: each output
+/// row is computed by the same [`Int4Act::rows`] that `int4_gemv_raw` uses,
+/// from the same prepared activation (Q8 tile or f32 slice, same ISA), and the
+/// SwiGLU combine is the same elementwise expression. Only the scheduling of
+/// independent rows across threads changes.
+fn swiglu_mmap_token_fused(
+    experts: &[&MmapExpert],
+    x: &[f32],
+    hidden: usize,
+    inter: usize,
+) -> Vec<f32> {
+    let n = experts.len();
+    let secs: Vec<MmapSections<'_>> = experts
+        .iter()
+        .map(|m| mmap_sections(m, hidden, inter, "swiglu_mmap_token_fused"))
+        .collect();
+    assert!(hidden.is_multiple_of(FUSED_ROW_CHUNK) && inter.is_multiple_of(FUSED_ROW_CHUNK));
+    assert_eq!(x.len(), hidden);
+
+    // Region 1: gate and up rows of every expert. Layout `[expert][gate|up][inter]`.
+    let ps1 = hidden / 2;
+    let ss1 = (hidden / INT4_GROUP_SIZE) * 2;
+    let x_act = Int4Act::prepare(x, hidden);
+    let mut gu = vec![0.0f32; n * 2 * inter];
+    gu.par_chunks_mut(FUSED_ROW_CHUNK)
+        .enumerate()
+        .for_each(|(ci, out)| {
+            let base = ci * FUSED_ROW_CHUNK;
+            let e = base / (2 * inter);
+            let within = base % (2 * inter);
+            let (p, s) = if within < inter {
+                (secs[e].w1_p, secs[e].w1_s)
+            } else {
+                (secs[e].w3_p, secs[e].w3_s)
+            };
+            let r0 = within % inter;
+            let r1 = r0 + out.len();
+            x_act.rows(&p[r0 * ps1..r1 * ps1], &s[r0 * ss1..r1 * ss1], true, out);
+        });
+
+    // SwiGLU combine per expert, exactly as `swiglu_mmap_batch`; the result
+    // lands in each expert's gate half.
+    for e in 0..n {
+        let (gate, up) = gu[e * 2 * inter..(e + 1) * 2 * inter].split_at_mut(inter);
+        for (g, &u) in gate.iter_mut().zip(up.iter()) {
+            *g = ffn_silu(*g) * u;
+        }
+    }
+
+    // Region 2: down rows of every expert. Layout `[expert][hidden]`.
+    let ps2 = inter / 2;
+    let ss2 = (inter / INT4_GROUP_SIZE) * 2;
+    let h_acts: Vec<Int4Act<'_>> = (0..n)
+        .map(|e| Int4Act::prepare(&gu[e * 2 * inter..e * 2 * inter + inter], inter))
+        .collect();
+    let mut out = vec![0.0f32; n * hidden];
+    out.par_chunks_mut(FUSED_ROW_CHUNK)
+        .enumerate()
+        .for_each(|(ci, dst)| {
+            let base = ci * FUSED_ROW_CHUNK;
+            let e = base / hidden;
+            let r0 = base % hidden;
+            let (p, s) = (secs[e].w2_p, secs[e].w2_s);
+            let r1 = r0 + dst.len();
+            h_acts[e].rows(&p[r0 * ps2..r1 * ps2], &s[r0 * ss2..r1 * ss2], true, dst);
+        });
+    out
+}
+
+pub enum Qwen4Expert {
+    Bf16 {
+        wg: Vec<u16>, // [inter, hidden]
+        wu: Vec<u16>, // [inter, hidden]
+        wd: Vec<u16>, // [hidden, inter]
+    },
+    EagerF32 {
+        wg: Vec<f32>,
+        wu: Vec<f32>,
+        wd: Vec<f32>,
+    },
+    Mmap(MmapExpert),
+}
+
+impl Qwen4Expert {
+    pub fn forward(&self, x: &[f32], hidden: usize, inter: usize) -> Vec<f32> {
+        match self {
+            Self::Bf16 { wg, wu, wd } => swiglu(x, wg, wu, wd, hidden, inter),
+            Self::EagerF32 { wg, wu, wd } => swiglu_f32w(x, wg, wu, wd, hidden, inter),
+            Self::Mmap(m) => swiglu_mmap_batch(m, x, 1, hidden, inter),
+        }
+    }
+
+    pub fn forward_batch(&self, xs: &[f32], rows: usize, hidden: usize, inter: usize) -> Vec<f32> {
+        if rows == 1 {
+            return self.forward(xs, hidden, inter);
+        }
+        match self {
+            Self::Mmap(m) => swiglu_mmap_batch(m, xs, rows, hidden, inter),
+            Self::Bf16 { .. } | Self::EagerF32 { .. } => {
+                let mut out = vec![0.0f32; rows * hidden];
+                for r in 0..rows {
+                    let y = self.forward(&xs[r * hidden..(r + 1) * hidden], hidden, inter);
+                    out[r * hidden..(r + 1) * hidden].copy_from_slice(&y);
+                }
+                out
+            }
+        }
+    }
+
+    /// Ask the OS to read an mmap-backed expert ahead. Returns whether a hint
+    /// was sent (eager experts are already in memory and send none).
+    pub fn prefetch(&self) -> bool {
+        if let Self::Mmap(m) = self {
+            m.prefetch();
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Decode tokens before a routed expert's read-ahead hint is repeated.
+///
+/// The hint (`PrefetchVirtualMemory` / `madvise(WILLNEED)` over the whole
+/// expert file) costs ~90 µs per call even when the pages are already in
+/// RAM; hinting all 8 experts of all 40 layers on every token cost ~30 ms of
+/// a ~132 ms decode token on an Intel Core Ultra 7 258V. Repeating it only
+/// for an expert not hinted in this many tokens keeps the read-ahead for
+/// first use and for rarely used experts (the ones most likely to have been
+/// dropped from RAM) while skipping it for the hot ones.
+pub const REHINT_AFTER_TOKENS: u64 = 64;
+
+/// Per-layer throttle for routed-expert read-ahead hints (see
+/// [`REHINT_AFTER_TOKENS`]). Only decides *whether* to hint; it never changes
+/// what is computed.
+pub struct PrefetchGate {
+    /// Decode tokens seen by this layer's MoE so far.
+    tick: AtomicU64,
+    /// Per expert: the tick of its last hint (0 = never hinted).
+    last: Vec<AtomicU64>,
+}
+
+impl PrefetchGate {
+    pub fn new(num_experts: usize) -> Self {
+        Self {
+            tick: AtomicU64::new(0),
+            last: (0..num_experts).map(|_| AtomicU64::new(0)).collect(),
+        }
+    }
+
+    /// Advance one decode token and return its tick (1-based).
+    fn next_tick(&self) -> u64 {
+        self.tick.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// The current tick (the last decode token seen; 0 before any).
+    fn now(&self) -> u64 {
+        self.tick.load(Ordering::Relaxed)
+    }
+
+    /// Whether expert `eid` should be hinted at `tick`: never hinted, or last
+    /// hinted at least [`REHINT_AFTER_TOKENS`] ticks ago. Records the hint.
+    fn should_hint(&self, eid: usize, tick: u64) -> bool {
+        let last = self.last[eid].load(Ordering::Relaxed);
+        if last != 0 && tick.saturating_sub(last) < REHINT_AFTER_TOKENS {
+            return false;
+        }
+        self.last[eid].store(tick.max(1), Ordering::Relaxed);
+        true
+    }
+
+    /// Record that expert `eid` was hinted outside decode (prefill).
+    fn mark(&self, eid: usize) {
+        self.last[eid].store(self.now().max(1), Ordering::Relaxed);
+    }
+
+    /// Forget every hint, so each expert is hinted again on its first use.
+    /// Called at the start of each request: while the server sat idle, the OS
+    /// may have dropped expert pages that were hinted just before.
+    pub fn forget(&self) {
+        for last in &self.last {
+            last.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
+pub struct Qwen4Moe {
+    pub router: QLinear,              // [num_experts, hidden] (kept bf16)
+    pub shared_expert_gate: Vec<u16>, // [hidden] bf16 (1 x hidden)
+    pub shared_wg: QLinear,           // [shared_inter, hidden]
+    pub shared_wu: QLinear,           // [shared_inter, hidden]
+    pub shared_wd: QLinear,           // [hidden, shared_inter]
+    pub experts: Vec<Qwen4Expert>,    // [num_experts]
+    pub hidden_size: usize,
+    pub moe_inter: usize,
+    pub shared_inter: usize,
+    pub top_k: usize,
+    /// Throttles the per-token expert read-ahead hints in decode.
+    pub prefetch_gate: PrefetchGate,
+}
+
+impl Qwen4Moe {
+    fn route_from_logits(&self, logits: &[f32]) -> Vec<(usize, f32)> {
+        let n = logits.len();
+        let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mut probs = vec![0.0f32; n];
+        let mut sum = 0.0f32;
+        for i in 0..n {
+            let e = (logits[i] - max_l).exp();
+            probs[i] = e;
+            sum += e;
+        }
+        let inv_sum = 1.0 / sum;
+        for p in probs.iter_mut() {
+            *p *= inv_sum;
+        }
+
+        let mut indexed: Vec<(usize, f32)> = probs.into_iter().enumerate().collect();
+        indexed.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        indexed.truncate(self.top_k);
+
+        let top_sum: f32 = indexed.iter().map(|&(_, w)| w).sum();
+        let inv_top = if top_sum > 0.0 { 1.0 / top_sum } else { 0.0 };
+        for (_, w) in indexed.iter_mut() {
+            *w = to_bf16(*w * inv_top);
+        }
+        indexed
+    }
+
+    /// Softmax routing + top-k selection + renormalization (f32 softmax,
+    /// stable tie-break by lower expert id, weights rounded to bf16).
+    pub fn route(&self, x: &[f32]) -> Vec<(usize, f32)> {
+        let n = self.experts.len();
+        let mut logits = vec![0.0f32; n];
+        self.router.forward_vec(x, &mut logits, false);
+        self.route_from_logits(&logits)
+    }
+
+    fn shared_forward(&self, x: &[f32]) -> Vec<f32> {
+        let mut g = vec![0.0f32; self.shared_inter];
+        self.shared_wg.forward_vec(x, &mut g, true);
+        let mut u = vec![0.0f32; self.shared_inter];
+        self.shared_wu.forward_vec(x, &mut u, true);
+        for (gi, &ui) in g.iter_mut().zip(&u) {
+            *gi = ffn_silu(*gi) * ui;
+        }
+        let mut sh = vec![0.0f32; self.hidden_size];
+        self.shared_wd.forward_vec(&g, &mut sh, true);
+        let gate = sigmoid(to_bf16(dot_bf16w(&self.shared_expert_gate, x)));
+        for v in sh.iter_mut() {
+            *v = to_bf16(*v * gate);
+        }
+        sh
+    }
+
+    fn shared_forward_batch(&self, xs: &[f32], rows: usize) -> Vec<f32> {
+        let h = self.hidden_size;
+        let si = self.shared_inter;
+        let mut g = vec![0.0f32; rows * si];
+        self.shared_wg.forward_batch(xs, rows, &mut g, true);
+        let mut u = vec![0.0f32; rows * si];
+        self.shared_wu.forward_batch(xs, rows, &mut u, true);
+        for (gi, &ui) in g.iter_mut().zip(&u) {
+            *gi = ffn_silu(*gi) * ui;
+        }
+        let mut sh = vec![0.0f32; rows * h];
+        self.shared_wd.forward_batch(&g, rows, &mut sh, true);
+        for r in 0..rows {
+            let xr = &xs[r * h..(r + 1) * h];
+            let gate = sigmoid(to_bf16(dot_bf16w(&self.shared_expert_gate, xr)));
+            for v in &mut sh[r * h..(r + 1) * h] {
+                *v = to_bf16(*v * gate);
+            }
+        }
+        sh
+    }
+
+    /// Weighted sum of the routed experts' outputs for one token. `selected`
+    /// must be sorted by ascending expert id; outputs are accumulated in that
+    /// order. When every selected expert is an `int4_bin` mmap expert, all of
+    /// them run in two rayon regions ([`swiglu_mmap_token_fused`]); otherwise
+    /// each expert runs on its own. Both are bit-identical.
+    fn routed_token(&self, x: &[f32], selected: &[(usize, f32)]) -> Vec<f32> {
+        let h = self.hidden_size;
+        let mut out = vec![0.0f32; h];
+        let mmaps: Option<Vec<&MmapExpert>> = selected
+            .iter()
+            .map(|&(eid, _)| match &self.experts[eid] {
+                Qwen4Expert::Mmap(m) => Some(m),
+                _ => None,
+            })
+            .collect();
+        match mmaps {
+            Some(ms) if !ms.is_empty() => {
+                let ys = swiglu_mmap_token_fused(&ms, x, h, self.moe_inter);
+                for (i, &(_, weight)) in selected.iter().enumerate() {
+                    let y = &ys[i * h..(i + 1) * h];
+                    for d in 0..h {
+                        out[d] += y[d] * weight;
+                    }
+                }
+            }
+            _ => {
+                for &(eid, weight) in selected {
+                    let y = self.experts[eid].forward(x, h, self.moe_inter);
+                    for d in 0..h {
+                        out[d] += y[d] * weight;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn forward_token(&self, x: &[f32]) -> Vec<f32> {
+        let mut t = prof::start();
+        let mut selected = self.route(x);
+        // Sort by ascending expert id and accumulate in f32 so single-token
+        // decode is bit-for-bit identical to `forward_batch`.
+        selected.sort_unstable_by_key(|&(eid, _)| eid);
+        prof::lap(prof::ROUTER, &mut t);
+        let tick = self.prefetch_gate.next_tick();
+        let mut hinted = 0u64;
+        for &(eid, _) in &selected {
+            if self.prefetch_gate.should_hint(eid, tick) && self.experts[eid].prefetch() {
+                hinted += 1;
+            }
+        }
+        prof::note_hints(hinted);
+        prof::lap(prof::PREFETCH, &mut t);
+        let mut out = self.routed_token(x, &selected);
+        prof::lap(prof::EXPERTS, &mut t);
+        let sh = self.shared_forward(x);
+        prof::lap(prof::SHARED, &mut t);
+        for d in 0..self.hidden_size {
+            out[d] = to_bf16(to_bf16(out[d]) + sh[d]);
+        }
+        out
+    }
+
+    /// Batched MoE forward for prefill: groups tokens by expert id and runs
+    /// tiled multi-token GEMM over each active expert + the shared expert so
+    /// every weight matrix is read ONCE per token tile. Bit-exact with calling
+    /// `forward_token` per row.
+    pub fn forward_batch(&self, xs: &[f32], rows: usize) -> Vec<f32> {
+        let h = self.hidden_size;
+        assert_eq!(xs.len(), rows * h);
+        if rows == 0 {
+            return Vec::new();
+        }
+        if rows == 1 {
+            return self.forward_token(xs);
+        }
+
+        let n_exp = self.experts.len();
+        let mut all_logits = vec![0.0f32; rows * n_exp];
+        self.router.forward_batch(xs, rows, &mut all_logits, false);
+
+        let mut by_expert: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n_exp];
+        for r in 0..rows {
+            let logits = &all_logits[r * n_exp..(r + 1) * n_exp];
+            for (eid, weight) in self.route_from_logits(logits) {
+                by_expert[eid].push((r, weight));
+            }
+        }
+
+        // Issue read-ahead hints for all active experts upfront before compute.
+        for (eid, hits) in by_expert.iter().enumerate() {
+            if !hits.is_empty() {
+                self.experts[eid].prefetch();
+                self.prefetch_gate.mark(eid);
+            }
+        }
+
+        let mut out = vec![0.0f32; rows * h];
+        for (eid, hits) in by_expert.iter().enumerate() {
+            if hits.is_empty() {
+                continue;
+            }
+            if hits.len() == 1 {
+                let (r, weight) = hits[0];
+                let y = self.experts[eid].forward(&xs[r * h..(r + 1) * h], h, self.moe_inter);
+                let dst = &mut out[r * h..(r + 1) * h];
+                for d in 0..h {
+                    dst[d] += y[d] * weight;
+                }
+            } else {
+                let mut sub_xs = vec![0.0f32; hits.len() * h];
+                for (i, &(r, _)) in hits.iter().enumerate() {
+                    sub_xs[i * h..(i + 1) * h].copy_from_slice(&xs[r * h..(r + 1) * h]);
+                }
+                let ys = self.experts[eid].forward_batch(&sub_xs, hits.len(), h, self.moe_inter);
+                for (i, &(r, weight)) in hits.iter().enumerate() {
+                    let y = &ys[i * h..(i + 1) * h];
+                    let dst = &mut out[r * h..(r + 1) * h];
+                    for d in 0..h {
+                        dst[d] += y[d] * weight;
+                    }
+                }
+            }
+        }
+        let sh_all = self.shared_forward_batch(xs, rows);
+        for d in 0..rows * h {
+            out[d] = to_bf16(to_bf16(out[d]) + sh_all[d]);
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::qwen4::qlinear::ShellQuant;
+    use half::bf16;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next_u32(&mut self) -> u32 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (self.0 >> 32) as u32
+        }
+        /// Uniform in `[-1, 1)`.
+        fn f(&mut self) -> f32 {
+            (self.next_u32() >> 8) as f32 / 8_388_608.0 - 1.0
+        }
+    }
+
+    /// Writes a random `int4_bin` expert (w1, w3, w2: packed nibbles then
+    /// bf16-LE scales) and opens it.
+    fn random_mmap_expert(
+        dir: &std::path::Path,
+        idx: usize,
+        hidden: usize,
+        inter: usize,
+        rng: &mut Rng,
+    ) -> MmapExpert {
+        let mut bytes = Vec::new();
+        for (out_dim, in_dim) in [(inter, hidden), (inter, hidden), (hidden, inter)] {
+            let (p_len, s_len) = int4_section_bytes(out_dim, in_dim);
+            bytes.extend((0..p_len).map(|_| rng.next_u32() as u8));
+            for _ in 0..s_len / 2 {
+                let s = bf16::from_f32(0.002 + 0.02 * rng.f().abs());
+                bytes.extend_from_slice(&s.to_le_bytes());
+            }
+        }
+        let path = dir.join(format!("expert_{idx:03}.bin"));
+        std::fs::write(&path, &bytes).unwrap();
+        MmapExpert::open(&path, hidden, inter).unwrap()
+    }
+
+    fn bits(v: &[f32]) -> Vec<u32> {
+        v.iter().map(|x| x.to_bits()).collect()
+    }
+
+    /// The fused two-region path must equal, bit for bit, running each expert
+    /// through `swiglu_mmap_batch` (three `int4_gemv_raw` calls) on its own.
+    #[test]
+    fn fused_token_experts_match_per_expert_bitwise() {
+        // inter = 96 so a 32-row chunk boundary never aligns with 2 * inter
+        // trivially; hidden = 160 is not a power of two.
+        let (hidden, inter) = (160, 96);
+        let dir = tempfile::tempdir().unwrap();
+        let mut rng = Rng(0x5eed_1234_abcd_0001);
+        let experts: Vec<MmapExpert> = (0..8)
+            .map(|i| random_mmap_expert(dir.path(), i, hidden, inter, &mut rng))
+            .collect();
+        for trial in 0..4 {
+            let x: Vec<f32> = (0..hidden)
+                .map(|_| rng.f() * (1.0 + trial as f32))
+                .collect();
+            for n in [1usize, 3, 8] {
+                let refs: Vec<&MmapExpert> = experts.iter().take(n).collect();
+                let fused = swiglu_mmap_token_fused(&refs, &x, hidden, inter);
+                assert_eq!(fused.len(), n * hidden);
+                for (e, m) in refs.iter().enumerate() {
+                    let want = swiglu_mmap_batch(m, &x, 1, hidden, inter);
+                    assert_eq!(
+                        bits(&fused[e * hidden..(e + 1) * hidden]),
+                        bits(&want),
+                        "trial {trial}, n {n}: expert {e} differs from per-expert path"
+                    );
+                }
+            }
+        }
+    }
+
+    /// `forward_token` (fused when all selected experts are mmap) must equal
+    /// the old sequential loop over `Qwen4Expert::forward`, bit for bit.
+    #[test]
+    fn forward_token_routed_sum_matches_sequential_loop_bitwise() {
+        let (hidden, inter, n_exp, top_k) = (128, 64, 12, 8);
+        let dir = tempfile::tempdir().unwrap();
+        let mut rng = Rng(0x0dd_ba11_cafe_f00d);
+        let bf16w = |n: usize, rng: &mut Rng| -> Vec<u16> {
+            (0..n)
+                .map(|_| bf16::from_f32(rng.f() * 0.1).to_bits())
+                .collect()
+        };
+        let router = QLinear::from_bf16_vec(
+            bf16w(n_exp * hidden, &mut rng),
+            n_exp,
+            hidden,
+            ShellQuant::Bf16,
+        );
+        let shared = |rng: &mut Rng, o: usize, i: usize| {
+            QLinear::from_bf16_vec(bf16w(o * i, rng), o, i, ShellQuant::Bf16)
+        };
+        let moe = Qwen4Moe {
+            router,
+            shared_expert_gate: bf16w(hidden, &mut rng),
+            shared_wg: shared(&mut rng, inter, hidden),
+            shared_wu: shared(&mut rng, inter, hidden),
+            shared_wd: shared(&mut rng, hidden, inter),
+            experts: (0..n_exp)
+                .map(|i| {
+                    Qwen4Expert::Mmap(random_mmap_expert(dir.path(), i, hidden, inter, &mut rng))
+                })
+                .collect(),
+            hidden_size: hidden,
+            moe_inter: inter,
+            shared_inter: inter,
+            top_k,
+            prefetch_gate: PrefetchGate::new(n_exp),
+        };
+        for _ in 0..6 {
+            let x: Vec<f32> = (0..hidden).map(|_| rng.f()).collect();
+            let mut selected = moe.route(&x);
+            selected.sort_unstable_by_key(|&(eid, _)| eid);
+            assert_eq!(selected.len(), top_k);
+
+            // The pre-fusion code, verbatim.
+            let mut want = vec![0.0f32; hidden];
+            for &(eid, weight) in &selected {
+                let y = moe.experts[eid].forward(&x, hidden, inter);
+                for d in 0..hidden {
+                    want[d] += y[d] * weight;
+                }
+            }
+            assert_eq!(bits(&moe.routed_token(&x, &selected)), bits(&want));
+
+            // Whole-token output still matches the batched prefill path.
+            let tok = moe.forward_token(&x);
+            let mut xs2 = x.clone();
+            xs2.extend((0..hidden).map(|_| rng.f()));
+            let bat = moe.forward_batch(&xs2, 2);
+            assert_eq!(bits(&tok), bits(&bat[..hidden]));
+        }
+    }
+
+    #[test]
+    fn prefetch_gate_hints_first_use_then_only_after_the_window() {
+        let g = PrefetchGate::new(4);
+        let t1 = g.next_tick();
+        assert!(g.should_hint(2, t1), "first use is hinted");
+        assert!(!g.should_hint(2, t1), "same token: no repeat");
+        for _ in 1..REHINT_AFTER_TOKENS {
+            let t = g.next_tick();
+            assert!(!g.should_hint(2, t), "hot expert not re-hinted at {t}");
+        }
+        let t = g.next_tick();
+        assert_eq!(t - t1, REHINT_AFTER_TOKENS);
+        assert!(g.should_hint(2, t), "re-hinted once the window has passed");
+        assert!(g.should_hint(3, t), "other experts are independent");
+        // A prefill hint counts as recent: the next decode token skips it.
+        g.mark(1);
+        let t = g.next_tick();
+        assert!(!g.should_hint(1, t));
+        // Before any decode token, a prefill mark still counts as hinted.
+        let g = PrefetchGate::new(2);
+        g.mark(0);
+        assert!(!g.should_hint(0, g.next_tick()));
+        // A new request forgets the hints: the hot expert is hinted again.
+        g.forget();
+        assert!(g.should_hint(0, g.next_tick()), "hinted again after forget");
+    }
+}
