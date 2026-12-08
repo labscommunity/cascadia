@@ -409,6 +409,7 @@ impl Qwen4Moe {
         match mmaps {
             Some(ms) if !ms.is_empty() => {
                 let ys = swiglu_mmap_token_fused(&ms, x, h, self.moe_inter);
+                prof::note_par(2);
                 for (i, &(_, weight)) in selected.iter().enumerate() {
                     let y = &ys[i * h..(i + 1) * h];
                     for d in 0..h {

@@ -15,9 +15,13 @@
 //!     expert — subsets of the MoE total;
 //!   * the head (`head_logits`): final HC mixer, OV head call, CPU `lm_head`
 //!     (outside `WALL`; the call counts say which head path ran);
+//!   * inside a GDN layer: projections, conv + norm, recurrence, out_proj —
+//!     subsets of `gdn`;
 //!   * `QLinear::forward_vec` calls (each one rayon-dispatched GEMV for the
 //!     shell projections, router, shared expert and `lm_head`; mmap routed
-//!     experts are not counted).
+//!     experts are not counted), and `regions`: those plus every other rayon
+//!     parallel region of decode (HC GEMVs, routed experts, GDN recurrence,
+//!     QSA attention).
 //!
 //! Batched prefill (`forward_batch_impl` with `rows > 1`) is NOT timed, except
 //! the head call that turns its last row into logits: that call is timed (and
@@ -46,11 +50,15 @@ pub const ROUTER: usize = 7; // subset of MOE
 pub const EXPERTS: usize = 8; // subset of MOE
 pub const SHARED: usize = 9; // subset of MOE
 pub const PREFETCH: usize = 10; // subset of MOE: the routed experts' prefetch hints
-pub const FINAL_MIX: usize = 11; // head, outside WALL
-pub const OV_HEAD: usize = 12; // head, outside WALL
-pub const LM_HEAD: usize = 13; // head, outside WALL
-pub const WALL: usize = 14; // whole layer loop of one token — the denominator
-const N: usize = 15;
+pub const GDN_PROJ: usize = 11; // subset of GDN: in_proj qkv, z, a, b
+pub const GDN_CONV: usize = 12; // subset of GDN: conv1d + q/k norm
+pub const GDN_REC: usize = 13; // subset of GDN: the per-head recurrence
+pub const GDN_OUT: usize = 14; // subset of GDN: out_proj
+pub const FINAL_MIX: usize = 15; // head, outside WALL
+pub const OV_HEAD: usize = 16; // head, outside WALL
+pub const LM_HEAD: usize = 17; // head, outside WALL
+pub const WALL: usize = 18; // whole layer loop of one token — the denominator
+const N: usize = 19;
 const NAMES: [&str; N] = [
     "ple",
     "attn_mix",
@@ -63,6 +71,10 @@ const NAMES: [&str; N] = [
     "experts",
     "shared",
     "prefetch",
+    "gdn_proj",
+    "gdn_conv",
+    "gdn_rec",
+    "gdn_out",
     "final_mix",
     "ov_head",
     "lm_head",
@@ -80,6 +92,7 @@ pub struct Prof {
     calls: [AtomicU64; N],
     tokens: AtomicU64,
     gemv: AtomicU64,
+    par: AtomicU64,
     hints: AtomicU64,
 }
 
@@ -90,6 +103,8 @@ pub struct Window {
     pub calls: [u64; N],
     pub tokens: u64,
     pub gemv: u64,
+    /// Parallel regions other than `forward_vec` GEMVs.
+    pub par: u64,
     pub hints: u64,
 }
 
@@ -100,6 +115,7 @@ impl Prof {
             calls: [const { AtomicU64::new(0) }; N],
             tokens: AtomicU64::new(0),
             gemv: AtomicU64::new(0),
+            par: AtomicU64::new(0),
             hints: AtomicU64::new(0),
         }
     }
@@ -123,6 +139,10 @@ impl Prof {
         self.gemv.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub fn note_par(&self, n: u64) {
+        self.par.fetch_add(n, Ordering::Relaxed);
+    }
+
     pub fn note_hints(&self, n: u64) {
         self.hints.fetch_add(n, Ordering::Relaxed);
     }
@@ -140,6 +160,7 @@ impl Prof {
         }
         w.tokens = self.tokens.swap(0, Ordering::Relaxed);
         w.gemv = self.gemv.swap(0, Ordering::Relaxed);
+        w.par = self.par.swap(0, Ordering::Relaxed);
         w.hints = self.hints.swap(0, Ordering::Relaxed);
         w
     }
@@ -195,6 +216,15 @@ pub fn note_gemv() {
     }
 }
 
+/// Count `n` rayon parallel regions of single-token decode that are not
+/// `forward_vec` GEMVs (no-op when disabled).
+#[inline]
+pub fn note_par(n: u64) {
+    if enabled() {
+        GLOBAL.note_par(n);
+    }
+}
+
 /// Count `n` routed-expert read-ahead hints issued in decode (no-op when
 /// disabled).
 #[inline]
@@ -242,11 +272,12 @@ pub fn format_line(reason: &str, w: &Window, ov: Option<OvHeadStats>) -> String 
     let other = w.ns[WALL].saturating_sub(parts);
     let _ = write!(
         s,
-        " other={:.2}ms({:.1}%) gemv={:.0}/tok hints={:.1}/tok",
+        " other={:.2}ms({:.1}%) gemv={:.0}/tok hints={:.1}/tok regions={:.0}/tok",
         ms_tok(other),
         pct(other),
         w.gemv as f64 / toks,
-        w.hints as f64 / toks
+        w.hints as f64 / toks,
+        (w.gemv + w.par) as f64 / toks
     );
     if let Some(o) = ov {
         let mean = if o.calls > 0 {
@@ -287,11 +318,13 @@ mod tests {
         p.lap(MOE, &mut t);
         p.note_token();
         p.note_gemv();
+        p.note_par(1);
         let w = p.take();
         assert!(w.ns[MOE] >= 2_000_000, "moe ns {}", w.ns[MOE]);
         assert_eq!(w.calls[MOE], 2);
         assert_eq!(w.tokens, 1);
         assert_eq!(w.gemv, 1);
+        assert_eq!(w.par, 1);
         assert_eq!(w.ns[GDN], 0);
         assert_eq!(p.take(), Window::default());
     }
@@ -301,6 +334,7 @@ mod tests {
         let mut w = Window {
             tokens: 2,
             gemv: 10,
+            par: 6,
             ..Window::default()
         };
         w.ns[WALL] = 200_000_000;
@@ -317,6 +351,8 @@ mod tests {
         assert!(line.contains(" moe=50.00ms(50.0%)"), "{line}");
         assert!(line.contains(" lm_head=10.00ms(10.0%)[n=2]"), "{line}");
         assert!(line.contains(" other=50.00ms(50.0%) gemv=5/tok"), "{line}");
+        assert!(line.contains(" regions=8/tok"), "{line}");
+        assert!(line.contains(" gdn_rec=0.00ms(0.0%) gdn_out="), "{line}");
         assert!(
             line.contains("ov_total[calls=4 mean=2.00ms fallbacks=1]"),
             "{line}"

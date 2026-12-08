@@ -19,6 +19,7 @@ use rayon::prelude::*;
 use crate::dsv4::math::to_bf16;
 
 use super::math::{rmsnorm_gated_sigmoid_into, sigmoid, silu, softplus};
+use super::prof;
 use super::qlinear::QLinear;
 
 pub struct GdnWeights {
@@ -236,13 +237,16 @@ impl GdnLayer {
         let v_dim = self.w.v_dim();
         let q_len = self.w.hk * self.w.dk;
 
+        let mut t = prof::start();
         let mut qkv_raw = vec![0.0f32; qkv_dim];
         self.w.in_proj_qkv.forward_vec(x, &mut qkv_raw, true);
+        prof::lap(prof::GDN_PROJ, &mut t);
 
         let mut q_norm = vec![0.0f32; q_len];
         let mut k_norm = vec![0.0f32; q_len];
         let mut v_slice = vec![0.0f32; v_dim];
         self.conv_and_norm_step(&qkv_raw, &mut q_norm, &mut k_norm, &mut v_slice);
+        prof::lap(prof::GDN_CONV, &mut t);
 
         let mut z = vec![0.0f32; v_dim];
         self.w.in_proj_z.forward_vec(x, &mut z, true);
@@ -252,6 +256,7 @@ impl GdnLayer {
 
         let mut b = vec![0.0f32; self.w.hv];
         self.w.in_proj_b.forward_vec(x, &mut b, true);
+        prof::lap(prof::GDN_PROJ, &mut t);
 
         let w = &self.w;
         let heads_per_k = w.hv / w.hk;
@@ -306,8 +311,12 @@ impl GdnLayer {
                 );
             });
 
+        prof::note_par(1);
+        prof::lap(prof::GDN_REC, &mut t);
+
         let mut out = vec![0.0f32; w.hidden_size];
         w.out_proj.forward_vec(&y_gated, &mut out, true);
+        prof::lap(prof::GDN_OUT, &mut t);
         out
     }
 

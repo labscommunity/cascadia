@@ -220,6 +220,14 @@ pub fn recommended_max_seq(
     aligned.clamp(4096, native)
 }
 
+/// `CASCADIA_QWEN4_DECODE_IN_POOL=1` (experiment, read once): run the
+/// single-token layer loop inside the global rayon pool. Scheduling only: every
+/// parallel region writes whole output rows, so the output is unchanged.
+fn decode_in_pool() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::glm::env_flag("CASCADIA_QWEN4_DECODE_IN_POOL"))
+}
+
 pub struct Qwen4Runner {
     model: Qwen4StageModel,
     eos: Vec<u32>,
@@ -563,43 +571,60 @@ impl Qwen4Runner {
         let mut t_wall = prof::start_if(prof_on);
         let mut t = prof::start_if(prof_on);
         let ple_layer_id = self.model.manifest.ple_layer_id;
-        for layer in &mut self.model.layers {
-            if layer.layer_idx == ple_layer_id {
-                if let Some(ple) = self.model.ple.as_mut() {
-                    let tok = token
-                        .expect("qwen4 rank owning PLE layer requires token id during forward");
-                    ple.forward_token_inplace(&mut h, tok)
-                        .expect("PLE ngram table read failed");
-                    prof::lap(prof::PLE, &mut t);
+        let model = &mut self.model;
+        let mut layer_loop = || {
+            for layer in &mut model.layers {
+                if layer.layer_idx == ple_layer_id {
+                    if let Some(ple) = model.ple.as_mut() {
+                        let tok = token
+                            .expect("qwen4 rank owning PLE layer requires token id during forward");
+                        ple.forward_token_inplace(&mut h, tok)
+                            .expect("PLE ngram table read failed");
+                        prof::lap(prof::PLE, &mut t);
+                    }
                 }
-            }
-            let (mixed_a, inj_a) = layer.attn_hc.mix(&h);
-            prof::lap(prof::ATTN_MIX, &mut t);
-            let attn_out = match &mut layer.attn {
-                AttnKind::Gdn(g) => {
-                    let o = g.forward_token(&mixed_a);
-                    prof::lap(prof::GDN, &mut t);
-                    o
-                }
-                AttnKind::Qsa(q) => {
-                    let o = q.forward_token(&mixed_a, pos, &self.model.rope);
-                    prof::lap(prof::QSA, &mut t);
-                    o
-                }
-            };
-            layer
-                .attn_hc
-                .inject_residual(&mut h, &attn_out, inj_a.as_deref().unwrap());
-            prof::lap(prof::INJECT, &mut t);
+                let (mixed_a, inj_a) = layer.attn_hc.mix(&h);
+                // HC mix = down, up and inject GEMVs (`hc.rs`), none via `forward_vec`.
+                prof::note_par(3);
+                prof::lap(prof::ATTN_MIX, &mut t);
+                let attn_out = match &mut layer.attn {
+                    AttnKind::Gdn(g) => {
+                        let o = g.forward_token(&mixed_a);
+                        prof::lap(prof::GDN, &mut t);
+                        o
+                    }
+                    AttnKind::Qsa(q) => {
+                        let o = q.forward_token(&mixed_a, pos, &model.rope);
+                        // The SDPA region; the indexer scoring region (long context
+                        // only) is not counted.
+                        prof::note_par(1);
+                        prof::lap(prof::QSA, &mut t);
+                        o
+                    }
+                };
+                layer
+                    .attn_hc
+                    .inject_residual(&mut h, &attn_out, inj_a.as_deref().unwrap());
+                prof::lap(prof::INJECT, &mut t);
 
-            let (mixed_m, inj_m) = layer.mlp_hc.mix(&h);
-            prof::lap(prof::MLP_MIX, &mut t);
-            let mlp_out = layer.moe.forward_token(&mixed_m);
-            prof::lap(prof::MOE, &mut t);
-            layer
-                .mlp_hc
-                .inject_residual(&mut h, &mlp_out, inj_m.as_deref().unwrap());
-            prof::lap(prof::INJECT, &mut t);
+                let (mixed_m, inj_m) = layer.mlp_hc.mix(&h);
+                prof::note_par(3);
+                prof::lap(prof::MLP_MIX, &mut t);
+                let mlp_out = layer.moe.forward_token(&mixed_m);
+                prof::lap(prof::MOE, &mut t);
+                layer
+                    .mlp_hc
+                    .inject_residual(&mut h, &mlp_out, inj_m.as_deref().unwrap());
+                prof::lap(prof::INJECT, &mut t);
+            }
+        };
+        if decode_in_pool() {
+            // Experiment: run the layer loop on a rayon worker, so the ~700
+            // parallel regions below start from inside the pool (no inject +
+            // caller park per region, and this thread takes part in each one).
+            rayon::scope(|_| layer_loop());
+        } else {
+            layer_loop();
         }
         prof::lap(prof::WALL, &mut t_wall);
         self.pos += 1;
