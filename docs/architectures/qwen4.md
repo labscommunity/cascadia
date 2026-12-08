@@ -129,8 +129,8 @@ order.
 > to those cores, so low-power E-core islands are left out. On a Core Ultra 7
 > 258V that is the 4 P-cores: B512 decode went from `8.8` to `13.0 tok/s` with
 > identical output. Setting `RAYON_NUM_THREADS` or `CASCADIA_RAYON_PIN=0` turns
-> it off; other OSes are unchanged. The 285H rows above were not measured with
-> pinning.
+> it off; other OSes and non-Intel CPUs are unchanged. The 285H rows above
+> were not measured with pinning.
 
 ## OpenVINO Status
 
