@@ -565,6 +565,9 @@ impl Qwen4Runner {
         let ple_layer_id = self.model.manifest.ple_layer_id;
         let model = &mut self.model;
         let mut layer_loop = || {
+            // Decode phase on this thread (it may be a pool worker that was
+            // running a prefill loop and picked this one up while waiting).
+            let _phase = prof::phase_if(prof_on, false);
             for layer in &mut model.layers {
                 if layer.layer_idx == ple_layer_id {
                     if let Some(ple) = model.ple.as_mut() {
@@ -655,8 +658,14 @@ impl Qwen4Runner {
         let h_dim = self.model.manifest.hidden_size;
         let hc = self.model.manifest.hc_count;
 
+        let prof_on = prof::enabled();
         let model = &mut self.model;
         let mut layer_loop = || {
+            // Route every lap and count on this thread to the prefill
+            // instance while the loop runs; the decode window is untouched.
+            let _phase = prof::phase_if(prof_on, true);
+            let mut t_wall = prof::start_if(prof_on);
+            let mut t = prof::start_if(prof_on);
             for layer in &mut model.layers {
                 // 1. Optional Layer-1 PLE (sequential across rows for causal conv1d + ngram history)
                 if layer.layer_idx == ple_layer_id {
@@ -669,6 +678,7 @@ impl Qwen4Runner {
                             ple.forward_token_inplace(&mut hidden[r * hs..(r + 1) * hs], toks[r])
                                 .expect("PLE ngram table read failed");
                         }
+                        prof::lap(prof::PLE, &mut t);
                     }
                 }
 
@@ -682,9 +692,20 @@ impl Qwen4Runner {
                     attn_inputs[r * h_dim..(r + 1) * h_dim].copy_from_slice(&mixed_a);
                     attn_injs[r * hc..(r + 1) * hc].copy_from_slice(inj_a.as_deref().unwrap());
                 }
+                // Three HC GEMV regions per row, as in decode.
+                prof::note_par(3 * rows as u64);
+                prof::lap(prof::ATTN_MIX, &mut t);
                 let attn_outs = match &mut layer.attn {
-                    AttnKind::Gdn(g) => g.forward_batch(&attn_inputs, rows),
-                    AttnKind::Qsa(q) => q.forward_batch(&attn_inputs, base, rows, &model.rope),
+                    AttnKind::Gdn(g) => {
+                        let o = g.forward_batch(&attn_inputs, rows);
+                        prof::lap(prof::GDN, &mut t);
+                        o
+                    }
+                    AttnKind::Qsa(q) => {
+                        let o = q.forward_batch(&attn_inputs, base, rows, &model.rope);
+                        prof::lap(prof::QSA, &mut t);
+                        o
+                    }
                 };
                 for r in 0..rows {
                     let row = &mut hidden[r * hs..(r + 1) * hs];
@@ -694,6 +715,7 @@ impl Qwen4Runner {
                         &attn_injs[r * hc..(r + 1) * hc],
                     );
                 }
+                prof::lap(prof::INJECT, &mut t);
 
                 // 3. MLP HC + batched MoE (groups tokens by expert id -> 1 mmap read per active expert!)
                 let mut mlp_inputs = vec![0.0f32; rows * h_dim];
@@ -704,7 +726,10 @@ impl Qwen4Runner {
                     mlp_inputs[r * h_dim..(r + 1) * h_dim].copy_from_slice(&mixed_m);
                     mlp_injs[r * hc..(r + 1) * hc].copy_from_slice(inj_m.as_deref().unwrap());
                 }
+                prof::note_par(3 * rows as u64);
+                prof::lap(prof::MLP_MIX, &mut t);
                 let mlp_outs = layer.moe.forward_batch(&mlp_inputs, rows);
+                prof::lap(prof::MOE, &mut t);
                 for r in 0..rows {
                     let row = &mut hidden[r * hs..(r + 1) * hs];
                     layer.mlp_hc.inject_residual(
@@ -713,7 +738,9 @@ impl Qwen4Runner {
                         &mlp_injs[r * hc..(r + 1) * hc],
                     );
                 }
+                prof::lap(prof::INJECT, &mut t);
             }
+            prof::lap(prof::WALL, &mut t_wall);
         };
         // Same as the decode path: run the layer loop on a rayon pool worker so
         // its serial code runs on a (pinned, see `crate::init_thread_pool`) fast
@@ -721,6 +748,7 @@ impl Qwen4Runner {
         // only: every parallel region writes whole output rows, so the output is
         // unchanged.
         rayon::scope(|_| layer_loop());
+        prof::dump_prefill(rows);
         self.pos += rows;
         hidden
     }

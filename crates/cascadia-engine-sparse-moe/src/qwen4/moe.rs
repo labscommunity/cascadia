@@ -469,6 +469,7 @@ impl Qwen4Moe {
             return self.forward_token(xs);
         }
 
+        let mut t = prof::start();
         let n_exp = self.experts.len();
         let mut all_logits = vec![0.0f32; rows * n_exp];
         self.router.forward_batch(xs, rows, &mut all_logits, false);
@@ -480,14 +481,20 @@ impl Qwen4Moe {
                 by_expert[eid].push((r, weight));
             }
         }
+        prof::lap(prof::ROUTER, &mut t);
 
         // Issue read-ahead hints for all active experts upfront before compute.
+        let mut hinted = 0u64;
         for (eid, hits) in by_expert.iter().enumerate() {
             if !hits.is_empty() {
-                self.experts[eid].prefetch();
+                if self.experts[eid].prefetch() {
+                    hinted += 1;
+                }
                 self.prefetch_gate.mark(eid);
             }
         }
+        prof::note_hints(hinted);
+        prof::lap(prof::PREFETCH, &mut t);
 
         let mut out = vec![0.0f32; rows * h];
         for (eid, hits) in by_expert.iter().enumerate() {
@@ -516,7 +523,9 @@ impl Qwen4Moe {
                 }
             }
         }
+        prof::lap(prof::EXPERTS, &mut t);
         let sh_all = self.shared_forward_batch(xs, rows);
+        prof::lap(prof::SHARED, &mut t);
         for d in 0..rows * h {
             out[d] = to_bf16(to_bf16(out[d]) + sh_all[d]);
         }
