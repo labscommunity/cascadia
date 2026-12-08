@@ -67,6 +67,29 @@ pub(crate) fn select_fast(cpus: &[CpuSet]) -> Option<FastSet> {
     })
 }
 
+/// Whether the CPU is an Intel one (`cpuid` leaf 0 vendor `GenuineIntel`).
+/// Pinning is gated on this: the "keep the CPUs sharing the fastest cores'
+/// last-level cache" rule was measured only on Intel's LP E-core island, and on
+/// other hybrid layouts (AMD Strix Point's Zen5 / Zen5c on two L3s) it would cut
+/// the pool to a fraction of the cores. `false` on every other architecture.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn is_intel() -> bool {
+    // SAFETY: `cpuid` leaf 0 exists on every x86_64 CPU. (`__cpuid` is a safe
+    // fn on newer toolchains, hence the `allow`.)
+    #[allow(unused_unsafe)]
+    let r = unsafe { std::arch::x86_64::__cpuid(0) };
+    let mut vendor = [0u8; 12];
+    vendor[0..4].copy_from_slice(&r.ebx.to_le_bytes());
+    vendor[4..8].copy_from_slice(&r.edx.to_le_bytes());
+    vendor[8..12].copy_from_slice(&r.ecx.to_le_bytes());
+    &vendor == b"GenuineIntel"
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub(crate) fn is_intel() -> bool {
+    false
+}
+
 /// The system's CPU sets; empty on any failure and on non-Windows targets.
 #[cfg(windows)]
 pub(crate) fn read_cpu_sets() -> Vec<CpuSet> {
@@ -78,17 +101,75 @@ pub(crate) fn read_cpu_sets() -> Vec<CpuSet> {
     Vec::new()
 }
 
-/// Restrict the calling thread to `mask`. No-op on non-Windows targets.
+/// The process affinity mask, or `None` when it cannot be read (the call
+/// failed) and on non-Windows targets (where nothing is ever pinned).
 #[cfg(windows)]
-pub(crate) fn set_current_thread_affinity(mask: u64) {
-    win::set_current_thread_affinity(mask);
+pub(crate) fn process_affinity_mask() -> Option<u64> {
+    win::process_affinity_mask()
 }
 
 #[cfg(not(windows))]
-pub(crate) fn set_current_thread_affinity(_mask: u64) {}
+pub(crate) fn process_affinity_mask() -> Option<u64> {
+    None
+}
 
-/// Minimal FFI for `GetSystemCpuSetInformation` and `SetThreadAffinityMask`,
-/// declared directly (kernel32 exports both) to stay dependency-free.
+/// Restrict the calling thread to `mask`; `false` if the OS refused (e.g. the
+/// mask is not a subset of the process affinity). Always `true` (a no-op) on
+/// non-Windows targets.
+#[cfg(windows)]
+pub(crate) fn set_current_thread_affinity(mask: u64) -> bool {
+    win::set_current_thread_affinity(mask)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn set_current_thread_affinity(_mask: u64) -> bool {
+    true
+}
+
+/// `SYSTEM_CPU_SET_INFORMATION.Type` value for a CPU-set entry.
+#[cfg_attr(not(windows), allow(dead_code))]
+const CPU_SET_INFORMATION: u32 = 0;
+
+/// Parse a `GetSystemCpuSetInformation` buffer, walking the variable-size
+/// entries by their `Size` field. Layout: `Size: u32 @0, Type: u32 @4`, then
+/// for `Type == 0` the CpuSet struct: `Id: u32 @8, Group: u16 @12,
+/// LogicalProcessorIndex: u8 @14, CoreIndex: u8 @15, LastLevelCacheIndex: u8
+/// @16, NumaNodeIndex: u8 @17, EfficiencyClass: u8 @18`. Entries of another
+/// `Type` are skipped. A malformed buffer (an entry with `Size < 8`, one that
+/// runs past the end, or a CPU-set entry too short for its fields) yields an
+/// empty list, i.e. no pinning.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn parse_cpu_sets(buf: &[u8]) -> Vec<CpuSet> {
+    let u32_at = |o: usize| u32::from_le_bytes(buf[o..o + 4].try_into().unwrap());
+    let mut out = Vec::new();
+    let mut off = 0usize;
+    while off + 8 <= buf.len() {
+        let size = u32_at(off) as usize;
+        if size < 8 || off + size > buf.len() {
+            return Vec::new();
+        }
+        if u32_at(off + 4) == CPU_SET_INFORMATION {
+            if size < 19 {
+                return Vec::new();
+            }
+            let e = off;
+            out.push(CpuSet {
+                id: u32_at(e + 8),
+                group: u16::from_le_bytes([buf[e + 12], buf[e + 13]]),
+                lp: buf[e + 14],
+                core: buf[e + 15],
+                llc: buf[e + 16],
+                class: buf[e + 18],
+            });
+        }
+        off += size;
+    }
+    out
+}
+
+/// Minimal FFI for `GetSystemCpuSetInformation`, `GetProcessAffinityMask` and
+/// `SetThreadAffinityMask`, declared directly (kernel32 exports all of them)
+/// to stay dependency-free.
 #[cfg(windows)]
 mod win {
     use super::CpuSet;
@@ -104,14 +185,20 @@ mod win {
             process: isize,
             flags: u32,
         ) -> i32;
+        /// `HANDLE GetCurrentProcess(void)` — the current-process pseudo handle.
+        fn GetCurrentProcess() -> isize;
+        /// `BOOL GetProcessAffinityMask(HANDLE, PDWORD_PTR lpProcessAffinityMask,
+        /// PDWORD_PTR lpSystemAffinityMask)`.
+        fn GetProcessAffinityMask(
+            process: isize,
+            process_mask: *mut usize,
+            system_mask: *mut usize,
+        ) -> i32;
         /// `HANDLE GetCurrentThread(void)` — the current-thread pseudo handle.
         fn GetCurrentThread() -> isize;
         /// `DWORD_PTR SetThreadAffinityMask(HANDLE, DWORD_PTR)` — previous mask, 0 on failure.
         fn SetThreadAffinityMask(thread: isize, mask: usize) -> usize;
     }
-
-    /// `SYSTEM_CPU_SET_INFORMATION.Type` value for a CPU-set entry.
-    const CPU_SET_INFORMATION: u32 = 0;
 
     pub(super) fn read_cpu_sets() -> Vec<CpuSet> {
         let mut len: u32 = 0;
@@ -129,47 +216,22 @@ mod win {
         if ok == 0 {
             return Vec::new();
         }
-        parse(&buf[..(got as usize).min(buf.len())])
+        super::parse_cpu_sets(&buf[..(got as usize).min(buf.len())])
     }
 
-    /// Walk the variable-size entries by their `Size` field. Layout:
-    /// `Size: u32 @0, Type: u32 @4`, then for `Type == 0` the CpuSet struct:
-    /// `Id: u32 @8, Group: u16 @12, LogicalProcessorIndex: u8 @14,
-    /// CoreIndex: u8 @15, LastLevelCacheIndex: u8 @16, NumaNodeIndex: u8 @17,
-    /// EfficiencyClass: u8 @18`.
-    fn parse(buf: &[u8]) -> Vec<CpuSet> {
-        let u32_at = |o: usize| u32::from_le_bytes(buf[o..o + 4].try_into().unwrap());
-        let mut out = Vec::new();
-        let mut off = 0usize;
-        while off + 8 <= buf.len() {
-            let size = u32_at(off) as usize;
-            if size < 8 || off + size > buf.len() {
-                return Vec::new();
-            }
-            if u32_at(off + 4) == CPU_SET_INFORMATION {
-                if size < 19 {
-                    return Vec::new();
-                }
-                let e = off;
-                out.push(CpuSet {
-                    id: u32_at(e + 8),
-                    group: u16::from_le_bytes([buf[e + 12], buf[e + 13]]),
-                    lp: buf[e + 14],
-                    core: buf[e + 15],
-                    llc: buf[e + 16],
-                    class: buf[e + 18],
-                });
-            }
-            off += size;
-        }
-        out
+    pub(super) fn process_affinity_mask() -> Option<u64> {
+        let mut process_mask: usize = 0;
+        let mut system_mask: usize = 0;
+        // SAFETY: the pseudo handle is always valid; both out-pointers are live locals.
+        let ok = unsafe {
+            GetProcessAffinityMask(GetCurrentProcess(), &mut process_mask, &mut system_mask)
+        };
+        (ok != 0).then_some(process_mask as u64)
     }
 
-    pub(super) fn set_current_thread_affinity(mask: u64) {
+    pub(super) fn set_current_thread_affinity(mask: u64) -> bool {
         // SAFETY: the pseudo handle is always valid for the calling thread.
-        unsafe {
-            SetThreadAffinityMask(GetCurrentThread(), mask as usize);
-        }
+        unsafe { SetThreadAffinityMask(GetCurrentThread(), mask as usize) != 0 }
     }
 }
 
@@ -273,5 +335,97 @@ mod tests {
         let mut cpus: Vec<CpuSet> = (0..4).map(|i| cpu(i, i, 0, 1)).collect();
         cpus.push(cpu(64, 64, 1, 0));
         assert_eq!(select_fast(&cpus), None);
+    }
+
+    #[test]
+    fn one_class_over_two_caches_does_not_pin() {
+        // AMD 2-CCD desktop: every core the same class, split over two L3s.
+        let cpus: Vec<CpuSet> = (0..16).map(|i| cpu(i, i, i / 8, 0)).collect();
+        assert_eq!(select_fast(&cpus), None);
+    }
+
+    #[test]
+    fn strix_point_shape_would_pin_to_the_4_zen5_cores() {
+        // AMD Strix Point: 4 Zen5 on one L3, 8 Zen5c on another. `select_fast`
+        // alone keeps only the 4 Zen5 cores; the `is_intel` gate at the call
+        // site is what keeps this layout on the full physical-core pool.
+        let cpus: Vec<CpuSet> = (0..12)
+            .map(|i| {
+                if i < 4 {
+                    cpu(i, i, 0, 1)
+                } else {
+                    cpu(i, i, 1, 0)
+                }
+            })
+            .collect();
+        let f = select_fast(&cpus).expect("select_fast alone would pin");
+        assert_eq!(f.lps, vec![0, 1, 2, 3]);
+        assert_eq!(f.cores, 4);
+    }
+
+    /// One `SYSTEM_CPU_SET_INFORMATION` entry of `size` bytes (at least 19).
+    fn entry(size: u32, ty: u32, c: CpuSet) -> Vec<u8> {
+        let mut b = vec![0u8; size as usize];
+        b[0..4].copy_from_slice(&size.to_le_bytes());
+        b[4..8].copy_from_slice(&ty.to_le_bytes());
+        b[8..12].copy_from_slice(&c.id.to_le_bytes());
+        b[12..14].copy_from_slice(&c.group.to_le_bytes());
+        b[14] = c.lp;
+        b[15] = c.core;
+        b[16] = c.llc;
+        b[17] = 0; // NumaNodeIndex
+        b[18] = c.class;
+        b
+    }
+
+    #[test]
+    fn parse_two_entries() {
+        let a = CpuSet {
+            id: 256,
+            group: 0,
+            lp: 0,
+            core: 0,
+            llc: 0,
+            class: 1,
+        };
+        let b = CpuSet {
+            id: 0x0102_0304,
+            group: 0x0201,
+            lp: 7,
+            core: 6,
+            llc: 4,
+            class: 0,
+        };
+        let mut buf = entry(32, 0, a);
+        buf.extend(entry(32, 0, b));
+        assert_eq!(parse_cpu_sets(&buf), vec![a, b]);
+    }
+
+    #[test]
+    fn parse_skips_other_types_by_their_size() {
+        let a = cpu(0, 0, 0, 1);
+        let b = cpu(1, 1, 0, 1);
+        let mut buf = entry(32, 0, a);
+        // A non-CpuSet entry of a different size (its payload is garbage).
+        let mut other = entry(40, 1, cpu(9, 9, 9, 9));
+        other[20..40].fill(0xAA);
+        buf.extend(other);
+        buf.extend(entry(32, 0, b));
+        assert_eq!(parse_cpu_sets(&buf), vec![a, b]);
+    }
+
+    #[test]
+    fn parse_truncated_tail_entry_is_empty() {
+        let mut buf = entry(32, 0, cpu(0, 0, 0, 1));
+        let tail = entry(32, 0, cpu(1, 1, 0, 1));
+        buf.extend_from_slice(&tail[..20]);
+        assert_eq!(parse_cpu_sets(&buf), Vec::new());
+    }
+
+    #[test]
+    fn parse_size_below_8_is_empty() {
+        let mut buf = entry(32, 0, cpu(0, 0, 0, 1));
+        buf[0..4].copy_from_slice(&4u32.to_le_bytes());
+        assert_eq!(parse_cpu_sets(&buf), Vec::new());
     }
 }
