@@ -335,6 +335,7 @@ impl GdnLayer {
         let q_len = self.w.hk * self.w.dk;
         let hv_cnt = self.w.hv;
 
+        let mut t = prof::start();
         // 1. Batched input projections (reads weights once per token tile!)
         let mut qkv_raw_all = vec![0.0f32; rows * qkv_dim];
         self.w
@@ -349,6 +350,7 @@ impl GdnLayer {
 
         let mut b_all = vec![0.0f32; rows * hv_cnt];
         self.w.in_proj_b.forward_batch(xs, rows, &mut b_all, true);
+        prof::lap(prof::GDN_PROJ, &mut t);
 
         // 2. Sequential causal conv1d + L2-norm across rows (fast, small working set)
         let mut q_norm_all = vec![0.0f32; rows * q_len];
@@ -362,6 +364,7 @@ impl GdnLayer {
                 &mut v_all[r * v_dim..(r + 1) * v_dim],
             );
         }
+        prof::lap(prof::GDN_CONV, &mut t);
 
         // 3. Single head-parallel recurrent pass: each head updates its 64 KiB
         //    `s_mat` across all `rows` tokens without evicting it from L1/L2!
@@ -427,6 +430,8 @@ impl GdnLayer {
                     );
                 }
             });
+        prof::note_par(1);
+        prof::lap(prof::GDN_REC, &mut t);
 
         let mut y_gated_all = vec![0.0f32; rows * v_dim];
         for r in 0..rows {
@@ -441,6 +446,8 @@ impl GdnLayer {
         let mut out_all = vec![0.0f32; rows * w.hidden_size];
         w.out_proj
             .forward_batch(&y_gated_all, rows, &mut out_all, true);
+        // Includes the `[hv, rows, dv]` -> `[rows, v_dim]` transpose above.
+        prof::lap(prof::GDN_OUT, &mut t);
         out_all
     }
 }

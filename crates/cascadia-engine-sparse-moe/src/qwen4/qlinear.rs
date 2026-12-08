@@ -202,6 +202,8 @@ impl QLinear {
             self.forward_vec(xs, ys, round_bf16);
             return;
         }
+        // Batched prefill only (decode never gets here with `rows > 1`).
+        super::prof::note_gemv();
         match &self.0 {
             QLinearInner::Bf16 { w, .. } => {
                 bf16_gemm_raw(w, out_dim, in_dim, xs, rows, ys, round_bf16);
