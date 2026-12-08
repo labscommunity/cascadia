@@ -3391,4 +3391,396 @@ mod tests {
         assert_eq!(bits_of(&y_old), bits_of(&y_new));
         report("bf16", out_dim, in_dim, rows, old, new);
     }
+
+    // ---- bench_int4_gemm_split ----------------------------------------
+
+    /// `gemm_weights_outer`'s first pass, verbatim except that `STORE`
+    /// chooses between the driver's real inner store (`to_bf16` and the
+    /// strided write into `scratch`, `round_bf16 = true` as the MoE passes it)
+    /// and only handing the tile results to `black_box` (no rounding, no
+    /// store; `scratch` only gives the chunk layout and is never written).
+    fn split_drive<K, const STORE: bool>(
+        rows: usize,
+        tiles: &[(usize, usize)],
+        row_chunk: usize,
+        scratch: &mut [f32],
+        kernel: &K,
+    ) where
+        K: Fn(usize, usize, &mut [f32]) + Sync,
+    {
+        scratch
+            .par_chunks_mut(row_chunk * rows)
+            .enumerate()
+            .for_each(|(ci, dst)| {
+                let r0 = ci * row_chunk;
+                let n_here = dst.len() / rows;
+                let mut acc = [0.0f32; MAX_TILE_AVX512];
+                for (ti, &(t0, b)) in tiles.iter().enumerate() {
+                    for off in 0..n_here {
+                        kernel(r0 + off, ti, &mut acc[..b]);
+                        if STORE {
+                            for k in 0..b {
+                                dst[(t0 + k) * n_here + off] = to_bf16(acc[k]);
+                            }
+                        } else {
+                            std::hint::black_box(&acc[..b]);
+                        }
+                    }
+                }
+            });
+    }
+
+    /// `gemm_weights_outer`'s second pass (scratch → `ys`), verbatim.
+    fn split_copy_out(
+        scratch: &[f32],
+        ys: &mut [f32],
+        out_dim: usize,
+        rows: usize,
+        row_chunk: usize,
+    ) {
+        let n_chunks = out_dim.div_ceil(row_chunk);
+        ys.par_chunks_mut(out_dim)
+            .enumerate()
+            .for_each(|(t, y_row)| {
+                for ci in 0..n_chunks {
+                    let r0 = ci * row_chunk;
+                    let n_here = row_chunk.min(out_dim - r0);
+                    let src = &scratch[r0 * rows + t * n_here..r0 * rows + (t + 1) * n_here];
+                    y_row[r0..r0 + n_here].copy_from_slice(src);
+                }
+            });
+    }
+
+    /// One batched `int4_gemm_raw` call split into its parts, to see where
+    /// the routed expert's down projection (w2: out 2048, in 512) loses time
+    /// against w1 (out 512, in 2048) at the same multiply work. Per shape and
+    /// row count (17 = a 547-token prompt's average per expert, then 8 and
+    /// 33), one "layer" is `calls` calls (256 on the `u4 x s8` path, as many
+    /// as there are experts) cycling over 64 distinct int4 matrices and 64
+    /// inputs, so the weights stream from memory as 256 real experts' do; the
+    /// min of 3 layers is printed per step:
+    ///
+    /// - `full`: `int4_gemm_raw` with a fresh zeroed output, as the MoE calls
+    ///   it (and `full_q8rows`: `int4_gemm_raw_q8rows` on pre-quantized rows,
+    ///   w1 only, as the MoE calls w1/w3; `gather` is its tile build alone).
+    /// - `quantize`: the `Q8Tile` per token tile that `int4_gemm_raw` builds.
+    /// - `kernel_only`: every (row chunk, tile, row) tile-kernel call of the
+    ///   driver, results only given to `black_box`.
+    /// - `kernel_round_store`: the same plus the driver's `to_bf16` and
+    ///   strided store into a (reused, warm) scratch.
+    /// - `copy_out`: the scratch → output copy pass alone.
+    /// - `alloc_zero`: allocating the zeroed scratch and output and freeing
+    ///   them; each 4 KiB page is written once, so any first-touch page
+    ///   faults land here, not in the store steps.
+    ///
+    /// The derived line gives `round_store_ms` (kernel_round_store −
+    /// kernel_only) and `sum_parts_ms` (quantize + kernel_round_store +
+    /// copy_out + alloc_zero) against `full`. Runs on a 1-worker pool pinned
+    /// to the first core of the server's fast-core mask when that applies.
+    /// Off the `u4 x s8` path (e.g. the Mac's scalar path) it splits the
+    /// `u4 x f32` path instead (no quantize step) with 16 calls per layer.
+    ///
+    /// `cargo test --release -p cascadia-engine-sparse-moe --lib
+    /// bench_int4_gemm_split -- --ignored --nocapture`
+    #[test]
+    #[ignore = "benchmark; run with --ignored --nocapture"]
+    fn bench_int4_gemm_split() {
+        use crate::qwen4::moe::tests::{bench_pin_mask, bench_pool};
+        use std::hint::black_box;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        const MATS: usize = 64;
+        const REPS: usize = 3;
+        let q8 = q8_path_active();
+        let isa = detect_int4_isa();
+        let calls = if q8 { 256usize } else { 16 };
+        let (tile_max, row_chunk) = if q8 {
+            (MAX_TILE_AVX512, 32usize)
+        } else {
+            let t = match isa {
+                #[cfg(target_arch = "x86_64")]
+                Int4Isa::Avx512Vnni | Int4Isa::Avx512 => MAX_TILE_AVX512,
+                _ => MAX_TILE_AVX2,
+            };
+            (t, 16usize)
+        };
+
+        let (fast, why) = bench_pin_mask();
+        let first = fast.map(|m| m & m.wrapping_neg());
+        let pinned = Arc::new(AtomicUsize::new(0));
+        let pool = bench_pool(1, first, &pinned);
+        println!(
+            "SPLIT_BENCH pin={} mask={} fast_mask={} reason={why} pinned_workers={}/1",
+            if first.is_some() { "applied" } else { "none" },
+            first.map_or("none".to_string(), |m| format!("{m:#x}")),
+            fast.map_or("none".to_string(), |m| format!("{m:#x}")),
+            pinned.load(Ordering::Relaxed),
+        );
+        println!(
+            "SPLIT_BENCH isa={isa:?} q8_path_active={q8} path={} tile_max={tile_max} row_chunk={row_chunk} calls_per_layer={calls} mats={MATS} reps={REPS}",
+            if q8 {
+                "u4xs8"
+            } else {
+                "u4xf32 (not the target: no Q8 path on this host)"
+            }
+        );
+
+        // Min over REPS layers of `calls` calls of `f(i)`, in ms.
+        let layer_ms = |f: &mut dyn FnMut(usize)| -> f64 {
+            (0..REPS)
+                .map(|_| {
+                    let t = Instant::now();
+                    for i in 0..calls {
+                        f(i);
+                    }
+                    t.elapsed().as_secs_f64() * 1e3
+                })
+                .fold(f64::INFINITY, f64::min)
+        };
+
+        let mut rng = Lcg(0x7370_6c69_745f_6265);
+        for (shape, out_dim, in_dim) in [("w1", 512usize, 2048usize), ("w2", 2048, 512)] {
+            let ps = in_dim / 2;
+            let ss = (in_dim / INT4_GROUP_SIZE) * 2;
+            let mats: Vec<(Vec<u8>, Vec<u8>)> = (0..MATS)
+                .map(|_| {
+                    let w: Vec<u16> = (0..out_dim * in_dim)
+                        .map(|_| bf16::from_f32(rng.unit() * 0.05).to_bits())
+                        .collect();
+                    quantize_bf16_to_int4(&w, out_dim, in_dim)
+                })
+                .collect();
+            for rows in [17usize, 8, 33] {
+                let n = rows * out_dim;
+                let tiles = token_tiles(rows, tile_max);
+                let xs: Vec<Vec<f32>> = (0..MATS)
+                    .map(|_| (0..rows * in_dim).map(|_| rng.unit()).collect())
+                    .collect();
+                let q8rows: Vec<Q8Rows> = if q8 {
+                    xs.iter()
+                        .map(|x| Q8Rows::quantize(x, rows, in_dim))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let row_idx: Vec<usize> = (0..rows).collect();
+                #[cfg(target_arch = "x86_64")]
+                let q8s: Vec<Vec<Q8Tile>> = if q8 {
+                    xs.iter()
+                        .map(|x| {
+                            tiles
+                                .iter()
+                                .map(|&(t0, b)| {
+                                    Q8Tile::quantize(&x[t0 * in_dim..(t0 + b) * in_dim], in_dim, b)
+                                })
+                                .collect()
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                // The production tile kernel for matrix/input `j`, row `r`, tile `ti`.
+                let kern = |j: usize, r: usize, ti: usize, acc: &mut [f32]| {
+                    let (packed, scales) = &mats[j];
+                    let p_row = &packed[r * ps..(r + 1) * ps];
+                    let s_row = &scales[r * ss..(r + 1) * ss];
+                    #[cfg(target_arch = "x86_64")]
+                    if q8 {
+                        int4_q8_dot_tile_with_isa(
+                            isa,
+                            p_row,
+                            s_row,
+                            &q8s[j][ti],
+                            in_dim,
+                            acc.len(),
+                            acc,
+                        );
+                        return;
+                    }
+                    let (t0, b) = tiles[ti];
+                    let x_tile = &xs[j][t0 * in_dim..(t0 + b) * in_dim];
+                    int4_dot_tile_with_isa(isa, p_row, s_row, x_tile, in_dim, b, acc);
+                };
+                let mut scratch = vec![0.0f32; n];
+                let mut ys = vec![0.0f32; n];
+
+                // Sanity: kernel_round_store + copy_out is the production output.
+                for j in 0..3 {
+                    let mut want = vec![f32::NAN; n];
+                    let (packed, scales) = &mats[j];
+                    int4_gemm_raw(
+                        packed, scales, out_dim, in_dim, &xs[j], rows, &mut want, true,
+                    );
+                    let mut sc = vec![0.0f32; n];
+                    let mut got = vec![f32::NAN; n];
+                    pool.install(|| {
+                        split_drive::<_, true>(rows, &tiles, row_chunk, &mut sc, &|r, ti, acc| {
+                            kern(j, r, ti, acc)
+                        });
+                        split_copy_out(&sc, &mut got, out_dim, rows, row_chunk);
+                    });
+                    assert_eq!(
+                        bits_of(&got),
+                        bits_of(&want),
+                        "split vs full: {shape} rows={rows} j={j}"
+                    );
+                    if q8 {
+                        let mut got_q8 = vec![f32::NAN; n];
+                        int4_gemm_raw_q8rows(
+                            packed,
+                            scales,
+                            out_dim,
+                            in_dim,
+                            &q8rows[j],
+                            &row_idx,
+                            &mut got_q8,
+                            true,
+                        );
+                        assert_eq!(
+                            bits_of(&got_q8),
+                            bits_of(&want),
+                            "q8rows vs full: {shape} rows={rows} j={j}"
+                        );
+                    }
+                }
+
+                let mut res: Vec<(&str, f64)> = Vec::new();
+                pool.install(|| {
+                    res.push((
+                        "full",
+                        layer_ms(&mut |i| {
+                            let j = i % MATS;
+                            let (packed, scales) = &mats[j];
+                            let mut out = vec![0.0f32; n];
+                            int4_gemm_raw(
+                                packed, scales, out_dim, in_dim, &xs[j], rows, &mut out, true,
+                            );
+                            black_box(&out);
+                        }),
+                    ));
+                    if q8 && shape == "w1" {
+                        res.push((
+                            "full_q8rows",
+                            layer_ms(&mut |i| {
+                                let j = i % MATS;
+                                let (packed, scales) = &mats[j];
+                                let mut out = vec![0.0f32; n];
+                                int4_gemm_raw_q8rows(
+                                    packed, scales, out_dim, in_dim, &q8rows[j], &row_idx,
+                                    &mut out, true,
+                                );
+                                black_box(&out);
+                            }),
+                        ));
+                    }
+                    #[cfg(target_arch = "x86_64")]
+                    if q8 {
+                        res.push((
+                            "quantize",
+                            layer_ms(&mut |i| {
+                                let x = &xs[i % MATS];
+                                let t: Vec<Q8Tile> = tiles
+                                    .par_iter()
+                                    .map(|&(t0, b)| {
+                                        Q8Tile::quantize(
+                                            &x[t0 * in_dim..(t0 + b) * in_dim],
+                                            in_dim,
+                                            b,
+                                        )
+                                    })
+                                    .collect();
+                                black_box(&t);
+                            }),
+                        ));
+                        if shape == "w1" {
+                            res.push((
+                                "gather",
+                                layer_ms(&mut |i| {
+                                    let q = &q8rows[i % MATS];
+                                    let t: Vec<Q8Tile> = tiles
+                                        .par_iter()
+                                        .map(|&(t0, b)| q.gather(&row_idx[t0..t0 + b]))
+                                        .collect();
+                                    black_box(&t);
+                                }),
+                            ));
+                        }
+                    }
+                    res.push((
+                        "kernel_only",
+                        layer_ms(&mut |i| {
+                            let j = i % MATS;
+                            split_drive::<_, false>(
+                                rows,
+                                &tiles,
+                                row_chunk,
+                                &mut scratch,
+                                &|r, ti, acc| kern(j, r, ti, acc),
+                            );
+                        }),
+                    ));
+                    res.push((
+                        "kernel_round_store",
+                        layer_ms(&mut |i| {
+                            let j = i % MATS;
+                            split_drive::<_, true>(
+                                rows,
+                                &tiles,
+                                row_chunk,
+                                &mut scratch,
+                                &|r, ti, acc| kern(j, r, ti, acc),
+                            );
+                            black_box(&scratch);
+                        }),
+                    ));
+                    res.push((
+                        "copy_out",
+                        layer_ms(&mut |_| {
+                            split_copy_out(&scratch, &mut ys, out_dim, rows, row_chunk);
+                            black_box(&ys);
+                        }),
+                    ));
+                    res.push((
+                        "alloc_zero",
+                        layer_ms(&mut |_| {
+                            let mut s = vec![0.0f32; n];
+                            let mut y = vec![0.0f32; n];
+                            for p in (0..n).step_by(1024) {
+                                s[p] = 1.0;
+                                y[p] = 1.0;
+                            }
+                            black_box((&s, &y));
+                        }),
+                    ));
+                });
+
+                let get = |name: &str| res.iter().find(|(s, _)| *s == name).map(|&(_, ms)| ms);
+                let tiles_s: Vec<String> = tiles.iter().map(|&(_, b)| b.to_string()).collect();
+                let full = get("full").unwrap();
+                let sum_parts = get("quantize").unwrap_or(0.0)
+                    + get("kernel_round_store").unwrap()
+                    + get("copy_out").unwrap()
+                    + get("alloc_zero").unwrap();
+                for (step, ms) in &res {
+                    let extra = if *step == "full" {
+                        format!(" sum_parts_ms={sum_parts:.2}")
+                    } else {
+                        String::new()
+                    };
+                    println!(
+                        "SPLIT_BENCH shape={shape} out={out_dim} in={in_dim} rows={rows} tiles={} step={step} ms={ms:.2} per_call_us={:.2}{extra}",
+                        tiles_s.join(","),
+                        ms * 1e3 / calls as f64,
+                    );
+                }
+                let round_store = get("kernel_round_store").unwrap() - get("kernel_only").unwrap();
+                println!(
+                    "SPLIT_BENCH shape={shape} out={out_dim} in={in_dim} rows={rows} step=derived round_store_ms={round_store:.2} sum_parts_ms={sum_parts:.2} full_ms={full:.2} residual_ms={:.2}",
+                    full - sum_parts
+                );
+            }
+        }
+    }
 }
