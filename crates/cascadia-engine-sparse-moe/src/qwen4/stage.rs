@@ -659,11 +659,11 @@ impl Qwen4Runner {
         let hc = self.model.manifest.hc_count;
 
         let prof_on = prof::enabled();
-        // `HcBlock::mix_batch` is one parallel region over rows, or three GEMV
-        // regions per row when a tiled `CASCADIA_BF16_GEMV_ROWS` forces its
-        // per-row fallback.
+        // `HcBlock::mix_batch` runs `MIX_BATCH_REGIONS` parallel regions (its
+        // phases over all rows), or three GEMV regions per row when a tiled
+        // `CASCADIA_BF16_GEMV_ROWS` forces its per-row fallback.
         let mix_batch_regions = if crate::dsv4::math::bf16_gemv_rows_default() {
-            1
+            super::hc::HcBlock::MIX_BATCH_REGIONS
         } else {
             3 * rows as u64
         };

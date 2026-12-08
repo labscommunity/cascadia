@@ -12,6 +12,7 @@
 use crate::dsv4::math::{bf16_gemv_rows_default, dot_bf16w, linear_bf16_w, to_bf16};
 
 use super::math::{gemma_rmsnorm, sigmoid, silu};
+use super::qlinear::bf16_gemm_raw;
 
 /// Serial [`linear_bf16_w`]: the same per-output expression as its default
 /// (untiled) path, without the parallel region. Only valid while
@@ -48,20 +49,42 @@ impl HcBlock {
         (mixed, inj)
     }
 
+    /// Parallel regions one [`Self::mix_batch`] call runs on its default
+    /// path: norm (1), down GEMM (2), mid activation (1), up GEMM (2), mix +
+    /// inject (1). Each `bf16_gemm_raw` is two regions (the weights-outer
+    /// pass and the scratch-to-output copy).
+    pub(crate) const MIX_BATCH_REGIONS: u64 = 7;
+
     /// [`Self::mix`] for `rows` stacked streams (`hs` is
-    /// `rows * hc_count * hidden_size`), in ONE parallel region over rows
-    /// instead of three tiny GEMV regions per row. Returns the mixed rows
+    /// `rows * hc_count * hidden_size`). Returns the mixed rows
     /// (`rows * hidden_size`) and, with `inject`, the injection weights
-    /// (`rows * hc_count`). Bit-identical to calling `mix` per row: each row
-    /// runs the same math with each GEMV output computed serially as
-    /// `to_bf16(dot_bf16w(row_o, x))`, the exact per-output expression of
-    /// `linear_bf16_w`'s default path. When `CASCADIA_BF16_GEMV_ROWS` selects
-    /// a tiled GEMV instead, it falls back to `mix` per row.
+    /// (`rows * hc_count`).
+    ///
+    /// Runs in phases over ALL rows so the two big bf16 projections stream
+    /// their weights once per call instead of once per row: norm per row,
+    /// then the down and up projections as batched GEMMs (`bf16_gemm_raw`,
+    /// weights outer, 4-token tiles) with the mid activation between them,
+    /// then mix and inject per row. Inject stays a per-row serial GEMV: its
+    /// weight is only `hc_count` rows (fits in L2), and as a GEMM its
+    /// `hc_count` outputs would be a single 16-row chunk, i.e. one thread.
+    ///
+    /// Bit-identical to calling `mix` per row: `bf16_gemm_raw` stores
+    /// `to_bf16(dot)` with each dot computed exactly as `dot_bf16w` does (the
+    /// same AVX2 FMA chains, tails and horizontal sum, or `dot_bf16w` itself
+    /// without AVX2), which is the per-output expression of
+    /// `linear_bf16_w`'s default path; the other steps are the shared
+    /// `step_*` functions. When `CASCADIA_BF16_GEMV_ROWS` selects a tiled
+    /// GEMV instead, it falls back to `mix` per row.
+    ///
+    /// Scratch: `hn` and `up` are `rows * hc_count * hidden_size` f32 each
+    /// (about 18 MB each for a 547-row prompt at width 8192), plus
+    /// `bf16_gemm_raw`'s own scratch the size of its output; `mid` is
+    /// `rows * lowrank`.
     pub fn mix_batch(&self, hs: &[f32], rows: usize) -> (Vec<f32>, Option<Vec<f32>>) {
         use rayon::prelude::*;
         let width = self.hc_count * self.hidden_size;
         assert_eq!(hs.len(), rows * width, "hc mix_batch: bad stream width");
-        let (hd, hc) = (self.hidden_size, self.hc_count);
+        let (hd, hc, lr) = (self.hidden_size, self.hc_count, self.lowrank);
         let mut mixed = vec![0.0f32; rows * hd];
         let mut inj = self.inject.as_ref().map(|_| vec![0.0f32; rows * hc]);
         if rows == 0 {
@@ -77,21 +100,48 @@ impl HcBlock {
             }
             return (mixed, inj);
         }
+
+        // 1. norm, per row.
+        let mut hn_all = vec![0.0f32; rows * width];
+        hn_all
+            .par_chunks_mut(width)
+            .zip(hs.par_chunks(width))
+            .for_each(|(dst, h)| dst.copy_from_slice(&self.step_norm(h)));
+
+        // 2. down: `mid = down · hn` for every row.
+        let mut mid_all = vec![0.0f32; rows * lr];
+        bf16_gemm_raw(&self.down, lr, width, &hn_all, rows, &mut mid_all, true);
+
+        // 3. mid activation, per row.
+        mid_all
+            .par_chunks_mut(lr)
+            .for_each(|m| self.step_mid_act(m));
+
+        // 4. up: `up = up_w · mid` for every row.
+        let mut up_all = vec![0.0f32; rows * width];
+        bf16_gemm_raw(&self.up, width, lr, &mid_all, rows, &mut up_all, true);
+
+        // 5. mix and inject, per row.
         match inj.as_mut() {
             Some(inj_all) => mixed
                 .par_chunks_mut(hd)
                 .zip(inj_all.par_chunks_mut(hc))
-                .zip(hs.par_chunks(width))
-                .for_each(|((m, i), h)| self.mix_into(h, linear_bf16_w_serial, m, Some(i))),
+                .zip(up_all.par_chunks(width).zip(hn_all.par_chunks(width)))
+                .for_each(|((m, raw), (up, hn))| {
+                    self.step_mix(up, hn, m);
+                    self.step_inject(hn, linear_bf16_w_serial, raw);
+                }),
             None => mixed
                 .par_chunks_mut(hd)
-                .zip(hs.par_chunks(width))
-                .for_each(|(m, h)| self.mix_into(h, linear_bf16_w_serial, m, None)),
+                .zip(up_all.par_chunks(width).zip(hn_all.par_chunks(width)))
+                .for_each(|(m, (up, hn))| self.step_mix(up, hn, m)),
         }
         (mixed, inj)
     }
 
-    /// The shared math of [`Self::mix`] and [`Self::mix_batch`]; `linear`
+    /// The per-row math of [`Self::mix`] (and of `mix_batch`'s per-row
+    /// test reference; `mix_batch` itself runs the same `step_*` functions
+    /// in phases); `linear`
     /// is the bf16-weight GEMV `(x, w, out_dim, in_dim, y)`. Writes
     /// `mixed_out` (`[hidden_size]`) and, when `inject` is present,
     /// `inj_out` (`[hc_count]`). Runs the `step_*` functions below in order
@@ -226,6 +276,38 @@ mod tests {
         }
     }
 
+    /// `mix_batch`'s default path before the batched GEMMs, verbatim: one
+    /// parallel region over rows, each row running `mix_into` with the serial
+    /// GEMV (so each row streams every projection's weights). The bench
+    /// baseline; only valid while `bf16_gemv_rows_default()` is true.
+    fn mix_batch_per_row_reference(
+        b: &HcBlock,
+        hs: &[f32],
+        rows: usize,
+    ) -> (Vec<f32>, Option<Vec<f32>>) {
+        use rayon::prelude::*;
+        let width = b.hc_count * b.hidden_size;
+        assert_eq!(hs.len(), rows * width);
+        let (hd, hc) = (b.hidden_size, b.hc_count);
+        let mut mixed = vec![0.0f32; rows * hd];
+        let mut inj = b.inject.as_ref().map(|_| vec![0.0f32; rows * hc]);
+        if rows == 0 {
+            return (mixed, inj);
+        }
+        match inj.as_mut() {
+            Some(inj_all) => mixed
+                .par_chunks_mut(hd)
+                .zip(inj_all.par_chunks_mut(hc))
+                .zip(hs.par_chunks(width))
+                .for_each(|((m, i), h)| b.mix_into(h, linear_bf16_w_serial, m, Some(i))),
+            None => mixed
+                .par_chunks_mut(hd)
+                .zip(hs.par_chunks(width))
+                .for_each(|(m, h)| b.mix_into(h, linear_bf16_w_serial, m, None)),
+        }
+        (mixed, inj)
+    }
+
     fn block(rng: &mut Lcg, hidden: usize, hc: usize, lowrank: usize, inject: bool) -> HcBlock {
         let width = hc * hidden;
         HcBlock {
@@ -243,11 +325,16 @@ mod tests {
     #[test]
     fn mix_batch_matches_per_row_mix_bit_for_bit() {
         let mut rng = Lcg(0x5eed);
-        let (hidden, hc) = (64, 4);
-        for lowrank in [8, 16] {
+        let hc = 4;
+        // (hidden, lowrank): the GEMM in_dims are width = 4 * hidden (down,
+        // inject) and lowrank (up). (19, 13): width 76 = 64 + 8-wide tail +
+        // 4 scalar, lowrank 13 = 8-wide tail + 5 scalar. (10, 24): width 40
+        // and lowrank 24 hit the 8-wide tail. (512, 256): the model's
+        // lowrank at width 2048, 16-wide steps only.
+        for (hidden, lowrank) in [(64usize, 8usize), (64, 16), (19, 13), (10, 24), (512, 256)] {
             for inject in [false, true] {
                 let b = block(&mut rng, hidden, hc, lowrank, inject);
-                for rows in [1usize, 2, 5, 17] {
+                for rows in [1usize, 2, 3, 5, 17, 33] {
                     let width = hc * hidden;
                     let hs: Vec<f32> = (0..rows * width).map(|_| to_bf16(rng.f() * 3.0)).collect();
                     let (mixed, inj) = b.mix_batch(&hs, rows);
@@ -311,9 +398,10 @@ mod tests {
         s.elapsed().as_secs_f64() * 1e3
     }
 
-    /// Times each step of `mix_into` (single thread, the serial GEMV that
-    /// `mix_batch` uses) over a 547-row prompt at the model's shape, and the
-    /// whole parallel `mix_batch`. Run with
+    /// Times each step of `mix_into` (single thread, the serial GEMV of the
+    /// per-row path) over a 547-row prompt at the model's shape, and the
+    /// whole mix on the global pool: the old per-row path vs the batched
+    /// `mix_batch`. Run with
     /// `cargo test --release --lib bench_hc_mix_steps -- --ignored --nocapture`.
     #[test]
     #[ignore]
@@ -325,7 +413,7 @@ mod tests {
         let (hidden, hc, rows) = (2048usize, 4usize, 547usize);
         let width = hc * hidden;
         let lin = linear_bf16_w_serial;
-        for lowrank in [16usize, 32, 64, 128] {
+        for lowrank in [16usize, 32, 64, 128, 256] {
             let mut rng = Lcg(0xbe_7c4 + lowrank as u64);
             let b = block(&mut rng, hidden, hc, lowrank, true);
             let hs: Vec<f32> = (0..rows * width).map(|_| to_bf16(rng.f() * 3.0)).collect();
@@ -437,15 +525,26 @@ mod tests {
                     ms * 1e3 / rows as f64
                 );
             }
-            let total = median_ms(|| {
+            // The whole mix on the global rayon pool: the per-row path it
+            // replaced vs the batched-GEMM `mix_batch`.
+            let old = median_ms(|| {
+                time_ms(|| {
+                    std::hint::black_box(mix_batch_per_row_reference(&b, &hs, rows));
+                })
+            });
+            let new = median_ms(|| {
                 time_ms(|| {
                     std::hint::black_box(b.mix_batch(&hs, rows));
                 })
             });
+            let threads = rayon::current_num_threads();
             println!(
-                "MIX_BENCH lowrank={lowrank} step=mix_batch_total ms={total:.3} threads={}",
-                rayon::current_num_threads()
+                "MIX_BENCH lowrank={lowrank} step=mix_batch_old ms={old:.3} threads={threads}"
             );
+            println!(
+                "MIX_BENCH lowrank={lowrank} step=mix_batch_new ms={new:.3} threads={threads}"
+            );
+            println!("MIX_BENCH lowrank={lowrank} speedup={:.2}", old / new);
         }
     }
 }

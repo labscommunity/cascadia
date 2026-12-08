@@ -971,7 +971,7 @@ pub(crate) fn int4_gemm_raw_q8rows(
 }
 
 /// Raw BF16 multi-token tiled GEMM, bit-exact with `dot_bf16w`.
-fn bf16_gemm_raw(
+pub(crate) fn bf16_gemm_raw(
     w: &[u16],
     out_dim: usize,
     in_dim: usize,
