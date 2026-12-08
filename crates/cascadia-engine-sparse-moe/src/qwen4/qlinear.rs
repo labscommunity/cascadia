@@ -641,6 +641,79 @@ pub fn int4_gemv_raw(
     });
 }
 
+/// Token tiles `(t0, b)` of up to `max_tile` tokens each, from `t0 = 0`: the
+/// same tile boundaries the batched kernels have always used, so every tile
+/// kernel call sees the same tile composition and `b`.
+fn token_tiles(rows: usize, max_tile: usize) -> Vec<(usize, usize)> {
+    let mut tiles = Vec::with_capacity(rows.div_ceil(max_tile));
+    let mut t0 = 0;
+    while t0 < rows {
+        let b = (rows - t0).min(max_tile);
+        tiles.push((t0, b));
+        t0 += b;
+    }
+    tiles
+}
+
+/// Batched GEMM driver, weights outer and token tiles inner: one parallel
+/// region over chunks of `row_chunk` output rows, and inside each chunk every
+/// token tile in `tiles` runs over the chunk's rows, so each weight row is
+/// streamed from memory once per call (the chunk stays in L1/L2 across tiles)
+/// instead of once per tile.
+///
+/// `kernel(r, ti, acc)` must write `dot(W[r], token t0 + k)` into `acc[k]` for
+/// every `k < b`, where `(t0, b) = tiles[ti]` and `acc.len() == b`. The value
+/// is bf16-rounded if `round_bf16` and stored at `ys[(t0 + k) * out_dim + r]`.
+///
+/// Scratch: `out_dim * rows` f32 (the size of `ys`), laid out per row chunk as
+/// `[token][row in chunk]`, then copied into `ys` with one contiguous copy per
+/// (token, chunk).
+fn gemm_weights_outer<K>(
+    out_dim: usize,
+    rows: usize,
+    tiles: &[(usize, usize)],
+    row_chunk: usize,
+    ys: &mut [f32],
+    round_bf16: bool,
+    kernel: K,
+) where
+    K: Fn(usize, usize, &mut [f32]) + Sync,
+{
+    debug_assert_eq!(ys.len(), rows * out_dim);
+    if out_dim == 0 || rows == 0 {
+        return;
+    }
+    let mut scratch = vec![0.0f32; out_dim * rows];
+    scratch
+        .par_chunks_mut(row_chunk * rows)
+        .enumerate()
+        .for_each(|(ci, dst)| {
+            let r0 = ci * row_chunk;
+            let n_here = dst.len() / rows;
+            let mut acc = [0.0f32; MAX_TILE_AVX512];
+            for (ti, &(t0, b)) in tiles.iter().enumerate() {
+                for off in 0..n_here {
+                    kernel(r0 + off, ti, &mut acc[..b]);
+                    for k in 0..b {
+                        dst[(t0 + k) * n_here + off] =
+                            if round_bf16 { to_bf16(acc[k]) } else { acc[k] };
+                    }
+                }
+            }
+        });
+    let n_chunks = out_dim.div_ceil(row_chunk);
+    ys.par_chunks_mut(out_dim)
+        .enumerate()
+        .for_each(|(t, y_row)| {
+            for ci in 0..n_chunks {
+                let r0 = ci * row_chunk;
+                let n_here = row_chunk.min(out_dim - r0);
+                let src = &scratch[r0 * rows + t * n_here..r0 * rows + (t + 1) * n_here];
+                y_row[r0..r0 + n_here].copy_from_slice(src);
+            }
+        });
+}
+
 /// Raw INT4 group-32 multi-token tiled GEMM (`ys[t * out_dim + r] = dot(W[r], xs[t * in_dim..])`).
 /// Bit-exact with `int4_gemv_raw` for every `(t, r)`.
 #[allow(clippy::too_many_arguments)]
@@ -677,40 +750,18 @@ pub fn int4_gemm_raw(
     if !matches!(isa, Int4Isa::Scalar) && use_q8_activations() {
         // Each token needs only 1 YMM vector accumulator in the u4 x s8 kernel,
         // enabling 8-token tiles on both AVX-512 and AVX2 (only tiny scalar
-        // bias_acc spills on 16-reg AVX2).
-        let mut t0 = 0;
-        while t0 < rows {
-            let b = (rows - t0).min(MAX_TILE_AVX512);
-            let x_tile = &xs[t0 * in_dim..(t0 + b) * in_dim];
-            let q8 = Q8Tile::quantize(x_tile, in_dim, b);
-            let mut tile_t = vec![0.0f32; out_dim * b];
-            const ROW_CHUNK: usize = 32;
-            tile_t
-                .par_chunks_mut(ROW_CHUNK * b)
-                .enumerate()
-                .for_each(|(ci, dst)| {
-                    let r0 = ci * ROW_CHUNK;
-                    let n_here = dst.len() / b;
-                    let mut acc = [0.0f32; MAX_TILE_AVX512];
-                    for off in 0..n_here {
-                        let r = r0 + off;
-                        let p_row = &packed[r * ps..(r + 1) * ps];
-                        let s_row = &scales[r * ss..(r + 1) * ss];
-                        int4_q8_dot_tile_with_isa(isa, p_row, s_row, &q8, in_dim, b, &mut acc[..b]);
-                        let out_r = &mut dst[off * b..(off + 1) * b];
-                        for k in 0..b {
-                            out_r[k] = if round_bf16 { to_bf16(acc[k]) } else { acc[k] };
-                        }
-                    }
-                });
-            for k in 0..b {
-                let y_row = &mut ys[(t0 + k) * out_dim..(t0 + k + 1) * out_dim];
-                for r in 0..out_dim {
-                    y_row[r] = tile_t[r * b + k];
-                }
-            }
-            t0 += b;
-        }
+        // bias_acc spills on 16-reg AVX2). Every tile is quantized up front,
+        // exactly as it was quantized per tile before.
+        let tiles = token_tiles(rows, MAX_TILE_AVX512);
+        let q8s: Vec<Q8Tile> = tiles
+            .par_iter()
+            .map(|&(t0, b)| Q8Tile::quantize(&xs[t0 * in_dim..(t0 + b) * in_dim], in_dim, b))
+            .collect();
+        gemm_weights_outer(out_dim, rows, &tiles, 32, ys, round_bf16, |r, ti, acc| {
+            let p_row = &packed[r * ps..(r + 1) * ps];
+            let s_row = &scales[r * ss..(r + 1) * ss];
+            int4_q8_dot_tile_with_isa(isa, p_row, s_row, &q8s[ti], in_dim, acc.len(), acc);
+        });
         return;
     }
 
@@ -720,40 +771,16 @@ pub fn int4_gemm_raw(
         _ => MAX_TILE_AVX2,
     };
 
-    // Process token tiles of up to `max_tile` rows (8 on AVX-512, 4 on AVX2/scalar)
+    // Token tiles of up to `max_tile` rows (8 on AVX-512, 4 on AVX2/scalar)
     // so all SIMD accumulators stay in hardware registers with zero stack spills.
-    let mut t0 = 0;
-    while t0 < rows {
-        let b = (rows - t0).min(max_tile);
+    let tiles = token_tiles(rows, max_tile);
+    gemm_weights_outer(out_dim, rows, &tiles, 16, ys, round_bf16, |r, ti, acc| {
+        let (t0, b) = tiles[ti];
         let x_tile = &xs[t0 * in_dim..(t0 + b) * in_dim];
-        let mut tile_t = vec![0.0f32; out_dim * b];
-        const ROW_CHUNK: usize = 16;
-        tile_t
-            .par_chunks_mut(ROW_CHUNK * b)
-            .enumerate()
-            .for_each(|(ci, dst)| {
-                let r0 = ci * ROW_CHUNK;
-                let n_here = dst.len() / b;
-                let mut acc = [0.0f32; MAX_TILE_AVX512];
-                for off in 0..n_here {
-                    let r = r0 + off;
-                    let p_row = &packed[r * ps..(r + 1) * ps];
-                    let s_row = &scales[r * ss..(r + 1) * ss];
-                    int4_dot_tile_with_isa(isa, p_row, s_row, x_tile, in_dim, b, &mut acc[..b]);
-                    let out_r = &mut dst[off * b..(off + 1) * b];
-                    for k in 0..b {
-                        out_r[k] = if round_bf16 { to_bf16(acc[k]) } else { acc[k] };
-                    }
-                }
-            });
-        for k in 0..b {
-            let y_row = &mut ys[(t0 + k) * out_dim..(t0 + k + 1) * out_dim];
-            for r in 0..out_dim {
-                y_row[r] = tile_t[r * b + k];
-            }
-        }
-        t0 += b;
-    }
+        let p_row = &packed[r * ps..(r + 1) * ps];
+        let s_row = &scales[r * ss..(r + 1) * ss];
+        int4_dot_tile_with_isa(isa, p_row, s_row, x_tile, in_dim, b, acc);
+    });
 }
 
 /// Raw BF16 multi-token tiled GEMM, bit-exact with `dot_bf16w`.
@@ -771,65 +798,29 @@ fn bf16_gemm_raw(
     assert_eq!(ys.len(), rows * out_dim);
     #[cfg(target_arch = "x86_64")]
     let has_avx2 = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
-    let mut t0 = 0;
-    while t0 < rows {
-        let b = (rows - t0).min(MAX_TILE_AVX2);
+    let tiles = token_tiles(rows, MAX_TILE_AVX2);
+    gemm_weights_outer(out_dim, rows, &tiles, 16, ys, round_bf16, |r, ti, acc| {
+        let (t0, b) = tiles[ti];
         let x_tile = &xs[t0 * in_dim..(t0 + b) * in_dim];
-        let mut tile_t = vec![0.0f32; out_dim * b];
-        const ROW_CHUNK: usize = 16;
-        tile_t
-            .par_chunks_mut(ROW_CHUNK * b)
-            .enumerate()
-            .for_each(|(ci, dst)| {
-                let r0 = ci * ROW_CHUNK;
-                let n_here = dst.len() / b;
-                let mut acc = [0.0f32; MAX_TILE_AVX2];
-                for off in 0..n_here {
-                    let r = r0 + off;
-                    let w_row = &w[r * in_dim..(r + 1) * in_dim];
-                    #[cfg(target_arch = "x86_64")]
-                    if has_avx2 {
-                        // SAFETY: AVX2+FMA detected at runtime; lengths validated by caller.
-                        unsafe {
-                            match b {
-                                1 => {
-                                    bf16_dot_tile_avx2_k::<1>(w_row, x_tile, in_dim, &mut acc[..1])
-                                }
-                                2 => {
-                                    bf16_dot_tile_avx2_k::<2>(w_row, x_tile, in_dim, &mut acc[..2])
-                                }
-                                3 => {
-                                    bf16_dot_tile_avx2_k::<3>(w_row, x_tile, in_dim, &mut acc[..3])
-                                }
-                                4 => {
-                                    bf16_dot_tile_avx2_k::<4>(w_row, x_tile, in_dim, &mut acc[..4])
-                                }
-                                _ => unreachable!(),
-                            }
-                        }
-                    } else {
-                        for k in 0..b {
-                            acc[k] = dot_bf16w(w_row, &x_tile[k * in_dim..(k + 1) * in_dim]);
-                        }
-                    }
-                    #[cfg(not(target_arch = "x86_64"))]
-                    for k in 0..b {
-                        acc[k] = dot_bf16w(w_row, &x_tile[k * in_dim..(k + 1) * in_dim]);
-                    }
-                    let out_r = &mut dst[off * b..(off + 1) * b];
-                    for k in 0..b {
-                        out_r[k] = if round_bf16 { to_bf16(acc[k]) } else { acc[k] };
-                    }
+        let w_row = &w[r * in_dim..(r + 1) * in_dim];
+        #[cfg(target_arch = "x86_64")]
+        if has_avx2 {
+            // SAFETY: AVX2+FMA detected at runtime; lengths validated above.
+            unsafe {
+                match b {
+                    1 => bf16_dot_tile_avx2_k::<1>(w_row, x_tile, in_dim, acc),
+                    2 => bf16_dot_tile_avx2_k::<2>(w_row, x_tile, in_dim, acc),
+                    3 => bf16_dot_tile_avx2_k::<3>(w_row, x_tile, in_dim, acc),
+                    4 => bf16_dot_tile_avx2_k::<4>(w_row, x_tile, in_dim, acc),
+                    _ => unreachable!(),
                 }
-            });
-        for k in 0..b {
-            let y_row = &mut ys[(t0 + k) * out_dim..(t0 + k + 1) * out_dim];
-            for r in 0..out_dim {
-                y_row[r] = tile_t[r * b + k];
             }
+            return;
         }
-        t0 += b;
-    }
+        for k in 0..b {
+            acc[k] = dot_bf16w(w_row, &x_tile[k * in_dim..(k + 1) * in_dim]);
+        }
+    });
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1411,6 +1402,216 @@ unsafe fn bf16_dot_tile_avx2_k<const B: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `int4_gemm_raw` before the weights-outer loop interchange, verbatim (tokens
+    /// outer: one parallel region and one full weight pass per token tile): the
+    /// reference the new driver must match bit for bit, and the bench baseline.
+    #[allow(clippy::too_many_arguments)]
+    fn int4_gemm_raw_reference(
+        packed: &[u8],
+        scales: &[u8],
+        out_dim: usize,
+        in_dim: usize,
+        xs: &[f32],
+        rows: usize,
+        ys: &mut [f32],
+        round_bf16: bool,
+    ) {
+        if rows == 0 {
+            return;
+        }
+        if rows == 1 {
+            int4_gemv_raw(packed, scales, out_dim, in_dim, xs, ys, round_bf16);
+            return;
+        }
+        assert!(
+            in_dim > 0 && in_dim.is_multiple_of(INT4_GROUP_SIZE),
+            "int4_gemm_raw: in_dim={in_dim} must be > 0 and multiple of {INT4_GROUP_SIZE}"
+        );
+        let ps = in_dim / 2;
+        let ss = (in_dim / INT4_GROUP_SIZE) * 2;
+        assert_eq!(packed.len(), out_dim * ps);
+        assert_eq!(scales.len(), out_dim * ss);
+        assert_eq!(xs.len(), rows * in_dim);
+        assert_eq!(ys.len(), rows * out_dim);
+        let isa = detect_int4_isa();
+        #[cfg(target_arch = "x86_64")]
+        if !matches!(isa, Int4Isa::Scalar) && use_q8_activations() {
+            // Each token needs only 1 YMM vector accumulator in the u4 x s8 kernel,
+            // enabling 8-token tiles on both AVX-512 and AVX2 (only tiny scalar
+            // bias_acc spills on 16-reg AVX2).
+            let mut t0 = 0;
+            while t0 < rows {
+                let b = (rows - t0).min(MAX_TILE_AVX512);
+                let x_tile = &xs[t0 * in_dim..(t0 + b) * in_dim];
+                let q8 = Q8Tile::quantize(x_tile, in_dim, b);
+                let mut tile_t = vec![0.0f32; out_dim * b];
+                const ROW_CHUNK: usize = 32;
+                tile_t
+                    .par_chunks_mut(ROW_CHUNK * b)
+                    .enumerate()
+                    .for_each(|(ci, dst)| {
+                        let r0 = ci * ROW_CHUNK;
+                        let n_here = dst.len() / b;
+                        let mut acc = [0.0f32; MAX_TILE_AVX512];
+                        for off in 0..n_here {
+                            let r = r0 + off;
+                            let p_row = &packed[r * ps..(r + 1) * ps];
+                            let s_row = &scales[r * ss..(r + 1) * ss];
+                            int4_q8_dot_tile_with_isa(
+                                isa,
+                                p_row,
+                                s_row,
+                                &q8,
+                                in_dim,
+                                b,
+                                &mut acc[..b],
+                            );
+                            let out_r = &mut dst[off * b..(off + 1) * b];
+                            for k in 0..b {
+                                out_r[k] = if round_bf16 { to_bf16(acc[k]) } else { acc[k] };
+                            }
+                        }
+                    });
+                for k in 0..b {
+                    let y_row = &mut ys[(t0 + k) * out_dim..(t0 + k + 1) * out_dim];
+                    for r in 0..out_dim {
+                        y_row[r] = tile_t[r * b + k];
+                    }
+                }
+                t0 += b;
+            }
+            return;
+        }
+        let max_tile = match isa {
+            #[cfg(target_arch = "x86_64")]
+            Int4Isa::Avx512Vnni | Int4Isa::Avx512 => MAX_TILE_AVX512,
+            _ => MAX_TILE_AVX2,
+        };
+        // Process token tiles of up to `max_tile` rows (8 on AVX-512, 4 on AVX2/scalar)
+        // so all SIMD accumulators stay in hardware registers with zero stack spills.
+        let mut t0 = 0;
+        while t0 < rows {
+            let b = (rows - t0).min(max_tile);
+            let x_tile = &xs[t0 * in_dim..(t0 + b) * in_dim];
+            let mut tile_t = vec![0.0f32; out_dim * b];
+            const ROW_CHUNK: usize = 16;
+            tile_t
+                .par_chunks_mut(ROW_CHUNK * b)
+                .enumerate()
+                .for_each(|(ci, dst)| {
+                    let r0 = ci * ROW_CHUNK;
+                    let n_here = dst.len() / b;
+                    let mut acc = [0.0f32; MAX_TILE_AVX512];
+                    for off in 0..n_here {
+                        let r = r0 + off;
+                        let p_row = &packed[r * ps..(r + 1) * ps];
+                        let s_row = &scales[r * ss..(r + 1) * ss];
+                        int4_dot_tile_with_isa(isa, p_row, s_row, x_tile, in_dim, b, &mut acc[..b]);
+                        let out_r = &mut dst[off * b..(off + 1) * b];
+                        for k in 0..b {
+                            out_r[k] = if round_bf16 { to_bf16(acc[k]) } else { acc[k] };
+                        }
+                    }
+                });
+            for k in 0..b {
+                let y_row = &mut ys[(t0 + k) * out_dim..(t0 + k + 1) * out_dim];
+                for r in 0..out_dim {
+                    y_row[r] = tile_t[r * b + k];
+                }
+            }
+            t0 += b;
+        }
+    }
+
+    /// `bf16_gemm_raw` before the loop interchange, verbatim (see
+    /// [`int4_gemm_raw_reference`]).
+    fn bf16_gemm_raw_reference(
+        w: &[u16],
+        out_dim: usize,
+        in_dim: usize,
+        xs: &[f32],
+        rows: usize,
+        ys: &mut [f32],
+        round_bf16: bool,
+    ) {
+        assert_eq!(w.len(), out_dim * in_dim);
+        assert_eq!(xs.len(), rows * in_dim);
+        assert_eq!(ys.len(), rows * out_dim);
+        #[cfg(target_arch = "x86_64")]
+        let has_avx2 = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
+        let mut t0 = 0;
+        while t0 < rows {
+            let b = (rows - t0).min(MAX_TILE_AVX2);
+            let x_tile = &xs[t0 * in_dim..(t0 + b) * in_dim];
+            let mut tile_t = vec![0.0f32; out_dim * b];
+            const ROW_CHUNK: usize = 16;
+            tile_t
+                .par_chunks_mut(ROW_CHUNK * b)
+                .enumerate()
+                .for_each(|(ci, dst)| {
+                    let r0 = ci * ROW_CHUNK;
+                    let n_here = dst.len() / b;
+                    let mut acc = [0.0f32; MAX_TILE_AVX2];
+                    for off in 0..n_here {
+                        let r = r0 + off;
+                        let w_row = &w[r * in_dim..(r + 1) * in_dim];
+                        #[cfg(target_arch = "x86_64")]
+                        if has_avx2 {
+                            // SAFETY: AVX2+FMA detected at runtime; lengths validated by caller.
+                            unsafe {
+                                match b {
+                                    1 => bf16_dot_tile_avx2_k::<1>(
+                                        w_row,
+                                        x_tile,
+                                        in_dim,
+                                        &mut acc[..1],
+                                    ),
+                                    2 => bf16_dot_tile_avx2_k::<2>(
+                                        w_row,
+                                        x_tile,
+                                        in_dim,
+                                        &mut acc[..2],
+                                    ),
+                                    3 => bf16_dot_tile_avx2_k::<3>(
+                                        w_row,
+                                        x_tile,
+                                        in_dim,
+                                        &mut acc[..3],
+                                    ),
+                                    4 => bf16_dot_tile_avx2_k::<4>(
+                                        w_row,
+                                        x_tile,
+                                        in_dim,
+                                        &mut acc[..4],
+                                    ),
+                                    _ => unreachable!(),
+                                }
+                            }
+                        } else {
+                            for k in 0..b {
+                                acc[k] = dot_bf16w(w_row, &x_tile[k * in_dim..(k + 1) * in_dim]);
+                            }
+                        }
+                        #[cfg(not(target_arch = "x86_64"))]
+                        for k in 0..b {
+                            acc[k] = dot_bf16w(w_row, &x_tile[k * in_dim..(k + 1) * in_dim]);
+                        }
+                        let out_r = &mut dst[off * b..(off + 1) * b];
+                        for k in 0..b {
+                            out_r[k] = if round_bf16 { to_bf16(acc[k]) } else { acc[k] };
+                        }
+                    }
+                });
+            for k in 0..b {
+                let y_row = &mut ys[(t0 + k) * out_dim..(t0 + k + 1) * out_dim];
+                for r in 0..out_dim {
+                    y_row[r] = tile_t[r * b + k];
+                }
+            }
+            t0 += b;
+        }
+    }
 
     /// `int4_gemv_raw` before the `Int4Act` refactor, verbatim, as the
     /// reference the refactored version must match bit for bit.
@@ -2562,5 +2763,142 @@ mod tests {
             }
         }
         assert!(y.iter().all(|v| v.is_finite()));
+    }
+
+    /// The weights-outer batched GEMM equals, bit for bit, both the old
+    /// tokens-outer loop ([`int4_gemm_raw_reference`] /
+    /// [`bf16_gemm_raw_reference`]) and the single-token path run per token,
+    /// for INT4 (whatever `detect_int4_isa` picks on this host, `u4 x s8` on
+    /// x86_64 by default) and BF16. Shapes include `out_dim` values that are
+    /// not multiples of either row chunk (16, 32), and token counts on both
+    /// sides of the 4- and 8-token tile sizes.
+    #[test]
+    fn batched_gemm_matches_reference_and_gemv_bitwise() {
+        let mut rng = Lcg(0x6765_6d6d_6f75_7465);
+        let shapes = [(1usize, 32usize), (37, 64), (50, 96), (100, 256), (300, 64)];
+        for &(out_dim, in_dim) in &shapes {
+            let ng = in_dim / INT4_GROUP_SIZE;
+            let packed = rng.bytes(out_dim * in_dim / 2);
+            let scales = rng.scales(out_dim * ng);
+            let w_bf16: Vec<u16> = (0..out_dim * in_dim)
+                .map(|_| bf16::from_f32(rng.unit()).to_bits())
+                .collect();
+            let q_bf16 = QLinear::from_bf16_vec(w_bf16.clone(), out_dim, in_dim, ShellQuant::Bf16);
+            for rows in [2usize, 3, 7, 8, 9, 17, 33, 100] {
+                let xs = rng.activations(rows * in_dim);
+                for round_bf16 in [true, false] {
+                    let ctx = format!(
+                        "out_dim={out_dim} in_dim={in_dim} rows={rows} round_bf16={round_bf16}"
+                    );
+
+                    let mut got = vec![f32::NAN; rows * out_dim];
+                    int4_gemm_raw(
+                        &packed, &scales, out_dim, in_dim, &xs, rows, &mut got, round_bf16,
+                    );
+                    let mut want = vec![f32::NAN; rows * out_dim];
+                    int4_gemm_raw_reference(
+                        &packed, &scales, out_dim, in_dim, &xs, rows, &mut want, round_bf16,
+                    );
+                    assert_eq!(bits_of(&got), bits_of(&want), "int4 vs old loop: {ctx}");
+                    let mut per_tok = vec![f32::NAN; rows * out_dim];
+                    for t in 0..rows {
+                        int4_gemv_raw(
+                            &packed,
+                            &scales,
+                            out_dim,
+                            in_dim,
+                            &xs[t * in_dim..(t + 1) * in_dim],
+                            &mut per_tok[t * out_dim..(t + 1) * out_dim],
+                            round_bf16,
+                        );
+                    }
+                    assert_eq!(bits_of(&got), bits_of(&per_tok), "int4 vs gemv: {ctx}");
+
+                    let mut got = vec![f32::NAN; rows * out_dim];
+                    q_bf16.forward_batch(&xs, rows, &mut got, round_bf16);
+                    let mut want = vec![f32::NAN; rows * out_dim];
+                    bf16_gemm_raw_reference(
+                        &w_bf16, out_dim, in_dim, &xs, rows, &mut want, round_bf16,
+                    );
+                    assert_eq!(bits_of(&got), bits_of(&want), "bf16 vs old loop: {ctx}");
+                    let mut per_tok = vec![f32::NAN; rows * out_dim];
+                    for t in 0..rows {
+                        q_bf16.forward_vec(
+                            &xs[t * in_dim..(t + 1) * in_dim],
+                            &mut per_tok[t * out_dim..(t + 1) * out_dim],
+                            round_bf16,
+                        );
+                    }
+                    assert_eq!(bits_of(&got), bits_of(&per_tok), "bf16 vs gemv: {ctx}");
+                }
+            }
+        }
+    }
+
+    /// Prefill GEMM time, old tokens-outer loop vs the weights-outer driver,
+    /// median of 3 timed runs after one warm-up, on random weights. Run on the
+    /// target box:
+    /// `cargo test --release -p cascadia-engine-sparse-moe --lib bench_prefill_gemm -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_prefill_gemm() {
+        use std::time::Instant;
+        fn median_ms(mut f: impl FnMut()) -> f64 {
+            f();
+            let mut v: Vec<f64> = (0..3)
+                .map(|_| {
+                    let t = Instant::now();
+                    f();
+                    t.elapsed().as_secs_f64() * 1e3
+                })
+                .collect();
+            v.sort_by(f64::total_cmp);
+            v[1]
+        }
+        let report = |kind: &str, out: usize, inn: usize, rows: usize, old: f64, new: f64| {
+            eprintln!(
+                "GEMM_BENCH kind={kind} out={out} in={inn} rows={rows} old_ms={old:.2} new_ms={new:.2} speedup={:.2}",
+                old / new
+            );
+        };
+        eprintln!(
+            "GEMM_BENCH isa={:?} threads={}",
+            detect_int4_isa(),
+            rayon::current_num_threads()
+        );
+        let mut rng = Lcg(0x6265_6e63_6867_656d);
+        for (out_dim, in_dim) in [(8192usize, 2048usize), (2048, 8192), (768, 2048)] {
+            let packed = rng.bytes(out_dim * in_dim / 2);
+            let scales = rng.scales(out_dim * (in_dim / INT4_GROUP_SIZE));
+            for rows in [17usize, 128, 547] {
+                let xs: Vec<f32> = (0..rows * in_dim).map(|_| rng.unit()).collect();
+                let mut y_old = vec![0.0f32; rows * out_dim];
+                let mut y_new = vec![0.0f32; rows * out_dim];
+                let old = median_ms(|| {
+                    int4_gemm_raw_reference(
+                        &packed, &scales, out_dim, in_dim, &xs, rows, &mut y_old, true,
+                    )
+                });
+                let new = median_ms(|| {
+                    int4_gemm_raw(
+                        &packed, &scales, out_dim, in_dim, &xs, rows, &mut y_new, true,
+                    )
+                });
+                assert_eq!(bits_of(&y_old), bits_of(&y_new));
+                report("int4", out_dim, in_dim, rows, old, new);
+            }
+        }
+        let (out_dim, in_dim, rows) = (8192usize, 2048usize, 547usize);
+        let w: Vec<u16> = (0..out_dim * in_dim)
+            .map(|_| bf16::from_f32(rng.unit()).to_bits())
+            .collect();
+        let xs: Vec<f32> = (0..rows * in_dim).map(|_| rng.unit()).collect();
+        let mut y_old = vec![0.0f32; rows * out_dim];
+        let mut y_new = vec![0.0f32; rows * out_dim];
+        let old =
+            median_ms(|| bf16_gemm_raw_reference(&w, out_dim, in_dim, &xs, rows, &mut y_old, true));
+        let new = median_ms(|| bf16_gemm_raw(&w, out_dim, in_dim, &xs, rows, &mut y_new, true));
+        assert_eq!(bits_of(&y_old), bits_of(&y_new));
+        report("bf16", out_dim, in_dim, rows, old, new);
     }
 }
