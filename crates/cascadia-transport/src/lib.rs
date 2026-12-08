@@ -411,14 +411,6 @@ pub enum TransportError {
     /// keeping the socket safe here — see `recv_error_is_connection_fatal`.
     #[error("frame-start wait timed out after {0:?} with no bytes (retryable)")]
     FrameStartTimeout(Duration),
-
-    /// A send did not finish within [`send_timeout`]: the peer is connected
-    /// but stopped reading, so `write_all` blocked once the frame outgrew the
-    /// kernel buffers. Connection-fatal — part of the frame may be on the
-    /// wire, so the wrappers drop the socket and later calls fail fast with
-    /// [`Self::NotConnected`].
-    #[error("send did not complete within {0:?}; connection dropped (peer stopped reading?)")]
-    SendTimeout(Duration),
 }
 
 pub type TransportResult<T> = Result<T, TransportError>;
@@ -807,35 +799,6 @@ fn resolve_prefill_reply_timeout(explicit: Option<Duration>, base: Duration) -> 
     explicit.unwrap_or_else(|| base.saturating_mul(PREFILL_REPLY_TIMEOUT_FACTOR))
 }
 
-/// Whole-frame send budget: the same bound the receiver puts on reading a
-/// frame. A peer that stopped reading without RST/FIN otherwise blocks
-/// `write_all` forever once a frame (an image prefill's hidden state is
-/// several MB) outgrows the kernel buffers — with the task slot held.
-pub fn send_timeout() -> Duration {
-    recv_timeout()
-}
-
-/// Run a send under `to`; elapsing is [`TransportError::SendTimeout`].
-async fn send_within<T>(
-    to: Duration,
-    fut: impl std::future::Future<Output = TransportResult<T>>,
-) -> TransportResult<T> {
-    match tokio::time::timeout(to, fut).await {
-        Ok(res) => res,
-        Err(_) => Err(TransportError::SendTimeout(to)),
-    }
-}
-
-/// `write_all` + flush of raw bytes, counted like [`send_tensor`].
-async fn send_raw_bytes<W: AsyncWrite + Unpin>(sock: &mut W, bytes: &[u8]) -> TransportResult<()> {
-    sock.write_all(bytes).await?;
-    sock.flush().await?;
-    cascadia_metrics::TRANSPORT_SENT_BYTES_TOTAL
-        .with_label_values(&["raw"])
-        .inc_by(bytes.len() as u64);
-    Ok(())
-}
-
 async fn recv_tensor_inner<R: AsyncRead + Unpin>(
     sock: &mut R,
     deadline_first_byte: Option<Duration>,
@@ -1123,8 +1086,6 @@ fn recv_error_is_connection_fatal(err: &TransportError) -> bool {
         // The peer is connected but silent past the idle ceiling: a frame it
         // sends later must never land in a different request.
         TransportError::FrameIdleCeiling(_) => true,
-        // A partial frame may be on the wire; the wrappers already dropped it.
-        TransportError::SendTimeout(_) => true,
         TransportError::Io(e) => matches!(
             e.kind(),
             io::ErrorKind::TimedOut
@@ -1871,11 +1832,10 @@ impl ActivationServer {
         self.accepted_peer = None;
     }
 
-    /// Bounded by [`send_timeout`]. A failed or timed-out send may have written part of a
-    /// frame, so it poisons the connection.
+    /// A failed send may have written part of a frame, so it poisons the connection.
     pub async fn send(&mut self, tensor: &Tensor) -> TransportResult<TransferStats> {
         let sock = self.client.as_mut().ok_or(TransportError::NotConnected)?;
-        let res = send_within(send_timeout(), send_tensor(sock, tensor)).await;
+        let res = send_tensor(sock, tensor).await;
         if res.is_err() {
             self.poison().await;
         }
@@ -1884,10 +1844,10 @@ impl ActivationServer {
 
     /// Send raw bytes over the established connection. Used by the
     /// dist-spec engines to prefix tensor frames with control bytes
-    /// (kind + logical_pos_start). Bounded like [`Self::send`].
+    /// (kind + logical_pos_start).
     pub async fn send_raw(&mut self, bytes: &[u8]) -> TransportResult<()> {
         let sock = self.client.as_mut().ok_or(TransportError::NotConnected)?;
-        let res = send_within(send_timeout(), send_raw_bytes(sock, bytes)).await;
+        let res = send_raw_bytes(sock, bytes).await;
         if res.is_err() {
             self.poison().await;
         }
@@ -2111,11 +2071,10 @@ impl ActivationClient {
         Ok(())
     }
 
-    /// Bounded by [`send_timeout`]. A failed or timed-out send may have written part of a
-    /// frame, so it poisons the connection.
+    /// A failed send may have written part of a frame, so it poisons the connection.
     pub async fn send(&mut self, tensor: &Tensor) -> TransportResult<TransferStats> {
         let sock = self.sock.as_mut().ok_or(TransportError::NotConnected)?;
-        let res = send_within(send_timeout(), send_tensor(sock, tensor)).await;
+        let res = send_tensor(sock, tensor).await;
         if res.is_err() {
             self.poison().await;
         }
@@ -2130,9 +2089,9 @@ impl ActivationClient {
         let in_host = self.target.is_in_host();
         let sock = self.sock.as_mut().ok_or(TransportError::NotConnected)?;
         let res = if in_host {
-            send_within(send_timeout(), send_tensor(sock, tensor)).await
+            send_tensor(sock, tensor).await
         } else {
-            send_within(send_timeout(), send_prefill_hidden(sock, tensor)).await
+            send_prefill_hidden(sock, tensor).await
         };
         if res.is_err() {
             self.poison().await;
@@ -2210,10 +2169,9 @@ impl ActivationClient {
         }
     }
 
-    /// Bounded like [`Self::send`].
     pub async fn send_raw(&mut self, bytes: &[u8]) -> TransportResult<()> {
         let sock = self.sock.as_mut().ok_or(TransportError::NotConnected)?;
-        let res = send_within(send_timeout(), send_raw_bytes(sock, bytes)).await;
+        let res = send_raw_bytes(sock, bytes).await;
         if res.is_err() {
             self.poison().await;
         }
@@ -2294,28 +2252,6 @@ mod tests {
             resolve_prefill_reply_timeout(None, Duration::MAX),
             Duration::MAX
         );
-    }
-
-    /// The chain-image stall: the peer accepted but never reads, so a frame
-    /// larger than the kernel buffers blocks `write_all`. The bounded send
-    /// must surface `SendTimeout` instead of hanging.
-    #[tokio::test]
-    async fn send_to_a_peer_that_stopped_reading_times_out() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let accept = tokio::spawn(async move { listener.accept().await.unwrap().0 });
-        let mut sock = TcpStream::connect(addr).await.unwrap();
-        let _peer = accept.await.unwrap(); // held open, never read
-        let big = Tensor::new(DType::F32, [1, 1, 16 << 20], vec![0u8; 64 << 20]);
-        let to = Duration::from_millis(200);
-        let err = send_within(to, send_tensor(&mut sock, &big))
-            .await
-            .expect_err("a non-reading peer must not absorb 64 MiB");
-        assert!(
-            matches!(err, TransportError::SendTimeout(d) if d == to),
-            "{err:?}"
-        );
-        assert!(recv_error_is_connection_fatal(&err));
     }
 
     #[tokio::test]

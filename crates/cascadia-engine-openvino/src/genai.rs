@@ -507,6 +507,8 @@ fn refuse_over_limit(
         }
         None => Ok(()),
     }
+}
+
 /// Whether an export serves images: a VLM layout (language model IR, no
 /// `openvino_model.xml`) with its vision encoder IR, the same test the CLI
 /// uses to offer image input. Anything else answers images with a 400.
@@ -2809,11 +2811,11 @@ mod tests {
     #[test]
     fn build_gen_config_skips_chat_template_when_pretemplated_even_with_thinking() {
         let sampling = SamplingParams::default();
-        let cfg_think = build_gen_config(0, 0, true, 128, 0.0, true, &sampling);
+        let cfg_think = build_gen_config(0, 0, true, 128, 0.0, true, false, &sampling);
         assert!(cfg_think.skip_chat_template);
-        let cfg_nothink = build_gen_config(0, 0, true, 128, 0.0, false, &sampling);
+        let cfg_nothink = build_gen_config(0, 0, true, 128, 0.0, false, false, &sampling);
         assert!(cfg_nothink.skip_chat_template);
-        let cfg_raw = build_gen_config(0, 0, false, 128, 0.0, true, &sampling);
+        let cfg_raw = build_gen_config(0, 0, false, 128, 0.0, true, false, &sampling);
         assert!(!cfg_raw.skip_chat_template);
     }
 }

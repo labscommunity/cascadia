@@ -1612,7 +1612,7 @@ impl DistributedMaskedReq {
 /// The target's logits must cover every fed position for verification; a
 /// head sliced to the last position (a VLM tree cut without `--all-logits`)
 /// would otherwise index out of bounds.
-fn check_verify_rows(logits_len: usize, vocab: usize, span: usize) -> Result<(), EngineError> {
+fn check_verify_logits(logits_len: usize, vocab: usize, span: usize) -> Result<(), EngineError> {
     if vocab == 0 || logits_len < span * vocab {
         return Err(EngineError::Backend(format!(
             "target returned {} logits rows for a {span}-token verify span; the last stage \
@@ -1854,9 +1854,9 @@ pub fn spec_decode_greedy(
         // Now block on target.
         let (t_logits, t_shape) = target.feed_recv_async(target_handle)?;
         t_target += _ts.elapsed();
-        check_verify_rows(t_shape, t_logits.len(), verify.len())?;
         let v = t_shape[2];
-        check_verify_rows(t_logits.len(), v, verify.len())?;
+        check_verify_logits(t_logits.len(), v, verify.len())?;
+        check_verify_rows(t_shape, t_logits.len(), verify.len())?;
         let mut t_greedy = Vec::with_capacity(verify.len());
         for i in 0..verify.len() {
             let row = &t_logits[i * v..(i + 1) * v];
@@ -2494,9 +2494,9 @@ impl OvDistSpecEngine {
         verify.push(active.prev_correction);
         verify.extend_from_slice(&drafts);
         let (t_logits, t_shape) = self.target.feed(&verify)?;
-        check_verify_rows(t_shape, t_logits.len(), verify.len())?;
         let v = t_shape[2];
-        check_verify_rows(t_logits.len(), v, verify.len())?;
+        check_verify_logits(t_logits.len(), v, verify.len())?;
+        check_verify_rows(t_shape, t_logits.len(), verify.len())?;
         let mut t_greedy = Vec::with_capacity(verify.len());
         for i in 0..verify.len() {
             t_greedy.push(argmax(&t_logits[i * v..(i + 1) * v]) as i64);
@@ -4378,10 +4378,10 @@ mod tests {
 
     #[test]
     fn verify_needs_a_logits_row_per_fed_position() {
-        assert!(check_verify_rows(5 * 32, 32, 5).is_ok());
-        let err = check_verify_rows(32, 32, 5).unwrap_err().to_string();
+        assert!(check_verify_logits(5 * 32, 32, 5).is_ok());
+        let err = check_verify_logits(32, 32, 5).unwrap_err().to_string();
         assert!(err.contains("1 logits rows for a 5-token"), "{err}");
-        assert!(check_verify_rows(0, 0, 1).is_err());
+        assert!(check_verify_logits(0, 0, 1).is_err());
     }
 
     #[test]

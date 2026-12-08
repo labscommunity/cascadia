@@ -462,6 +462,7 @@ fn chat_request(req: &ResponsesRequest, messages: Vec<ChatMessage>) -> ChatCompl
         model: req.model.clone(),
         messages,
         max_tokens: req.max_output_tokens.unwrap_or_else(default_max_tokens),
+        max_completion_tokens: None,
         temperature: req.temperature.unwrap_or_default(),
         top_p: req.top_p,
         top_k: None,

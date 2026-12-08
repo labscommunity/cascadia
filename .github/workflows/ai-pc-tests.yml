@@ -57,7 +57,7 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
   # Must match ci.yml and release.yml; ci.yml's drift check fails otherwise.
-  OV_VERSION: "2026.4.1.0"
+  OV_VERSION: "2026.5.0.0"
 
 jobs:
   ai-pc-openvino:

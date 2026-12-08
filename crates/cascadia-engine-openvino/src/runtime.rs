@@ -11247,6 +11247,7 @@ mod tests {
             hidden_size: 2,
             tokenizer: tokenizer.map(Arc::new),
             max_ctx: None,
+            prompt_window: None,
             eos_token_ids: Vec::new(),
             upstream: None,
             downstream: None,

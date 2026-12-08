@@ -310,6 +310,20 @@ pub struct AppState {
     /// `--decision-dump FILE`, opened once at startup (0600, no symlinks): one JSON line per
     /// decision pass. Records request-derived token ids.
     pub decision_dump: Option<Arc<DecisionDump>>,
+    /// See [`Config::media`].
+    pub media: Option<Arc<MediaConfig>>,
+    /// See [`Config::no_media_reason`].
+    pub no_media_reason: Option<Arc<str>>,
+    /// Bytes of a chat request's text (everything but its image URLs), when
+    /// the body limit was raised for images: [`Config::max_body_bytes`]. A
+    /// text-only body may then be as large as the image allowance, and its
+    /// text is scanned and templated before the prompt cap applies, so it is
+    /// held to the limit a text-only server has. `None` without images.
+    pub max_text_bytes: Option<usize>,
+    /// Image decodes running at once, across all requests. Each can hold a
+    /// full-size source image, so this bounds the API's decode memory to
+    /// about this many times the largest accepted image.
+    pub decode_permits: Arc<Semaphore>,
 }
 
 /// Where the dump's bytes go: the opened file, or a test double.
@@ -426,20 +440,6 @@ impl DecisionDump {
         self.close("write failed");
         e
     }
-    /// See [`Config::media`].
-    pub media: Option<Arc<MediaConfig>>,
-    /// See [`Config::no_media_reason`].
-    pub no_media_reason: Option<Arc<str>>,
-    /// Bytes of a chat request's text (everything but its image URLs), when
-    /// the body limit was raised for images: [`Config::max_body_bytes`]. A
-    /// text-only body may then be as large as the image allowance, and its
-    /// text is scanned and templated before the prompt cap applies, so it is
-    /// held to the limit a text-only server has. `None` without images.
-    pub max_text_bytes: Option<usize>,
-    /// Image decodes running at once, across all requests. Each can hold a
-    /// full-size source image, so this bounds the API's decode memory to
-    /// about this many times the largest accepted image.
-    pub decode_permits: Arc<Semaphore>,
 }
 
 /// See [`AppState::decode_permits`].
@@ -2226,7 +2226,7 @@ fn build_chat_env(template_src: &str) -> Result<minijinja::Environment<'static>,
 
     // add_template_owned (not add_template) so the Environment owns the source
     // and is 'static — it can then live in AppState behind an Arc.
-    env.add_template_owned("chat", src)
+    env.add_template_owned("chat", src.into_owned())
         .map_err(|e| format!("template parse: {e}"))?;
     Ok(env)
 }
@@ -12646,7 +12646,7 @@ level={{ effort_map[eff] }}";
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
         assert!(
-            v["error"]
+            v["error"]["message"]
                 .as_str()
                 .unwrap()
                 .contains("System role not supported"),
@@ -12663,7 +12663,7 @@ level={{ effort_map[eff] }}";
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
         assert!(
-            v["error"]
+            v["error"]["message"]
                 .as_str()
                 .unwrap()
                 .contains("System role not supported"),
@@ -12680,7 +12680,7 @@ level={{ effort_map[eff] }}";
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
         assert!(
-            v["error"]
+            v["error"]["message"]
                 .as_str()
                 .unwrap()
                 .contains("Conversation roles must alternate"),
@@ -13849,6 +13849,7 @@ level={{ effort_map[eff] }}";
         let msgs = [ChatMessage {
             role: "user".into(),
             content: "hi".into(),
+            parts: Vec::new(),
             name: None,
             tool_calls: None,
             tool_call_id: None,

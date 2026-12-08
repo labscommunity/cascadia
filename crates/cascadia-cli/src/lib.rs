@@ -3942,6 +3942,7 @@ mod python_tests {
             Vec::new(),
             None,
             None,
+            None,
         );
         a.engine = engine;
         a
@@ -4407,6 +4408,7 @@ mod ov_property_tests {
             ApiMediaArgs::default(),
             None,
             Vec::new(),
+            None,
             None,
             None,
         )
@@ -4933,7 +4935,11 @@ mod engine_failure_tests {
                 ":8000".into(),
                 None,
                 1.0,
+                false,
+                ApiMediaArgs::default(),
+                None,
                 Vec::new(),
+                None,
                 None,
                 None,
             )
@@ -5016,7 +5022,11 @@ mod engine_failure_tests {
             ":8000".into(),
             None,
             1.0,
+            false,
+            ApiMediaArgs::default(),
+            None,
             Vec::new(),
+            None,
             None,
             None,
         );
@@ -5558,6 +5568,7 @@ mod tests {
             args.vision_device,
             args.ep_workers,
             args.ep_placement,
+            None,
             args.ov_cache_dir,
         );
         assert!(worker.api_allow_image_urls);
@@ -5604,6 +5615,7 @@ mod tests {
             args.vision_device,
             args.ep_workers,
             args.ep_placement,
+            None,
             args.ov_cache_dir,
         );
         let m = &worker.api_media;
@@ -5705,9 +5717,13 @@ mod tests {
             args.api,
             args.prefix_cache_gb,
             args.api_max_body_mb,
+            false,
+            ApiMediaArgs::default(),
+            None,
             Vec::new(),
             args.ep_placement,
             args.decision_dump,
+            None,
         );
         assert_eq!(
             worker.decision_dump.as_deref(),
@@ -5758,9 +5774,13 @@ mod tests {
             args.api,
             args.prefix_cache_gb,
             args.api_max_body_mb,
+            false,
+            ApiMediaArgs::default(),
+            None,
             Vec::new(),
             args.ep_placement,
             args.decision_dump,
+            None,
         );
         assert_eq!(
             worker.max_decision_requests,
@@ -5911,6 +5931,7 @@ mod tests {
                 args.vision_device,
                 args.ep_workers,
                 args.ep_placement,
+                None,
                 args.ov_cache_dir,
             );
             assert_eq!(worker.ov_cache_dir.as_deref(), want, "{argv:?}");

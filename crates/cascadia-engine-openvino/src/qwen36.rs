@@ -310,9 +310,7 @@ const SWITCHABLE_REFUSAL: &str =
 /// (`Qwen36Engine::serves_decisions`), so a chain with a rank that would refuse at DECIDE_RUN,
 /// after a full chain prefill, is refused by rank 0 before any frame goes out.
 fn own_caps(serves_decisions: bool) -> u32 {
-    (CAPTURE_V2_CAP & CAP_CAPTURE_V2)
-        | MROPE_CAP
-        | if serves_decisions { CAP_DECISION } else { 0 }
+    (CAPTURE_V2_CAP & CAP_CAPTURE_V2) | MROPE_CAP | if serves_decisions { CAP_DECISION } else { 0 }
 }
 
 fn combine_caps(own: u32, down: u32) -> u32 {
@@ -2165,6 +2163,9 @@ struct ActiveTask {
     /// Pipeline rank 0: per-frame FORWARD→TOKEN round-trip times for
     /// decode frames (n=1), for the pipeline gate-4 wire histogram.
     wire_ms: Vec<f64>,
+    /// Image rows and M-RoPE positions when the turn carries images
+    /// (`prompt_ids` is then the pad-expanded sequence).
+    vision: Option<crate::qwen35_vision::prompt::VisionPrompt>,
     /// Decision readout: `Some` ⇒ prefill only, then the head runs instead of decode.
     decision: Option<cascadia_types::DecisionReadout>,
     /// Hidden rows the decision head reads, gathered per prefill span (head-owning process).
@@ -2201,9 +2202,6 @@ impl ActiveTask {
             "decode"
         }
     }
-    /// Image rows and M-RoPE positions when the turn carries images
-    /// (`prompt_ids` is then the pad-expanded sequence).
-    vision: Option<crate::qwen35_vision::prompt::VisionPrompt>,
 }
 
 fn le_bytes_i64(vals: &[i64]) -> Vec<u8> {
@@ -3878,13 +3876,7 @@ impl Qwen36Engine {
             let tokenizer = self.tokenizer.as_ref().expect("rank 0 has tokenizer");
             // Same encode + think-block append as before, shared with single-box admission; a
             // decision task prefills exactly the codec's ids instead.
- ids,
-                Err(e) => {
-                    warn!(task = %task.task_id, error = %e, "tokenize failed");
-                    let reason = format!("tokenize failed: {e}");
-                    return vec![(task.task_id.clone(), Chunk::error(task.task_id, reason))];
-                }
-            };=>            let mut prompt_ids: Vec<u32> =
+            let mut prompt_ids: Vec<u32> =
                 match admitted_prompt_ids(tokenizer, &task, self.video_temporal()) {
                     Ok(ids) => ids,
                     Err(e) => {
@@ -3892,13 +3884,7 @@ impl Qwen36Engine {
                         let reason = format!("tokenize failed: {e}");
                         return vec![(task.task_id.clone(), Chunk::error(task.task_id, reason))];
                     }
-                };=> ids,
-                Err(e) => {
-                    warn!(task = %task.task_id, error = %e, "tokenize failed");
-                    let reason = format!("tokenize failed: {e}");
-                    return vec![(task.task_id.clone(), Chunk::error(task.task_id, reason))];
-                }
-            };
+                };
             // Option B forced-prefix resume: append the already-emitted assistant
             // tokens after the rendered prompt (concat, not replace) so the cold
             // prefill below carries them as context. No-op when not resuming.
@@ -3982,6 +3968,8 @@ impl Qwen36Engine {
             }
             // Issue-34 warm-resume: a cached strict-prefix blob ⇒ RESTORE this rank + the whole
             // downstream chain (all-or-nothing); any rank short ⇒ cold. 0 ⇒ full prefill (default).
+            // A decision pass never warm-resumes in pipeline mode: the ranks keep no local prefix
+            // cache, so it re-prefills (only the single box reuses state across questions).
             let warm_prefix: usize = if task.decision.is_some() {
                 cold_admit!();
                 0
@@ -4789,13 +4777,7 @@ impl Qwen36Engine {
             }
             // reset moved below — Issue-34 warm-resume may restore a cached prefix blob instead.
             let tokenizer = self.tokenizer.as_ref().expect("single-box has tokenizer");
- ids,
-                Err(e) => {
-                    warn!(task = %task.task_id, error = %e, "tokenize failed");
-                    let reason = format!("tokenize failed: {e}");
-                    return vec![(task.task_id.clone(), Chunk::error(task.task_id, reason))];
-                }
-            };=>            let mut prompt_ids: Vec<u32> =
+            let mut prompt_ids: Vec<u32> =
                 match admitted_prompt_ids(tokenizer, &task, self.video_temporal()) {
                     Ok(ids) => ids,
                     Err(e) => {
@@ -4803,13 +4785,7 @@ impl Qwen36Engine {
                         let reason = format!("tokenize failed: {e}");
                         return vec![(task.task_id.clone(), Chunk::error(task.task_id, reason))];
                     }
-                };=> ids,
-                Err(e) => {
-                    warn!(task = %task.task_id, error = %e, "tokenize failed");
-                    let reason = format!("tokenize failed: {e}");
-                    return vec![(task.task_id.clone(), Chunk::error(task.task_id, reason))];
-                }
-            };
+                };
             // Every admission (chat too) clears it here and sets it only once the task is admitted
             // (just before `active` is filled), so neither a stale flag nor a refused admission
             // can make a later pass copy `final_hidden`.
@@ -6735,6 +6711,8 @@ mod tests {
             trust_remote_code: false,
             tenant: String::new(),
             resume_token_ids: None,
+            media: Vec::new(),
+            prompt_rendered: false,
             decision: Some(cascadia_types::DecisionReadout {
                 prompt_ids: vec![7, 8, 9, 10],
                 head,
@@ -7464,7 +7442,7 @@ mod tests {
 
         e.epoch = 1;
         let err = e
-            .send_forward_recv_token(one_row(&e), 1, 0)
+            .send_forward_recv_token(one_row(&e), 1, 0, None)
             .expect_err("TOKEN past the bound");
         let err = err.to_string();
         assert!(
@@ -7495,7 +7473,7 @@ mod tests {
         e.reset_exchange()
             .expect("the late DECIDE_ACK of task 3 must not fail task 4's RESET");
         let (tok, _) = e
-            .send_forward_recv_token(one_row(&e), 1, 0)
+            .send_forward_recv_token(one_row(&e), 1, 0, None)
             .expect("task 4 reads its own TOKEN");
         assert_eq!(tok, 42, "task 4 got a stale token");
         assert!(e.engine_failed.is_none() && e.failure().reason().is_none());
@@ -7529,7 +7507,7 @@ mod tests {
         });
 
         e.epoch = 1;
-        assert!(e.send_forward_recv_token(one_row(&e), 1, 0).is_err());
+        assert!(e.send_forward_recv_token(one_row(&e), 1, 0, None).is_err());
         // The desync fails the engine, and rank 0 marks the failure handle with the
         // desync reason so the server exits for its supervisor.
         let reason = e.engine_failed.clone().expect("a desync fails the engine");
@@ -7644,7 +7622,7 @@ mod tests {
             fake_ack(&mut server, FRAME_RESET_ACK, 2).await;
         });
         e.epoch = 1;
-        assert!(e.send_forward_recv_token(one_row(&e), 1, 0).is_err());
+        assert!(e.send_forward_recv_token(one_row(&e), 1, 0, None).is_err());
         e.epoch = 2;
         let err = e
             .reset_exchange()
@@ -8308,7 +8286,10 @@ mod tests {
         // Bits 0 (capture_v2), 1 (decision frames) and 3 (M-RoPE forward) only. A System 2 build
         // also set bit 2; the AND in combine_caps drops it, so a chain with one reads as this
         // layout (without M-RoPE, which that build predates).
-        assert_eq!(own_caps(true) & !(CAP_CAPTURE_V2 | CAP_DECISION | MROPE_CAP), 0);
+        assert_eq!(
+            own_caps(true) & !(CAP_CAPTURE_V2 | CAP_DECISION | MROPE_CAP),
+            0
+        );
         assert_eq!(own_caps(false) & !(CAP_CAPTURE_V2 | MROPE_CAP), 0);
         assert!(chain_decision(own_caps(true)));
         let system2_peer = CAP_CAPTURE_V2 | CAP_DECISION | 4;
