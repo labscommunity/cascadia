@@ -763,11 +763,40 @@ pub async fn recv_tensor_reply_prefill<R: AsyncRead + Unpin>(
 ) -> TransportResult<(Tensor, TransferStats)> {
     // saturating_mul: an absurdly large configured base must clamp, not
     // panic the engine thread (Duration's Mul panics on overflow).
-    recv_tensor_inner(
-        sock,
-        Some(recv_timeout().saturating_mul(PREFILL_REPLY_TIMEOUT_FACTOR)),
-    )
-    .await
+    recv_tensor_inner(sock, Some(prefill_reply_timeout())).await
+}
+
+/// Config override (seconds) for the prefill reply budget; 0 = unset.
+static PREFILL_REPLY_TIMEOUT_SECS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Bound every prefill reply by the caller's own first-token budget (e.g. a
+/// node entry's media budget) instead of [`PREFILL_REPLY_TIMEOUT_FACTOR`] x
+/// [`recv_timeout`], which is 600-1200 s and outlives any client. 0 restores
+/// the default. Process-global, last writer wins.
+pub fn set_prefill_reply_timeout_secs(secs: u64) {
+    PREFILL_REPLY_TIMEOUT_SECS.store(secs, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The caller-set prefill reply budget, if any (see
+/// [`set_prefill_reply_timeout_secs`]).
+pub fn prefill_reply_timeout_override() -> Option<Duration> {
+    match PREFILL_REPLY_TIMEOUT_SECS.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => None,
+        s => Some(Duration::from_secs(s)),
+    }
+}
+
+/// Budget for one prefill reply: the caller's override when set, else
+/// [`PREFILL_REPLY_TIMEOUT_FACTOR`] x [`recv_timeout`].
+pub fn prefill_reply_timeout() -> Duration {
+    resolve_prefill_reply_timeout(prefill_reply_timeout_override(), recv_timeout())
+}
+
+/// Pure, for testing. saturating_mul: an absurdly large configured base must
+/// clamp, not panic the engine thread (Duration's Mul panics on overflow).
+fn resolve_prefill_reply_timeout(explicit: Option<Duration>, base: Duration) -> Duration {
+    explicit.unwrap_or_else(|| base.saturating_mul(PREFILL_REPLY_TIMEOUT_FACTOR))
 }
 
 async fn recv_tensor_inner<R: AsyncRead + Unpin>(
@@ -2204,6 +2233,25 @@ mod tests {
         assert_eq!(resolve_recv_timeout(0, Some(90)), Duration::from_secs(90));
         // neither -> 60s default
         assert_eq!(resolve_recv_timeout(0, None), DEFAULT_TIMEOUT);
+    }
+
+    #[test]
+    fn prefill_reply_timeout_caller_budget_over_widened_default() {
+        // A caller-set budget wins outright, even below the widened default.
+        assert_eq!(
+            resolve_prefill_reply_timeout(Some(Duration::from_secs(300)), Duration::from_secs(120)),
+            Duration::from_secs(300)
+        );
+        // Unset -> factor x base (600 s at the 60 s default).
+        assert_eq!(
+            resolve_prefill_reply_timeout(None, DEFAULT_TIMEOUT),
+            DEFAULT_TIMEOUT * PREFILL_REPLY_TIMEOUT_FACTOR
+        );
+        // An absurd base clamps rather than panicking.
+        assert_eq!(
+            resolve_prefill_reply_timeout(None, Duration::MAX),
+            Duration::MAX
+        );
     }
 
     #[tokio::test]

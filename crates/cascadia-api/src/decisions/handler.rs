@@ -495,6 +495,8 @@ async fn run_passes(
             // Never client-settable (see the chat handler): a KV-namespace boundary.
             tenant: String::new(),
             resume_token_ids: None,
+            media: Vec::new(),
+            prompt_rendered: false,
             decision: Some(pass.readout.clone()),
         };
         let started = std::time::Instant::now();
