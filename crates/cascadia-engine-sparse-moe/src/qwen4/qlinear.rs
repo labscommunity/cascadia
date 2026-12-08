@@ -3140,8 +3140,12 @@ mod tests {
     }
 
     /// Prefill GEMM time, old tokens-outer loop vs the weights-outer driver,
-    /// median of 3 timed runs after one warm-up, on random weights. Run on the
-    /// target box:
+    /// median of 3 timed runs after one warm-up, on random weights, including
+    /// the routed-expert shapes, the once-per-row quantized path
+    /// (`kind=int4_q8rows`), activation quantization alone (`kind=quantize`)
+    /// and the `u4 x s8` tile kernel alone (`kind=tile`). The old/new pairs
+    /// share the tile kernel, so they compare loop structure only; compare
+    /// `kind=tile` across commits for kernel changes. Run on the target box:
     /// `cargo test --release -p cascadia-engine-sparse-moe --lib bench_prefill_gemm -- --ignored --nocapture`
     #[test]
     #[ignore]
@@ -3192,6 +3196,114 @@ mod tests {
                 report("int4", out_dim, in_dim, rows, old, new);
             }
         }
+
+        // Routed-expert shapes (w1/w3: 512 x 2048, w2: 2048 x 512) at the
+        // per-expert token counts of a 547-token prompt (~17 avg). The rows
+        // are scattered picks from 547 tokens; `kind=int4_q8rows` times
+        // `int4_gemm_raw_q8rows` on the once-quantized tokens against
+        // `int4_gemm_raw` on the gathered f32 rows (quantize included).
+        let pool = 547usize;
+        for (out_dim, in_dim) in [(512usize, 2048usize), (2048, 512)] {
+            let packed = rng.bytes(out_dim * in_dim / 2);
+            let scales = rng.scales(out_dim * (in_dim / INT4_GROUP_SIZE));
+            let all: Vec<f32> = (0..pool * in_dim).map(|_| rng.unit()).collect();
+            let q8 = q8_path_active().then(|| Q8Rows::quantize(&all, pool, in_dim));
+            for rows in [9usize, 17, 33, 64] {
+                let idx = scattered_rows(&mut rng, pool, rows);
+                let mut xs = Vec::with_capacity(rows * in_dim);
+                for &r in &idx {
+                    xs.extend_from_slice(&all[r * in_dim..(r + 1) * in_dim]);
+                }
+                let mut y_old = vec![0.0f32; rows * out_dim];
+                let mut y_new = vec![0.0f32; rows * out_dim];
+                let old = median_ms(|| {
+                    int4_gemm_raw_reference(
+                        &packed, &scales, out_dim, in_dim, &xs, rows, &mut y_old, true,
+                    )
+                });
+                let new = median_ms(|| {
+                    int4_gemm_raw(
+                        &packed, &scales, out_dim, in_dim, &xs, rows, &mut y_new, true,
+                    )
+                });
+                assert_eq!(bits_of(&y_old), bits_of(&y_new));
+                report("int4", out_dim, in_dim, rows, old, new);
+                if let Some(q8) = &q8 {
+                    let mut y_q8 = vec![0.0f32; rows * out_dim];
+                    let q8_ms = median_ms(|| {
+                        int4_gemm_raw_q8rows(
+                            &packed, &scales, out_dim, in_dim, q8, &idx, &mut y_q8, true,
+                        )
+                    });
+                    assert_eq!(bits_of(&y_q8), bits_of(&y_new));
+                    report("int4_q8rows", out_dim, in_dim, rows, new, q8_ms);
+                }
+            }
+        }
+
+        // Activation quantization of a 547-token prompt at hidden 2048: once
+        // per row (`Q8Rows`), and (x86_64) as `int4_gemm_raw` does it, one
+        // `Q8Tile` per 8-token tile.
+        {
+            let (rows, in_dim) = (547usize, 2048usize);
+            let xs: Vec<f32> = (0..rows * in_dim).map(|_| rng.unit()).collect();
+            let ms = median_ms(|| {
+                std::hint::black_box(Q8Rows::quantize(&xs, rows, in_dim));
+            });
+            #[cfg(not(target_arch = "x86_64"))]
+            let extra = String::new();
+            #[cfg(target_arch = "x86_64")]
+            let extra = {
+                let tiles = token_tiles(rows, MAX_TILE_AVX512);
+                let tiles_ms = median_ms(|| {
+                    let q: Vec<Q8Tile> = tiles
+                        .par_iter()
+                        .map(|&(t0, b)| {
+                            Q8Tile::quantize(&xs[t0 * in_dim..(t0 + b) * in_dim], in_dim, b)
+                        })
+                        .collect();
+                    std::hint::black_box(q);
+                });
+                format!(" tiles_ms={tiles_ms:.2}")
+            };
+            eprintln!("GEMM_BENCH kind=quantize rows={rows} in={in_dim} ms={ms:.2}{extra}");
+        }
+
+        // Tile kernel alone, one thread: `int4_q8_dot_tile_with_isa` with
+        // b = 8 over every row of a 512 x 2048 matrix, `reps` passes (L2
+        // resident, so this is kernel compute, not memory).
+        #[cfg(target_arch = "x86_64")]
+        if q8_path_active() {
+            let (out_dim, in_dim, b, reps) = (512usize, 2048usize, 8usize, 50usize);
+            let ps = in_dim / 2;
+            let ss = (in_dim / INT4_GROUP_SIZE) * 2;
+            let packed = rng.bytes(out_dim * ps);
+            let scales = rng.scales(out_dim * ss / 2);
+            let xs: Vec<f32> = (0..b * in_dim).map(|_| rng.unit()).collect();
+            let q8 = Q8Tile::quantize(&xs, in_dim, b);
+            let isa = detect_int4_isa();
+            let mut acc = [0.0f32; MAX_TILE_AVX512];
+            let ms = median_ms(|| {
+                for _ in 0..reps {
+                    for r in 0..out_dim {
+                        int4_q8_dot_tile_with_isa(
+                            isa,
+                            &packed[r * ps..(r + 1) * ps],
+                            &scales[r * ss..(r + 1) * ss],
+                            &q8,
+                            in_dim,
+                            b,
+                            &mut acc[..b],
+                        );
+                        std::hint::black_box(&acc);
+                    }
+                }
+            });
+            eprintln!(
+                "GEMM_BENCH kind=tile b={b} out={out_dim} in={in_dim} ms={ms:.2} reps={reps} isa={isa:?}"
+            );
+        }
+
         let (out_dim, in_dim, rows) = (8192usize, 2048usize, 547usize);
         let w: Vec<u16> = (0..out_dim * in_dim)
             .map(|_| bf16::from_f32(rng.unit()).to_bits())
