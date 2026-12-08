@@ -94,7 +94,8 @@ impl HcBlock {
     /// The shared math of [`Self::mix`] and [`Self::mix_batch`]; `linear`
     /// is the bf16-weight GEMV `(x, w, out_dim, in_dim, y)`. Writes
     /// `mixed_out` (`[hidden_size]`) and, when `inject` is present,
-    /// `inj_out` (`[hc_count]`).
+    /// `inj_out` (`[hc_count]`). Runs the `step_*` functions below in order
+    /// (split out so `bench_hc_mix_steps` can time exactly this code).
     fn mix_into(
         &self,
         h: &[f32],
@@ -105,19 +106,60 @@ impl HcBlock {
         let width = self.hc_count * self.hidden_size;
         assert_eq!(h.len(), width, "hc mix: bad stream width");
         assert_eq!(mixed_out.len(), self.hidden_size);
-        let hn = gemma_rmsnorm(h, &self.hc_norm, self.eps, Some(self.hidden_size));
+        let hn = self.step_norm(h);
 
-        let inv_hc = 1.0 / self.hc_count as f32;
         let mut mid = vec![0.0f32; self.lowrank];
-        linear(&hn, &self.down, self.lowrank, width, &mut mid);
+        self.step_down(&hn, &linear, &mut mid);
+        self.step_mid_act(&mut mid);
+
+        let mut up = vec![0.0f32; width];
+        self.step_up(&mid, &linear, &mut up);
+        self.step_mix(&up, &hn, mixed_out);
+
+        if let Some(raw) = inj_out {
+            self.step_inject(&hn, &linear, raw);
+        }
+    }
+
+    /// Step 1: `gemma_rmsnorm` over the stream, grouped by `hidden_size`.
+    fn step_norm(&self, h: &[f32]) -> Vec<f32> {
+        gemma_rmsnorm(h, &self.hc_norm, self.eps, Some(self.hidden_size))
+    }
+
+    /// Step 2: `mid = down · hn` (`[lowrank]`).
+    fn step_down(
+        &self,
+        hn: &[f32],
+        linear: impl Fn(&[f32], &[u16], usize, usize, &mut [f32]),
+        mid: &mut [f32],
+    ) {
+        let width = self.hc_count * self.hidden_size;
+        linear(hn, &self.down, self.lowrank, width, mid);
+    }
+
+    /// Step 3: `mid = bf16(silu(bf16(mid / hc_count)))`.
+    fn step_mid_act(&self, mid: &mut [f32]) {
+        let inv_hc = 1.0 / self.hc_count as f32;
         for v in mid.iter_mut() {
             *v = to_bf16(silu(to_bf16(*v * inv_hc)));
         }
+    }
 
-        let mut up = vec![0.0f32; width];
-        linear(&mid, &self.up, width, self.lowrank, &mut up);
+    /// Step 4: `up = up_w · mid` (`[hc_count * hidden_size]`).
+    fn step_up(
+        &self,
+        mid: &[f32],
+        linear: impl Fn(&[f32], &[u16], usize, usize, &mut [f32]),
+        up: &mut [f32],
+    ) {
+        let width = self.hc_count * self.hidden_size;
+        linear(mid, &self.up, width, self.lowrank, up);
+    }
 
-        let mixed = mixed_out;
+    /// Step 5: `mixed = mean_c(sigmoid(up[c]) * hn[c])`, rounded as the
+    /// reference does.
+    fn step_mix(&self, up: &[f32], hn: &[f32], mixed: &mut [f32]) {
+        let inv_hc = 1.0 / self.hc_count as f32;
         mixed.fill(0.0);
         for c in 0..self.hc_count {
             let base = c * self.hidden_size;
@@ -129,13 +171,24 @@ impl HcBlock {
         for v in mixed.iter_mut() {
             *v = to_bf16(*v * inv_hc);
         }
+    }
 
-        if let (Some(w_inj), Some(raw)) = (self.inject.as_ref(), inj_out) {
-            assert_eq!(raw.len(), self.hc_count);
-            linear(&hn, w_inj, self.hc_count, width, raw);
-            for v in raw.iter_mut() {
-                *v = to_bf16(2.0 * sigmoid(to_bf16(*v * inv_hc)));
-            }
+    /// Step 6 (only with `inject`): `raw = 2 * sigmoid(inject · hn / hc_count)`.
+    fn step_inject(
+        &self,
+        hn: &[f32],
+        linear: impl Fn(&[f32], &[u16], usize, usize, &mut [f32]),
+        raw: &mut [f32],
+    ) {
+        let Some(w_inj) = self.inject.as_ref() else {
+            return;
+        };
+        let width = self.hc_count * self.hidden_size;
+        let inv_hc = 1.0 / self.hc_count as f32;
+        assert_eq!(raw.len(), self.hc_count);
+        linear(hn, w_inj, self.hc_count, width, raw);
+        for v in raw.iter_mut() {
+            *v = to_bf16(2.0 * sigmoid(to_bf16(*v * inv_hc)));
         }
     }
 
@@ -226,6 +279,173 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// The model's `hc_lowrank`, read from `$CASCADIA_QWEN4_EXPORT`: the
+    /// loader's `manifest.json` first, then a `config.json` (top level or
+    /// `text_config`).
+    fn model_lowrank() -> Option<u64> {
+        let dir = std::path::PathBuf::from(std::env::var_os("CASCADIA_QWEN4_EXPORT")?);
+        ["manifest.json", "config.json"].iter().find_map(|name| {
+            let raw = std::fs::read_to_string(dir.join(name)).ok()?;
+            let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+            v.get("hc_lowrank")
+                .or_else(|| v.get("text_config")?.get("hc_lowrank"))?
+                .as_u64()
+        })
+    }
+
+    /// Median of 3 runs of `run`, which returns its own timed ms (so it can
+    /// prepare inputs untimed).
+    fn median_ms(mut run: impl FnMut() -> f64) -> f64 {
+        let mut t: Vec<f64> = (0..3).map(|_| run()).collect();
+        t.sort_by(f64::total_cmp);
+        t[1]
+    }
+
+    /// Wall time of `f` in ms.
+    fn time_ms(f: impl FnOnce()) -> f64 {
+        let s = std::time::Instant::now();
+        f();
+        s.elapsed().as_secs_f64() * 1e3
+    }
+
+    /// Times each step of `mix_into` (single thread, the serial GEMV that
+    /// `mix_batch` uses) over a 547-row prompt at the model's shape, and the
+    /// whole parallel `mix_batch`. Run with
+    /// `cargo test --release --lib bench_hc_mix_steps -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_hc_mix_steps() {
+        match model_lowrank() {
+            Some(n) => println!("MIX_BENCH model_lowrank={n}"),
+            None => println!("MIX_BENCH model_lowrank=unknown"),
+        }
+        let (hidden, hc, rows) = (2048usize, 4usize, 547usize);
+        let width = hc * hidden;
+        let lin = linear_bf16_w_serial;
+        for lowrank in [16usize, 32, 64, 128] {
+            let mut rng = Lcg(0xbe_7c4 + lowrank as u64);
+            let b = block(&mut rng, hidden, hc, lowrank, true);
+            let hs: Vec<f32> = (0..rows * width).map(|_| to_bf16(rng.f() * 3.0)).collect();
+
+            // Intermediates of every row, so each step is timed on its real
+            // inputs.
+            let mut hn = vec![0.0f32; rows * width];
+            let mut mid_raw = vec![0.0f32; rows * lowrank];
+            let mut mid = vec![0.0f32; rows * lowrank];
+            let mut up = vec![0.0f32; rows * width];
+            let mut mixed = vec![0.0f32; rows * hidden];
+            let mut inj = vec![0.0f32; rows * hc];
+            for r in 0..rows {
+                let n = b.step_norm(&hs[r * width..(r + 1) * width]);
+                hn[r * width..(r + 1) * width].copy_from_slice(&n);
+                let m = &mut mid_raw[r * lowrank..(r + 1) * lowrank];
+                b.step_down(&n, lin, m);
+                let a = &mut mid[r * lowrank..(r + 1) * lowrank];
+                a.copy_from_slice(m);
+                b.step_mid_act(a);
+                b.step_up(a, lin, &mut up[r * width..(r + 1) * width]);
+            }
+
+            let mut steps: Vec<(&str, f64)> = Vec::new();
+            steps.push((
+                "norm",
+                median_ms(|| {
+                    time_ms(|| {
+                        for r in 0..rows {
+                            std::hint::black_box(b.step_norm(&hs[r * width..(r + 1) * width]));
+                        }
+                    })
+                }),
+            ));
+            let mut down_out = vec![0.0f32; rows * lowrank];
+            steps.push((
+                "down",
+                median_ms(|| {
+                    time_ms(|| {
+                        for r in 0..rows {
+                            b.step_down(
+                                &hn[r * width..(r + 1) * width],
+                                lin,
+                                &mut down_out[r * lowrank..(r + 1) * lowrank],
+                            );
+                        }
+                    })
+                }),
+            ));
+            let mut act = vec![0.0f32; rows * lowrank];
+            steps.push((
+                "mid_act",
+                median_ms(|| {
+                    act.copy_from_slice(&mid_raw);
+                    time_ms(|| {
+                        for r in 0..rows {
+                            b.step_mid_act(&mut act[r * lowrank..(r + 1) * lowrank]);
+                        }
+                    })
+                }),
+            ));
+            let mut up_out = vec![0.0f32; rows * width];
+            steps.push((
+                "up",
+                median_ms(|| {
+                    time_ms(|| {
+                        for r in 0..rows {
+                            b.step_up(
+                                &mid[r * lowrank..(r + 1) * lowrank],
+                                lin,
+                                &mut up_out[r * width..(r + 1) * width],
+                            );
+                        }
+                    })
+                }),
+            ));
+            steps.push((
+                "mix",
+                median_ms(|| {
+                    time_ms(|| {
+                        for r in 0..rows {
+                            b.step_mix(
+                                &up[r * width..(r + 1) * width],
+                                &hn[r * width..(r + 1) * width],
+                                &mut mixed[r * hidden..(r + 1) * hidden],
+                            );
+                        }
+                    })
+                }),
+            ));
+            steps.push((
+                "inject",
+                median_ms(|| {
+                    time_ms(|| {
+                        for r in 0..rows {
+                            b.step_inject(
+                                &hn[r * width..(r + 1) * width],
+                                lin,
+                                &mut inj[r * hc..(r + 1) * hc],
+                            );
+                        }
+                    })
+                }),
+            ));
+            std::hint::black_box((&down_out, &act, &up_out, &mixed, &inj));
+            for (name, ms) in &steps {
+                println!(
+                    "MIX_BENCH lowrank={lowrank} step={name} ms={ms:.3} per_row_us={:.2}",
+                    ms * 1e3 / rows as f64
+                );
+            }
+            let total = median_ms(|| {
+                time_ms(|| {
+                    std::hint::black_box(b.mix_batch(&hs, rows));
+                })
+            });
+            println!(
+                "MIX_BENCH lowrank={lowrank} step=mix_batch_total ms={total:.3} threads={}",
+                rayon::current_num_threads()
+            );
         }
     }
 }
