@@ -662,7 +662,7 @@ fn add_shared_bf16(out: &mut [f32], sh_all: &[f32]) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::qwen4::qlinear::ShellQuant;
     use half::bf16;
@@ -1062,7 +1062,7 @@ mod tests {
 
     /// The pin mask the server's `init_thread_pool` would use on this host,
     /// or `None` and why not.
-    fn bench_pin_mask() -> (Option<u64>, String) {
+    pub(crate) fn bench_pin_mask() -> (Option<u64>, String) {
         use crate::cpu_pin;
         if std::env::var_os("CASCADIA_RAYON_PIN").is_some()
             && !crate::glm::env_flag("CASCADIA_RAYON_PIN")
@@ -1086,7 +1086,7 @@ mod tests {
     /// A rayon pool of `threads` workers, each pinned to `mask` (when given)
     /// in its start handler as `init_thread_pool` pins the server's; counts
     /// the workers the OS accepted the pin for in `pinned`.
-    fn bench_pool(
+    pub(crate) fn bench_pool(
         threads: usize,
         mask: Option<u64>,
         pinned: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
