@@ -159,6 +159,69 @@ fn gdn_head_step(
     rmsnorm_gated_sigmoid_into(o, norm_w, zh, eps, y_out);
 }
 
+/// Causal depthwise conv1d + SiLU for one token, then per-head L2 norm of q
+/// and k (q also scaled by `1/sqrt(dk)`) and a copy of v.
+///
+/// `window[j]` (`j < conv_slots = conv_k - 1`) is the pre-conv qkv of token
+/// `t - conv_slots + j`, oldest first. Shared by decode (`conv_and_norm_step`) and batched
+/// prefill (`conv_and_norm_rows`) so the two stay bit-identical: the
+/// accumulation order (window slots `0..conv_slots`, then the current token)
+/// and the norm sums are fixed here.
+fn conv_and_norm_row(
+    w: &GdnWeights,
+    window: &[&[f32]],
+    qkv_raw: &[f32],
+    q_norm: &mut [f32],
+    k_norm: &mut [f32],
+    v_out: &mut [f32],
+) {
+    let qkv_dim = w.qkv_dim();
+    let v_dim = w.v_dim();
+    let conv_k = w.conv_k;
+    let conv_slots = conv_k.saturating_sub(1);
+    let q_len = w.hk * w.dk;
+    debug_assert_eq!(window.len(), conv_slots);
+
+    let mut qkv = vec![0.0f32; qkv_dim];
+    for c in 0..qkv_dim {
+        let w_base = c * conv_k;
+        let mut acc = 0.0f32;
+        for (j, slot) in window.iter().enumerate() {
+            acc += slot[c] * w.conv1d_w[w_base + j];
+        }
+        acc += qkv_raw[c] * w.conv1d_w[w_base + conv_slots];
+        qkv[c] = to_bf16(silu(to_bf16(acc)));
+    }
+
+    let q_slice = &qkv[0..q_len];
+    let k_slice = &qkv[q_len..2 * q_len];
+    v_out.copy_from_slice(&qkv[2 * q_len..2 * q_len + v_dim]);
+
+    let dk = w.dk;
+    let q_scale = (dk as f32).sqrt().recip();
+    for hk in 0..w.hk {
+        let base = hk * dk;
+        let qn = q_slice[base..base + dk]
+            .iter()
+            .map(|&v| v * v)
+            .sum::<f32>()
+            .sqrt()
+            .max(1e-6);
+        let kn = k_slice[base..base + dk]
+            .iter()
+            .map(|&v| v * v)
+            .sum::<f32>()
+            .sqrt()
+            .max(1e-6);
+        let qs = q_scale / qn;
+        let ks = 1.0 / kn;
+        for d in 0..dk {
+            q_norm[base + d] = q_slice[base + d] * qs;
+            k_norm[base + d] = k_slice[base + d] * ks;
+        }
+    }
+}
+
 impl GdnLayer {
     pub fn new(w: GdnWeights) -> Self {
         let state = GdnState::new(&w);
@@ -169,6 +232,9 @@ impl GdnLayer {
         self.state.reset();
     }
 
+    /// Decode-path conv + norm for one token: reads the window from
+    /// `state.conv_buf`, then shifts the buffer left one slot and appends
+    /// `qkv_raw`.
     fn conv_and_norm_step(
         &mut self,
         qkv_raw: &[f32],
@@ -176,22 +242,14 @@ impl GdnLayer {
         k_norm: &mut [f32],
         v_out: &mut [f32],
     ) {
-        let w = &self.w;
-        let qkv_dim = w.qkv_dim();
-        let v_dim = w.v_dim();
-        let conv_k = w.conv_k;
-        let conv_slots = conv_k.saturating_sub(1);
-        let q_len = w.hk * w.dk;
-
-        let mut qkv = vec![0.0f32; qkv_dim];
-        for c in 0..qkv_dim {
-            let w_base = c * conv_k;
-            let mut acc = 0.0f32;
-            for j in 0..conv_slots {
-                acc += self.state.conv_buf[j * qkv_dim + c] * w.conv1d_w[w_base + j];
-            }
-            acc += qkv_raw[c] * w.conv1d_w[w_base + conv_slots];
-            qkv[c] = to_bf16(silu(to_bf16(acc)));
+        let qkv_dim = self.w.qkv_dim();
+        let conv_slots = self.w.conv_k.saturating_sub(1);
+        {
+            let buf = &self.state.conv_buf;
+            let window: Vec<&[f32]> = (0..conv_slots)
+                .map(|j| &buf[j * qkv_dim..(j + 1) * qkv_dim])
+                .collect();
+            conv_and_norm_row(&self.w, &window, qkv_raw, q_norm, k_norm, v_out);
         }
         if conv_slots > 0 {
             if conv_slots > 1 {
@@ -202,33 +260,69 @@ impl GdnLayer {
             self.state.conv_buf[(conv_slots - 1) * qkv_dim..conv_slots * qkv_dim]
                 .copy_from_slice(qkv_raw);
         }
+    }
 
-        let q_slice = &qkv[0..q_len];
-        let k_slice = &qkv[q_len..2 * q_len];
-        v_out.copy_from_slice(&qkv[2 * q_len..2 * q_len + v_dim]);
+    /// Prefill conv + norm for `rows` tokens at once, rows in parallel.
+    ///
+    /// Row `r`'s window slot `j` is the raw qkv of row `r + j - conv_slots`
+    /// when that is `>= 0`, else the carried `conv_buf` slot `r + j`: exactly
+    /// what the serial `conv_and_norm_step` loop would have in its buffer.
+    /// `conv_buf` is left as that loop would leave it (the window of row
+    /// `rows`). Bit-identical to calling `conv_and_norm_step` per row.
+    fn conv_and_norm_rows(
+        &mut self,
+        qkv_raw_all: &[f32],
+        rows: usize,
+        q_norm_all: &mut [f32],
+        k_norm_all: &mut [f32],
+        v_all: &mut [f32],
+    ) {
+        let w = &self.w;
+        let qkv_dim = w.qkv_dim();
+        let v_dim = w.v_dim();
+        let q_len = w.hk * w.dk;
+        let conv_slots = w.conv_k.saturating_sub(1);
+        debug_assert_eq!(qkv_raw_all.len(), rows * qkv_dim);
+        debug_assert_eq!(q_norm_all.len(), rows * q_len);
+        debug_assert_eq!(k_norm_all.len(), rows * q_len);
+        debug_assert_eq!(v_all.len(), rows * v_dim);
 
-        let dk = w.dk;
-        let q_scale = (dk as f32).sqrt().recip();
-        for hk in 0..w.hk {
-            let base = hk * dk;
-            let qn = q_slice[base..base + dk]
-                .iter()
-                .map(|&v| v * v)
-                .sum::<f32>()
-                .sqrt()
-                .max(1e-6);
-            let kn = k_slice[base..base + dk]
-                .iter()
-                .map(|&v| v * v)
-                .sum::<f32>()
-                .sqrt()
-                .max(1e-6);
-            let qs = q_scale / qn;
-            let ks = 1.0 / kn;
-            for d in 0..dk {
-                q_norm[base + d] = q_slice[base + d] * qs;
-                k_norm[base + d] = k_slice[base + d] * ks;
+        let buf = &self.state.conv_buf;
+        // Window slot `j` of row `r` (`r` may be `rows`: the final buffer).
+        let slot = |r: usize, j: usize| -> &[f32] {
+            let t = r + j;
+            if t >= conv_slots {
+                let src = t - conv_slots;
+                &qkv_raw_all[src * qkv_dim..(src + 1) * qkv_dim]
+            } else {
+                &buf[t * qkv_dim..(t + 1) * qkv_dim]
             }
+        };
+
+        q_norm_all
+            .par_chunks_exact_mut(q_len)
+            .zip(k_norm_all.par_chunks_exact_mut(q_len))
+            .zip(v_all.par_chunks_exact_mut(v_dim))
+            .enumerate()
+            .for_each(|(r, ((q_norm, k_norm), v_out))| {
+                let window: Vec<&[f32]> = (0..conv_slots).map(|j| slot(r, j)).collect();
+                conv_and_norm_row(
+                    w,
+                    &window,
+                    &qkv_raw_all[r * qkv_dim..(r + 1) * qkv_dim],
+                    q_norm,
+                    k_norm,
+                    v_out,
+                );
+            });
+        prof::note_par(1);
+
+        if conv_slots > 0 {
+            let mut next = vec![0.0f32; conv_slots * qkv_dim];
+            for (j, dst) in next.chunks_exact_mut(qkv_dim).enumerate() {
+                dst.copy_from_slice(slot(rows, j));
+            }
+            self.state.conv_buf = next;
         }
     }
 
@@ -352,18 +446,18 @@ impl GdnLayer {
         self.w.in_proj_b.forward_batch(xs, rows, &mut b_all, true);
         prof::lap(prof::GDN_PROJ, &mut t);
 
-        // 2. Sequential causal conv1d + L2-norm across rows (fast, small working set)
+        // 2. Causal conv1d + L2-norm for all rows in parallel (each row's
+        //    window comes from earlier raw rows or the carried `conv_buf`).
         let mut q_norm_all = vec![0.0f32; rows * q_len];
         let mut k_norm_all = vec![0.0f32; rows * q_len];
         let mut v_all = vec![0.0f32; rows * v_dim];
-        for r in 0..rows {
-            self.conv_and_norm_step(
-                &qkv_raw_all[r * qkv_dim..(r + 1) * qkv_dim],
-                &mut q_norm_all[r * q_len..(r + 1) * q_len],
-                &mut k_norm_all[r * q_len..(r + 1) * q_len],
-                &mut v_all[r * v_dim..(r + 1) * v_dim],
-            );
-        }
+        self.conv_and_norm_rows(
+            &qkv_raw_all,
+            rows,
+            &mut q_norm_all,
+            &mut k_norm_all,
+            &mut v_all,
+        );
         prof::lap(prof::GDN_CONV, &mut t);
 
         // 3. Single head-parallel recurrent pass: each head updates its 64 KiB
@@ -449,5 +543,246 @@ impl GdnLayer {
         // Includes the `[hv, rows, dv]` -> `[rows, v_dim]` transpose above.
         prof::lap(prof::GDN_OUT, &mut t);
         out_all
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::qlinear::ShellQuant;
+    use super::*;
+
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0 ^ (self.0 >> 29)
+        }
+
+        /// Uniform in `[-1, 1)`.
+        fn unit(&mut self) -> f32 {
+            ((self.next_u64() >> 40) as f32 / 16777216.0) * 2.0 - 1.0
+        }
+
+        fn vec(&mut self, n: usize) -> Vec<f32> {
+            (0..n).map(|_| self.unit()).collect()
+        }
+
+        fn linear(&mut self, out_dim: usize, in_dim: usize) -> QLinear {
+            let w = (0..out_dim * in_dim)
+                .map(|_| (self.unit() * 0.5).to_bits().wrapping_shr(16) as u16)
+                .collect();
+            QLinear::from_bf16_vec(w, out_dim, in_dim, ShellQuant::Bf16)
+        }
+    }
+
+    const HIDDEN: usize = 16;
+
+    /// Small random GDN layer (`hk=2, dk=4, hv=4, dv=4`: `qkv_dim = 32`).
+    fn tiny_layer(seed: u64, conv_k: usize) -> GdnLayer {
+        let mut g = Lcg(seed);
+        let (hk, dk, hv, dv) = (2, 4, 4, 4);
+        let qkv_dim = hk * dk * 2 + hv * dv;
+        let v_dim = hv * dv;
+        GdnLayer::new(GdnWeights {
+            in_proj_qkv: g.linear(qkv_dim, HIDDEN),
+            in_proj_z: g.linear(v_dim, HIDDEN),
+            in_proj_a: g.linear(hv, HIDDEN),
+            in_proj_b: g.linear(hv, HIDDEN),
+            conv1d_w: g.vec(qkv_dim * conv_k),
+            a_log: g.vec(hv),
+            dt_bias: g.vec(hv),
+            norm: g.vec(dv),
+            out_proj: g.linear(HIDDEN, v_dim),
+            hidden_size: HIDDEN,
+            hk,
+            dk,
+            hv,
+            dv,
+            conv_k,
+            eps: 1e-6,
+        })
+    }
+
+    fn bits(v: &[f32]) -> Vec<u32> {
+        v.iter().map(|x| x.to_bits()).collect()
+    }
+
+    /// The serial step-2 loop of `forward_batch` before rows ran in parallel,
+    /// verbatim except for taking the layer's parts as arguments: the
+    /// reference the parallel pass must match bit for bit.
+    fn conv_and_norm_step_reference(
+        w: &GdnWeights,
+        state: &mut GdnState,
+        qkv_raw: &[f32],
+        q_norm: &mut [f32],
+        k_norm: &mut [f32],
+        v_out: &mut [f32],
+    ) {
+        let qkv_dim = w.qkv_dim();
+        let v_dim = w.v_dim();
+        let conv_k = w.conv_k;
+        let conv_slots = conv_k.saturating_sub(1);
+        let q_len = w.hk * w.dk;
+
+        let mut qkv = vec![0.0f32; qkv_dim];
+        for c in 0..qkv_dim {
+            let w_base = c * conv_k;
+            let mut acc = 0.0f32;
+            for j in 0..conv_slots {
+                acc += state.conv_buf[j * qkv_dim + c] * w.conv1d_w[w_base + j];
+            }
+            acc += qkv_raw[c] * w.conv1d_w[w_base + conv_slots];
+            qkv[c] = to_bf16(silu(to_bf16(acc)));
+        }
+        if conv_slots > 0 {
+            if conv_slots > 1 {
+                state.conv_buf.copy_within(qkv_dim..conv_slots * qkv_dim, 0);
+            }
+            state.conv_buf[(conv_slots - 1) * qkv_dim..conv_slots * qkv_dim]
+                .copy_from_slice(qkv_raw);
+        }
+
+        let q_slice = &qkv[0..q_len];
+        let k_slice = &qkv[q_len..2 * q_len];
+        v_out.copy_from_slice(&qkv[2 * q_len..2 * q_len + v_dim]);
+
+        let dk = w.dk;
+        let q_scale = (dk as f32).sqrt().recip();
+        for hk in 0..w.hk {
+            let base = hk * dk;
+            let qn = q_slice[base..base + dk]
+                .iter()
+                .map(|&v| v * v)
+                .sum::<f32>()
+                .sqrt()
+                .max(1e-6);
+            let kn = k_slice[base..base + dk]
+                .iter()
+                .map(|&v| v * v)
+                .sum::<f32>()
+                .sqrt()
+                .max(1e-6);
+            let qs = q_scale / qn;
+            let ks = 1.0 / kn;
+            for d in 0..dk {
+                q_norm[base + d] = q_slice[base + d] * qs;
+                k_norm[base + d] = k_slice[base + d] * ks;
+            }
+        }
+    }
+
+    const CONV_KS: [usize; 3] = [1, 2, 4];
+    const ROWS: [usize; 5] = [1, 2, 3, 5, 17];
+
+    #[test]
+    fn parallel_conv_rows_match_frozen_serial_loop_bit_exact() {
+        for conv_k in CONV_KS {
+            for rows in ROWS {
+                let mut layer = tiny_layer(0x5eed ^ conv_k as u64, conv_k);
+                let mut g = Lcg(0xc0de + (conv_k * 100 + rows) as u64);
+                // Non-zero carried conv state from "before this batch".
+                let init = g.vec(layer.state.conv_buf.len());
+                layer.state.conv_buf.copy_from_slice(&init);
+                let qkv_dim = layer.w.qkv_dim();
+                let q_len = layer.w.hk * layer.w.dk;
+                let v_dim = layer.w.v_dim();
+                let raw = g.vec(rows * qkv_dim);
+
+                let mut ref_state = layer.state.clone();
+                let mut ref_q = vec![0.0f32; rows * q_len];
+                let mut ref_k = vec![0.0f32; rows * q_len];
+                let mut ref_v = vec![0.0f32; rows * v_dim];
+                for r in 0..rows {
+                    conv_and_norm_step_reference(
+                        &layer.w,
+                        &mut ref_state,
+                        &raw[r * qkv_dim..(r + 1) * qkv_dim],
+                        &mut ref_q[r * q_len..(r + 1) * q_len],
+                        &mut ref_k[r * q_len..(r + 1) * q_len],
+                        &mut ref_v[r * v_dim..(r + 1) * v_dim],
+                    );
+                }
+
+                let mut q = vec![0.0f32; rows * q_len];
+                let mut k = vec![0.0f32; rows * q_len];
+                let mut v = vec![0.0f32; rows * v_dim];
+                layer.conv_and_norm_rows(&raw, rows, &mut q, &mut k, &mut v);
+
+                let ctx = format!("conv_k={conv_k} rows={rows}");
+                assert_eq!(bits(&q), bits(&ref_q), "q_norm {ctx}");
+                assert_eq!(bits(&k), bits(&ref_k), "k_norm {ctx}");
+                assert_eq!(bits(&v), bits(&ref_v), "v {ctx}");
+                assert_eq!(
+                    bits(&layer.state.conv_buf),
+                    bits(&ref_state.conv_buf),
+                    "conv_buf {ctx}"
+                );
+
+                // The decode path (shared helper + shift) matches too.
+                let mut dec = tiny_layer(0x5eed ^ conv_k as u64, conv_k);
+                dec.state.conv_buf.copy_from_slice(&init);
+                let mut dq = vec![0.0f32; rows * q_len];
+                let mut dk = vec![0.0f32; rows * q_len];
+                let mut dv = vec![0.0f32; rows * v_dim];
+                for r in 0..rows {
+                    dec.conv_and_norm_step(
+                        &raw[r * qkv_dim..(r + 1) * qkv_dim],
+                        &mut dq[r * q_len..(r + 1) * q_len],
+                        &mut dk[r * q_len..(r + 1) * q_len],
+                        &mut dv[r * v_dim..(r + 1) * v_dim],
+                    );
+                }
+                assert_eq!(bits(&dq), bits(&ref_q), "decode q_norm {ctx}");
+                assert_eq!(bits(&dk), bits(&ref_k), "decode k_norm {ctx}");
+                assert_eq!(bits(&dv), bits(&ref_v), "decode v {ctx}");
+                assert_eq!(
+                    bits(&dec.state.conv_buf),
+                    bits(&ref_state.conv_buf),
+                    "decode conv_buf {ctx}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn forward_batch_matches_forward_token_rows_bit_exact() {
+        for conv_k in CONV_KS {
+            for rows in ROWS {
+                let seed = 0xab ^ (conv_k as u64) << 8;
+                let mut bat = tiny_layer(seed, conv_k);
+                let mut tok = tiny_layer(seed, conv_k);
+                let mut g = Lcg(0xfeed + (conv_k * 100 + rows) as u64);
+                // A few decode tokens first so conv and recurrent state are non-zero.
+                for _ in 0..3 {
+                    let x = g.vec(HIDDEN);
+                    assert_eq!(bits(&bat.forward_token(&x)), bits(&tok.forward_token(&x)));
+                }
+                assert!(conv_k == 1 || bat.state.conv_buf.iter().any(|&v| v != 0.0));
+
+                let xs = g.vec(rows * HIDDEN);
+                let out_bat = bat.forward_batch(&xs, rows);
+                let mut out_tok = Vec::with_capacity(rows * HIDDEN);
+                for r in 0..rows {
+                    out_tok.extend(tok.forward_token(&xs[r * HIDDEN..(r + 1) * HIDDEN]));
+                }
+
+                let ctx = format!("conv_k={conv_k} rows={rows}");
+                assert_eq!(bits(&out_bat), bits(&out_tok), "outputs {ctx}");
+                assert_eq!(
+                    bits(&bat.state.conv_buf),
+                    bits(&tok.state.conv_buf),
+                    "conv_buf {ctx}"
+                );
+                assert_eq!(
+                    bits(&bat.state.s_state),
+                    bits(&tok.state.s_state),
+                    "s_state {ctx}"
+                );
+            }
+        }
     }
 }
