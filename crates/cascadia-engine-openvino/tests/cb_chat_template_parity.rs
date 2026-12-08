@@ -177,8 +177,10 @@ fn llm_prompt_starting_with_the_bos_text_gets_one_bos() {
     for prompt in BOS_PROMPTS {
         let with_bos = format!("{bos}{prompt}");
         let count = (llm.count_tokens(&with_bos), llm.count_tokens(prompt));
-        let a = llm.generate(&with_bos, &cfg(true)).expect("llm generate");
-        let b = llm.generate(prompt, &cfg(true)).expect("llm generate");
+        let a = llm
+            .generate(&with_bos, &[], &cfg(true))
+            .expect("llm generate");
+        let b = llm.generate(prompt, &[], &cfg(true)).expect("llm generate");
         eprintln!("llm count (with bos, plain): {count:?}");
         eprintln!(
             "llm text with bos: {:?} ({} tokens)",
