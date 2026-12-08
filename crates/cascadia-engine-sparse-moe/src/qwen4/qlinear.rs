@@ -2499,4 +2499,66 @@ mod tests {
             64_000.0 / shell_b64_ms
         );
     }
+
+    /// Cost of one rayon parallel region issued the way decode issues ~700 per
+    /// token: from a thread outside the pool (each region injects a job and
+    /// parks the caller, rayon-core `in_worker_cold`) or inside it
+    /// (`rayon::scope`), with a serial gap after each region standing in for
+    /// decode's serial HC / norm / gate code, during which idle workers go to
+    /// sleep after 32 yields. The region itself does almost no work, so its
+    /// time is the dispatch cost. Prints the median of 5 rounds:
+    /// `cargo test --release -p cascadia-engine-sparse-moe bench_rayon_dispatch -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_rayon_dispatch_overhead() {
+        use rayon::prelude::*;
+        use std::time::Instant;
+        const REGIONS: usize = 700;
+        let region = |y: &mut [f32], k: usize| {
+            y.par_chunks_mut(32).enumerate().for_each(|(ci, c)| {
+                for (i, v) in c.iter_mut().enumerate() {
+                    *v = (ci * 32 + i + k) as f32;
+                }
+            });
+        };
+        let spin = |us: u64| {
+            let t = Instant::now();
+            while t.elapsed().as_micros() < us as u128 {
+                std::hint::spin_loop();
+            }
+        };
+        let mut y = vec![0.0f32; 2048];
+        eprintln!("DISPATCH threads={}", rayon::current_num_threads());
+        for gap in [0u64, 30, 200] {
+            for inside in [false, true] {
+                let mut per: Vec<f64> = Vec::new();
+                for _ in 0..5 {
+                    let mut run = || {
+                        let t = Instant::now();
+                        for k in 0..REGIONS {
+                            region(&mut y, k);
+                            spin(gap);
+                        }
+                        t.elapsed().as_secs_f64()
+                    };
+                    let secs = if inside {
+                        rayon::scope(|_| run())
+                    } else {
+                        run()
+                    };
+                    per.push((secs * 1e6 - (gap * REGIONS as u64) as f64) / REGIONS as f64);
+                }
+                per.sort_by(f64::total_cmp);
+                eprintln!(
+                    "DISPATCH mode={} gap_us={gap} regions={REGIONS} per_region_us={:.1} (min {:.1} max {:.1}) ms_per_720_regions={:.2}",
+                    if inside { "inside" } else { "outside" },
+                    per[2],
+                    per[0],
+                    per[4],
+                    per[2] * 720.0 / 1000.0
+                );
+            }
+        }
+        assert!(y.iter().all(|v| v.is_finite()));
+    }
 }
