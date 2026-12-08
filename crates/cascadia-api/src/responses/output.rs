@@ -1407,4 +1407,86 @@ mod tests {
         assert!(b.finish("completed").is_empty());
         assert_eq!(b.items(), before);
     }
+
+    /// The ways to cut `s` into feeds: whole, at every char boundary, at
+    /// every pair of boundaries, and one char per feed.
+    fn cuts(s: &str) -> Vec<Vec<&str>> {
+        let b: Vec<usize> = (1..s.len()).filter(|&i| s.is_char_boundary(i)).collect();
+        let mut out = vec![vec![s]];
+        for &i in &b {
+            out.push(vec![&s[..i], &s[i..]]);
+        }
+        for (x, &i) in b.iter().enumerate() {
+            for &j in &b[x + 1..] {
+                out.push(vec![&s[..i], &s[i..j], &s[j..]]);
+            }
+        }
+        out.push(
+            s.char_indices()
+                .map(|(i, c)| &s[i..i + c.len_utf8()])
+                .collect(),
+        );
+        out
+    }
+
+    /// Replies that put `<think>`, `</think>` and look-alikes where a cut
+    /// can split them: leading whitespace, a `<` and a partial close inside
+    /// reasoning, a second close in the answer, multi-byte text, empty
+    /// reasoning, a tag that is not ours, a close that never completes.
+    const SPLIT_REPLIES: &[&str] = &[
+        "<think>plan</think>\n\nhello",
+        " \n<think>a < b, </th is not a close</think>ans</think>tail",
+        "<think>é😀</think>ü",
+        "<think></think>x",
+        "<thinking>not ours</think>",
+        "plain <think> in text",
+        "<think>never closed </thi",
+        "r</think>  a",
+        "r </thin",
+    ];
+
+    #[test]
+    fn reasoning_split_is_the_same_however_the_reply_is_cut() {
+        for (thinking, opened) in [(true, false), (true, true), (false, false)] {
+            for reply in SPLIT_REPLIES {
+                let (whole, ws) = run(thinking, opened, &[reply]);
+                for feeds in cuts(reply) {
+                    let (got, s) = run(thinking, opened, &feeds);
+                    assert_eq!(
+                        got, whole,
+                        "thinking {thinking} opened {opened} feeds {feeds:?}"
+                    );
+                    assert_eq!(s.consumed_close(), ws.consumed_close(), "{feeds:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn output_items_are_the_same_however_the_reply_is_cut() {
+        let with_call = format!(
+            "<think>check </th</think>\n{}",
+            call("get_weather", r#"{"city":"Paris"}"#)
+        );
+        let mut replies: Vec<&str> = SPLIT_REPLIES.to_vec();
+        replies.push(&with_call);
+        type Make = fn() -> OutputBuilder;
+        let builders: [(&str, Make); 3] = [
+            ("thinking", || plain(true, false)),
+            ("prompt-opened", || plain(true, true)),
+            ("tools", || with_tools(true, weather(), true)),
+        ];
+        for (name, make) in builders {
+            for reply in &replies {
+                let mut b = make();
+                drive(&mut b, &[reply], "completed");
+                let whole = without_ids(&b.items());
+                for feeds in cuts(reply) {
+                    let mut b = make();
+                    drive(&mut b, &feeds, "completed");
+                    assert_eq!(without_ids(&b.items()), whole, "{name} feeds {feeds:?}");
+                }
+            }
+        }
+    }
 }
