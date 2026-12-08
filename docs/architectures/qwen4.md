@@ -124,9 +124,13 @@ order.
 | 1-PC Intel Core Ultra 9 285H (Windows, AVX2+FMA, `8T`, AC, INT4 shells) | `7.3 s` | `13.5 GB` | `6.24–6.88 tok/s` | `17.35 tok/s` | `18.37 tok/s` (`16T`) |
 | 2-PC Intel Core Ultra 9 285H (Windows, Stage 0+PLE, `8T`) + AMD Ryzen 7 255 (Linux, Stage 1 zero-PLE, AVX-512) | `3.8 s` | `8.5 GB` / `8.6 GiB` | `~3.45 tok/s` (`3.03` e2e over Wi-Fi) | `18.79 tok/s` | `20.6 tok/s` |
 
-> **Hybrid Intel CPUs (P + E cores):** On Arrow Lake / Meteor Lake laptops,
-> capping `RAYON_NUM_THREADS` to `8`–`12` avoids Rayon barrier stalls on slow
-> E/LPE cores (`~+14%` E2E decode over default 16 threads).
+> **Hybrid Intel CPUs (P + E cores):** On Windows the engine pins its Rayon
+> pool to the cores that share the P-cores' last-level cache and sizes the pool
+> to those cores, so low-power E-core islands are left out. On a Core Ultra 7
+> 258V that is the 4 P-cores: B512 decode went from `8.8` to `13.0 tok/s` with
+> identical output. Setting `RAYON_NUM_THREADS` or `CASCADIA_RAYON_PIN=0` turns
+> it off; other OSes are unchanged. The 285H rows above were not measured with
+> pinning.
 
 ## OpenVINO Status
 

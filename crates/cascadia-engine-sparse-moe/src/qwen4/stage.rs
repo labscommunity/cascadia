@@ -220,14 +220,6 @@ pub fn recommended_max_seq(
     aligned.clamp(4096, native)
 }
 
-/// `CASCADIA_QWEN4_DECODE_IN_POOL=1` (experiment, read once): run the
-/// single-token layer loop inside the global rayon pool. Scheduling only: every
-/// parallel region writes whole output rows, so the output is unchanged.
-fn decode_in_pool() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::glm::env_flag("CASCADIA_QWEN4_DECODE_IN_POOL"))
-}
-
 pub struct Qwen4Runner {
     model: Qwen4StageModel,
     eos: Vec<u32>,
@@ -618,14 +610,13 @@ impl Qwen4Runner {
                 prof::lap(prof::INJECT, &mut t);
             }
         };
-        if decode_in_pool() {
-            // Experiment: run the layer loop on a rayon worker, so the ~700
-            // parallel regions below start from inside the pool (no inject +
-            // caller park per region, and this thread takes part in each one).
-            rayon::scope(|_| layer_loop());
-        } else {
-            layer_loop();
-        }
+        // Run the layer loop on a rayon pool worker: its serial code runs on a
+        // (pinned, see `crate::init_thread_pool`) fast core, and each of the
+        // ~700 parallel regions starts from inside the pool (no inject + caller
+        // park per region, and this thread takes part in each one). Scheduling
+        // only: every parallel region writes whole output rows, so the output
+        // is unchanged.
+        rayon::scope(|_| layer_loop());
         prof::lap(prof::WALL, &mut t_wall);
         self.pos += 1;
         h

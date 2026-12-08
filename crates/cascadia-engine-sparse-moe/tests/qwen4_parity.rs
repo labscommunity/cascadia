@@ -55,8 +55,9 @@ fn find_python_with_torch() -> Option<PathBuf> {
 }
 
 /// Python with torch for the reference export, or `None` to skip the test.
-/// With `CASCADIA_REQUIRE_TORCH_PARITY=1` (set in CI) a missing torch fails
-/// the test instead, so the parity suite cannot pass by skipping.
+/// `CASCADIA_REQUIRE_TORCH_PARITY=1` is for runs by hand on a machine with
+/// torch: a missing torch then fails the test instead of skipping it, so the
+/// parity suite cannot pass by skipping. CI does not set it (it has no torch).
 fn torch_python_or_skip(test: &str) -> Option<PathBuf> {
     let py = find_python_with_torch();
     if py.is_none() {
