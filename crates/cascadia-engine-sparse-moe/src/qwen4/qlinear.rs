@@ -388,6 +388,12 @@ fn detect_int4_isa() -> Int4Isa {
     Int4Isa::Scalar
 }
 
+/// The detected int4 kernel ISA's name, for benchmark output.
+#[cfg(test)]
+pub(crate) fn int4_isa_name() -> String {
+    format!("{:?}", detect_int4_isa())
+}
+
 /// Whether to use per-32-group dynamic INT8 activation quantization (`u4 x s8`
 /// via AVX-512-VNNI `vpdpbusd` or AVX2 `vpmaddubsw + vpmaddwd`) on x86_64.
 /// Default: enabled (`CASCADIA_QWEN4_Q8_ACT=0` reverts to `u4 x f32`).

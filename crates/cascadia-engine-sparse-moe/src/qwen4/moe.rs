@@ -546,9 +546,7 @@ impl Qwen4Moe {
         // EXPERTS, and SHARED gets a lap of ~0 (kept so its call count stays).
         prof::lap(prof::EXPERTS, &mut t);
         prof::lap(prof::SHARED, &mut t);
-        for d in 0..rows * h {
-            out[d] = to_bf16(to_bf16(out[d]) + sh_all[d]);
-        }
+        add_shared_bf16(&mut out, &sh_all);
         out
     }
 
@@ -564,35 +562,8 @@ impl Qwen4Moe {
         by_expert: &[Vec<(usize, f32)>],
     ) -> (Vec<f32>, Vec<f32>) {
         let h = self.hidden_size;
-        let active: Vec<usize> = (0..by_expert.len())
-            .filter(|&eid| !by_expert[eid].is_empty())
-            .collect();
-        let inter = self.moe_inter;
-        // A multi-hit mmap expert on the `u4 x s8` path would quantize its
-        // gathered rows once for w1 and again for w3 (and every token visits
-        // up to top_k experts): quantize every row once instead and let those
-        // experts gather the quantized rows. Same bytes, same tiles, same
-        // kernel, so bit-identical.
-        let use_q8_rows = q8_path_active()
-            && active.iter().any(|&eid| {
-                by_expert[eid].len() > 1 && matches!(self.experts[eid], Qwen4Expert::Mmap(_))
-            });
-        let expert_out = |eid: usize, q8: Option<&Q8Rows>| -> Vec<f32> {
-            let hits = &by_expert[eid];
-            if hits.len() == 1 {
-                let r = hits[0].0;
-                return self.experts[eid].forward(&xs[r * h..(r + 1) * h], h, inter);
-            }
-            if let (Some(q8), Qwen4Expert::Mmap(m)) = (q8, &self.experts[eid]) {
-                let hit_rows: Vec<usize> = hits.iter().map(|&(r, _)| r).collect();
-                return swiglu_mmap_batch_q8(m, q8, &hit_rows, h, inter);
-            }
-            let mut sub_xs = vec![0.0f32; hits.len() * h];
-            for (i, &(r, _)) in hits.iter().enumerate() {
-                sub_xs[i * h..(i + 1) * h].copy_from_slice(&xs[r * h..(r + 1) * h]);
-            }
-            self.experts[eid].forward_batch(&sub_xs, hits.len(), h, inter)
-        };
+        let active = active_experts(by_expert);
+        let use_q8_rows = self.uses_q8_rows(by_expert, &active);
         // The shared expert is the first `join` closure so it runs on this
         // thread: its `QLinear` GEMMs count into this thread's profiler phase
         // (prefill). The routed experts' int4 kernels count nothing.
@@ -602,24 +573,91 @@ impl Qwen4Moe {
                 let q8 = use_q8_rows.then(|| Q8Rows::quantize(xs, rows, h));
                 active
                     .par_iter()
-                    .map(|&eid| expert_out(eid, q8.as_ref()))
+                    .map(|&eid| self.routed_expert_out(xs, eid, &by_expert[eid], q8.as_ref()))
                     .collect()
             },
         );
+        let out = routed_weighted_sum(rows, h, &active, by_expert, &ys_all);
+        (out, sh_all)
+    }
 
-        // Serial weighted sum in the old order: expert id ascending, then the
-        // expert's hits in row order. Same expressions as the serial loop.
-        let mut out = vec![0.0f32; rows * h];
-        for (&eid, ys) in active.iter().zip(&ys_all) {
-            for (i, &(r, weight)) in by_expert[eid].iter().enumerate() {
-                let y = &ys[i * h..(i + 1) * h];
-                let dst = &mut out[r * h..(r + 1) * h];
-                for d in 0..h {
-                    dst[d] += y[d] * weight;
-                }
+    /// Whether [`Self::routed_and_shared_batch`] quantizes every row once
+    /// ([`Q8Rows`]) for the multi-hit experts. A multi-hit mmap expert on the
+    /// `u4 x s8` path would quantize its gathered rows once for w1 and again
+    /// for w3 (and every token visits up to top_k experts): quantize every
+    /// row once instead and let those experts gather the quantized rows. Same
+    /// bytes, same tiles, same kernel, so bit-identical.
+    fn uses_q8_rows(&self, by_expert: &[Vec<(usize, f32)>], active: &[usize]) -> bool {
+        q8_path_active()
+            && active.iter().any(|&eid| {
+                by_expert[eid].len() > 1 && matches!(self.experts[eid], Qwen4Expert::Mmap(_))
+            })
+    }
+
+    /// Routed expert `eid`'s outputs for its `(row, weight)` `hits` of `xs`,
+    /// `[hits * hidden]` in hit order: one hit runs the single-token path,
+    /// several run the batched GEMM (over the once-quantized rows `q8` when
+    /// given and the expert is mmap-backed).
+    fn routed_expert_out(
+        &self,
+        xs: &[f32],
+        eid: usize,
+        hits: &[(usize, f32)],
+        q8: Option<&Q8Rows>,
+    ) -> Vec<f32> {
+        let h = self.hidden_size;
+        let inter = self.moe_inter;
+        if hits.len() == 1 {
+            let r = hits[0].0;
+            return self.experts[eid].forward(&xs[r * h..(r + 1) * h], h, inter);
+        }
+        if let (Some(q8), Qwen4Expert::Mmap(m)) = (q8, &self.experts[eid]) {
+            let hit_rows: Vec<usize> = hits.iter().map(|&(r, _)| r).collect();
+            return swiglu_mmap_batch_q8(m, q8, &hit_rows, h, inter);
+        }
+        let mut sub_xs = vec![0.0f32; hits.len() * h];
+        for (i, &(r, _)) in hits.iter().enumerate() {
+            sub_xs[i * h..(i + 1) * h].copy_from_slice(&xs[r * h..(r + 1) * h]);
+        }
+        self.experts[eid].forward_batch(&sub_xs, hits.len(), h, inter)
+    }
+}
+
+/// The expert ids with at least one hit, ascending.
+fn active_experts(by_expert: &[Vec<(usize, f32)>]) -> Vec<usize> {
+    (0..by_expert.len())
+        .filter(|&eid| !by_expert[eid].is_empty())
+        .collect()
+}
+
+/// Serial weighted sum of the active experts' outputs `ys_all` (one per
+/// `active` id, hits in row order) in the old order: expert id ascending,
+/// then the expert's hits in row order. Same expressions as the serial loop.
+fn routed_weighted_sum(
+    rows: usize,
+    h: usize,
+    active: &[usize],
+    by_expert: &[Vec<(usize, f32)>],
+    ys_all: &[Vec<f32>],
+) -> Vec<f32> {
+    let mut out = vec![0.0f32; rows * h];
+    for (&eid, ys) in active.iter().zip(ys_all) {
+        for (i, &(r, weight)) in by_expert[eid].iter().enumerate() {
+            let y = &ys[i * h..(i + 1) * h];
+            let dst = &mut out[r * h..(r + 1) * h];
+            for d in 0..h {
+                dst[d] += y[d] * weight;
             }
         }
-        (out, sh_all)
+    }
+    out
+}
+
+/// `out = bf16(bf16(out) + shared)` elementwise: the routed sum rounded, plus
+/// the shared expert's output, rounded again.
+fn add_shared_bf16(out: &mut [f32], sh_all: &[f32]) {
+    for d in 0..out.len() {
+        out[d] = to_bf16(to_bf16(out[d]) + sh_all[d]);
     }
 }
 
@@ -865,6 +903,26 @@ mod tests {
         rng: &mut Rng,
         (hidden, inter, n_exp, top_k): (usize, usize, usize, usize),
     ) -> Qwen4Moe {
+        random_shell_moe(
+            rng,
+            (hidden, inter, inter, n_exp, top_k),
+            ShellQuant::Bf16,
+            |rng| {
+                (0..n_exp)
+                    .map(|i| Qwen4Expert::Mmap(random_mmap_expert(dir, i, hidden, inter, rng)))
+                    .collect()
+            },
+        )
+    }
+
+    /// A MoE with a random router and shared expert (`quant` shell) around
+    /// the routed experts `experts` returns (drawn from `rng` after the shell).
+    fn random_shell_moe(
+        rng: &mut Rng,
+        (hidden, inter, shared_inter, n_exp, top_k): (usize, usize, usize, usize, usize),
+        quant: ShellQuant,
+        experts: impl FnOnce(&mut Rng) -> Vec<Qwen4Expert>,
+    ) -> Qwen4Moe {
         let bf16w = |n: usize, rng: &mut Rng| -> Vec<u16> {
             (0..n)
                 .map(|_| bf16::from_f32(rng.f() * 0.1).to_bits())
@@ -873,23 +931,23 @@ mod tests {
         let router =
             QLinear::from_bf16_vec(bf16w(n_exp * hidden, rng), n_exp, hidden, ShellQuant::Bf16);
         let shared = |rng: &mut Rng, o: usize, i: usize| {
-            QLinear::from_bf16_vec(bf16w(o * i, rng), o, i, ShellQuant::Bf16)
+            QLinear::from_bf16_vec(bf16w(o * i, rng), o, i, quant)
         };
-        Qwen4Moe {
+        let moe = Qwen4Moe {
             router,
             shared_expert_gate: bf16w(hidden, rng),
-            shared_wg: shared(rng, inter, hidden),
-            shared_wu: shared(rng, inter, hidden),
-            shared_wd: shared(rng, hidden, inter),
-            experts: (0..n_exp)
-                .map(|i| Qwen4Expert::Mmap(random_mmap_expert(dir, i, hidden, inter, rng)))
-                .collect(),
+            shared_wg: shared(rng, shared_inter, hidden),
+            shared_wu: shared(rng, shared_inter, hidden),
+            shared_wd: shared(rng, hidden, shared_inter),
+            experts: experts(rng),
             hidden_size: hidden,
             moe_inter: inter,
-            shared_inter: inter,
+            shared_inter,
             top_k,
             prefetch_gate: PrefetchGate::new(n_exp),
-        }
+        };
+        assert_eq!(moe.experts.len(), n_exp);
+        moe
     }
 
     /// Prefill with the routed experts in parallel (and the shared expert
@@ -991,5 +1049,503 @@ mod tests {
         // A new request forgets the hints: the hot expert is hinted again.
         g.forget();
         assert!(g.should_hint(0, g.next_tick()), "hinted again after forget");
+    }
+
+    // ---- bench_moe_batch_steps ----------------------------------------
+
+    /// Wall time of `f` in ms, and its result.
+    fn timed<T>(f: impl FnOnce() -> T) -> (f64, T) {
+        let s = std::time::Instant::now();
+        let v = f();
+        (s.elapsed().as_secs_f64() * 1e3, v)
+    }
+
+    /// The pin mask the server's `init_thread_pool` would use on this host,
+    /// or `None` and why not.
+    fn bench_pin_mask() -> (Option<u64>, String) {
+        use crate::cpu_pin;
+        if std::env::var_os("CASCADIA_RAYON_PIN").is_some()
+            && !crate::glm::env_flag("CASCADIA_RAYON_PIN")
+        {
+            return (None, "off_by_CASCADIA_RAYON_PIN".into());
+        }
+        if !cpu_pin::is_intel() {
+            return (None, "not_intel_or_not_x86".into());
+        }
+        let Some(fast) = cpu_pin::select_fast(&cpu_pin::read_cpu_sets()) else {
+            return (None, "no_fast_core_set".into());
+        };
+        let mask = fast.mask();
+        match cpu_pin::process_affinity_mask() {
+            Some(p) if mask & !p == 0 => (Some(mask), format!("fast_cores={}", fast.cores)),
+            Some(p) => (None, format!("process_affinity_{p:#x}_excludes_{mask:#x}")),
+            None => (None, "process_affinity_unreadable".into()),
+        }
+    }
+
+    /// A rayon pool of `threads` workers, each pinned to `mask` (when given)
+    /// in its start handler as `init_thread_pool` pins the server's; counts
+    /// the workers the OS accepted the pin for in `pinned`.
+    fn bench_pool(
+        threads: usize,
+        mask: Option<u64>,
+        pinned: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> rayon::ThreadPool {
+        let pinned = std::sync::Arc::clone(pinned);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .start_handler(move |_| {
+                if let Some(m) = mask {
+                    if crate::cpu_pin::set_current_thread_affinity(m) {
+                        pinned.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            })
+            .build()
+            .unwrap();
+        // Every worker has run its start handler once this returns.
+        pool.broadcast(|_| ());
+        pool
+    }
+
+    /// Seeded routing: each row picks `top_k` distinct experts uniformly with
+    /// uniform random weights (renormalized, rounded to bf16 like
+    /// `route_from_logits`). Hits per expert in row order.
+    fn bench_routing(
+        rng: &mut Rng,
+        rows: usize,
+        n_exp: usize,
+        top_k: usize,
+    ) -> Vec<Vec<(usize, f32)>> {
+        let mut by_expert: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n_exp];
+        for r in 0..rows {
+            let mut sel: Vec<(usize, f32)> = Vec::with_capacity(top_k);
+            while sel.len() < top_k {
+                let eid = rng.next_u32() as usize % n_exp;
+                if sel.iter().all(|&(e, _)| e != eid) {
+                    sel.push((eid, (rng.f() + 1.0) * 0.5 + 1e-3));
+                }
+            }
+            let sum: f32 = sel.iter().map(|&(_, w)| w).sum();
+            sel.sort_unstable_by_key(|&(e, _)| e);
+            for (eid, w) in sel {
+                by_expert[eid].push((r, to_bf16(w / sum)));
+            }
+        }
+        by_expert
+    }
+
+    /// Per-step serial ms of the routed experts (summed over experts).
+    #[derive(Default)]
+    struct StepMs {
+        q8_quantize_rows: f64,
+        gather: f64,
+        alloc: f64,
+        w1: f64,
+        w3: f64,
+        silu: f64,
+        w2: f64,
+        single_hit: f64,
+    }
+
+    impl StepMs {
+        fn routed_total(&self) -> f64 {
+            self.q8_quantize_rows
+                + self.gather
+                + self.alloc
+                + self.w1
+                + self.w3
+                + self.silu
+                + self.w2
+                + self.single_hit
+        }
+    }
+
+    /// `swiglu_mmap_batch_q8` (with `q8`) or `swiglu_mmap_batch` on the
+    /// gathered rows (without), step by step with the same calls in the same
+    /// order, each step's ms added to `st`.
+    fn swiglu_steps(
+        m: &MmapExpert,
+        xs: &[f32],
+        q8: Option<&Q8Rows>,
+        hits: &[(usize, f32)],
+        (h, inter): (usize, usize),
+        st: &mut StepMs,
+    ) -> Vec<f32> {
+        let rows = hits.len();
+        let w = mmap_sections(m, h, inter, "swiglu_steps");
+        let (ms, (hit_rows, sub_xs)) = timed(|| match q8 {
+            Some(_) => (hits.iter().map(|&(r, _)| r).collect::<Vec<usize>>(), None),
+            None => {
+                let mut sub = vec![0.0f32; rows * h];
+                for (i, &(r, _)) in hits.iter().enumerate() {
+                    sub[i * h..(i + 1) * h].copy_from_slice(&xs[r * h..(r + 1) * h]);
+                }
+                (Vec::new(), Some(sub))
+            }
+        });
+        st.gather += ms;
+        let (ms, (mut gate, mut up, mut out)) = timed(|| {
+            (
+                vec![0.0f32; rows * inter],
+                vec![0.0f32; rows * inter],
+                vec![0.0f32; rows * h],
+            )
+        });
+        st.alloc += ms;
+        let proj = |p: &[u8], s: &[u8], y: &mut [f32]| match (q8, &sub_xs) {
+            (Some(q8), _) => int4_gemm_raw_q8rows(p, s, inter, h, q8, &hit_rows, y, true),
+            (None, Some(sub)) => int4_gemm_raw(p, s, inter, h, sub, rows, y, true),
+            (None, None) => unreachable!(),
+        };
+        st.w1 += timed(|| proj(w.w1_p, w.w1_s, &mut gate)).0;
+        st.w3 += timed(|| proj(w.w3_p, w.w3_s, &mut up)).0;
+        st.silu += timed(|| {
+            for (g, &u) in gate.iter_mut().zip(&up) {
+                *g = ffn_silu(*g) * u;
+            }
+        })
+        .0;
+        st.w2 += timed(|| int4_gemm_raw(w.w2_p, w.w2_s, h, inter, &gate, rows, &mut out, true)).0;
+        out
+    }
+
+    /// The pools the bench runs on: `pool` (the server's shape), `one` (a
+    /// single worker, for serial attribution) and `inner` (one single-worker
+    /// pool per `pool` worker, to run each expert's GEMMs without nested
+    /// parallel regions).
+    struct BenchPools {
+        pool: rayon::ThreadPool,
+        one: rayon::ThreadPool,
+        inner: Vec<rayon::ThreadPool>,
+        threads: usize,
+    }
+
+    /// Every number for one expert source; see `bench_moe_batch_steps`.
+    fn bench_source(
+        src: &str,
+        moe: &Qwen4Moe,
+        xs: &[f32],
+        rows: usize,
+        by_expert: &[Vec<(usize, f32)>],
+        pools: &BenchPools,
+    ) {
+        let (h, inter) = (moe.hidden_size, moe.moe_inter);
+        let active = active_experts(by_expert);
+        let use_q8 = moe.uses_q8_rows(by_expert, &active);
+        let p = |line: String| println!("MOE_BENCH src={src} {line}");
+
+        // 1. The production path, as `forward_batch` runs it after routing.
+        //    Pass 1 is the first touch of the expert mappings.
+        let mut prod: Option<(Vec<f32>, Vec<f32>)> = None;
+        for pass in 1..=3 {
+            let (rs_ms, (sum, sh)) = pools
+                .pool
+                .install(|| timed(|| moe.routed_and_shared_batch(xs, rows, by_expert)));
+            let mut out = sum.clone();
+            let (comb_ms, ()) = timed(|| add_shared_bf16(&mut out, &sh));
+            p(format!(
+                "pass={pass} ms={:.1} routed_and_shared_ms={rs_ms:.1} bf16_combine_ms={comb_ms:.2}",
+                rs_ms + comb_ms
+            ));
+            prod = Some((sum, sh));
+        }
+        let (prod_sum, prod_sh) = prod.unwrap();
+
+        // 2. Serial attribution on one pinned worker, warm.
+        let mut st = StepMs::default();
+        let (ys_all, sum, sh, ws_ms, sh_ms, comb_ms) = pools.one.install(|| {
+            let (ms, q8) = timed(|| use_q8.then(|| Q8Rows::quantize(xs, rows, h)));
+            st.q8_quantize_rows = ms;
+            let mut ys_all = Vec::with_capacity(active.len());
+            for &eid in &active {
+                let hits = &by_expert[eid];
+                let y = if hits.len() == 1 {
+                    let (ms, y) = timed(|| moe.routed_expert_out(xs, eid, hits, q8.as_ref()));
+                    st.single_hit += ms;
+                    y
+                } else {
+                    let Qwen4Expert::Mmap(m) = &moe.experts[eid] else {
+                        panic!("bench experts are mmap")
+                    };
+                    swiglu_steps(m, xs, q8.as_ref(), hits, (h, inter), &mut st)
+                };
+                ys_all.push(y);
+            }
+            let (ws_ms, sum) = timed(|| routed_weighted_sum(rows, h, &active, by_expert, &ys_all));
+            let (sh_ms, sh) = timed(|| moe.shared_forward_batch(xs, rows));
+            let mut out = sum.clone();
+            let (comb_ms, ()) = timed(|| add_shared_bf16(&mut out, &sh));
+            (ys_all, sum, sh, ws_ms, sh_ms, comb_ms)
+        });
+        // The replicated steps compute what production computes, bit for bit.
+        assert_eq!(bits(&sum), bits(&prod_sum), "{src}: serial routed sum");
+        assert_eq!(bits(&sh), bits(&prod_sh), "{src}: serial shared");
+        let q8 = use_q8.then(|| Q8Rows::quantize(xs, rows, h));
+        for (i, &eid) in active
+            .iter()
+            .enumerate()
+            .filter(|&(_, &e)| by_expert[e].len() > 1)
+            .take(3)
+        {
+            let Qwen4Expert::Mmap(m) = &moe.experts[eid] else {
+                unreachable!()
+            };
+            let hits = &by_expert[eid];
+            let hit_rows: Vec<usize> = hits.iter().map(|&(r, _)| r).collect();
+            let want = match &q8 {
+                Some(q8) => swiglu_mmap_batch_q8(m, q8, &hit_rows, h, inter),
+                None => {
+                    let mut sub = Vec::with_capacity(hits.len() * h);
+                    for &r in &hit_rows {
+                        sub.extend_from_slice(&xs[r * h..(r + 1) * h]);
+                    }
+                    swiglu_mmap_batch(m, &sub, hits.len(), h, inter)
+                }
+            };
+            assert_eq!(bits(&ys_all[i]), bits(&want), "{src}: expert {eid} steps");
+        }
+        p(format!(
+            "mode=serial step=q8_quantize_rows ms={:.1}",
+            st.q8_quantize_rows
+        ));
+        p(format!("mode=serial step=gather ms={:.1}", st.gather));
+        p(format!("mode=serial step=alloc ms={:.1}", st.alloc));
+        p(format!("mode=serial step=w1 ms={:.1}", st.w1));
+        p(format!("mode=serial step=w3 ms={:.1}", st.w3));
+        p(format!("mode=serial step=silu ms={:.1}", st.silu));
+        p(format!("mode=serial step=w2 ms={:.1}", st.w2));
+        p(format!(
+            "mode=serial step=single_hit ms={:.1}",
+            st.single_hit
+        ));
+        p(format!(
+            "mode=serial step=routed_total ms={:.1}",
+            st.routed_total()
+        ));
+        p(format!("mode=serial step=weighted_sum ms={ws_ms:.1}"));
+        p(format!("mode=serial step=shared ms={sh_ms:.1}"));
+        p(format!("mode=serial step=bf16_combine ms={comb_ms:.1}"));
+        p(format!(
+            "mode=serial step=total ms={:.1}",
+            st.routed_total() + ws_ms + sh_ms + comb_ms
+        ));
+
+        // 3. Effective kernel rate of the multi-hit experts' w1 + w3 + w2.
+        let multi_hits: usize = active
+            .iter()
+            .map(|&e| by_expert[e].len())
+            .filter(|&n| n > 1)
+            .sum();
+        let single_hits = active.iter().filter(|&&e| by_expert[e].len() == 1).count();
+        let macs_per_hit = 3.0 * (inter * h) as f64;
+        let gemm_ms = st.w1 + st.w3 + st.w2;
+        p(format!(
+            "kernel_gmacs={:.1} multi_hit_rows={multi_hits} ms={gemm_ms:.1} single_hit_gmacs={:.1} single_hits={single_hits} ms={:.1}",
+            multi_hits as f64 * macs_per_hit / (gemm_ms * 1e6),
+            single_hits as f64 * macs_per_hit / (st.single_hit * 1e6).max(1e-9),
+            st.single_hit
+        ));
+
+        // 4. The routed part alone in parallel (with Q8Rows quantize, as in
+        //    production, without the shared expert). `experts_par` is
+        //    production's `par_iter` (nested GEMM regions); in
+        //    `experts_outer_only` one feeder thread per worker pulls the next
+        //    expert and runs it on that worker's one-thread pool, so every
+        //    GEMM is serial and the only parallelism is across experts.
+        let serial_routed = st.routed_total();
+        let routed_once = |outer_only: bool| -> f64 {
+            timed(|| {
+                let q8 = pools
+                    .pool
+                    .install(|| use_q8.then(|| Q8Rows::quantize(xs, rows, h)));
+                let run = |eid: usize| moe.routed_expert_out(xs, eid, &by_expert[eid], q8.as_ref());
+                if !outer_only {
+                    let ys: Vec<Vec<f32>> = pools
+                        .pool
+                        .install(|| active.par_iter().map(|&eid| run(eid)).collect());
+                    return ys;
+                }
+                let next = std::sync::atomic::AtomicUsize::new(0);
+                let slots: Vec<std::sync::Mutex<Vec<f32>>> =
+                    active.iter().map(|_| Default::default()).collect();
+                std::thread::scope(|s| {
+                    for inner in &pools.inner {
+                        let (next, slots, active, run) = (&next, &slots, &active, &run);
+                        s.spawn(move || loop {
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(&eid) = active.get(i) else { break };
+                            let y = inner.install(|| run(eid));
+                            *slots[i].lock().unwrap() = y;
+                        });
+                    }
+                });
+                slots.into_iter().map(|m| m.into_inner().unwrap()).collect()
+            })
+            .0
+        };
+        for (name, outer_only) in [("experts_par", false), ("experts_outer_only", true)] {
+            let mut t: Vec<f64> = (0..3).map(|_| routed_once(outer_only)).collect();
+            t.sort_by(f64::total_cmp);
+            let ms = t[1];
+            p(format!(
+                "step={name} ms={ms:.1} min_ms={:.1} parallel_eff={:.2} serial_routed_ms={serial_routed:.1} threads={}",
+                t[0],
+                serial_routed / (pools.threads as f64 * ms),
+                pools.threads
+            ));
+        }
+        let (sh_par, _) = pools
+            .pool
+            .install(|| timed(|| moe.shared_forward_batch(xs, rows)));
+        p(format!("step=shared_par ms={sh_par:.1}"));
+    }
+
+    /// Splits the batched-prefill routed-expert path (one MoE layer, 547
+    /// rows, the real Qwen4 expert shapes) into its steps. Prints `MOE_BENCH`
+    /// lines for `src=synthetic` (random int4 experts in a temp dir) and
+    /// `src=real` (layer 0 of `$CASCADIA_QWEN4_EXPORT`, when set): the
+    /// production path's wall per pass (pass 1 = first touch), a serial
+    /// per-step attribution on one worker, the effective kernel rate, and the
+    /// parallel efficiency with and without nested GEMM regions. Runs on its
+    /// own pool of 4 workers, pinned like the server's when that applies.
+    ///
+    /// `cargo test --release -p cascadia-engine-sparse-moe --lib
+    /// bench_moe_batch_steps -- --ignored --nocapture`
+    #[test]
+    #[ignore = "benchmark; run with --ignored --nocapture"]
+    fn bench_moe_batch_steps() {
+        const THREADS: usize = 4;
+        let (rows, hidden, inter, n_exp, top_k) = (547usize, 2048usize, 512usize, 256usize, 8);
+        let pinned = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (mask, why) = bench_pin_mask();
+        let pools = BenchPools {
+            pool: bench_pool(THREADS, mask, &pinned),
+            one: bench_pool(1, mask, &pinned),
+            inner: (0..THREADS).map(|_| bench_pool(1, mask, &pinned)).collect(),
+            threads: THREADS,
+        };
+        let workers = 2 * THREADS + 1;
+        println!(
+            "MOE_BENCH threads={THREADS} pin={} mask={} reason={why} pinned_workers={}/{workers}",
+            if mask.is_some() { "applied" } else { "none" },
+            mask.map_or("none".to_string(), |m| format!("{m:#x}")),
+            pinned.load(Ordering::Relaxed),
+        );
+        let q8 = q8_path_active();
+        println!(
+            "MOE_BENCH isa={} q8_path_active={q8} path={}",
+            crate::qwen4::qlinear::int4_isa_name(),
+            if q8 {
+                "u4xs8_q8rows"
+            } else {
+                "f32_no_q8rows(w1/w3 via int4_gemm_raw on gathered f32 rows)"
+            }
+        );
+
+        let mut rng = Rng(0xbe9c_0547_0008_0256);
+        let by_expert = bench_routing(&mut rng, rows, n_exp, top_k);
+        let mut hits: Vec<usize> = by_expert
+            .iter()
+            .map(|v| v.len())
+            .filter(|&n| n > 0)
+            .collect();
+        hits.sort_unstable();
+        let tiles: usize = hits.iter().map(|&n| n.div_ceil(8)).sum();
+        let ideal = hits.iter().sum::<usize>() as f64 / 8.0;
+        println!(
+            "MOE_BENCH rows={rows} hidden={hidden} inter={inter} experts={n_exp} top_k={top_k} active={} one_hit={} hits_min={} hits_median={} hits_max={} tiles={tiles} ideal_tiles={ideal:.1} tile_frag={:.2}",
+            hits.len(),
+            hits.iter().filter(|&&n| n == 1).count(),
+            hits[0],
+            hits[hits.len() / 2],
+            hits[hits.len() - 1],
+            tiles as f64 / ideal
+        );
+        let xs: Vec<f32> = (0..rows * hidden).map(|_| rng.f()).collect();
+        let quant = ShellQuant::resolve(hidden);
+
+        // src=synthetic
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let (gen_ms, experts) = timed(|| {
+                (0..n_exp)
+                    .map(|i| {
+                        Qwen4Expert::Mmap(random_mmap_expert(
+                            dir.path(),
+                            i,
+                            hidden,
+                            inter,
+                            &mut rng,
+                        ))
+                    })
+                    .collect::<Vec<_>>()
+            });
+            println!("MOE_BENCH src=synthetic step=write_and_open ms={gen_ms:.0} shared_inter={inter} shell={quant:?}");
+            let moe = random_shell_moe(
+                &mut rng,
+                (hidden, inter, inter, n_exp, top_k),
+                quant,
+                |_| experts,
+            );
+            bench_source("synthetic", &moe, &xs, rows, &by_expert, &pools);
+        }
+
+        // src=real: layer 0 of an int4_bin export.
+        let Some(export) = std::env::var_os("CASCADIA_QWEN4_EXPORT") else {
+            println!("MOE_BENCH src=real skipped reason=CASCADIA_QWEN4_EXPORT_unset");
+            return;
+        };
+        let export = std::path::PathBuf::from(export);
+        let m = match crate::qwen4::loader::read_manifest(&export) {
+            Ok(m) => m,
+            Err(e) => {
+                println!("MOE_BENCH src=real skipped reason=manifest_unreadable error={e}");
+                return;
+            }
+        };
+        if m.experts_format != "int4_bin" {
+            println!(
+                "MOE_BENCH src=real skipped reason=experts_format_{}_not_int4_bin",
+                m.experts_format
+            );
+            return;
+        }
+        if (m.hidden_size, m.moe_intermediate_size, m.num_experts) != (hidden, inter, n_exp) {
+            println!(
+                "MOE_BENCH src=real skipped reason=shape_mismatch hidden={} inter={} experts={}",
+                m.hidden_size, m.moe_intermediate_size, m.num_experts
+            );
+            return;
+        }
+        let shared_inter = m.shared_expert_intermediate_size;
+        let layer = export.join("experts").join("layer_00");
+        let (open_ms, experts) = timed(|| {
+            (0..n_exp)
+                .map(|e| {
+                    let path = layer.join(format!("expert_{e:03}.bin"));
+                    MmapExpert::open(&path, hidden, inter)
+                        .map(Qwen4Expert::Mmap)
+                        .map_err(|err| format!("{}: {err}", path.display()))
+                })
+                .collect::<Result<Vec<_>, String>>()
+        });
+        let experts = match experts {
+            Ok(v) => v,
+            Err(e) => {
+                println!("MOE_BENCH src=real skipped reason=open_failed error={e}");
+                return;
+            }
+        };
+        println!(
+            "MOE_BENCH src=real step=open ms={open_ms:.0} layer=0 shared_inter={shared_inter} shell={quant:?} (pass 1 may read from disk if layer 0 is not in the page cache)"
+        );
+        let moe = random_shell_moe(
+            &mut rng,
+            (hidden, inter, shared_inter, n_exp, top_k),
+            quant,
+            |_| experts,
+        );
+        bench_source("real", &moe, &xs, rows, &by_expert, &pools);
     }
 }
