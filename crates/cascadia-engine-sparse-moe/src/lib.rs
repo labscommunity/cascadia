@@ -36,6 +36,7 @@
 //!
 //! The expert IRs are lazy-loaded on first use into an LRU cache.
 
+mod cpu_pin;
 pub mod dist;
 pub mod dsv4;
 pub mod engine;
@@ -60,18 +61,51 @@ pub mod tensors;
 #[doc(hidden)]
 pub use engine::{prepare_resume, ResumeSeed};
 
-/// Size rayon's global pool to the physical cores when `RAYON_NUM_THREADS`
-/// is unset. The row-parallel int4 GEMV kernels gain nothing from a core's
-/// second hyperthread and lose a lot to it on macOS (Mac Pro, 28c/56t:
-/// 33 → 10 ms per Inkling MoE layer); Linux is indifferent (miner,
-/// 24c/48t: 14.2 → 13.4 ms). Called at engine load and by the bench
-/// examples; a no-op once a pool exists (a host that built its own keeps
-/// it) and whenever the operator set `RAYON_NUM_THREADS`.
+/// Size rayon's global pool when `RAYON_NUM_THREADS` is unset.
+///
+/// On a hybrid CPU under Windows whose low-power E-cores sit on their own
+/// last-level cache (e.g. Core Ultra 7 258V: 4 P-cores + a 4-core LP E island),
+/// the pool is sized to the cores that share the fastest cores' cache and each
+/// worker is pinned to them, so parallel regions never wait on the slow island
+/// (258V Qwen4 decode: 8 threads 8.8 tok/s, 4 pinned 13.0 tok/s, identical
+/// output). E-cores that share the P-cores' cache (Arrow Lake's main E-cores)
+/// stay in. `CASCADIA_RAYON_PIN=0` (or `false`/`no`/`off`/empty) turns pinning
+/// off; other OSes, non-hybrid CPUs and CPUs beyond processor group 0 never pin.
+///
+/// Otherwise the pool is sized to the physical cores. The row-parallel int4
+/// GEMV kernels gain nothing from a core's second hyperthread and lose a lot
+/// to it on macOS (Mac Pro, 28c/56t: 33 → 10 ms per Inkling MoE layer); Linux
+/// is indifferent (miner, 24c/48t: 14.2 → 13.4 ms).
+///
+/// Called at engine load and by the bench examples; a no-op once a pool exists
+/// (a host that built its own keeps it) and whenever the operator set
+/// `RAYON_NUM_THREADS` (which also opts out of pinning).
 pub fn init_thread_pool() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         if std::env::var_os("RAYON_NUM_THREADS").is_some() {
             return;
+        }
+        let pin =
+            std::env::var_os("CASCADIA_RAYON_PIN").is_none() || glm::env_flag("CASCADIA_RAYON_PIN");
+        if pin {
+            if let Some(fast) = cpu_pin::select_fast(&cpu_pin::read_cpu_sets()) {
+                let threads = fast.cores;
+                let mask = fast.mask();
+                if rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .start_handler(move |_| cpu_pin::set_current_thread_affinity(mask))
+                    .build_global()
+                    .is_ok()
+                {
+                    tracing::info!(
+                        threads,
+                        mask = format!("{mask:#x}"),
+                        "rayon pool pinned to the fast cores"
+                    );
+                }
+                return;
+            }
         }
         let phys = num_cpus::get_physical();
         if phys == 0 {
