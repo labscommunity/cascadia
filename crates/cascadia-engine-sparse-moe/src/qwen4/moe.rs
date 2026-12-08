@@ -22,7 +22,9 @@ use crate::glm::ffn::{swiglu, swiglu_f32w};
 
 use super::math::sigmoid;
 use super::prof;
-use super::qlinear::{int4_gemm_raw, Int4Act, QLinear, INT4_GROUP_SIZE};
+use super::qlinear::{
+    int4_gemm_raw, int4_gemm_raw_q8rows, q8_path_active, Int4Act, Q8Rows, QLinear, INT4_GROUP_SIZE,
+};
 
 #[inline]
 fn ffn_silu(x: f32) -> f32 {
@@ -97,6 +99,35 @@ fn swiglu_mmap_batch(
     int4_gemm_raw(w.w1_p, w.w1_s, inter, hidden, xs, rows, &mut gate, true);
     let mut up = vec![0.0f32; rows * inter];
     int4_gemm_raw(w.w3_p, w.w3_s, inter, hidden, xs, rows, &mut up, true);
+    for (g, &u) in gate.iter_mut().zip(&up) {
+        *g = ffn_silu(*g) * u;
+    }
+    let mut out = vec![0.0f32; rows * hidden];
+    int4_gemm_raw(w.w2_p, w.w2_s, hidden, inter, &gate, rows, &mut out, true);
+    out
+}
+
+/// [`swiglu_mmap_batch`] on the rows `hit_rows` of a layer's tokens, with the
+/// gate and up projections reading those rows' Q8 quantization from `q8`
+/// (quantized once per layer) instead of quantizing the gathered rows again
+/// for each projection. Bit-identical to `swiglu_mmap_batch` on the gathered
+/// f32 rows (see [`int4_gemm_raw_q8rows`]); the down projection's input is
+/// this expert's own SwiGLU output and goes through `int4_gemm_raw` as before.
+/// Only valid when [`q8_path_active`].
+fn swiglu_mmap_batch_q8(
+    m: &MmapExpert,
+    q8: &Q8Rows,
+    hit_rows: &[usize],
+    hidden: usize,
+    inter: usize,
+) -> Vec<f32> {
+    let w = mmap_sections(m, hidden, inter, "swiglu_mmap_batch_q8");
+    let rows = hit_rows.len();
+
+    let mut gate = vec![0.0f32; rows * inter];
+    int4_gemm_raw_q8rows(w.w1_p, w.w1_s, inter, hidden, q8, hit_rows, &mut gate, true);
+    let mut up = vec![0.0f32; rows * inter];
+    int4_gemm_raw_q8rows(w.w3_p, w.w3_s, inter, hidden, q8, hit_rows, &mut up, true);
     for (g, &u) in gate.iter_mut().zip(&up) {
         *g = ffn_silu(*g) * u;
     }
@@ -534,25 +565,43 @@ impl Qwen4Moe {
             .filter(|&eid| !by_expert[eid].is_empty())
             .collect();
         let inter = self.moe_inter;
-        let expert_out = |eid: usize| -> Vec<f32> {
+        // A multi-hit mmap expert on the `u4 x s8` path would quantize its
+        // gathered rows once for w1 and again for w3 (and every token visits
+        // up to top_k experts): quantize every row once instead and let those
+        // experts gather the quantized rows. Same bytes, same tiles, same
+        // kernel, so bit-identical.
+        let use_q8_rows = q8_path_active()
+            && active.iter().any(|&eid| {
+                by_expert[eid].len() > 1 && matches!(self.experts[eid], Qwen4Expert::Mmap(_))
+            });
+        let expert_out = |eid: usize, q8: Option<&Q8Rows>| -> Vec<f32> {
             let hits = &by_expert[eid];
             if hits.len() == 1 {
                 let r = hits[0].0;
-                self.experts[eid].forward(&xs[r * h..(r + 1) * h], h, inter)
-            } else {
-                let mut sub_xs = vec![0.0f32; hits.len() * h];
-                for (i, &(r, _)) in hits.iter().enumerate() {
-                    sub_xs[i * h..(i + 1) * h].copy_from_slice(&xs[r * h..(r + 1) * h]);
-                }
-                self.experts[eid].forward_batch(&sub_xs, hits.len(), h, inter)
+                return self.experts[eid].forward(&xs[r * h..(r + 1) * h], h, inter);
             }
+            if let (Some(q8), Qwen4Expert::Mmap(m)) = (q8, &self.experts[eid]) {
+                let hit_rows: Vec<usize> = hits.iter().map(|&(r, _)| r).collect();
+                return swiglu_mmap_batch_q8(m, q8, &hit_rows, h, inter);
+            }
+            let mut sub_xs = vec![0.0f32; hits.len() * h];
+            for (i, &(r, _)) in hits.iter().enumerate() {
+                sub_xs[i * h..(i + 1) * h].copy_from_slice(&xs[r * h..(r + 1) * h]);
+            }
+            self.experts[eid].forward_batch(&sub_xs, hits.len(), h, inter)
         };
         // The shared expert is the first `join` closure so it runs on this
         // thread: its `QLinear` GEMMs count into this thread's profiler phase
         // (prefill). The routed experts' int4 kernels count nothing.
         let (sh_all, ys_all): (Vec<f32>, Vec<Vec<f32>>) = rayon::join(
             || self.shared_forward_batch(xs, rows),
-            || active.par_iter().map(|&eid| expert_out(eid)).collect(),
+            || {
+                let q8 = use_q8_rows.then(|| Q8Rows::quantize(xs, rows, h));
+                active
+                    .par_iter()
+                    .map(|&eid| expert_out(eid, q8.as_ref()))
+                    .collect()
+            },
         );
 
         // Serial weighted sum in the old order: expert id ascending, then the
@@ -648,6 +697,34 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// `swiglu_mmap_batch_q8` over scattered rows of once-quantized tokens
+    /// equals `swiglu_mmap_batch` on those f32 rows gathered, bit for bit.
+    /// Needs the `u4 x s8` path (x86_64 SIMD); skipped elsewhere.
+    #[test]
+    fn swiglu_q8_rows_match_gathered_batch_bitwise() {
+        if !q8_path_active() {
+            eprintln!("swiglu_q8_rows_match_gathered_batch_bitwise: u4 x s8 path not active on this host, skipped");
+            return;
+        }
+        let (hidden, inter, pool) = (160, 96, 40);
+        let dir = tempfile::tempdir().unwrap();
+        let mut rng = Rng(0x5eed_9871_0b0b_0002);
+        let m = random_mmap_expert(dir.path(), 0, hidden, inter, &mut rng);
+        let xs: Vec<f32> = (0..pool * hidden).map(|_| rng.f() * 3.0).collect();
+        let q8 = Q8Rows::quantize(&xs, pool, hidden);
+        for n in [2usize, 7, 8, 9, 17, 33] {
+            // Unsorted, with gaps: a stride walk through the pool.
+            let idx: Vec<usize> = (0..n).map(|i| (i * 13 + 5) % pool).rev().collect();
+            let mut sub = Vec::with_capacity(n * hidden);
+            for &r in &idx {
+                sub.extend_from_slice(&xs[r * hidden..(r + 1) * hidden]);
+            }
+            let want = swiglu_mmap_batch(&m, &sub, n, hidden, inter);
+            let got = swiglu_mmap_batch_q8(&m, &q8, &idx, hidden, inter);
+            assert_eq!(bits(&got), bits(&want), "n {n}");
         }
     }
 
