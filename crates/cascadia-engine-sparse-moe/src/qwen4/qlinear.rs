@@ -423,6 +423,41 @@ struct Q8Tile {
     ng: usize,
 }
 
+/// Per-32-group Q8 quantization of ONE token row `xk` (`in_dim` values) into
+/// `qk` (`in_dim` int8, even/odd packed per group), `sk` (`ng` scales) and
+/// `bk` (`ng` values of `8 * sum(qk_group) * s`). The single definition both
+/// [`Q8Tile::quantize`] and [`Q8Rows::quantize`] use, so a row's bytes and
+/// floats are the same whichever of them quantized it.
+fn q8_quantize_row(xk: &[f32], qk: &mut [i8], sk: &mut [f32], bk: &mut [f32]) {
+    let ng = sk.len();
+    debug_assert_eq!(xk.len(), ng * INT4_GROUP_SIZE);
+    debug_assert_eq!(qk.len(), ng * INT4_GROUP_SIZE);
+    debug_assert_eq!(bk.len(), ng);
+    for g in 0..ng {
+        let base = g * INT4_GROUP_SIZE;
+        let mut amax = 0.0f32;
+        for i in 0..INT4_GROUP_SIZE {
+            let a = xk[base + i].abs();
+            if a > amax {
+                amax = a;
+            }
+        }
+        let s = (amax / 127.0).max(1e-12);
+        let inv_s = 1.0 / s;
+        let mut sum_q = 0i32;
+        // Pack 16 even cols then 16 odd cols so low/high nibbles align directly.
+        for i in 0..16 {
+            let qe = (xk[base + 2 * i] * inv_s).round().clamp(-127.0, 127.0) as i8;
+            let qo = (xk[base + 2 * i + 1] * inv_s).round().clamp(-127.0, 127.0) as i8;
+            qk[base + i] = qe;
+            qk[base + 16 + i] = qo;
+            sum_q += (qe as i32) + (qo as i32);
+        }
+        sk[g] = s;
+        bk[g] = (8 * sum_q) as f32 * s;
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 impl Q8Tile {
     fn quantize(x_tile: &[f32], in_dim: usize, b: usize) -> Self {
@@ -431,40 +466,105 @@ impl Q8Tile {
         let mut sx = vec![0.0f32; b * ng];
         let mut bias_scaled = vec![0.0f32; b * ng];
         for k in 0..b {
-            let xk = &x_tile[k * in_dim..(k + 1) * in_dim];
-            let qk = &mut qx[k * in_dim..(k + 1) * in_dim];
-            let sk = &mut sx[k * ng..(k + 1) * ng];
-            let bk = &mut bias_scaled[k * ng..(k + 1) * ng];
-            for g in 0..ng {
-                let base = g * INT4_GROUP_SIZE;
-                let mut amax = 0.0f32;
-                for i in 0..INT4_GROUP_SIZE {
-                    let a = xk[base + i].abs();
-                    if a > amax {
-                        amax = a;
-                    }
-                }
-                let s = (amax / 127.0).max(1e-12);
-                let inv_s = 1.0 / s;
-                let mut sum_q = 0i32;
-                // Pack 16 even cols then 16 odd cols so low/high nibbles align directly.
-                for i in 0..16 {
-                    let qe = (xk[base + 2 * i] * inv_s).round().clamp(-127.0, 127.0) as i8;
-                    let qo = (xk[base + 2 * i + 1] * inv_s).round().clamp(-127.0, 127.0) as i8;
-                    qk[base + i] = qe;
-                    qk[base + 16 + i] = qo;
-                    sum_q += (qe as i32) + (qo as i32);
-                }
-                sk[g] = s;
-                bk[g] = (8 * sum_q) as f32 * s;
-            }
+            q8_quantize_row(
+                &x_tile[k * in_dim..(k + 1) * in_dim],
+                &mut qx[k * in_dim..(k + 1) * in_dim],
+                &mut sx[k * ng..(k + 1) * ng],
+                &mut bias_scaled[k * ng..(k + 1) * ng],
+            );
         }
+        Self::from_parts(qx, sx, bias_scaled, ng, b)
+    }
+
+    /// A tile from token-major `qx` (`b * in_dim`), `sx` and `bias_scaled`
+    /// (`b * ng` each), as [`Q8Tile::quantize`] lays them out.
+    fn from_parts(qx: Vec<i8>, sx: Vec<f32>, bias_scaled: Vec<f32>, ng: usize, b: usize) -> Self {
+        debug_assert_eq!(sx.len(), b * ng);
+        debug_assert_eq!(bias_scaled.len(), b * ng);
         Self {
             qx,
             sx,
             bias_scaled,
             ng,
         }
+    }
+}
+
+/// Per-token Q8 quantization of `rows` activation rows, each row exactly as
+/// [`Q8Tile::quantize`] quantizes it (same per-row function), so any tile of
+/// rows gathered from here equals `Q8Tile::quantize` of the gathered f32 rows
+/// byte for byte. Lets a batched prefill quantize each token once per layer
+/// instead of once per (expert, projection) it visits. Layout: row `t` owns
+/// `qx[t * in_dim..]`, `sx[t * ng..]` and `bias_scaled[t * ng..]`.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+pub(crate) struct Q8Rows {
+    qx: Vec<i8>,
+    sx: Vec<f32>,
+    bias_scaled: Vec<f32>,
+    in_dim: usize,
+    ng: usize,
+    rows: usize,
+}
+
+impl Q8Rows {
+    /// Quantize `rows` rows of `xs` (`rows * in_dim`), rows in parallel.
+    pub(crate) fn quantize(xs: &[f32], rows: usize, in_dim: usize) -> Self {
+        assert!(
+            in_dim > 0 && in_dim.is_multiple_of(INT4_GROUP_SIZE),
+            "Q8Rows: in_dim={in_dim} must be > 0 and multiple of {INT4_GROUP_SIZE}"
+        );
+        assert_eq!(xs.len(), rows * in_dim, "Q8Rows: xs length");
+        let ng = in_dim / INT4_GROUP_SIZE;
+        let mut qx = vec![0i8; rows * in_dim];
+        let mut sx = vec![0.0f32; rows * ng];
+        let mut bias_scaled = vec![0.0f32; rows * ng];
+        if rows > 0 {
+            qx.par_chunks_mut(in_dim)
+                .zip(sx.par_chunks_mut(ng))
+                .zip(bias_scaled.par_chunks_mut(ng))
+                .zip(xs.par_chunks(in_dim))
+                .for_each(|(((qk, sk), bk), xk)| q8_quantize_row(xk, qk, sk, bk));
+        }
+        Self {
+            qx,
+            sx,
+            bias_scaled,
+            in_dim,
+            ng,
+            rows,
+        }
+    }
+
+    /// The tile of rows `idx` (in that order), equal to `Q8Tile::quantize`
+    /// over those f32 rows copied into one contiguous tile.
+    #[cfg(target_arch = "x86_64")]
+    fn gather(&self, idx: &[usize]) -> Q8Tile {
+        let (in_dim, ng, b) = (self.in_dim, self.ng, idx.len());
+        let mut qx = vec![0i8; b * in_dim];
+        let mut sx = vec![0.0f32; b * ng];
+        let mut bias_scaled = vec![0.0f32; b * ng];
+        for (k, &t) in idx.iter().enumerate() {
+            qx[k * in_dim..(k + 1) * in_dim]
+                .copy_from_slice(&self.qx[t * in_dim..(t + 1) * in_dim]);
+            sx[k * ng..(k + 1) * ng].copy_from_slice(&self.sx[t * ng..(t + 1) * ng]);
+            bias_scaled[k * ng..(k + 1) * ng]
+                .copy_from_slice(&self.bias_scaled[t * ng..(t + 1) * ng]);
+        }
+        Q8Tile::from_parts(qx, sx, bias_scaled, ng, b)
+    }
+}
+
+/// Whether `int4_gemm_raw` (for 2+ rows) takes the `u4 x s8` path on this
+/// host: x86_64 with a SIMD ISA and `CASCADIA_QWEN4_Q8_ACT` on. Only then may
+/// a caller use [`int4_gemm_raw_q8rows`] in its place.
+pub(crate) fn q8_path_active() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        !matches!(detect_int4_isa(), Int4Isa::Scalar) && use_q8_activations()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
     }
 }
 
@@ -781,6 +881,64 @@ pub fn int4_gemm_raw(
         let s_row = &scales[r * ss..(r + 1) * ss];
         int4_dot_tile_with_isa(isa, p_row, s_row, x_tile, in_dim, b, acc);
     });
+}
+
+/// [`int4_gemm_raw`] on the rows `row_idx` of already-quantized activations:
+/// `ys[i * out_dim + r] = dot(W[r], token row_idx[i])`. Bit-identical to
+/// `int4_gemm_raw` on those f32 rows gathered into one contiguous `xs`: the
+/// same 8-token tiles from `t0 = 0` over `row_idx`, each tile's `Q8Tile` equal
+/// to `Q8Tile::quantize` of the gathered rows (see [`Q8Rows`]), and the same
+/// weights-outer loop and tile kernel. With one row it runs the `B = 1` tile
+/// kernel where `int4_gemm_raw` runs `int4_gemv_raw`'s multi-row kernel; the
+/// two are bit-identical per row (`multi_row_kernel_matches_single_row_bitwise`).
+///
+/// Only for the `u4 x s8` path: panics unless [`q8_path_active`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn int4_gemm_raw_q8rows(
+    packed: &[u8],
+    scales: &[u8],
+    out_dim: usize,
+    in_dim: usize,
+    q8: &Q8Rows,
+    row_idx: &[usize],
+    ys: &mut [f32],
+    round_bf16: bool,
+) {
+    let rows = row_idx.len();
+    if rows == 0 {
+        return;
+    }
+    assert_eq!(q8.in_dim, in_dim, "int4_gemm_raw_q8rows: in_dim");
+    assert!(
+        row_idx.iter().all(|&t| t < q8.rows),
+        "int4_gemm_raw_q8rows: row index out of range ({} rows)",
+        q8.rows
+    );
+    let ps = in_dim / 2;
+    let ss = (in_dim / INT4_GROUP_SIZE) * 2;
+    assert_eq!(packed.len(), out_dim * ps);
+    assert_eq!(scales.len(), out_dim * ss);
+    assert_eq!(ys.len(), rows * out_dim);
+    assert!(
+        q8_path_active(),
+        "int4_gemm_raw_q8rows: the u4 x s8 path is not active on this host"
+    );
+    #[cfg(target_arch = "x86_64")]
+    {
+        let isa = detect_int4_isa();
+        let tiles = token_tiles(rows, MAX_TILE_AVX512);
+        let q8s: Vec<Q8Tile> = tiles
+            .par_iter()
+            .map(|&(t0, b)| q8.gather(&row_idx[t0..t0 + b]))
+            .collect();
+        gemm_weights_outer(out_dim, rows, &tiles, 32, ys, round_bf16, |r, ti, acc| {
+            let p_row = &packed[r * ps..(r + 1) * ps];
+            let s_row = &scales[r * ss..(r + 1) * ss];
+            int4_q8_dot_tile_with_isa(isa, p_row, s_row, &q8s[ti], in_dim, acc.len(), acc);
+        });
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = round_bf16;
 }
 
 /// Raw BF16 multi-token tiled GEMM, bit-exact with `dot_bf16w`.
@@ -2830,6 +2988,152 @@ mod tests {
                         );
                     }
                     assert_eq!(bits_of(&got), bits_of(&per_tok), "bf16 vs gemv: {ctx}");
+                }
+            }
+        }
+    }
+
+    /// `Q8Tile::quantize` before its per-row body moved into
+    /// `q8_quantize_row`, verbatim but returning `(qx, sx, bias_scaled)`. Do
+    /// not edit: it pins the quantized bytes `Q8Rows` and `Q8Tile` must give.
+    fn frozen_q8_tile_quantize(
+        x_tile: &[f32],
+        in_dim: usize,
+        b: usize,
+    ) -> (Vec<i8>, Vec<f32>, Vec<f32>) {
+        let ng = in_dim / INT4_GROUP_SIZE;
+        let mut qx = vec![0i8; b * in_dim];
+        let mut sx = vec![0.0f32; b * ng];
+        let mut bias_scaled = vec![0.0f32; b * ng];
+        for k in 0..b {
+            let xk = &x_tile[k * in_dim..(k + 1) * in_dim];
+            let qk = &mut qx[k * in_dim..(k + 1) * in_dim];
+            let sk = &mut sx[k * ng..(k + 1) * ng];
+            let bk = &mut bias_scaled[k * ng..(k + 1) * ng];
+            for g in 0..ng {
+                let base = g * INT4_GROUP_SIZE;
+                let mut amax = 0.0f32;
+                for i in 0..INT4_GROUP_SIZE {
+                    let a = xk[base + i].abs();
+                    if a > amax {
+                        amax = a;
+                    }
+                }
+                let s = (amax / 127.0).max(1e-12);
+                let inv_s = 1.0 / s;
+                let mut sum_q = 0i32;
+                for i in 0..16 {
+                    let qe = (xk[base + 2 * i] * inv_s).round().clamp(-127.0, 127.0) as i8;
+                    let qo = (xk[base + 2 * i + 1] * inv_s).round().clamp(-127.0, 127.0) as i8;
+                    qk[base + i] = qe;
+                    qk[base + 16 + i] = qo;
+                    sum_q += (qe as i32) + (qo as i32);
+                }
+                sk[g] = s;
+                bk[g] = (8 * sum_q) as f32 * s;
+            }
+        }
+        (qx, sx, bias_scaled)
+    }
+
+    /// Distinct indices into `0..pool`, `n` of them, unsorted and with gaps.
+    fn scattered_rows(rng: &mut Lcg, pool: usize, n: usize) -> Vec<usize> {
+        assert!(n <= pool);
+        let mut all: Vec<usize> = (0..pool).collect();
+        for i in (1..pool).rev() {
+            all.swap(i, (rng.next_u64() as usize) % (i + 1));
+        }
+        all.truncate(n);
+        all
+    }
+
+    /// `Q8Rows::quantize` gives, row by row, exactly the bytes and floats of
+    /// the frozen `Q8Tile::quantize` (any host); on x86_64 the current
+    /// `Q8Tile::quantize` does too, and a gathered `Q8Rows` tile equals
+    /// `Q8Tile::quantize` of the gathered f32 rows.
+    #[test]
+    fn q8_rows_match_tile_quantize_bitwise() {
+        let mut rng = Lcg(0x7138_726f_7773_5f71);
+        for (rows, in_dim) in [(1usize, 32usize), (5, 160), (17, 512), (40, 2048)] {
+            for trial in 0..3 {
+                let xs: Vec<f32> = match trial {
+                    0 => (0..rows * in_dim).map(|_| rng.unit()).collect(),
+                    1 => rng.activations(rows * in_dim),
+                    _ => (0..rows * in_dim).map(|_| rng.unit() * 1e-7).collect(),
+                };
+                let ctx = format!("rows={rows} in={in_dim} trial={trial}");
+                let (qx, sx, bs) = frozen_q8_tile_quantize(&xs, in_dim, rows);
+                let q = Q8Rows::quantize(&xs, rows, in_dim);
+                assert_eq!(
+                    (q.rows, q.in_dim, q.ng),
+                    (rows, in_dim, in_dim / 32),
+                    "{ctx}"
+                );
+                assert_eq!(q.qx, qx, "qx: {ctx}");
+                assert_eq!(bits_of(&q.sx), bits_of(&sx), "sx: {ctx}");
+                assert_eq!(bits_of(&q.bias_scaled), bits_of(&bs), "bias: {ctx}");
+                #[cfg(target_arch = "x86_64")]
+                {
+                    let t = Q8Tile::quantize(&xs, in_dim, rows);
+                    assert_eq!(t.qx, qx, "tile qx: {ctx}");
+                    assert_eq!(bits_of(&t.sx), bits_of(&sx), "tile sx: {ctx}");
+                    assert_eq!(bits_of(&t.bias_scaled), bits_of(&bs), "tile bias: {ctx}");
+                    let idx = scattered_rows(&mut rng, rows, rows.min(MAX_TILE_AVX512));
+                    let mut gathered = Vec::with_capacity(idx.len() * in_dim);
+                    for &r in &idx {
+                        gathered.extend_from_slice(&xs[r * in_dim..(r + 1) * in_dim]);
+                    }
+                    let want = Q8Tile::quantize(&gathered, in_dim, idx.len());
+                    let got = q.gather(&idx);
+                    assert_eq!(got.ng, want.ng, "gather ng: {ctx}");
+                    assert_eq!(got.qx, want.qx, "gather qx: {ctx}");
+                    assert_eq!(bits_of(&got.sx), bits_of(&want.sx), "gather sx: {ctx}");
+                    assert_eq!(
+                        bits_of(&got.bias_scaled),
+                        bits_of(&want.bias_scaled),
+                        "gather bias: {ctx}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// `int4_gemm_raw_q8rows` over scattered rows equals `int4_gemm_raw` on
+    /// those f32 rows gathered into one `xs`, bit for bit, at the expert
+    /// shapes and token counts around the 8-token tile. Needs the `u4 x s8`
+    /// path (x86_64 SIMD, `CASCADIA_QWEN4_Q8_ACT` on); skipped elsewhere.
+    #[test]
+    fn int4_gemm_raw_q8rows_matches_gathered_gemm_bitwise() {
+        if !q8_path_active() {
+            eprintln!("int4_gemm_raw_q8rows_matches_gathered_gemm_bitwise: u4 x s8 path not active on this host, skipped");
+            return;
+        }
+        let mut rng = Lcg(0x7138_6765_6d6d_5f72);
+        let pool = 50usize;
+        for (out_dim, in_dim) in [(512usize, 2048usize), (64, 256)] {
+            let ps = in_dim / 2;
+            let ss = (in_dim / INT4_GROUP_SIZE) * 2;
+            let packed = rng.bytes(out_dim * ps);
+            let scales = rng.scales(out_dim * ss / 2);
+            let xs = rng.activations(pool * in_dim);
+            let q8 = Q8Rows::quantize(&xs, pool, in_dim);
+            for n in [1usize, 2, 7, 8, 9, 17, 33] {
+                let idx = scattered_rows(&mut rng, pool, n);
+                let mut gathered = Vec::with_capacity(n * in_dim);
+                for &r in &idx {
+                    gathered.extend_from_slice(&xs[r * in_dim..(r + 1) * in_dim]);
+                }
+                for round_bf16 in [true, false] {
+                    let ctx = format!("out={out_dim} in={in_dim} n={n} round={round_bf16}");
+                    let mut want = vec![f32::NAN; n * out_dim];
+                    int4_gemm_raw(
+                        &packed, &scales, out_dim, in_dim, &gathered, n, &mut want, round_bf16,
+                    );
+                    let mut got = vec![f32::NAN; n * out_dim];
+                    int4_gemm_raw_q8rows(
+                        &packed, &scales, out_dim, in_dim, &q8, &idx, &mut got, round_bf16,
+                    );
+                    assert_eq!(bits_of(&got), bits_of(&want), "{ctx}");
                 }
             }
         }
