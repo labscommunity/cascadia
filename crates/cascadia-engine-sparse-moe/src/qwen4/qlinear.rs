@@ -420,6 +420,11 @@ struct Q8Tile {
     qx: Vec<i8>,
     sx: Vec<f32>,
     bias_scaled: Vec<f32>, // 8.0 * sum(qx_group) * sx
+    /// `sx` group-major, `[g][k]` padded to 8 tokens (pad lanes 0.0): one
+    /// 8-lane load gives group `g`'s scale for every token of the tile.
+    sx_gk: Vec<f32>,
+    /// `bias_scaled` group-major, `[g][k]` padded to 8 tokens (pad lanes 0.0).
+    bias_gk: Vec<f32>,
     ng: usize,
 }
 
@@ -458,6 +463,10 @@ fn q8_quantize_row(xk: &[f32], qk: &mut [i8], sk: &mut [f32], bk: &mut [f32]) {
     }
 }
 
+/// Token lanes of `Q8Tile`'s group-major `sx_gk` / `bias_gk` (one YMM).
+#[cfg(target_arch = "x86_64")]
+const Q8_GK_LANES: usize = 8;
+
 #[cfg(target_arch = "x86_64")]
 impl Q8Tile {
     fn quantize(x_tile: &[f32], in_dim: usize, b: usize) -> Self {
@@ -478,13 +487,33 @@ impl Q8Tile {
 
     /// A tile from token-major `qx` (`b * in_dim`), `sx` and `bias_scaled`
     /// (`b * ng` each), as [`Q8Tile::quantize`] lays them out.
+    /// Also builds the group-major copies the tile kernel reads; a tile of
+    /// more than 8 tokens (never given to the kernel, which asserts their
+    /// length) gets empty ones.
     fn from_parts(qx: Vec<i8>, sx: Vec<f32>, bias_scaled: Vec<f32>, ng: usize, b: usize) -> Self {
         debug_assert_eq!(sx.len(), b * ng);
         debug_assert_eq!(bias_scaled.len(), b * ng);
+        let gk_len = if b <= Q8_GK_LANES {
+            ng * Q8_GK_LANES
+        } else {
+            0
+        };
+        let mut sx_gk = vec![0.0f32; gk_len];
+        let mut bias_gk = vec![0.0f32; gk_len];
+        if gk_len > 0 {
+            for k in 0..b {
+                for g in 0..ng {
+                    sx_gk[g * Q8_GK_LANES + k] = sx[k * ng + g];
+                    bias_gk[g * Q8_GK_LANES + k] = bias_scaled[k * ng + g];
+                }
+            }
+        }
         Self {
             qx,
             sx,
             bias_scaled,
+            sx_gk,
+            bias_gk,
             ng,
         }
     }
@@ -999,6 +1028,8 @@ fn int4_q8_dot_tile_with_isa(
             && q8.qx.len() >= b * in_dim
             && q8.sx.len() >= b * ng
             && q8.bias_scaled.len() >= b * ng
+            && q8.sx_gk.len() >= ng * Q8_GK_LANES
+            && q8.bias_gk.len() >= ng * Q8_GK_LANES
             && p_row.len() >= in_dim / 2
             && s_row.len() >= ng * 2
             && out.len() >= b,
@@ -1170,7 +1201,11 @@ unsafe fn bf16x8_to_f32_avx2(p: *const u8) -> core::arch::x86_64::__m256 {
 /// (row, token), then the same horizontal sum minus `bias`. The multi-row
 /// kernel only interleaves the `R` independent chains (so the FMAs overlap
 /// instead of waiting on each other) and loads each group's `qx` once for all
-/// `R` rows, so every row is bit-identical to the `B = 1` tile kernel.
+/// `R` rows, so every row is bit-identical to the `B = 1` tile kernel. The
+/// tile kernel takes the `B` products `sw * sx[k, g]` with one 8-lane multiply
+/// and the `B` bias FMAs with one 8-lane FMA (lane k = token k, read from
+/// `Q8Tile`'s group-major `sx_gk` / `bias_gk`): the same IEEE products and
+/// fused multiply-adds, in the same per-token order over `g`.
 macro_rules! int4_q8_kernels {
     (
         $(#[$tile_doc:meta])*
@@ -1194,12 +1229,21 @@ macro_rules! int4_q8_kernels {
             let ng = q8.ng;
             let lo_mask = _mm_set1_epi8(0x0F);
             let mut acc = [_mm256_setzero_ps(); B];
-            let mut bias_acc = [0.0f32; B];
+            // Lane k: token k's bias, `fma(sw, bias_scaled[k, g], bias)` per
+            // group in order, the same fused op as the scalar `mul_add`.
+            let mut bias_v = _mm256_setzero_ps();
+            let mut sv_buf = [0.0f32; Q8_GK_LANES];
             let qxp = q8.qx.as_ptr();
-            let sxp = q8.sx.as_ptr();
-            let bsp = q8.bias_scaled.as_ptr();
+            let sxp = q8.sx_gk.as_ptr();
+            let bsp = q8.bias_gk.as_ptr();
             for g in 0..ng {
                 let sw = half::bf16::from_le_bytes([s_row[g * 2], s_row[g * 2 + 1]]).to_f32();
+                let swv = _mm256_set1_ps(sw);
+                // Lane k: `sw * sx[k, g]`, the same IEEE product as scalar.
+                let sx8 = _mm256_loadu_ps(sxp.add(g * Q8_GK_LANES));
+                _mm256_storeu_ps(sv_buf.as_mut_ptr(), _mm256_mul_ps(swv, sx8));
+                let bs8 = _mm256_loadu_ps(bsp.add(g * Q8_GK_LANES));
+                bias_v = _mm256_fmadd_ps(swv, bs8, bias_v);
                 let pk = _mm_loadu_si128(p_row.as_ptr().add(g * 16) as *const __m128i);
                 let lo = _mm_and_si128(pk, lo_mask);
                 let hi = _mm_and_si128(_mm_srli_epi16::<4>(pk), lo_mask);
@@ -1208,11 +1252,12 @@ macro_rules! int4_q8_kernels {
                 for k in 0..B {
                     let qx = _mm256_loadu_si256(qxp.add(k * in_dim + base) as *const __m256i);
                     let p32 = $dot(u32v, qx);
-                    let sv = _mm256_set1_ps(sw * *sxp.add(k * ng + g));
+                    let sv = _mm256_broadcast_ss(&sv_buf[k]);
                     acc[k] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p32), sv, acc[k]);
-                    bias_acc[k] = sw.mul_add(*bsp.add(k * ng + g), bias_acc[k]);
                 }
             }
+            let mut bias_acc = [0.0f32; Q8_GK_LANES];
+            _mm256_storeu_ps(bias_acc.as_mut_ptr(), bias_v);
             for k in 0..B {
                 let s128 = _mm_add_ps(
                     _mm256_castps256_ps128(acc[k]),
@@ -3093,6 +3138,29 @@ mod tests {
                         bits_of(&want.bias_scaled),
                         "gather bias: {ctx}"
                     );
+                    assert_eq!(
+                        bits_of(&got.sx_gk),
+                        bits_of(&want.sx_gk),
+                        "gather sx_gk: {ctx}"
+                    );
+                    assert_eq!(
+                        bits_of(&got.bias_gk),
+                        bits_of(&want.bias_gk),
+                        "gather bias_gk: {ctx}"
+                    );
+                    // The group-major copies are the token-major values, zero-padded.
+                    let ng = in_dim / INT4_GROUP_SIZE;
+                    for g in 0..ng {
+                        for k in 0..Q8_GK_LANES {
+                            let (s, b) = if k < idx.len() {
+                                (want.sx[k * ng + g], want.bias_scaled[k * ng + g])
+                            } else {
+                                (0.0, 0.0)
+                            };
+                            assert_eq!(want.sx_gk[g * Q8_GK_LANES + k].to_bits(), s.to_bits());
+                            assert_eq!(want.bias_gk[g * Q8_GK_LANES + k].to_bits(), b.to_bits());
+                        }
+                    }
                 }
             }
         }
