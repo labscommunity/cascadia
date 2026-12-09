@@ -623,6 +623,7 @@ impl Runner {
             generated_tokens: 0,
             prompt_tokens: None,
             metrics_finalized: false,
+            stepping: false,
             closing: self.closing.clone(),
             foreign_yield: None,
         }
@@ -800,6 +801,10 @@ pub struct ChunkStream {
     /// been recorded; guards exactly-once accounting between the
     /// final-chunk paths, the cancel path, and `Drop`.
     metrics_finalized: bool,
+    /// An `engine.step()` this stream drives has not returned. Still set when
+    /// the stream drops, it means the step panicked: an engine failure, not
+    /// a client cancel.
+    stepping: bool,
     /// Shared with the [`Runner`]: set before `close()` empties the engine
     /// slot, so an abandoned generation is attributed to the shutdown
     /// rather than to the client regardless of poll/drop ordering.
@@ -823,14 +828,7 @@ impl ChunkStream {
             self.prompt_tokens = chunk.prompt_tokens;
         }
         if chunk.error.is_some() {
-            self.record_generated_tokens();
-            cascadia_metrics::TASKS_FAILED_TOTAL
-                .with_label_values(&[&self.model])
-                .inc();
-            cascadia_metrics::GENERATION_DURATION_SECONDS
-                .with_label_values(&[&self.model, "error"])
-                .observe((now - self.submitted_at).as_secs_f64());
-            self.metrics_finalized = true;
+            self.record_failed_metrics();
             return;
         }
         chunk.accumulate_tokens(&mut self.generated_tokens);
@@ -856,6 +854,22 @@ impl ChunkStream {
         if chunk.is_final {
             self.record_finish(chunk.finish_reason, now);
         }
+    }
+
+    /// Record a generation the engine failed: an error chunk, or a step
+    /// that panicked.
+    fn record_failed_metrics(&mut self) {
+        if self.metrics_finalized {
+            return;
+        }
+        self.record_generated_tokens();
+        cascadia_metrics::TASKS_FAILED_TOTAL
+            .with_label_values(&[&self.model])
+            .inc();
+        cascadia_metrics::GENERATION_DURATION_SECONDS
+            .with_label_values(&[&self.model, "error"])
+            .observe(self.submitted_at.elapsed().as_secs_f64());
+        self.metrics_finalized = true;
     }
 
     /// The terminal outcome of a generation that finished with `reason`.
@@ -1106,6 +1120,7 @@ impl Stream for ChunkStream {
                         }
                     }
                 };
+                this.stepping = true;
                 let result = match guard.engine() {
                     // Slot empty: `Runner::close` took the engine, i.e. server
                     // teardown. Handled below rather than here because
@@ -1129,6 +1144,7 @@ impl Stream for ChunkStream {
                         Err(e) => Err(e),
                     }),
                 };
+                this.stepping = false;
                 // Releasing the guard is what drains + wakes every stream
                 // parked on contention — engine first, wake second, and on
                 // an unwind out of `step()` just the same.
@@ -1265,7 +1281,11 @@ impl Drop for ChunkStream {
     fn drop(&mut self) {
         // A stream dropped before any terminal outcome was recorded is an
         // abandoned generation (client disconnect, or a cancel the poll
-        // loop never observed) — count it exactly once.
+        // loop never observed) — count it exactly once. One whose engine
+        // step panicked has failed.
+        if self.stepping {
+            self.record_failed_metrics();
+        }
         self.record_cancelled_metrics();
         // Tell the engine to abandon this task. Without this an SSE
         // client that disconnects mid-generation leaves the engine

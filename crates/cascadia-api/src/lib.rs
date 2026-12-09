@@ -14706,6 +14706,44 @@ level={{ effort_map[eff] }}";
         }
     }
 
+    /// An engine step that panics books one failure, not a client cancel,
+    /// streaming or not.
+    #[tokio::test]
+    async fn an_engine_panic_books_a_failure() {
+        for (model, stream) in [("api-panic-stream", true), ("api-panic-non-stream", false)] {
+            let (app, log, _gate) = script_app_opts(
+                &["partial "],
+                ScriptOpts {
+                    end: ScriptEnd::Panic,
+                    metrics_model: model,
+                    ..ScriptOpts::default()
+                },
+            )
+            .await;
+            let payload = serde_json::json!({"model": "mock-model", "stream": stream,
+                "messages": [{"role": "user", "content": "hi"}]});
+            // On its own task, as a server runs it: without streaming the
+            // panic ends the request's task.
+            let request =
+                tokio::spawn(async move { post_text(app, "/v1/chat/completions", &payload).await });
+            match request.await {
+                Ok((status, body)) => {
+                    assert!(stream, "{model}: {body}");
+                    assert_eq!(status, StatusCode::OK, "{model}");
+                    assert!(body.contains("engine panicked"), "{model}: {body}");
+                }
+                Err(e) => assert!(!stream && e.is_panic(), "{model}: {e}"),
+            }
+            assert_released(&log).await;
+            assert_eq!(outcome_samples(model, "error", 1).await, 1, "{model}");
+            assert_eq!(outcome_samples(model, "cancelled", 0).await, 0, "{model}");
+            let failed = cascadia_metrics::TASKS_FAILED_TOTAL.with_label_values(&[model]);
+            assert_eq!(failed.get(), 1, "{model}");
+            let cancelled = cascadia_metrics::TASKS_CANCELLED_TOTAL.with_label_values(&[model]);
+            assert_eq!(cancelled.get(), 0, "{model}");
+        }
+    }
+
     /// A client that goes away mid-stream is still a cancel.
     #[tokio::test]
     async fn a_client_disconnect_still_books_a_cancel() {
