@@ -342,8 +342,13 @@ context window still ends an answer where the prompt plus the answer fill it
   disconnect does not stop it. ov-runtime (CPU/GPU and NPU), dist-spec,
   `gemma4` and multi-stage `qwen35` have no window stop of their own; with a
   known window such an answer now runs until the prompt plus the answer fill
-  it (above), not to the full limit, unless `stop` matches or the client
-  disconnects first. `--default-max-tokens` bounds it per server.
+  it (above), not to the full limit, unless `stop` matches first. On these
+  engines a client disconnect also ends a streamed answer early, after the
+  step in progress. Do not count on that for a non-streamed request: the
+  server can miss the closed connection, and then the answer runs to its
+  limit, the model's own stop, a `stop` match or the window, and holds the
+  engine until then. `--default-max-tokens` bounds it, per server, for
+  requests that set no limit of their own.
 - **Keep-alive.** A stream that has sent nothing for 15 s sends the SSE comment
   line `: keep-alive` (not a `data:` event; OpenAI clients skip it), so a proxy
   with an idle timeout does not cut a long silent generation. It keeps going
