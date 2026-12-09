@@ -694,7 +694,10 @@ broke). On a pipeline whose stages passed the probe or acknowledged an
 earlier JSON step, a JSON request whose step gets no answer in time (a
 stalled stage) or whose link breaks (a stage restarting) fails with that
 timeout or link error, or with the error the stage above the stalled one
-passes up, and blocks nothing. This holds on every engine: a stage
+passes up, and blocks nothing (with `--packed-slots`, a stall past the
+link's receive timeout, 60 s by default, breaks that link for every request
+until the stage restarts, as it does without `response_format`). This
+holds on every engine: a stage
 between the head and the last stage that has seen the stages after it
 acknowledge a mask answers a stall or a break below it with that error,
 not as an older build. On an `ov-runtime` or `gemma4` pipeline, until the
