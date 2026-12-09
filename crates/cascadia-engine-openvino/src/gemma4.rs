@@ -2137,10 +2137,7 @@ fn probe_frames(tags: &[i64]) -> StepFrames {
         hid: WireTensor::new(WireDType::I32, [1, 1, 2], hid),
         // Sequence 0 and start row 0: an older stage reads every frame, then
         // rejects the first [1,1,1] frame's shape before it stores any row.
-        header: encode_cross_kv_header(
-            0,
-            &tags.iter().map(|&t| (t, 0)).collect::<Vec<_>>(),
-        ),
+        header: encode_cross_kv_header(0, &tags.iter().map(|&t| (t, 0)).collect::<Vec<_>>()),
         cross: vec![zero; tags.len()],
         mask: None,
     }
@@ -6537,6 +6534,7 @@ mod tests {
             started: std::time::Instant::now(),
             t_alpha_compute: std::time::Duration::ZERO,
             t_wire: std::time::Duration::ZERO,
+            kv_seq: 0,
             grammar,
         }
     }
@@ -6686,9 +6684,21 @@ mod tests {
 
     fn step_bytes(frames: &[&WireTensor]) -> Vec<u8> {
         let mut out = Vec::new();
-        // A Vec sink needs no reactor, so this also runs inside async tests.
-        for f in frames {
-            futures::executor::block_on(cascadia_transport::send_tensor(&mut out, f)).unwrap();
+        let write = async {
+            for f in frames {
+                cascadia_transport::send_tensor(&mut out, f).await.unwrap();
+            }
+        };
+        // The send arms a write deadline, which needs a Tokio timer: inside an
+        // async test the test's own; otherwise a small one here. A Vec sink
+        // never waits, so blocking on it inside an async test is fine.
+        match tokio::runtime::Handle::try_current() {
+            Ok(_) => futures::executor::block_on(write),
+            Err(_) => tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap()
+                .block_on(write),
         }
         out
     }
@@ -7164,7 +7174,9 @@ mod tests {
         assert_eq!(pos, 0);
         server.send(&encode_token_reply(17)).await.unwrap();
         assert_eq!(
-            wait_plain_reply(&mut client, false, &Default::default()).await.unwrap(),
+            wait_plain_reply(&mut client, false, &Default::default())
+                .await
+                .unwrap(),
             (17, false)
         );
     }
@@ -7207,7 +7219,9 @@ mod tests {
         assert_empty_drains_dont_wait(&mut client).await;
         server.send(&encode_token_reply(19)).await.unwrap();
         assert_eq!(
-            wait_plain_reply(&mut client, false).await.unwrap(),
+            wait_plain_reply(&mut client, false, &Default::default())
+                .await
+                .unwrap(),
             (19, false)
         );
     }
@@ -7300,7 +7314,9 @@ mod tests {
             server.send(f).await.unwrap();
         }
         assert_eq!(
-            wait_plain_reply(&mut client, false).await.unwrap(),
+            wait_plain_reply(&mut client, false, &Default::default())
+                .await
+                .unwrap(),
             (6, true)
         );
     }
@@ -7318,7 +7334,9 @@ mod tests {
         server.send(&encode_token_reply(17)).await.unwrap();
         // The next plain wait skips it and reports the acknowledgement.
         assert_eq!(
-            wait_plain_reply(&mut client, false, &Default::default()).await.unwrap(),
+            wait_plain_reply(&mut client, false, &Default::default())
+                .await
+                .unwrap(),
             (17, true)
         );
         // A middle's not-acknowledged reply is skipped without clearing anything.
@@ -7328,7 +7346,9 @@ mod tests {
             .unwrap();
         server.send(&encode_token_reply(18)).await.unwrap();
         assert_eq!(
-            wait_plain_reply(&mut client, true, &Default::default()).await.unwrap(),
+            wait_plain_reply(&mut client, true, &Default::default())
+                .await
+                .unwrap(),
             (18, false)
         );
         // Before a masked step, replies that already arrived are drained.
@@ -7341,7 +7361,9 @@ mod tests {
         assert!(!drain_late_replies(&mut client).await.unwrap());
         server.send(&encode_token_reply(19)).await.unwrap();
         assert_eq!(
-            wait_plain_reply(&mut client, false, &Default::default()).await.unwrap(),
+            wait_plain_reply(&mut client, false, &Default::default())
+                .await
+                .unwrap(),
             (19, false)
         );
     }
@@ -7497,12 +7519,16 @@ mod tests {
             server.send(&encode_token_reply(17)).await.unwrap();
         });
         let restore = control_frame(G_OPCODE_RESTORE, &7u64.to_le_bytes());
-        let (ack, late_ack) = control_exchange(&mut client, &restore, &Default::default()).await.unwrap();
+        let (ack, late_ack) = control_exchange(&mut client, &restore, &Default::default())
+            .await
+            .unwrap();
         assert_eq!(ack, control_frame(G_OPCODE_RESTORE_ACK, &[1]));
         assert!(late_ack, "the acknowledged late reply clears the latch");
         client.send(&encode_wire_position(0)).await.unwrap();
         assert_eq!(
-            wait_plain_reply(&mut client, false).await.unwrap(),
+            wait_plain_reply(&mut client, false, &Default::default())
+                .await
+                .unwrap(),
             (17, false)
         );
         peer.await.unwrap();
@@ -7532,7 +7558,9 @@ mod tests {
         let mid = tokio::spawn(async move {
             // handle_inbound_control's RESTORE: relay down, ack up.
             let (t, _) = mid_up.recv().await.unwrap();
-            let (ack, _) = control_exchange(&mut mid_down, &t, &Default::default()).await.unwrap();
+            let (ack, _) = control_exchange(&mut mid_down, &t, &Default::default())
+                .await
+                .unwrap();
             let ok = ack.data.first() == Some(&G_OPCODE_RESTORE_ACK) && ack.data.get(1) == Some(&1);
             mid_up
                 .send(&control_frame(G_OPCODE_RESTORE_ACK, &[u8::from(ok)]))
@@ -7541,15 +7569,21 @@ mod tests {
             // The next plain step.
             let t = mid_up.recv().await.unwrap().0;
             mid_down.send(&t).await.unwrap();
-            let (token, _) = wait_plain_reply(&mut mid_down, false).await.unwrap();
+            let (token, _) = wait_plain_reply(&mut mid_down, false, &Default::default())
+                .await
+                .unwrap();
             mid_up.send(&encode_token_reply(token)).await.unwrap();
         });
         let restore = control_frame(G_OPCODE_RESTORE, &9u64.to_le_bytes());
-        let (ack, _) = control_exchange(&mut head, &restore, &Default::default()).await.unwrap();
+        let (ack, _) = control_exchange(&mut head, &restore, &Default::default())
+            .await
+            .unwrap();
         assert_eq!(ack, control_frame(G_OPCODE_RESTORE_ACK, &[1]));
         head.send(&encode_wire_position(0)).await.unwrap();
         assert_eq!(
-            wait_plain_reply(&mut head, false).await.unwrap(),
+            wait_plain_reply(&mut head, false, &Default::default())
+                .await
+                .unwrap(),
             (21, false)
         );
         mid.await.unwrap();
@@ -7601,7 +7635,7 @@ mod tests {
         let frames = StepFrames {
             pos: encode_wire_position(0),
             hid: encode_hidden_frame(&hidden, shape, Some(&words)).unwrap(),
-            header: encode_cross_kv_header(&tags),
+            header: encode_cross_kv_header(0, &tags),
             cross,
             mask: Some(words.clone()),
         };
@@ -7633,7 +7667,7 @@ mod tests {
         let frames = StepFrames {
             pos: encode_wire_position(0),
             hid: encode_hidden_frame(&hidden, shape, Some(&words)).unwrap(),
-            header: encode_cross_kv_header(&tags),
+            header: encode_cross_kv_header(0, &tags),
             cross,
             mask: Some(words.clone()),
         };
@@ -7684,7 +7718,7 @@ mod tests {
         let frames = StepFrames {
             pos: encode_wire_position(0),
             hid: encode_hidden_frame(&hidden, shape, Some(&words)).unwrap(),
-            header: encode_cross_kv_header(&tags),
+            header: encode_cross_kv_header(0, &tags),
             cross,
             mask: Some(words.clone()),
         };
@@ -7718,7 +7752,7 @@ mod tests {
         StepFrames {
             pos: encode_wire_position(0),
             hid: encode_hidden_frame(&hidden, shape, mask).unwrap(),
-            header: encode_cross_kv_header(&tags),
+            header: encode_cross_kv_header(0, &tags),
             cross,
             mask: mask.map(<[u32]>::to_vec),
         }
@@ -7954,7 +7988,7 @@ mod tests {
         fail_own_step: bool,
     ) -> StageReply {
         let pos_t = up.recv().await.unwrap().0;
-        let (hid, tags, frames) = recv_step_frames(up, 2).await.unwrap();
+        let (hid, (seq, tags), frames) = recv_step_frames(up, 2).await.unwrap();
         let reply = match resolve_hidden(decode_hidden_frame(&hid).unwrap(), recv) {
             HiddenIn::MaskMiss => StageReply::MaskMiss,
             HiddenIn::Masked {
@@ -7968,7 +8002,7 @@ mod tests {
                     encode_hidden_frame(&floats, shape, Some(&words)).map(|hid| StepFrames {
                         pos: pos_t,
                         hid,
-                        header: encode_cross_kv_header(&tags),
+                        header: encode_cross_kv_header(seq, &tags),
                         cross: frames,
                         mask: Some(words),
                     })
@@ -8173,9 +8207,11 @@ mod tests {
         drop(server);
         let mut send = MaskSendCache::default();
         send.record(0, &words);
-        assert!(plain_reply_settled(&mut client, false, &mut send)
-            .await
-            .is_err());
+        assert!(
+            plain_reply_settled(&mut client, false, &Default::default(), &mut send)
+                .await
+                .is_err()
+        );
         assert!(send.is_empty());
 
         // A write error.
@@ -8252,7 +8288,9 @@ mod tests {
         server.send(&encode_token_reply(7)).await.unwrap();
         // Discarded, and no evidence that the chain masks.
         assert_eq!(
-            wait_plain_reply(&mut client, false).await.unwrap(),
+            wait_plain_reply(&mut client, false, &Default::default())
+                .await
+                .unwrap(),
             (7, false)
         );
         server
@@ -8389,7 +8427,7 @@ mod tests {
         let mut frames = StepFrames {
             pos: encode_wire_position(0),
             hid: encode_hidden_frame(&hidden, shape, Some(&words)).unwrap(),
-            header: encode_cross_kv_header(&tags),
+            header: encode_cross_kv_header(0, &tags),
             cross,
             mask: Some(words),
         };
@@ -8437,7 +8475,9 @@ mod tests {
             assert_eq!((shape, pos), (sample_hidden().1, 0), "{i}: aligned");
             up.send(&encode_token_reply(42)).await.unwrap();
             assert_eq!(
-                wait_plain_reply(&mut head, false).await.unwrap(),
+                wait_plain_reply(&mut head, false, &Default::default())
+                    .await
+                    .unwrap(),
                 (42, false)
             );
         }
@@ -8592,7 +8632,9 @@ mod tests {
             .unwrap();
         up.send(&encode_token_reply(42)).await.unwrap();
         assert_eq!(
-            wait_plain_reply(&mut head, false).await.unwrap(),
+            wait_plain_reply(&mut head, false, &Default::default())
+                .await
+                .unwrap(),
             (42, true)
         );
         up.send(&encode_masked_reply(StageReply::ProbeOk))

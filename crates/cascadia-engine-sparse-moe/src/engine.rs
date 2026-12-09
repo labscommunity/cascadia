@@ -903,7 +903,7 @@ impl Builder for SparseMoEBuilder {
                 self.config.prefix_cache_depth,
             )
             .map_err(|e| EngineError::Backend(format!("qwen4_moe load: {e}")))?;
-            self.load_rank0_tokenizer(rank, "qwen4_moe")?;
+            self.load_rank0_tokenizer(rank, "qwen4_moe", runner.eos_token_ids())?;
             self.qwen4_runner = Some(runner);
             return Ok(Box::pin(stream::iter(vec![LoadProgress::message(
                 "loaded Qwen4-MoE stage (qwen4_moe Rust shell)",
@@ -1218,7 +1218,7 @@ impl Builder for SparseMoEBuilder {
                 std::env::var("CASCADIA_QWEN4_PREFIX_CACHE").ok(),
                 total,
             );
-            return Ok(Box::new(PipelineEngine::new(
+            let mut engine = PipelineEngine::new(
                 runner,
                 self.tokenizer,
                 self.transport,
@@ -1226,7 +1226,9 @@ impl Builder for SparseMoEBuilder {
                 rank,
                 total,
                 Some(cache_depth),
-            )));
+            );
+            engine.set_grammar_slot(self.grammar);
+            return Ok(Box::new(engine));
         }
         if let Some(ov) = self.ov_runner {
             let total = self.config.total.max(1);

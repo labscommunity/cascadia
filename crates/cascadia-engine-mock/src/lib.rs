@@ -489,6 +489,7 @@ mod tests {
             tenant: String::new(),
             resume_token_ids: None,
             decision: None,
+            grammar: None,
         };
         t.decision = Some(cascadia_types::DecisionReadout {
             prompt_ids: vec![5, 6, 7, 8],
@@ -533,6 +534,7 @@ mod tests {
                 require_warm: false,
                 needs_snapshot: false,
             }),
+            grammar: None,
         };
         e.submit(t).unwrap();
         let out = e.step().unwrap();
@@ -572,6 +574,7 @@ mod tests {
                 require_warm: false,
                 needs_snapshot: false,
             }),
+            grammar: None,
         };
         e.submit(t).unwrap();
         let out = e.step().unwrap();
