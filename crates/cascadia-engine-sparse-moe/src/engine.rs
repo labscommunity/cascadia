@@ -1497,7 +1497,9 @@ fn stage_mask_cols(
 
 /// Rank 0, a masked single-row step: send the masked `Forward` and wait for
 /// its acknowledged reply. The sampled token, or the task's error (the
-/// latch is set when the pipeline did not acknowledge).
+/// latch is set on a reply without the acknowledgement, and on a failed
+/// link or no reply in time only without `evidence` that every stage
+/// masks).
 #[allow(clippy::too_many_arguments)]
 async fn masked_forward_exchange(
     down: &TokioMutex<ActivationClient>,
@@ -1510,6 +1512,7 @@ async fn masked_forward_exchange(
     tag: u32,
     deadline: std::time::Duration,
     link: &crate::dist::MaskSendLink,
+    evidence: bool,
 ) -> Result<i64, String> {
     crate::dist::send_forward_step(
         down,
@@ -1526,7 +1529,7 @@ async fn masked_forward_exchange(
     .map_err(|e| format!("send_forward: {e}"))?;
     let reply = crate::dist::recv_token_reply_masked(down, deadline, tag, &masks.latch).await;
     // Any failed step: the stage below may not hold this mask.
-    masks.outcome(reply).inspect_err(|_| link.clear())
+    masks.outcome(reply, evidence).inspect_err(|_| link.clear())
 }
 
 /// A json task's error when the downstream link failed at its admission:
@@ -1985,7 +1988,11 @@ fn relink_worker_step(
     transport: &StageTransport,
     handle: &tokio::runtime::Handle,
     rank: u32,
+    below: &crate::dist::MaskLatch,
 ) -> bool {
+    // The connection below is closed and re-dialed: the stages behind the
+    // new one have acknowledged nothing yet.
+    below.forget_below();
     let Some(up) = transport.upstream.clone() else {
         // Closed by the engine's own teardown.
         std::thread::sleep(WORKER_BACKOFF);
@@ -3789,6 +3796,7 @@ impl SparseMoEEngine {
                 tag,
                 reply_deadline,
                 &self.mask_send,
+                self.mask_evidence,
             ));
         }
         let result = self.block_on(async {
@@ -4212,7 +4220,12 @@ impl SparseMoEEngine {
     /// while the runner is being torn down by the operator.
     fn step_worker(&mut self) -> Vec<(TaskId, Chunk)> {
         if self.peer_disconnected {
-            if !relink_worker_step(&self.transport, &self.runtime_handle, self.rank) {
+            if !relink_worker_step(
+                &self.transport,
+                &self.runtime_handle,
+                self.rank,
+                &self.mid_late,
+            ) {
                 return Vec::new();
             }
             self.peer_disconnected = false;
@@ -5380,6 +5393,7 @@ impl OvMoeEngine {
                 tag,
                 reply_deadline,
                 &self.mask_send,
+                self.mask_evidence,
             ));
         }
         let plain = self.block_on(async {
@@ -6247,7 +6261,12 @@ impl OvMoeEngine {
     /// Worker rank (rank > 0): service one frame from upstream per call.
     fn step_worker(&mut self) -> Vec<(TaskId, Chunk)> {
         if self.peer_disconnected {
-            if !relink_worker_step(&self.transport, &self.runtime_handle, self.rank) {
+            if !relink_worker_step(
+                &self.transport,
+                &self.runtime_handle,
+                self.rank,
+                &self.mid_late,
+            ) {
                 return Vec::new();
             }
             self.peer_disconnected = false;
@@ -9304,6 +9323,7 @@ impl<R: StagedRunner> PipelineEngine<R> {
                 tag,
                 reply_deadline,
                 &self.mask_send,
+                self.mask_evidence,
             ))?;
             // An acknowledged single-row step: every stage of this link
             // masks, so batched and stream frames may carry masks too.
@@ -9946,7 +9966,12 @@ impl<R: StagedRunner> PipelineEngine<R> {
 
     fn step_worker(&mut self) -> Vec<(TaskId, Chunk)> {
         if self.peer_disconnected {
-            if !relink_worker_step(&self.transport, &self.runtime_handle, self.rank) {
+            if !relink_worker_step(
+                &self.transport,
+                &self.runtime_handle,
+                self.rank,
+                &self.mid_late,
+            ) {
                 return Vec::new();
             }
             self.peer_disconnected = false;
@@ -11014,6 +11039,7 @@ impl<R: StagedRunner> PipelineEngine<R> {
         let cfg = cfg.clone();
         if let Some((cols, tag)) = masked {
             let stage_masks = &self.stage_masks;
+            let evidence = self.mask_evidence;
             return self.block_on(async {
                 crate::dist::send_forward_batch_step(
                     FrameKind::ForwardBatchPrefill,
@@ -11034,7 +11060,7 @@ impl<R: StagedRunner> PipelineEngine<R> {
                     &stage_masks.latch,
                 )
                 .await;
-                stage_masks.outcome(reply)
+                stage_masks.outcome(reply, evidence)
             });
         }
         self.block_on(async {

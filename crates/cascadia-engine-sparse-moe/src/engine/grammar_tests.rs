@@ -1341,12 +1341,243 @@ fn the_masked_single_row_exchange_round_trips() {
             tag,
             Duration::from_secs(5),
             &crate::dist::MaskSendLink::default(),
+            true,
         ))
         .unwrap();
     // The stub favours a control byte, EOS and `}`; the mask allows `{` only.
     assert_eq!(t, i64::from(b'{'));
     assert_eq!(rt.block_on(tail).unwrap(), vec![i64::from(b'{')]);
     assert!(!masks.latch.is_set());
+}
+
+/// The masked step the SparseMoE, OvMoe and pipeline heads share, decided
+/// as the stream path decides a masked frame: on a link whose stages proved
+/// they mask, a link that drops or a tail that stays silent past the
+/// deadline fails the step with that error and latches nothing; a reply
+/// without the acknowledgement always latches. Without that evidence every
+/// failure latches.
+#[test]
+fn a_masked_step_latches_on_a_dropped_link_only_without_evidence() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Tail {
+        Drops,
+        Silent,
+        Plain,
+    }
+    let rt = runtime();
+    let cfg = crate::sampling::SamplingConfig::default();
+    let slot = GrammarSlot::from_factory(test_env::factory());
+    for evidence in [true, false] {
+        for tail in [Tail::Drops, Tail::Silent, Tail::Plain] {
+            let mut l = links(&rt, 1);
+            let (srv, down) = l.remove(0);
+            rt.spawn(async move {
+                let _ = crate::dist::recv_kind_server(&srv).await;
+                let _ = crate::dist::recv_forward_step_body_server(&srv).await;
+                match tail {
+                    Tail::Drops => srv.lock().await.disconnect().await,
+                    Tail::Silent => tokio::time::sleep(Duration::from_secs(2)).await,
+                    Tail::Plain => send_token_upstream(&srv, i64::from(b'a')).await.unwrap(),
+                }
+            });
+            let mut masks = StageMasks::default();
+            let mut gm = test_env::mask(WEATHER);
+            let (cols, tag) = stage_mask_cols(&mut masks, &slot, &mut gm, 1).unwrap();
+            let err = rt
+                .block_on(masked_forward_exchange(
+                    &down,
+                    &masks,
+                    0,
+                    &cfg,
+                    &[0.5; 4],
+                    [1, 1, 4],
+                    &cols,
+                    tag,
+                    Duration::from_millis(300),
+                    &crate::dist::MaskSendLink::default(),
+                    evidence,
+                ))
+                .unwrap_err();
+            let latched = !evidence || tail == Tail::Plain;
+            assert_eq!(masks.latch.is_set(), latched, "{evidence}/{tail:?}: {err}");
+            assert_eq!(
+                err.ends_with(UPGRADE_EVERY_STAGE),
+                latched,
+                "{evidence}/{tail:?}: {err}"
+            );
+        }
+    }
+}
+
+/// A tail that passed the probe and then stalls on a masked step (a GPU
+/// hang): with evidence the step fails with the timeout and nothing is
+/// latched; the socket stays, and once the tail answers again the next
+/// masked step is served (the stalled step's late reply is dropped).
+#[test]
+fn a_stalled_tail_on_a_proven_link_times_out_without_a_latch_then_serves() {
+    use crate::dist::{recv_forward_step_body_server, recv_kind_server};
+    let rt = runtime();
+    let mut l = links(&rt, 1);
+    let (srv, down) = l.remove(0);
+    let tail = rt.spawn(async move {
+        // The stalled step: answered well after the head's deadline.
+        recv_kind_server(&srv).await.unwrap();
+        let (_, _, _, step) = recv_forward_step_body_server(&srv).await.unwrap();
+        let (_, _, cols) = step.split(4).unwrap();
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let c = cols.expect("masked");
+        crate::dist::send_token_ack_upstream(&srv, i64::from(b'{'), c.tag(0), MASK_ACK)
+            .await
+            .unwrap();
+        // The next json request's step, answered at once.
+        recv_kind_server(&srv).await.unwrap();
+        let (_, _, _, step) = recv_forward_step_body_server(&srv).await.unwrap();
+        let (_, _, cols) = step.split(4).unwrap();
+        let c = cols.expect("masked");
+        let t = c.words(0).map_or(-1, first_allowed);
+        crate::dist::send_token_ack_upstream(&srv, t, c.tag(0), MASK_ACK)
+            .await
+            .unwrap();
+    });
+    let cfg = crate::sampling::SamplingConfig::default();
+    let slot = GrammarSlot::from_factory(test_env::factory());
+    let mut masks = StageMasks::default();
+    let link = crate::dist::MaskSendLink::default();
+    let step = |masks: &mut StageMasks| {
+        let mut gm = test_env::mask(WEATHER);
+        let (cols, tag) = stage_mask_cols(masks, &slot, &mut gm, 1).unwrap();
+        rt.block_on(masked_forward_exchange(
+            &down,
+            masks,
+            0,
+            &cfg,
+            &[0.5; 4],
+            [1, 1, 4],
+            &cols,
+            tag,
+            Duration::from_millis(300),
+            &link,
+            true,
+        ))
+    };
+    let err = step(&mut masks).unwrap_err();
+    assert!(err.starts_with("no reply within"), "{err}");
+    assert!(!masks.latch.is_set(), "latched: {err}");
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(step(&mut masks), Ok(i64::from(b'{')));
+    assert!(!masks.latch.is_set());
+    rt.block_on(tail).unwrap();
+}
+
+/// Head → new middle → new tail, run with the middle's real relay of a
+/// masked step (the stage deadlines come from the process-wide receive
+/// timeout, so the stages are driven here with short budgets). The tail
+/// proves itself on the first step, then stalls past the middle's budget:
+/// the middle answers link-down, so the head (with evidence) fails the step
+/// with a link error and latches nothing; once the tail answers again the
+/// next step is served.
+#[test]
+fn a_stall_below_a_new_middle_on_a_proven_link_is_not_an_upgrade() {
+    use crate::dist::{recv_forward_step_body_server, recv_kind_server};
+    const MID_BUDGET: Duration = Duration::from_millis(250);
+    let rt = runtime();
+    let l = links(&rt, 2);
+    let (mid_up, head_down) = (l[0].0.clone(), l[0].1.clone());
+    let (tail_srv, mid_down) = (l[1].0.clone(), l[1].1.clone());
+    rt.spawn(async move {
+        let mid_late = crate::dist::MaskLatch::default();
+        for _ in 0..3 {
+            let Ok(Some(kind)) = recv_kind_server(&mid_up).await else {
+                return;
+            };
+            let (past, cfg, push, step) = recv_forward_step_body_server(&mid_up).await.unwrap();
+            let (hidden, shape, cols) = step.split(4).unwrap();
+            let cols = cols.expect("masked");
+            crate::dist::send_forward_step(
+                &mid_down,
+                kind,
+                past,
+                &cfg,
+                &hidden,
+                shape,
+                push,
+                Some(&cols),
+                None,
+            )
+            .await
+            .unwrap();
+            crate::dist::relay_masked_token_reply(
+                &mid_up,
+                &mid_down,
+                MID_BUDGET,
+                cols.tag(0),
+                &mid_late,
+                None,
+            )
+            .await
+            .unwrap();
+        }
+    });
+    rt.spawn(async move {
+        for step in 0..3 {
+            recv_kind_server(&tail_srv).await.unwrap();
+            let (_, _, _, frame) = recv_forward_step_body_server(&tail_srv).await.unwrap();
+            let (_, _, cols) = frame.split(4).unwrap();
+            let c = cols.expect("masked");
+            if step == 1 {
+                // A stall (a GPU hang), then the late answer.
+                tokio::time::sleep(MID_BUDGET * 2).await;
+            }
+            let t = c.words(0).map_or(-1, first_allowed);
+            crate::dist::send_token_ack_upstream(&tail_srv, t, c.tag(0), MASK_ACK)
+                .await
+                .unwrap();
+        }
+    });
+    let cfg = crate::sampling::SamplingConfig::default();
+    let slot = GrammarSlot::from_factory(test_env::factory());
+    let mut masks = StageMasks::default();
+    let link = crate::dist::MaskSendLink::default();
+    let step = |masks: &mut StageMasks| {
+        let mut gm = test_env::mask(WEATHER);
+        let (cols, tag) = stage_mask_cols(masks, &slot, &mut gm, 1).unwrap();
+        rt.block_on(masked_forward_exchange(
+            &head_down,
+            masks,
+            0,
+            &cfg,
+            &[0.5; 4],
+            [1, 1, 4],
+            &cols,
+            tag,
+            Duration::from_secs(2),
+            &link,
+            true,
+        ))
+    };
+    assert_eq!(step(&mut masks), Ok(i64::from(b'{')));
+    let err = step(&mut masks).unwrap_err();
+    assert!(!err.ends_with(UPGRADE_EVERY_STAGE), "{err}");
+    assert!(!masks.latch.is_set(), "latched: {err}");
+    std::thread::sleep(MID_BUDGET * 2);
+    assert_eq!(step(&mut masks), Ok(i64::from(b'{')));
+    assert!(!masks.latch.is_set());
+}
+
+/// A worker re-link closes and re-dials its link below: the evidence that
+/// the stages below mask goes with the old connection.
+#[test]
+fn a_worker_relink_forgets_the_evidence_below() {
+    let rt = runtime();
+    let l = links(&rt, 1);
+    let transport = StageTransport {
+        upstream: Some(l[0].0.clone()),
+        downstream: Some(l[0].1.clone()),
+    };
+    let below = crate::dist::MaskLatch::default();
+    below.note_below_masks();
+    relink_worker_step(&transport, rt.handle(), 1, &below);
+    assert!(!below.below_masks());
 }
 
 /// The SparseMoE / OvMoe head against a last stage on an older build (it
@@ -1383,6 +1614,7 @@ fn a_masked_step_to_a_silent_old_tail_fails_then_a_plain_task_uses_the_link() {
             tag,
             Duration::from_millis(300),
             &crate::dist::MaskSendLink::default(),
+            false,
         ))
         .unwrap_err();
     assert!(err.contains("no reply within"), "{err}");
@@ -1871,6 +2103,11 @@ fn an_old_tail_fails_the_first_json_request_at_the_probe_wait() {
             let (j, took) = timed(&mut head, json_task("j", 8));
             let e = final_chunk(&j).error.clone().expect("error chunk");
             assert!(e.ends_with(UPGRADE_EVERY_STAGE), "{streams}/{i}: {e}");
+            // A restarted new stage still loading its model is silent too.
+            assert!(
+                e.contains("a stage that is still loading its model answers the same way"),
+                "{streams}/{i}: {e}"
+            );
             assert!(j.tokens.is_empty());
             assert!(took >= TEST_PROBE, "{streams}/{i}: {took:?}");
             assert!(
@@ -1959,6 +2196,11 @@ fn a_middle_above_an_old_tail_answers_the_probe_inside_the_heads_wait() {
         assert!(
             e.contains("did not acknowledge"),
             "{i}: the middle's answer: {e}"
+        );
+        assert!(e.ends_with(UPGRADE_EVERY_STAGE), "{i}: {e}");
+        assert!(
+            e.contains("a stage that is still loading its model answers the same way"),
+            "{i}: {e}"
         );
         assert!(took < head_wait, "{i}: {took:?}");
         assert!(head.stage_masks.latch.is_set());
@@ -2189,6 +2431,10 @@ fn the_sparse_moe_head_fails_json_at_the_probe_wait_on_an_old_tail() {
         let (r, took) = admit(&rt, &down, TEST_PROBE, &mut masks, &mut evidence, &owed);
         let e = r.unwrap_err();
         assert!(e.ends_with(UPGRADE_EVERY_STAGE), "{i}: {e}");
+        assert!(
+            e.contains("a stage that is still loading its model answers the same way"),
+            "{i}: {e}"
+        );
         assert!(took >= TEST_PROBE, "{i}: {took:?}");
         assert!(took < decode_reply_deadline() / 4, "{i}: {took:?}");
         assert!(!evidence);
@@ -2767,6 +3013,8 @@ fn the_sparse_moe_head_reads_a_link_closed_at_the_probe_as_an_older_stage() {
     let e = r.unwrap_err();
     assert!(e.ends_with(UPGRADE_EVERY_STAGE), "{e}");
     assert!(e.contains("closed the link"), "{e}");
+    // Only an older build closes at the probe: no loading note.
+    assert!(!e.contains("still loading"), "{e}");
     assert!(took < Duration::from_secs(5), "{took:?}");
     assert!(masks.latch.refuses());
     assert!(!owed.is_owed());
@@ -2860,5 +3108,169 @@ fn a_new_middle_above_a_down_tail_fails_json_as_a_link_not_an_upgrade() {
             }
         }
         assert!(log.probes() >= 1, "{streams}");
+    }
+}
+
+/// Head → new middle → a main-build tail that closes the link at the probe
+/// and re-accepts: json requests get the upgrade message, and every plain
+/// request between them is served (the middle re-links its link below
+/// after the close instead of relaying the next frame onto it).
+#[test]
+fn plain_requests_after_json_work_with_a_new_middle_above_a_main_tail() {
+    for streams in [0, 2] {
+        let rt = runtime();
+        let l = links(&rt, 2);
+        let log = relinking_old_tail(&rt, l[1].0.clone());
+        let mut mid = PipelineEngine::new(
+            JsonStub::new(),
+            None,
+            StageTransport {
+                upstream: Some(l[0].0.clone()),
+                downstream: Some(l[1].1.clone()),
+            },
+            rt.handle().clone(),
+            1,
+            3,
+            None,
+        );
+        if streams > 0 {
+            assert_eq!(mid.enable_streams(streams), streams);
+        }
+        std::thread::spawn(move || while mid.step().is_ok() {});
+        let mut head = head_engine_with(
+            &rt,
+            JsonStub::new(),
+            l[0].1.clone(),
+            3,
+            streams,
+            ANSWERED_PROBE,
+            Duration::from_secs(3600),
+        );
+        for round in 0..2 {
+            let (j, _) = timed(&mut head, json_task(&format!("j{round}"), 8));
+            let e = final_chunk(&j).error.clone().expect("error chunk");
+            assert!(e.ends_with(UPGRADE_EVERY_STAGE), "{streams}/{round}: {e}");
+            let (p, _) = timed(&mut head, plain_task(&format!("p{round}"), 4));
+            assert_eq!(final_chunk(&p).error, None, "{streams}/{round}");
+            assert_eq!(p.tokens, vec![u32::from(b'a'); 4], "{streams}/{round}");
+            // The latch may have gone with a re-dial: the next json request
+            // probes again and the tail closes again.
+            head.stage_masks
+                .latch
+                .set_probe_at(Instant::now() - cascadia_grammar::MASK_PROBE_REPROBE_AFTER);
+        }
+        assert!(log.closes() >= 1, "{streams}");
+    }
+}
+
+/// A new last stage that drops its link once, on the `drop_at`-th masked
+/// step (1-based; a probe doesn't count), without answering, and takes the
+/// head's re-dial; otherwise it answers probes and masked steps with the
+/// lowest allowed token, and plain steps with `a`.
+fn dropping_new_tail(
+    rt: &tokio::runtime::Runtime,
+    srv: Arc<TokioMutex<ActivationServer>>,
+    drop_at: usize,
+) -> Arc<TailLog> {
+    use crate::dist::*;
+    let log = Arc::new(TailLog::default());
+    let l = log.clone();
+    let handle = rt.handle().clone();
+    std::thread::spawn(move || {
+        handle.block_on(async move {
+            let mut masked = 0;
+            loop {
+                let Ok(Some(kind)) = recv_kind_server(&srv).await else {
+                    return;
+                };
+                let sample = matches!(kind, FrameKind::Forward | FrameKind::ForwardBatchPrefill);
+                let (step, rows) = match kind {
+                    FrameKind::Reset => {
+                        l.saw(kind, false);
+                        continue;
+                    }
+                    FrameKind::Forward | FrameKind::ForwardNoSample => {
+                        let (_, _, _, step) = recv_forward_step_body_server(&srv).await.unwrap();
+                        (step, 1)
+                    }
+                    FrameKind::ForwardBatchPrefill | FrameKind::ForwardBatchPrefillNoSample => {
+                        let (_, n, _, step) =
+                            recv_forward_batch_step_body_server(&srv).await.unwrap();
+                        (step, n as usize)
+                    }
+                    _ => return,
+                };
+                let (_, _, cols) = step.split(4).unwrap();
+                l.saw(kind, cols.is_some());
+                match cols {
+                    Some(c) if is_mask_probe(&c) => {
+                        l.probes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        send_token_ack_upstream(&srv, -1, c.tag(0), MASK_ACK)
+                            .await
+                            .unwrap();
+                    }
+                    Some(c) => {
+                        masked += 1;
+                        if masked == drop_at {
+                            l.closes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            let mut g = srv.lock().await;
+                            g.disconnect().await;
+                            if g.accept().await.is_err() {
+                                return;
+                            }
+                            continue;
+                        }
+                        let t = c.words(rows - 1).map_or(-1, first_allowed);
+                        send_token_ack_upstream(&srv, t, c.tag(rows - 1), MASK_ACK)
+                            .await
+                            .unwrap();
+                    }
+                    None => {
+                        let t = if sample { i64::from(b'a') } else { -1 };
+                        send_token_upstream(&srv, t).await.unwrap();
+                    }
+                }
+            }
+        })
+    });
+    log
+}
+
+/// The one-task head mid json generation, on a link whose stages proved
+/// they mask: the tail drops the link on a masked step (a per-token step,
+/// or a masked batched prefill). The task fails with the link error, never
+/// the upgrade message, and nothing is latched; the next json request runs
+/// on the re-dialed link. (A tail that answers a masked step without the
+/// acknowledgement still latches:
+/// `an_unacknowledged_masked_step_fails_the_task_and_latches`.)
+#[test]
+fn a_link_drop_mid_json_generation_is_a_link_error_not_an_upgrade() {
+    for batched in [false, true] {
+        let rt = runtime();
+        let mut l = links(&rt, 1);
+        let (srv, down) = l.remove(0);
+        let drop_at = if batched { 1 } else { 2 };
+        let log = dropping_new_tail(&rt, srv, drop_at);
+        let runner = if batched {
+            JsonStub::batched()
+        } else {
+            JsonStub::new()
+        };
+        let mut head = head_engine_with(
+            &rt,
+            runner,
+            down,
+            2,
+            0,
+            ANSWERED_PROBE,
+            Duration::from_secs(3600),
+        );
+        let (j, _) = timed(&mut head, long_json_task("j1", 8));
+        let e = final_chunk(&j).error.clone().expect("error chunk");
+        assert!(!e.contains(UPGRADE_EVERY_STAGE), "{batched}: {e}");
+        assert!(!head.stage_masks.latch.is_set(), "{batched}: latched");
+        assert_eq!(log.closes(), 1, "{batched}: {:?}", log.frames());
+        let (j, _) = timed(&mut head, long_json_task("j2", 8));
+        assert_eq!(final_chunk(&j).error, None, "{batched}");
     }
 }
