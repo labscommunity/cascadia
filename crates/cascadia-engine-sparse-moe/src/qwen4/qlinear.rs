@@ -3902,4 +3902,673 @@ mod tests {
             }
         }
     }
+
+    // ---- int4 GEMM unpack-reuse prototype (test only) ------------------
+
+    /// Prototype drivers that unpack each int4 weight row once per call and
+    /// reuse it across the row's 8-token tiles, checked bit for bit against
+    /// production `int4_gemm_raw` on every AVX2 / AVX-VNNI ISA the host has.
+    #[test]
+    fn proto_unpack_reuse_matches_production_bitwise() {
+        #[cfg(target_arch = "x86_64")]
+        unpack_reuse::check_bitwise();
+        #[cfg(not(target_arch = "x86_64"))]
+        eprintln!("proto_unpack_reuse_matches_production_bitwise: skipped (not x86_64)");
+    }
+
+    /// Times production `int4_gemm_raw` (the `u4 x s8` path, ISA forced to
+    /// AVX-VNNI when the host has it, else AVX2) against the two unpack-reuse
+    /// prototype drivers, per shape and row count:
+    ///
+    /// - `w1` (out 512, in 2048) and `w2` (out 2048, in 512) at 8, 17 and 33
+    ///   rows: one "layer" is 256 calls cycling over 64 distinct int4
+    ///   matrices and 64 inputs, as `bench_int4_gemm_split` does;
+    /// - `proj` (out 2048, in 2048) at 547 rows: one "layer" is 8 calls over
+    ///   8 distinct matrices and inputs.
+    ///
+    /// Every step times the whole driver call as the MoE makes it: a fresh
+    /// zeroed output, the per-tile `Q8Tile` quantize (the same helper for all
+    /// three steps), the weights-outer pass and the copy-out. The min of 3
+    /// layers is printed per step, on a 1-worker pool pinned to the first
+    /// fast core when that applies. The three outputs are asserted
+    /// bit-identical once per case (and production's equal to
+    /// `int4_gemm_raw` when the forced ISA is the detected one).
+    ///
+    /// `cargo test --release -p cascadia-engine-sparse-moe --lib
+    /// bench_int4_unpack_reuse -- --ignored --nocapture`
+    #[test]
+    #[ignore = "benchmark; run with --ignored --nocapture"]
+    fn bench_int4_unpack_reuse() {
+        #[cfg(target_arch = "x86_64")]
+        unpack_reuse::bench();
+        #[cfg(not(target_arch = "x86_64"))]
+        eprintln!("bench_int4_unpack_reuse: skipped (not x86_64)");
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    mod unpack_reuse {
+        use super::*;
+
+        /// Bytes of one unpacked group: production's `u32v`, the 16 low
+        /// nibbles then the 16 high nibbles, one per byte.
+        const U_BYTES: usize = 32;
+        /// Output rows per parallel chunk, as `int4_gemm_raw`'s `u4 x s8` path.
+        const ROW_CHUNK: usize = 32;
+
+        /// Which prototype loop order runs over a row chunk.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(super) enum Mode {
+            /// Unpack the chunk's rows into one buffer, then production's
+            /// order: tiles outer, rows inner.
+            Chunk,
+            /// Per row: unpack into a one-row buffer, then every tile.
+            RowOuter,
+        }
+
+        /// One row's `ng` groups unpacked: `out_u[g * 32..]` gets exactly the
+        /// 32 bytes production's tile kernel builds as `u32v` for group `g`
+        /// (same `and` / `srli_epi16` / `and` / `inserti128`), and
+        /// `out_sw[g]` the same `half` bf16 scale decode.
+        ///
+        /// # Safety
+        /// AVX2 must be available.
+        #[target_feature(enable = "avx2")]
+        unsafe fn proto_unpack_row(
+            p_row: &[u8],
+            s_row: &[u8],
+            ng: usize,
+            out_u: &mut [u8],
+            out_sw: &mut [f32],
+        ) {
+            use core::arch::x86_64::*;
+            assert!(
+                p_row.len() >= ng * 16
+                    && s_row.len() >= ng * 2
+                    && out_u.len() >= ng * U_BYTES
+                    && out_sw.len() >= ng,
+                "proto_unpack_row: bad shapes (ng={ng})"
+            );
+            let lo_mask = _mm_set1_epi8(0x0F);
+            for g in 0..ng {
+                out_sw[g] = half::bf16::from_le_bytes([s_row[g * 2], s_row[g * 2 + 1]]).to_f32();
+                let pk = _mm_loadu_si128(p_row.as_ptr().add(g * 16) as *const __m128i);
+                let lo = _mm_and_si128(pk, lo_mask);
+                let hi = _mm_and_si128(_mm_srli_epi16::<4>(pk), lo_mask);
+                let u32v = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(lo), hi);
+                _mm256_storeu_si256(out_u.as_mut_ptr().add(g * U_BYTES) as *mut __m256i, u32v);
+            }
+        }
+
+        /// `int4_q8_kernels!`'s tile kernel body, verbatim but for reading
+        /// `sw` and `u32v` from a pre-unpacked row (see [`proto_unpack_row`])
+        /// instead of decoding / unpacking them: the same float ops in the
+        /// same order, so the same bits.
+        macro_rules! proto_tile_pre {
+            ($name:ident, $feat:literal, $dot:ident) => {
+                /// # Safety
+                /// `$feat` must be available; `u_row` holds `q8.ng * 32`
+                /// bytes, `sw_row` `q8.ng` scales, `out` at least `B`.
+                #[target_feature(enable = $feat)]
+                unsafe fn $name<const B: usize>(
+                    u_row: &[u8],
+                    sw_row: &[f32],
+                    q8: &Q8Tile,
+                    in_dim: usize,
+                    out: &mut [f32],
+                ) {
+                    use core::arch::x86_64::*;
+                    let ng = q8.ng;
+                    let mut acc = [_mm256_setzero_ps(); B];
+                    let mut bias_v = _mm256_setzero_ps();
+                    let mut sv_buf = [0.0f32; Q8_GK_LANES];
+                    let qxp = q8.qx.as_ptr();
+                    let sxp = q8.sx_gk.as_ptr();
+                    let bsp = q8.bias_gk.as_ptr();
+                    let up = u_row.as_ptr();
+                    let swp = sw_row.as_ptr();
+                    for g in 0..ng {
+                        let sw = *swp.add(g);
+                        let swv = _mm256_set1_ps(sw);
+                        let sx8 = _mm256_loadu_ps(sxp.add(g * Q8_GK_LANES));
+                        _mm256_storeu_ps(sv_buf.as_mut_ptr(), _mm256_mul_ps(swv, sx8));
+                        let bs8 = _mm256_loadu_ps(bsp.add(g * Q8_GK_LANES));
+                        bias_v = _mm256_fmadd_ps(swv, bs8, bias_v);
+                        let u32v = _mm256_loadu_si256(up.add(g * U_BYTES) as *const __m256i);
+                        let base = g * INT4_GROUP_SIZE;
+                        for k in 0..B {
+                            let qx =
+                                _mm256_loadu_si256(qxp.add(k * in_dim + base) as *const __m256i);
+                            let p32 = $dot(u32v, qx);
+                            let sv = _mm256_broadcast_ss(&sv_buf[k]);
+                            acc[k] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p32), sv, acc[k]);
+                        }
+                    }
+                    let mut bias_acc = [0.0f32; Q8_GK_LANES];
+                    _mm256_storeu_ps(bias_acc.as_mut_ptr(), bias_v);
+                    for k in 0..B {
+                        let s128 = _mm_add_ps(
+                            _mm256_castps256_ps128(acc[k]),
+                            _mm256_extractf128_ps::<1>(acc[k]),
+                        );
+                        let shuf = _mm_movehdup_ps(s128);
+                        let sums = _mm_add_ps(s128, shuf);
+                        let shuf2 = _mm_movehl_ps(shuf, sums);
+                        out[k] = _mm_cvtss_f32(_mm_add_ss(sums, shuf2)) - bias_acc[k];
+                    }
+                }
+            };
+        }
+
+        proto_tile_pre!(proto_tile_pre_avxvnni, "avx2,fma,avxvnni", u4s8_dot_avxvnni);
+        proto_tile_pre!(proto_tile_pre_avx2, "avx2,fma", u4s8_dot_avx2);
+
+        /// [`int4_q8_dot_tile_with_isa`] on a pre-unpacked row (AVX2 and
+        /// AVX-VNNI only).
+        fn proto_tile_pre(
+            isa: Int4Isa,
+            u_row: &[u8],
+            sw_row: &[f32],
+            q8: &Q8Tile,
+            in_dim: usize,
+            b: usize,
+            out: &mut [f32],
+        ) {
+            let ng = in_dim / INT4_GROUP_SIZE;
+            assert!(
+                (1..=MAX_TILE_AVX512).contains(&b)
+                    && q8.ng == ng
+                    && q8.qx.len() >= b * in_dim
+                    && q8.sx_gk.len() >= ng * Q8_GK_LANES
+                    && q8.bias_gk.len() >= ng * Q8_GK_LANES
+                    && u_row.len() >= ng * U_BYTES
+                    && sw_row.len() >= ng
+                    && out.len() >= b,
+                "proto_tile_pre: bad shapes (b={b}, in_dim={in_dim})"
+            );
+            macro_rules! by_b {
+                ($k:ident) => {
+                    match b {
+                        1 => $k::<1>(u_row, sw_row, q8, in_dim, out),
+                        2 => $k::<2>(u_row, sw_row, q8, in_dim, out),
+                        3 => $k::<3>(u_row, sw_row, q8, in_dim, out),
+                        4 => $k::<4>(u_row, sw_row, q8, in_dim, out),
+                        5 => $k::<5>(u_row, sw_row, q8, in_dim, out),
+                        6 => $k::<6>(u_row, sw_row, q8, in_dim, out),
+                        7 => $k::<7>(u_row, sw_row, q8, in_dim, out),
+                        8 => $k::<8>(u_row, sw_row, q8, in_dim, out),
+                        _ => unreachable!(),
+                    }
+                };
+            }
+            match isa {
+                // SAFETY: callers pass only ISAs from `host_q8_isas`; bounds asserted above.
+                Int4Isa::AvxVnni => unsafe { by_b!(proto_tile_pre_avxvnni) },
+                // SAFETY: as above.
+                Int4Isa::Avx2 => unsafe { by_b!(proto_tile_pre_avx2) },
+                other => panic!("proto_tile_pre: {other:?} not prototyped"),
+            }
+        }
+
+        /// `int4_gemm_raw`'s per-tile quantize, verbatim: shared by every
+        /// step so all three time and use the same `Q8Tile`s.
+        fn quantize_tiles(
+            xs: &[f32],
+            rows: usize,
+            in_dim: usize,
+        ) -> (Vec<(usize, usize)>, Vec<Q8Tile>) {
+            let tiles = token_tiles(rows, MAX_TILE_AVX512);
+            let q8s: Vec<Q8Tile> = tiles
+                .par_iter()
+                .map(|&(t0, b)| Q8Tile::quantize(&xs[t0 * in_dim..(t0 + b) * in_dim], in_dim, b))
+                .collect();
+            (tiles, q8s)
+        }
+
+        fn check_shapes(
+            packed: &[u8],
+            scales: &[u8],
+            out_dim: usize,
+            in_dim: usize,
+            xs: &[f32],
+            rows: usize,
+            ys: &[f32],
+        ) {
+            assert!(in_dim > 0 && in_dim.is_multiple_of(INT4_GROUP_SIZE));
+            assert_eq!(packed.len(), out_dim * (in_dim / 2));
+            assert_eq!(scales.len(), out_dim * (in_dim / INT4_GROUP_SIZE) * 2);
+            assert_eq!(xs.len(), rows * in_dim);
+            assert_eq!(ys.len(), rows * out_dim);
+        }
+
+        /// Production `int4_gemm_raw` (its `u4 x s8` path) with the tile
+        /// kernel's ISA forced to `isa`: `rows == 1` goes to `int4_gemv_raw`,
+        /// otherwise the per-tile quantize and `gemm_weights_outer` with
+        /// row_chunk 32, verbatim.
+        #[allow(clippy::too_many_arguments)]
+        pub(super) fn prod_forced(
+            isa: Int4Isa,
+            packed: &[u8],
+            scales: &[u8],
+            out_dim: usize,
+            in_dim: usize,
+            xs: &[f32],
+            rows: usize,
+            ys: &mut [f32],
+            round_bf16: bool,
+        ) {
+            if rows == 0 {
+                return;
+            }
+            if rows == 1 {
+                int4_gemv_raw(packed, scales, out_dim, in_dim, xs, ys, round_bf16);
+                return;
+            }
+            check_shapes(packed, scales, out_dim, in_dim, xs, rows, ys);
+            let ps = in_dim / 2;
+            let ss = (in_dim / INT4_GROUP_SIZE) * 2;
+            let (tiles, q8s) = quantize_tiles(xs, rows, in_dim);
+            gemm_weights_outer(
+                out_dim,
+                rows,
+                &tiles,
+                ROW_CHUNK,
+                ys,
+                round_bf16,
+                |r, ti, acc| {
+                    let p_row = &packed[r * ps..(r + 1) * ps];
+                    let s_row = &scales[r * ss..(r + 1) * ss];
+                    int4_q8_dot_tile_with_isa(isa, p_row, s_row, &q8s[ti], in_dim, acc.len(), acc);
+                },
+            );
+        }
+
+        /// [`prod_forced`] with the weights-outer pass replaced by `mode`'s
+        /// unpack-once driver when there are 2+ token tiles (with 1 tile
+        /// there is nothing to reuse, so it runs production's pass).
+        #[allow(clippy::too_many_arguments)]
+        pub(super) fn proto_gemm(
+            mode: Mode,
+            isa: Int4Isa,
+            packed: &[u8],
+            scales: &[u8],
+            out_dim: usize,
+            in_dim: usize,
+            xs: &[f32],
+            rows: usize,
+            ys: &mut [f32],
+            round_bf16: bool,
+        ) {
+            if rows == 0 {
+                return;
+            }
+            if rows == 1 {
+                int4_gemv_raw(packed, scales, out_dim, in_dim, xs, ys, round_bf16);
+                return;
+            }
+            check_shapes(packed, scales, out_dim, in_dim, xs, rows, ys);
+            let ps = in_dim / 2;
+            let ss = (in_dim / INT4_GROUP_SIZE) * 2;
+            let (tiles, q8s) = quantize_tiles(xs, rows, in_dim);
+            if tiles.len() < 2 {
+                gemm_weights_outer(
+                    out_dim,
+                    rows,
+                    &tiles,
+                    ROW_CHUNK,
+                    ys,
+                    round_bf16,
+                    |r, ti, acc| {
+                        let p_row = &packed[r * ps..(r + 1) * ps];
+                        let s_row = &scales[r * ss..(r + 1) * ss];
+                        int4_q8_dot_tile_with_isa(
+                            isa,
+                            p_row,
+                            s_row,
+                            &q8s[ti],
+                            in_dim,
+                            acc.len(),
+                            acc,
+                        );
+                    },
+                );
+                return;
+            }
+            proto_weights_outer(
+                mode, isa, packed, scales, out_dim, in_dim, rows, &tiles, &q8s, ys, round_bf16,
+            );
+        }
+
+        /// `gemm_weights_outer` (same chunks, scratch layout, rounding and
+        /// copy-out) with each weight row unpacked once per call: per chunk
+        /// up front (`Mode::Chunk`) or per row (`Mode::RowOuter`). Unpack
+        /// buffers are reused per rayon worker job (`for_each_init`).
+        #[allow(clippy::too_many_arguments)]
+        fn proto_weights_outer(
+            mode: Mode,
+            isa: Int4Isa,
+            packed: &[u8],
+            scales: &[u8],
+            out_dim: usize,
+            in_dim: usize,
+            rows: usize,
+            tiles: &[(usize, usize)],
+            q8s: &[Q8Tile],
+            ys: &mut [f32],
+            round_bf16: bool,
+        ) {
+            assert!(matches!(isa, Int4Isa::Avx2 | Int4Isa::AvxVnni));
+            let ng = in_dim / INT4_GROUP_SIZE;
+            let ps = in_dim / 2;
+            let ss = ng * 2;
+            let ub = ng * U_BYTES;
+            let unpack = |r: usize, u: &mut [u8], sw: &mut [f32]| {
+                // SAFETY: AVX2 is part of both allowed ISAs (asserted above),
+                // which callers take from `host_q8_isas`.
+                unsafe {
+                    proto_unpack_row(
+                        &packed[r * ps..(r + 1) * ps],
+                        &scales[r * ss..(r + 1) * ss],
+                        ng,
+                        u,
+                        sw,
+                    )
+                }
+            };
+            let mut scratch = vec![0.0f32; out_dim * rows];
+            scratch
+                .par_chunks_mut(ROW_CHUNK * rows)
+                .enumerate()
+                .for_each_init(
+                    || (Vec::<u8>::new(), Vec::<f32>::new()),
+                    |(ubuf, swbuf), (ci, dst)| {
+                        let r0 = ci * ROW_CHUNK;
+                        let n_here = dst.len() / rows;
+                        let mut acc = [0.0f32; MAX_TILE_AVX512];
+                        match mode {
+                            Mode::Chunk => {
+                                ubuf.resize(n_here * ub, 0);
+                                swbuf.resize(n_here * ng, 0.0);
+                                for off in 0..n_here {
+                                    unpack(
+                                        r0 + off,
+                                        &mut ubuf[off * ub..(off + 1) * ub],
+                                        &mut swbuf[off * ng..(off + 1) * ng],
+                                    );
+                                }
+                                for (ti, &(t0, b)) in tiles.iter().enumerate() {
+                                    for off in 0..n_here {
+                                        proto_tile_pre(
+                                            isa,
+                                            &ubuf[off * ub..(off + 1) * ub],
+                                            &swbuf[off * ng..(off + 1) * ng],
+                                            &q8s[ti],
+                                            in_dim,
+                                            b,
+                                            &mut acc[..b],
+                                        );
+                                        for k in 0..b {
+                                            dst[(t0 + k) * n_here + off] =
+                                                if round_bf16 { to_bf16(acc[k]) } else { acc[k] };
+                                        }
+                                    }
+                                }
+                            }
+                            Mode::RowOuter => {
+                                ubuf.resize(ub, 0);
+                                swbuf.resize(ng, 0.0);
+                                for off in 0..n_here {
+                                    unpack(r0 + off, &mut ubuf[..ub], &mut swbuf[..ng]);
+                                    for (ti, &(t0, b)) in tiles.iter().enumerate() {
+                                        proto_tile_pre(
+                                            isa,
+                                            &ubuf[..ub],
+                                            &swbuf[..ng],
+                                            &q8s[ti],
+                                            in_dim,
+                                            b,
+                                            &mut acc[..b],
+                                        );
+                                        for k in 0..b {
+                                            dst[(t0 + k) * n_here + off] =
+                                                if round_bf16 { to_bf16(acc[k]) } else { acc[k] };
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                );
+            let n_chunks = out_dim.div_ceil(ROW_CHUNK);
+            ys.par_chunks_mut(out_dim)
+                .enumerate()
+                .for_each(|(t, y_row)| {
+                    for ci in 0..n_chunks {
+                        let r0 = ci * ROW_CHUNK;
+                        let n_here = ROW_CHUNK.min(out_dim - r0);
+                        let src = &scratch[r0 * rows + t * n_here..r0 * rows + (t + 1) * n_here];
+                        y_row[r0..r0 + n_here].copy_from_slice(src);
+                    }
+                });
+        }
+
+        /// `Int4Isa` has no `PartialEq` (and production stays untouched).
+        fn same_isa(a: Int4Isa, b: Int4Isa) -> bool {
+            std::mem::discriminant(&a) == std::mem::discriminant(&b)
+        }
+
+        /// The prototyped ISAs this host has (AVX2, AVX-VNNI).
+        fn proto_isas() -> Vec<Int4Isa> {
+            host_q8_isas()
+                .into_iter()
+                .filter(|i| matches!(i, Int4Isa::Avx2 | Int4Isa::AvxVnni))
+                .collect()
+        }
+
+        /// Random int4 weights with some all-zero groups and some zero or
+        /// large (~1e4) bf16 scales.
+        fn weights(rng: &mut Lcg, out_dim: usize, in_dim: usize) -> (Vec<u8>, Vec<u8>) {
+            let ng = in_dim / INT4_GROUP_SIZE;
+            let mut packed = rng.bytes(out_dim * in_dim / 2);
+            let mut scales = rng.scales(out_dim * ng);
+            for i in 0..out_dim * ng {
+                match rng.next_u64() % 23 {
+                    0 => packed[i * 16..(i + 1) * 16].fill(0),
+                    1 => scales[i * 2..i * 2 + 2].copy_from_slice(&bf16::ZERO.to_le_bytes()),
+                    2 => {
+                        let s = bf16::from_f32(1.0e4 * rng.unit());
+                        scales[i * 2..i * 2 + 2].copy_from_slice(&s.to_le_bytes());
+                    }
+                    _ => {}
+                }
+            }
+            (packed, scales)
+        }
+
+        /// [`Lcg::activations`] (magnitudes 1e-3..1e5 plus a 3e6 spike) with
+        /// some all-zero 32-groups.
+        fn inputs(rng: &mut Lcg, rows: usize, in_dim: usize) -> Vec<f32> {
+            let mut xs = rng.activations(rows * in_dim);
+            for grp in xs.chunks_mut(INT4_GROUP_SIZE) {
+                if rng.next_u64().is_multiple_of(13) {
+                    grp.fill(0.0);
+                }
+            }
+            xs
+        }
+
+        pub(super) fn check_bitwise() {
+            let isas = proto_isas();
+            if isas.is_empty() {
+                eprintln!(
+                    "proto_unpack_reuse_matches_production_bitwise: skipped (no AVX2+FMA on this host)"
+                );
+                return;
+            }
+            let detected = detect_int4_isa();
+            let q8 = q8_path_active();
+            let mut rng = Lcg(0x7265_7573_655f_7031);
+            let mut checked = 0usize;
+            for (out_dim, in_dim) in [(512usize, 2048usize), (2048, 512), (256, 2048)] {
+                let (packed, scales) = weights(&mut rng, out_dim, in_dim);
+                for rows in [1usize, 7, 8, 9, 16, 17, 33, 100] {
+                    let xs = inputs(&mut rng, rows, in_dim);
+                    let n = rows * out_dim;
+                    for round in [false, true] {
+                        for &isa in &isas {
+                            let ctx = format!(
+                                "isa={isa:?} out={out_dim} in={in_dim} rows={rows} round={round}"
+                            );
+                            let mut want = vec![f32::NAN; n];
+                            prod_forced(
+                                isa, &packed, &scales, out_dim, in_dim, &xs, rows, &mut want, round,
+                            );
+                            if q8 && same_isa(isa, detected) {
+                                let mut real = vec![f32::NAN; n];
+                                int4_gemm_raw(
+                                    &packed, &scales, out_dim, in_dim, &xs, rows, &mut real, round,
+                                );
+                                assert_eq!(bits_of(&real), bits_of(&want), "prod_forced: {ctx}");
+                            }
+                            for mode in [Mode::Chunk, Mode::RowOuter] {
+                                let mut got = vec![f32::NAN; n];
+                                proto_gemm(
+                                    mode, isa, &packed, &scales, out_dim, in_dim, &xs, rows,
+                                    &mut got, round,
+                                );
+                                assert_eq!(bits_of(&got), bits_of(&want), "{mode:?}: {ctx}");
+                                checked += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            eprintln!(
+                "proto_unpack_reuse_matches_production_bitwise: {checked} cases bit-identical, isas={isas:?} detected={detected:?} q8_path_active={q8}"
+            );
+        }
+
+        pub(super) fn bench() {
+            use crate::qwen4::moe::tests::{bench_pin_mask, bench_pool};
+            use std::hint::black_box;
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            use std::sync::Arc;
+            use std::time::Instant;
+
+            const REPS: usize = 3;
+            let isas = proto_isas();
+            let Some(&isa) = isas
+                .iter()
+                .find(|i| matches!(i, Int4Isa::AvxVnni))
+                .or(isas.first())
+            else {
+                println!("REUSE_BENCH skipped: no AVX2+FMA on this host");
+                return;
+            };
+            let detected = detect_int4_isa();
+            let real_prod = q8_path_active() && same_isa(isa, detected);
+
+            let (fast, why) = bench_pin_mask();
+            let first = fast.map(|m| m & m.wrapping_neg());
+            let pinned = Arc::new(AtomicUsize::new(0));
+            let pool = bench_pool(1, first, &pinned);
+            println!(
+                "REUSE_BENCH pin={} mask={} fast_mask={} reason={why} pinned_workers={}/1",
+                if first.is_some() { "applied" } else { "none" },
+                first.map_or("none".to_string(), |m| format!("{m:#x}")),
+                fast.map_or("none".to_string(), |m| format!("{m:#x}")),
+                pinned.load(Ordering::Relaxed),
+            );
+            println!(
+                "REUSE_BENCH isa={isa:?} detected={detected:?} prod_is_int4_gemm_raw={real_prod} row_chunk={ROW_CHUNK} reps={REPS}"
+            );
+
+            let mut rng = Lcg(0x7265_7573_655f_6265);
+            // (shape, out, in, row counts, distinct matrices, calls per layer)
+            type Case = (&'static str, usize, usize, &'static [usize], usize, usize);
+            let cases: [Case; 3] = [
+                ("w1", 512, 2048, &[8, 17, 33], 64, 256),
+                ("w2", 2048, 512, &[8, 17, 33], 64, 256),
+                ("proj", 2048, 2048, &[547], 8, 8),
+            ];
+            for (shape, out_dim, in_dim, row_set, mats_n, calls) in cases {
+                let mats: Vec<(Vec<u8>, Vec<u8>)> = (0..mats_n)
+                    .map(|_| {
+                        let ng = in_dim / INT4_GROUP_SIZE;
+                        let packed = rng.bytes(out_dim * in_dim / 2);
+                        let scales: Vec<u8> = (0..out_dim * ng)
+                            .flat_map(|_| bf16::from_f32(rng.unit() * 0.01).to_le_bytes())
+                            .collect();
+                        (packed, scales)
+                    })
+                    .collect();
+                for &rows in row_set {
+                    let n = rows * out_dim;
+                    let xs: Vec<Vec<f32>> = (0..mats_n)
+                        .map(|_| (0..rows * in_dim).map(|_| rng.unit()).collect())
+                        .collect();
+                    type Step = (&'static str, Option<Mode>);
+                    let steps: [Step; 3] = [
+                        ("prod", None),
+                        ("proto_chunk", Some(Mode::Chunk)),
+                        ("proto_rowouter", Some(Mode::RowOuter)),
+                    ];
+                    let run = |step: Option<Mode>, j: usize, out: &mut [f32]| {
+                        let (packed, scales) = &mats[j];
+                        match step {
+                            None if real_prod => int4_gemm_raw(
+                                packed, scales, out_dim, in_dim, &xs[j], rows, out, true,
+                            ),
+                            None => prod_forced(
+                                isa, packed, scales, out_dim, in_dim, &xs[j], rows, out, true,
+                            ),
+                            Some(mode) => proto_gemm(
+                                mode, isa, packed, scales, out_dim, in_dim, &xs[j], rows, out, true,
+                            ),
+                        }
+                    };
+                    let mut res: Vec<(&str, f64)> = Vec::new();
+                    pool.install(|| {
+                        // Bitwise check once per case, inside the bench pool.
+                        let outs: Vec<Vec<u32>> = steps
+                            .iter()
+                            .map(|&(_, m)| {
+                                let mut y = vec![f32::NAN; n];
+                                run(m, 0, &mut y);
+                                bits_of(&y)
+                            })
+                            .collect();
+                        for (i, &(name, _)) in steps.iter().enumerate().skip(1) {
+                            assert_eq!(outs[i], outs[0], "{name} vs prod: {shape} rows={rows}");
+                        }
+                        for &(name, m) in &steps {
+                            let ms = (0..REPS)
+                                .map(|_| {
+                                    let t = Instant::now();
+                                    for i in 0..calls {
+                                        let mut out = vec![0.0f32; n];
+                                        run(m, i % mats_n, &mut out);
+                                        black_box(&out);
+                                    }
+                                    t.elapsed().as_secs_f64() * 1e3
+                                })
+                                .fold(f64::INFINITY, f64::min);
+                            res.push((name, ms));
+                        }
+                    });
+                    for &(step, ms) in &res {
+                        println!(
+                            "REUSE_BENCH isa={isa:?} shape={shape} out={out_dim} in={in_dim} rows={rows} step={step} ms={ms:.2} per_call_us={:.2}",
+                            ms * 1e3 / calls as f64
+                        );
+                    }
+                    let get = |name: &str| res.iter().find(|(s, _)| *s == name).unwrap().1;
+                    println!(
+                        "REUSE_BENCH isa={isa:?} shape={shape} out={out_dim} in={in_dim} rows={rows} step=derived speedup_chunk={:.3} speedup_rowouter={:.3}",
+                        get("prod") / get("proto_chunk"),
+                        get("prod") / get("proto_rowouter"),
+                    );
+                }
+            }
+        }
+    }
 }
