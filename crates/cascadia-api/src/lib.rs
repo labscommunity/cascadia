@@ -14188,6 +14188,28 @@ level={{ effort_map[eff] }}";
         assert!(!dropped);
     }
 
+    /// sycl-llama sends the tool calls of an answer llama-server has ended on
+    /// the final chunk, with the tokens they took: past the window it still
+    /// goes out whole, with the child's finish reason and total.
+    #[tokio::test]
+    async fn window_guard_keeps_the_tool_calls_of_a_finished_sycl_llama_answer() {
+        for reason in [FinishReason::Stop, FinishReason::Length] {
+            let chunks = vec![
+                Chunk::token("t", 0, "Let me check.")
+                    .with_n_tokens(10)
+                    .with_prompt_tokens(300),
+                Chunk::final_marker("t", "<tool_call>a</tool_call><tool_call>b</tool_call>")
+                    .with_n_tokens(140)
+                    .with_finish_reason(reason)
+                    .with_prompt_tokens(300)
+                    .with_completion_tokens(150),
+            ];
+            let (out, dropped, _) = run_guard(chunks.clone(), Some(400)).await;
+            assert_eq!(out, chunks);
+            assert!(!dropped);
+        }
+    }
+
     #[tokio::test]
     async fn window_guard_without_a_prompt_count_ends_when_the_answer_fills_the_window() {
         let (out, dropped, _) = run_guard(tokens(10), Some(4)).await;

@@ -1362,20 +1362,18 @@ impl LlamaCppEngine {
             }
             // Clean EOF without a [DONE] line: deliver a pending final so
             // finish_reason/usage still reach the caller.
+            if !st.sent_final && st.finish_reason.is_some() {
+                let c = st.final_chunk(&tid);
+                send(Ok((tid.clone(), c)));
+            }
+            // Cut off before its finish_reason: there is no final chunk, so
+            // any assembled calls go out alone, ahead of the stream error.
             for block in st.tool_call_blocks() {
                 let n = st.take_uncounted();
                 send(Ok((
                     tid.clone(),
                     Chunk::token(tid.clone(), st.token_id, block).with_n_tokens(n),
                 )));
-            }
-            if !st.sent_final && st.finish_reason.is_some() {
-                let mut c = Chunk::final_marker(tid.clone(), "").with_n_tokens(0);
-                c.token_id = st.token_id;
-                c.finish_reason = st.finish_reason;
-                c.prompt_tokens = st.prompt_tokens.or(st.timings_prompt_tokens);
-                c.completion_tokens = st.completion_tokens.or(st.predicted_tokens);
-                send(Ok((tid.clone(), c)));
             }
         });
     }
@@ -1555,6 +1553,26 @@ impl SseState {
             })
             .collect()
     }
+
+    /// The final chunk of a complete answer. Any assembled tool calls are
+    /// its text, so the API's tool-call machinery sees them in-order, and it
+    /// carries the tokens they took. Sent ahead of it on a chunk of their
+    /// own, those tokens could reach the API's context window, and its cut
+    /// there would drop the later calls and the real finish reason.
+    fn final_chunk(&mut self, tid: &TaskId) -> Chunk {
+        let calls = self.tool_call_blocks().concat();
+        let n = if calls.is_empty() {
+            0
+        } else {
+            self.take_uncounted()
+        };
+        let mut c = Chunk::final_marker(tid.clone(), calls).with_n_tokens(n);
+        c.token_id = self.token_id;
+        c.finish_reason = self.finish_reason;
+        c.prompt_tokens = self.prompt_tokens.or(self.timings_prompt_tokens);
+        c.completion_tokens = self.completion_tokens.or(self.predicted_tokens);
+        c
+    }
 }
 
 /// Parse one SSE `data: ...` line; returns false when the stream is
@@ -1570,20 +1588,7 @@ fn handle_sse_line(
         return true;
     };
     if data.trim() == "[DONE]" {
-        // Emit any assembled tool calls as text just before the final
-        // chunk so the API's tool-call machinery sees them in-order.
-        for block in st.tool_call_blocks() {
-            let n = st.take_uncounted();
-            send(Ok((
-                tid.clone(),
-                Chunk::token(tid.clone(), st.token_id, block).with_n_tokens(n),
-            )));
-        }
-        let mut c = Chunk::final_marker(tid.clone(), "").with_n_tokens(0);
-        c.token_id = st.token_id;
-        c.finish_reason = st.finish_reason;
-        c.prompt_tokens = st.prompt_tokens.or(st.timings_prompt_tokens);
-        c.completion_tokens = st.completion_tokens.or(st.predicted_tokens);
+        let c = st.final_chunk(tid);
         st.sent_final = true;
         send(Ok((tid.clone(), c)));
         return false;
@@ -1947,7 +1952,7 @@ mod tests {
     }
 
     #[test]
-    fn sse_tool_call_fragments_emit_hermes_block_before_final() {
+    fn sse_tool_call_fragments_emit_hermes_block_on_the_final() {
         let tid = "t1".to_string();
         let mut st = SseState::default();
         // fragmented delta.tool_calls, the way llama-server streams them
@@ -1968,13 +1973,12 @@ mod tests {
         );
         let (_go, out) = collect("data: [DONE]", &tid, &mut st);
         let chunks: Vec<Chunk> = out.into_iter().map(|r| r.unwrap().1).collect();
-        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks.len(), 1);
         assert_eq!(
             chunks[0].text,
             r#"<tool_call>{"arguments":{"city":"Paris"},"name":"get_weather"}</tool_call>"#
         );
-        assert!(!chunks[0].is_final);
-        assert!(chunks[1].is_final);
+        assert!(chunks[0].is_final);
         // unparseable arguments still surface as a string
         let tid2 = "t2".to_string();
         let mut st2 = SseState::default();
@@ -2162,9 +2166,9 @@ mod tests {
             "no total is invented before successful completion"
         );
         let (_, out) = collect("data: [DONE]", &tid, &mut st);
-        assert_eq!(out.len(), 2);
+        assert_eq!(out.len(), 1);
         assert!(out[0].as_ref().unwrap().1.text.contains("get_weather"));
-        assert_eq!(out[1].as_ref().unwrap().1.prompt_tokens, Some(10));
+        assert_eq!(out[0].as_ref().unwrap().1.prompt_tokens, Some(10));
         for (_, chunk) in out.into_iter().map(Result::unwrap) {
             chunk.accumulate_tokens(&mut total);
         }
@@ -2880,6 +2884,73 @@ mod unix_tests {
         last.accumulate_tokens(&mut count);
         assert_eq!(count, 6, "the final total replaces, never adds");
         server.join().unwrap();
+    }
+
+    /// Tool calls reach the API when llama-server has ended the answer, so
+    /// they and the tokens they took ride the final chunk: on a chunk of its
+    /// own, a call could make the API's context-window cut end the answer
+    /// there, without the calls after it and the real finish reason. The
+    /// total stays what llama-server reports, with a `[DONE]` line and
+    /// without one.
+    #[test]
+    fn engine_sends_whole_tool_calls_on_the_final_chunk() {
+        for (done, finish, want) in [
+            (true, "tool_calls", FinishReason::Stop),
+            (true, "length", FinishReason::Length),
+            (false, "tool_calls", FinishReason::Stop),
+            (false, "length", FinishReason::Length),
+        ] {
+            let (port, server) = mock_server(move |_req, s| {
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+                s.write_all(head.as_bytes()).unwrap();
+                let event = |delta: serde_json::Value, n: u32, finish: Option<&str>| {
+                    let v = serde_json::json!({
+                        "choices": [{"delta": delta, "finish_reason": finish}],
+                        "timings": {"prompt_n": 300, "predicted_n": n}});
+                    format!("data: {v}\n")
+                };
+                let call = |i: u32, city: &str| {
+                    let args = serde_json::json!({ "city": city }).to_string();
+                    serde_json::json!({"tool_calls": [{"index": i,
+                        "function": {"name": "get_weather", "arguments": args}}]})
+                };
+                let mut events = vec![
+                    event(serde_json::json!({"content": "Let me check."}), 10, None),
+                    event(call(0, "Paris"), 75, None),
+                    event(call(1, "Rome"), 150, None),
+                    event(serde_json::json!({}), 150, Some(finish)),
+                ];
+                if done {
+                    events.push("data: [DONE]\n".into());
+                }
+                for p in events {
+                    s.write_all(chunked(&p).as_bytes()).unwrap();
+                }
+                s.write_all(b"0\r\n\r\n").unwrap();
+            });
+            let mut engine = test_engine(port);
+            engine.submit(chat_task()).unwrap();
+            let chunks: Vec<Chunk> = drain(&mut engine)
+                .into_iter()
+                .map(|(_, c)| c)
+                .filter(|c| !c.is_progress())
+                .collect();
+            let case = format!("done={done} {finish}: {chunks:?}");
+            let counts: Vec<u32> = chunks.iter().map(Chunk::token_count).collect();
+            assert_eq!(counts, [10, 140], "{case}");
+            let last = &chunks[1];
+            assert!(last.is_final, "{case}");
+            assert!(
+                last.text.contains("Paris") && last.text.contains("Rome"),
+                "{case}"
+            );
+            assert_eq!(last.finish_reason, Some(want), "{case}");
+            assert_eq!(last.prompt_tokens, Some(300), "{case}");
+            let mut total = 0;
+            chunks.iter().for_each(|c| c.accumulate_tokens(&mut total));
+            assert_eq!(total, 150, "{case}");
+            server.join().unwrap();
+        }
     }
 
     /// A temperature nobody set (no request value, flag or model file; a
