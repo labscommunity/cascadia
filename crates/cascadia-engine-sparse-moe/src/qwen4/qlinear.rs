@@ -434,6 +434,19 @@ struct Q8Tile {
     ng: usize,
 }
 
+/// `v.round().clamp(-127.0, 127.0) as i8`, bit-identical for every f32
+/// (NaN gives 0, as `NaN as i8` does), without the `.round()`: baseline
+/// x86-64 (SSE2, no `roundss`) has no round instruction, so `.round()` is a
+/// libm `roundf` call per value. Clamp first so `as i32` is exact, then
+/// round half away from zero from the exact fractional part.
+#[inline(always)]
+fn q8_round(v: f32) -> i8 {
+    let c = v.clamp(-127.0, 127.0);
+    let t = c as i32;
+    let f = c - t as f32;
+    (t + (f >= 0.5) as i32 - (f <= -0.5) as i32) as i8
+}
+
 /// Per-32-group Q8 quantization of ONE token row `xk` (`in_dim` values) into
 /// `qk` (`in_dim` int8, even/odd packed per group), `sk` (`ng` scales) and
 /// `bk` (`ng` values of `8 * sum(qk_group) * s`). The single definition both
@@ -458,8 +471,8 @@ fn q8_quantize_row(xk: &[f32], qk: &mut [i8], sk: &mut [f32], bk: &mut [f32]) {
         let mut sum_q = 0i32;
         // Pack 16 even cols then 16 odd cols so low/high nibbles align directly.
         for i in 0..16 {
-            let qe = (xk[base + 2 * i] * inv_s).round().clamp(-127.0, 127.0) as i8;
-            let qo = (xk[base + 2 * i + 1] * inv_s).round().clamp(-127.0, 127.0) as i8;
+            let qe = q8_round(xk[base + 2 * i] * inv_s);
+            let qo = q8_round(xk[base + 2 * i + 1] * inv_s);
             qk[base + i] = qe;
             qk[base + 16 + i] = qo;
             sum_q += (qe as i32) + (qo as i32);
@@ -3087,6 +3100,27 @@ mod tests {
         (qx, sx, bias_scaled)
     }
 
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        ignore = "walks all 2^32 f32 bit patterns; run with --release"
+    )]
+    fn q8_round_matches_round_clamp_for_every_f32() {
+        const CHUNK: u64 = 1 << 20;
+        let first_mismatch = (0..(1u64 << 32) / CHUNK)
+            .into_par_iter()
+            .filter_map(|c| {
+                (c * CHUNK..(c + 1) * CHUNK).map(|x| x as u32).find(|&x| {
+                    let v = f32::from_bits(x);
+                    q8_round(v) != v.round().clamp(-127.0, 127.0) as i8
+                })
+            })
+            .min();
+        if let Some(x) = first_mismatch {
+            panic!("q8_round differs from round+clamp for f32 bits {x:#010x} (first mismatch)");
+        }
+    }
+
     /// Distinct indices into `0..pool`, `n` of them, unsorted and with gaps.
     fn scattered_rows(rng: &mut Lcg, pool: usize, n: usize) -> Vec<usize> {
         assert!(n <= pool);
@@ -3491,7 +3525,10 @@ mod tests {
     /// - `full`: `int4_gemm_raw` with a fresh zeroed output, as the MoE calls
     ///   it (and `full_q8rows`: `int4_gemm_raw_q8rows` on pre-quantized rows,
     ///   w1 only, as the MoE calls w1/w3; `gather` is its tile build alone).
-    /// - `quantize`: the `Q8Tile` per token tile that `int4_gemm_raw` builds.
+    /// - `quantize`: the `Q8Tile` per token tile that `int4_gemm_raw` builds;
+    ///   `quantize_old`: the same per-tile quantize through the frozen copy
+    ///   with the old `.round()` (a libm `roundf` call per value on baseline
+    ///   x86-64; it skips `Q8Tile`'s group-major copies), so one run shows both.
     /// - `kernel_only`: every (row chunk, tile, row) tile-kernel call of the
     ///   driver, results only given to `black_box`.
     /// - `kernel_round`: the same plus `to_bf16` on each result (no store);
@@ -3721,6 +3758,23 @@ mod tests {
                                     .par_iter()
                                     .map(|&(t0, b)| {
                                         Q8Tile::quantize(
+                                            &x[t0 * in_dim..(t0 + b) * in_dim],
+                                            in_dim,
+                                            b,
+                                        )
+                                    })
+                                    .collect();
+                                black_box(&t);
+                            }),
+                        ));
+                        res.push((
+                            "quantize_old",
+                            layer_ms(&mut |i| {
+                                let x = &xs[i % MATS];
+                                let t: Vec<(Vec<i8>, Vec<f32>, Vec<f32>)> = tiles
+                                    .par_iter()
+                                    .map(|&(t0, b)| {
+                                        frozen_q8_tile_quantize(
                                             &x[t0 * in_dim..(t0 + b) * in_dim],
                                             in_dim,
                                             b,
