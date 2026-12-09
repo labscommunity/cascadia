@@ -30,6 +30,11 @@ use tracing::{info, warn};
 /// misbehaving engine.
 const MAX_CONSECUTIVE_EMPTY_STEPS: usize = 3;
 
+/// How the reason starts when the runner fails a healthy stream because the
+/// engine keeps re-failing another task: an engine malfunction, whatever the
+/// error it re-emits.
+pub const ENGINE_WEDGED: &str = "engine wedged";
+
 /// Delay before a stream that only advanced another task polls again. Long
 /// enough to let a busy runtime worker park and drive timers and I/O; short
 /// relative to an engine step.
@@ -1163,7 +1168,7 @@ impl Stream for ChunkStream {
                                 MAX_CONSECUTIVE_EMPTY_STEPS
                             );
                             return this.fail_stream(format!(
-                                "engine wedged re-failing task {failed} for {} consecutive steps: {e}",
+                                "{ENGINE_WEDGED} re-failing task {failed} for {} consecutive steps: {e}",
                                 MAX_CONSECUTIVE_EMPTY_STEPS
                             ));
                         }

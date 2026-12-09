@@ -896,11 +896,23 @@ struct PreEngineFailure;
 #[derive(Clone, Copy)]
 struct PlannedPause;
 
+/// Marks a 503 from a pipeline stage's structured-output decline
+/// ([`is_stage_decline`]: a later stage that can't apply masks, is still
+/// answering an earlier step, or failed this step), so
+/// [`track_pipeline_health`] does not read it as the pipeline failing
+/// (a decline inside another failure is not one: [`is_own_decline`]). The
+/// pipeline is alive and serving plain requests; it can't serve this JSON
+/// step now. Marking the worker unready would pull a node whose plain
+/// traffic works from a load balancer gating on `/health`.
+#[derive(Clone, Copy)]
+struct StageDecline;
+
 /// Response middleware: for completion routes, flip `AppState.ready` from the
 /// response status (5xx → not ready, 2xx → ready) so `/health` reflects whether
 /// the pipeline is actually serving. Non-completion routes don't touch it.
-/// 5xx responses tagged [`PreEngineFailure`] are excluded — they say nothing
-/// about the pipeline.
+/// 5xx responses tagged [`PreEngineFailure`], [`PlannedPause`] or
+/// [`StageDecline`] are excluded — they say nothing about the pipeline
+/// failing.
 async fn track_pipeline_health(
     axum::extract::State(state): axum::extract::State<AppState>,
     req: axum::extract::Request,
@@ -914,6 +926,7 @@ async fn track_pipeline_health(
         if s.is_server_error()
             && resp.extensions().get::<PreEngineFailure>().is_none()
             && resp.extensions().get::<PlannedPause>().is_none()
+            && resp.extensions().get::<StageDecline>().is_none()
         {
             state.ready.store(false, Ordering::Relaxed);
         } else if s.is_success() {
@@ -4215,6 +4228,16 @@ fn client_reason(reason: &str) -> &str {
     text
 }
 
+/// Whether a decline's text is the decline itself, once its error wrappers
+/// are off ([`client_reason`]), rather than another failure that carries
+/// one: the runner's [`cascadia_runner::ENGINE_WEDGED`], when it fails a
+/// healthy stream because the engine keeps re-failing another task, is an
+/// engine malfunction whatever the error it re-emits. Only a decline itself
+/// is tagged [`StageDecline`].
+fn is_own_decline(reason: &str) -> bool {
+    !client_reason(reason).starts_with(cascadia_runner::ENGINE_WEDGED)
+}
+
 /// The `type` of a stream's error event for a failed task: the streamed
 /// counterpart of [`failed_task_response`]'s 400 versus 503.
 fn stream_error_type(chunk: &cascadia_types::Chunk) -> &'static str {
@@ -4247,6 +4270,9 @@ fn failed_task_response(
         .into_response();
     if reason == cascadia_engine::PIPELINE_REBUILD_INTERRUPTED {
         resp.extensions_mut().insert(PlannedPause);
+    }
+    if !invalid_request && is_stage_decline(reason) && is_own_decline(reason) {
+        resp.extensions_mut().insert(StageDecline);
     }
     resp
 }
@@ -4328,6 +4354,9 @@ fn engine_error_response(err: cascadia_engine::EngineError) -> axum::response::R
         .into_response();
     if planned {
         resp.extensions_mut().insert(PlannedPause);
+    }
+    if decline && is_own_decline(&reason) {
+        resp.extensions_mut().insert(StageDecline);
     }
     resp
 }
@@ -7445,6 +7474,9 @@ mod tests {
         pending: Option<cascadia_types::TaskId>,
         /// The refusal it raises.
         error: fn() -> cascadia_engine::EngineError,
+        /// The failed task's reason, when it is not the refusal's own text
+        /// (the runner's words around one, say).
+        reason: Option<fn() -> String>,
     }
 
     fn upgrade_error() -> cascadia_engine::EngineError {
@@ -7468,14 +7500,22 @@ mod tests {
                 .pending
                 .take()
                 .map(|id| {
-                    let c = Chunk::error(id.clone(), (self.error)().to_string());
+                    let reason = match self.reason {
+                        Some(reason) => reason(),
+                        None => (self.error)().to_string(),
+                    };
+                    let c = Chunk::error(id.clone(), reason);
                     vec![(id, c)]
                 })
                 .unwrap_or_default())
         }
     }
 
-    struct UpgradeBuilder(bool, fn() -> cascadia_engine::EngineError);
+    struct UpgradeBuilder(
+        bool,
+        fn() -> cascadia_engine::EngineError,
+        Option<fn() -> String>,
+    );
 
     #[::async_trait::async_trait]
     impl cascadia_engine::Builder for UpgradeBuilder {
@@ -7495,6 +7535,7 @@ mod tests {
                 at_submit: self.0,
                 pending: None,
                 error: self.1,
+                reason: self.2,
             }))
         }
     }
@@ -7614,7 +7655,15 @@ mod tests {
     ];
 
     async fn decline_app(at_submit: bool, error: fn() -> cascadia_engine::EngineError) -> Router {
-        let runner = Runner::new(Box::new(UpgradeBuilder(at_submit, error)));
+        decline_reason_app(at_submit, error, None).await
+    }
+
+    async fn decline_reason_app(
+        at_submit: bool,
+        error: fn() -> cascadia_engine::EngineError,
+        reason: Option<fn() -> String>,
+    ) -> Router {
+        let runner = Runner::new(Box::new(UpgradeBuilder(at_submit, error, reason)));
         runner
             .start(
                 PeerLayout::single_stage(),
@@ -7746,6 +7795,129 @@ mod tests {
                 assert_eq!(event["error"]["type"], "engine_error", "{body}");
             }
         }
+    }
+
+    fn generic_backend_error() -> cascadia_engine::EngineError {
+        cascadia_engine::EngineError::Backend("x".into())
+    }
+
+    /// The status of each completion request a stage decline's engine
+    /// answers, then whether `/health` is still ready: non-stream and
+    /// streamed, refused at submit and failed as a task.
+    async fn health_after_declines(
+        error: fn() -> cascadia_engine::EngineError,
+    ) -> (Vec<StatusCode>, StatusCode) {
+        let msgs = serde_json::json!([{"role": "user", "content": "hi"}]);
+        let mut statuses = Vec::new();
+        let mut health = StatusCode::OK;
+        for at_submit in [true, false] {
+            let app = decline_app(at_submit, error).await;
+            for stream in [false, true] {
+                for (uri, payload) in [
+                    (
+                        "/v1/chat/completions",
+                        serde_json::json!({"model": "mock-model", "stream": stream,
+                            "messages": msgs}),
+                    ),
+                    (
+                        "/v1/completions",
+                        serde_json::json!({"model": "mock-model", "stream": stream,
+                            "prompt": "hi"}),
+                    ),
+                ] {
+                    let resp = app
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .method("POST")
+                                .uri(uri)
+                                .header("content-type", "application/json")
+                                .body(Body::from(payload.to_string()))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    statuses.push(resp.status());
+                    let _ = to_bytes(resp.into_body(), 65536).await.unwrap();
+                }
+            }
+            let now = app
+                .oneshot(
+                    Request::builder()
+                        .uri("/health")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status();
+            if now != StatusCode::OK {
+                health = now;
+            }
+        }
+        (statuses, health)
+    }
+
+    /// A stage's decline (upgrade every stage, still answering, step failed)
+    /// says the pipeline is alive and serving plain requests: it leaves
+    /// `/health` ready on every path that answers it with a 503 — non-stream
+    /// or streamed refused at submit, and a non-stream task failed with it —
+    /// so a load balancer keeps a node whose plain traffic works. Any other
+    /// engine 5xx still marks the worker degraded.
+    #[tokio::test]
+    async fn a_stage_decline_leaves_health_ready() {
+        for (error, _) in DECLINES {
+            let (statuses, health) = health_after_declines(error).await;
+            assert!(
+                statuses.contains(&StatusCode::SERVICE_UNAVAILABLE),
+                "{statuses:?}"
+            );
+            assert_eq!(health, StatusCode::OK, "{}: {statuses:?}", error());
+        }
+        let (statuses, health) = health_after_declines(generic_backend_error).await;
+        assert!(
+            statuses.contains(&StatusCode::INTERNAL_SERVER_ERROR),
+            "{statuses:?}"
+        );
+        assert_eq!(health, StatusCode::SERVICE_UNAVAILABLE, "{statuses:?}");
+    }
+
+    /// The runner's words when the engine keeps re-failing another task with
+    /// a decline and it fails a healthy stream to get out (cascadia-runner).
+    fn wedged_on_a_decline() -> String {
+        format!(
+            "engine wedged re-failing task chatcmpl-9 for 8 consecutive steps: {}",
+            still_answering_task_error()
+        )
+    }
+
+    /// A wedged engine is a malfunction even when the failure it keeps
+    /// re-emitting is a stage's decline: the client gets a 503 with the whole
+    /// text, and `/health` goes degraded, as for any other wedge.
+    #[tokio::test]
+    async fn a_wedge_on_a_decline_degrades_health() {
+        let app = decline_reason_app(false, still_answering_error, Some(wedged_on_a_decline)).await;
+        let (status, body) = post_chat(
+            app.clone(),
+            serde_json::json!({
+                "model": "mock-model",
+                "messages": [{"role": "user", "content": "hi"}],
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(body["error"], wedged_on_a_decline().as_str(), "{body}");
+        let health = app
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(health, StatusCode::SERVICE_UNAVAILABLE);
     }
 
     /// A decline inside another failure keeps that failure's words: the
