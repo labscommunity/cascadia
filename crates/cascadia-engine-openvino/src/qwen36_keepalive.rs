@@ -342,13 +342,13 @@ impl Drop for KeepAlive {
 mod tests {
     use super::*;
 
+    /// The values that do not parse are only in the log test below. A call on this thread, which
+    /// has no subscriber, can turn the warning off for the whole process.
     #[test]
     fn env_value_parses_positive_millis_only() {
         assert_eq!(parse_keepalive_ms(None), None);
         assert_eq!(parse_keepalive_ms(Some("")), None);
         assert_eq!(parse_keepalive_ms(Some("0")), None);
-        assert_eq!(parse_keepalive_ms(Some("x")), None);
-        assert_eq!(parse_keepalive_ms(Some("-5")), None);
         assert_eq!(
             parse_keepalive_ms(Some(" 5 ")),
             Some(Duration::from_millis(5))
@@ -384,21 +384,22 @@ mod tests {
     fn env_value_that_does_not_parse_is_logged() {
         let warnings = |raw: Option<&str>| {
             let lines = Arc::new(Mutex::new(Vec::new()));
-            tracing::subscriber::with_default(Capture(Arc::clone(&lines)), || {
+            let period = tracing::subscriber::with_default(Capture(Arc::clone(&lines)), || {
                 parse_keepalive_ms(raw)
             });
             let lines = lines.lock().unwrap().clone();
-            lines
+            (period, lines)
         };
-        for raw in ["2ms", "-5"] {
-            let lines = warnings(Some(raw));
+        for raw in ["2ms", "-5", "x"] {
+            let (period, lines) = warnings(Some(raw));
+            assert_eq!(period, None, "{raw}");
             assert_eq!(lines.len(), 1, "{raw}: {lines:?}");
             assert!(lines[0].starts_with("WARN"), "{lines:?}");
             assert!(lines[0].contains(KEEPALIVE_ENV), "{lines:?}");
             assert!(lines[0].contains(&format!("value={raw}")), "{lines:?}");
         }
         for raw in [None, Some(""), Some(" "), Some("0"), Some(" 5 ")] {
-            assert_eq!(warnings(raw), Vec::<String>::new(), "{raw:?}");
+            assert_eq!(warnings(raw).1, Vec::<String>::new(), "{raw:?}");
         }
     }
 
