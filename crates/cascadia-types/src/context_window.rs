@@ -1,6 +1,11 @@
-//! A model's context window from its Hugging Face `config.json`, read one way
-//! for every caller: the engines' prompt check refuses prompts past it, and the
-//! API sizes default answers and ends streams at it, so the two never disagree.
+//! A model's context window from its Hugging Face `config.json`, RoPE scaling
+//! applied. The ov-genai prompt check refuses prompts past it, and the API sizes
+//! default answers and ends streams at it, so the two never disagree.
+//!
+//! Not for ov-runtime, ov-dist-spec and gemma4, whose shards bake plain RoPE,
+//! nor for qwen35, which ends at the stated window itself: their window is the
+//! stated `max_position_embeddings`, and the API takes it from the reader their
+//! own prompt check uses.
 
 /// Context-window keys in `config.json`, first match wins (vLLM's list).
 const WINDOW_KEYS: [&str; 7] = [
@@ -129,7 +134,7 @@ mod tests {
         context_window_of(&serde_json::from_str(json).unwrap())
     }
 
-    /// The case the engines' prompt check and the API's window used to read
+    /// The case the ov-genai prompt check and the API's window used to read
     /// differently (131072 vs 32768): both now call this.
     #[test]
     fn yarn_with_its_original_length_spans_original_times_factor() {

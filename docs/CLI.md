@@ -265,7 +265,10 @@ context window still ends an answer where the prompt plus the answer fill it
   `original_max_position_embeddings`) and for Gemma 3. A YaRN entry that
   states both `factor` and `original_max_position_embeddings` spans
   `original × factor` when that is larger (Qwen3 with YaRN: 131072). The
-  ov-genai prompt check (413) reads the same window); else 4096. With `--packed-slots N` the ov-runtime limit is one slot's region,
+  ov-genai prompt check (413) reads the same window. For ov-runtime,
+  dist-spec, `gemma4` and `qwen35` the window is `max_position_embeddings` as
+  stated, with no `rope_scaling`: the first three bake plain RoPE, and the own
+  prompt check (413) of all four reads the same value); else 4096. With `--packed-slots N` the ov-runtime limit is one slot's region,
   `(static_context - 1 - packed_prefix) / N`, and so is its context window:
   the packed engine slides a full region rather than ending the request, and
   a slot that doesn't reuse the shared prefix fills its region first. An
@@ -296,8 +299,9 @@ context window still ends an answer where the prompt plus the answer fill it
     (it rounds `--llama-ctx` up, e.g. 400 to a 512-token slot).
   - A prompt that alone reaches the window is not cut: the engine took it, so
     the window read is not its real limit, and the engine bounds the answer.
-  - The window includes `rope_scaling` (above); with `--packed-slots` it is
-    one slot's region.
+  - The window includes `rope_scaling`, except on ov-runtime, dist-spec,
+    `gemma4` and `qwen35` (above); with `--packed-slots` it is one slot's
+    region.
   - ov-genai without `--cb` makes the whole answer in one call, so the engine
     itself cuts that call's limit to what the prompt leaves of the window and
     reports `length` there. When ov-genai applies the chat template itself

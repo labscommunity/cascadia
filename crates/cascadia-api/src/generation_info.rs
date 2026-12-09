@@ -9,8 +9,9 @@ use std::path::Path;
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ModelGenerationInfo {
     /// The model's context window from `config.json`, read by
-    /// [`cascadia_types::context_window_of`] (the reader the engines' prompt
-    /// check uses too).
+    /// [`cascadia_types::context_window_of`] (the reader the ov-genai prompt
+    /// check uses too; ov-runtime, ov-dist-spec, gemma4 and qwen35 have
+    /// their own).
     pub context_window: Option<u32>,
     /// The compiled KV size of a static-shape (NPU) `cascadia shard` export:
     /// the smallest `static_context` over the `stage_<r>/stage_config.json`
@@ -39,7 +40,7 @@ pub fn read_model_generation_info(model_dir: &Path) -> ModelGenerationInfo {
         })
     };
     ModelGenerationInfo {
-        // One reader for this and the engines' prompt check (see
+        // One reader for this and the ov-genai prompt check (see
         // `cascadia_types::context_window_of`).
         context_window: first(&dirs, "config.json", cascadia_types::context_window_of),
         static_context: static_context(model_dir),

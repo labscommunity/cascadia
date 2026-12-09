@@ -1643,7 +1643,7 @@ fn map_ov(err: cascadia_ov_genai_shim::Error) -> EngineError {
 /// `max_position_embeddings` from the tree's config.json (`text_config` when nested). `None` when
 /// the tree does not state it — the prompt-window guard in `submit` is then off, so say which of
 /// the three ways that happened rather than letting an unreadable config disable it silently.
-fn read_max_ctx(dir: &Path) -> Option<usize> {
+pub fn read_max_ctx(dir: &Path) -> Option<usize> {
     let raw = match std::fs::read_to_string(dir.join("config.json")) {
         Ok(raw) => raw,
         Err(e) => {

@@ -1736,6 +1736,25 @@ fn engine_window(
     }
 }
 
+/// `config.json`'s window as the engine's own prompt check reads it:
+/// ov-runtime, ov-dist-spec, gemma4 and qwen35 end at the stated one, without
+/// the RoPE scaling that `info` applies.
+fn config_window(args: &WorkerArgs, info: &cascadia_api::ModelGenerationInfo) -> Option<u32> {
+    let dir = std::path::Path::new(&args.model);
+    match args.engine {
+        EngineKind::OvRuntime | EngineKind::OvDistSpec | EngineKind::Gemma4 => {
+            cascadia_engine_openvino::pipeline_model_window(dir)
+        }
+        // Not read when `info` found no window: the reader warns about that,
+        // and the engine has already done so.
+        EngineKind::Qwen36Moe => info
+            .context_window
+            .and_then(|_| cascadia_engine_openvino::qwen36::read_max_ctx(dir))
+            .and_then(|w| u32::try_from(w).ok()),
+        _ => info.context_window,
+    }
+}
+
 /// The server's values for unset `max_tokens` / `temperature` / `top_p`
 /// `max_tokens = flag ?? engine window ??
 /// config.json window ?? 4096`, `temperature = flag ?? generation_config.json
@@ -1748,10 +1767,7 @@ fn resolve_generation_defaults(
 ) -> (cascadia_api::GenerationDefaults, GenerationDefaultSources) {
     let window = engine_window(args, info)
         .map(|(limit, w, src)| (limit, w, DefaultSource::EngineWindow(src)))
-        .or_else(|| {
-            info.context_window
-                .map(|w| (w, w, DefaultSource::ConfigJson))
-        });
+        .or_else(|| config_window(args, info).map(|w| (w, w, DefaultSource::ConfigJson)));
     let (max_tokens, max_tokens_src) = args
         .default_max_tokens
         .map(|n| (n, DefaultSource::Flag("--default-max-tokens")))
@@ -6148,6 +6164,14 @@ mod generation_defaults_tests {
         cascadia_api::read_model_generation_info(d.path())
     }
 
+    /// A model directory whose config.json states `window`.
+    fn dir_with_window(window: u32) -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        let config = format!(r#"{{"max_position_embeddings": {window}}}"#);
+        std::fs::write(d.path().join("config.json"), config).unwrap();
+        d
+    }
+
     #[test]
     fn nothing_known_falls_back_to_4096_and_1() {
         let (d, s) = resolve(&worker(EngineKind::OvGenai, "GPU"), info_from_dir(&[]));
@@ -6381,6 +6405,47 @@ mod generation_defaults_tests {
         assert_eq!(s.max_tokens, DefaultSource::ConfigJson);
     }
 
+    /// `cascadia shard` bakes plain RoPE, so the engines that run its trees
+    /// refuse prompts past the unscaled window; the API must use the same one.
+    #[test]
+    fn shard_engines_use_the_window_their_prompt_check_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{"max_position_embeddings": 32768, "rope_scaling":
+                {"rope_type": "yarn", "factor": 4.0, "original_max_position_embeddings": 32768}}"#,
+        )
+        .unwrap();
+        let info = cascadia_api::read_model_generation_info(dir.path());
+        let resolved = |engine| {
+            let mut w = worker(engine, "GPU");
+            w.model = dir.path().to_str().unwrap().into();
+            let (d, s) = resolve(&w, info);
+            assert_eq!(s.max_tokens, DefaultSource::ConfigJson, "{engine:?}");
+            assert_eq!(Some(d.max_tokens), d.context_window, "{engine:?}");
+            d.max_tokens
+        };
+        for engine in [
+            EngineKind::OvRuntime,
+            EngineKind::OvDistSpec,
+            EngineKind::Gemma4,
+            EngineKind::Qwen36Moe,
+        ] {
+            assert_eq!(resolved(engine), 32_768, "{engine:?}");
+        }
+        assert_eq!(resolved(EngineKind::OvGenai), 131_072);
+        // tokenizer/ comes first, where the stages load their config. qwen35
+        // reads the model root.
+        std::fs::create_dir(dir.path().join("tokenizer")).unwrap();
+        std::fs::write(
+            dir.path().join("tokenizer/config.json"),
+            r#"{"max_position_embeddings": 8192}"#,
+        )
+        .unwrap();
+        assert_eq!(resolved(EngineKind::OvRuntime), 8192);
+        assert_eq!(resolved(EngineKind::Qwen36Moe), 32_768);
+    }
+
     #[test]
     fn ov_genai_builder_gets_the_served_window() {
         let dir = tempfile::tempdir().unwrap();
@@ -6475,8 +6540,10 @@ mod generation_defaults_tests {
         assert_eq!(d.max_tokens, 1024 + 128);
         assert_eq!(s.max_tokens, DefaultSource::EngineWindow(NPU_WINDOW_SOURCE));
         // Flags on a GPU run, or on another engine, are dropped by the engine.
+        let dir = dir_with_window(32768);
         for (engine, device) in [(EngineKind::OvGenai, "GPU"), (EngineKind::OvRuntime, "NPU")] {
             let mut w = worker(engine, device);
+            w.model = dir.path().to_str().unwrap().into();
             w.npu_max_prompt_len = Some(2048);
             assert_eq!(resolve(&w, info).0.max_tokens, 32768, "{engine:?} {device}");
         }
@@ -6557,7 +6624,10 @@ mod generation_defaults_tests {
             static_context: Some(0),
             ..Default::default()
         };
-        let (d, s) = resolve(&worker(EngineKind::OvRuntime, "NPU"), info);
+        let dir = dir_with_window(32768);
+        let mut w = worker(EngineKind::OvRuntime, "NPU");
+        w.model = dir.path().to_str().unwrap().into();
+        let (d, s) = resolve(&w, info);
         assert_eq!(
             (d.max_tokens, s.max_tokens),
             (32768, DefaultSource::ConfigJson)
