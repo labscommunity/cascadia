@@ -692,14 +692,14 @@ impl Qwen36Builder {
             rt.infer().map_err(|e| e.to_string())?;
             Ok::<Runtime, String>(rt)
         };
-        let tmp = std::env::temp_dir().join(format!(
-            "cascadia-qwen36-keepalive-{}-r{}",
-            std::process::id(),
-            self.rank
-        ));
-        let synthetic = keepalive::write_synthetic_ir(&tmp)
+        // A new private directory: the temp directory is shared with other users. It is removed
+        // after the infer in `compile_ready`. Windows can refuse that while the `.bin` is mapped.
+        let synthetic = tempfile::Builder::new()
+            .prefix("cascadia-qwen36-keepalive-")
+            .tempdir()
+            .and_then(|tmp| Ok((keepalive::write_synthetic_ir(tmp.path())?, tmp)))
             .map_err(|e| e.to_string())
-            .and_then(|xml| {
+            .and_then(|(xml, _tmp)| {
                 compile_ready(
                     &xml,
                     DType::F32,
@@ -707,7 +707,6 @@ impl Qwen36Builder {
                     le_bytes_f32(&vec![0.5f32; keepalive::SYNTHETIC_WIDTH]),
                 )
             });
-        let _ = std::fs::remove_dir_all(&tmp);
         let (rt, model) = match synthetic {
             Ok(rt) => (rt, "synthetic"),
             Err(e) => {
@@ -10269,5 +10268,24 @@ mod tests {
         assert_span_ended(&e);
         cascadia_transport::set_activation_timeout_secs(0);
         rt.block_on(fake).unwrap();
+    }
+
+    /// The temp directory is shared: a path that another user can predict must not be written to.
+    #[test]
+    fn the_keepalive_ir_does_not_go_to_a_predictable_path() {
+        let planted = std::env::temp_dir().join(format!(
+            "cascadia-qwen36-keepalive-{}-r1",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&planted).unwrap();
+        let file = planted.join("keepalive.xml");
+        std::fs::write(&file, "planted").unwrap();
+        let mut b = Qwen36Builder::new("/x", "CPU").with_gpu_keepalive_ms(1);
+        (b.rank, b.total) = (1, 2);
+        // A stub build compiles no model, so this gives `None`. The IR is written before that.
+        drop(b.build_keepalive(Path::new("/x"), &PluginConfig::new()));
+        let found = std::fs::read_to_string(&file);
+        let _ = std::fs::remove_dir_all(&planted);
+        assert_eq!(found.unwrap(), "planted");
     }
 }
