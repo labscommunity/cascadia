@@ -4367,6 +4367,8 @@ mod tests {
                 (2048, 512),
                 (256, 2048),
                 (2048, 4096),
+                // Not a multiple of 32: the last row chunk has 16 rows.
+                (80, 512),
             ] {
                 let (packed, scales) = weights(&mut rng, out_dim, in_dim);
                 // Tiles of 8: 1, 1, 5, 7 | 8, 8, 13, 17, 69 (threshold 8).
