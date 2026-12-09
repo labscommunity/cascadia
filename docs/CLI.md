@@ -696,7 +696,12 @@ timeout or link error, or with the error the stage above the stalled one
 passes up, and blocks nothing. This holds on every engine: a stage
 between the head and the last stage that has seen the stages after it
 acknowledge a mask answers a stall or a break below it with that error,
-not as an older build. A stage that was only slow and answers the probe late
+not as an older build. On an `ov-runtime` or `gemma4` pipeline, until the
+stalled stage's late answer to that step arrives (or any later answer
+shows it is responding again), a JSON request fails at once with `a later
+pipeline stage is still answering an earlier step; retry shortly` instead
+of waiting out the stall again; nothing is disabled, and normal requests
+carry on. A stage that was only slow and answers the probe late
 clears the check on the next JSON request. `qwen35` knows from its
 connection handshake and fails JSON requests at once. When deploying, upgrade every
 stage before relying on `response_format`.

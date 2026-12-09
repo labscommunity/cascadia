@@ -47,6 +47,7 @@ use cascadia_grammar::{CompiledGrammar, GrammarMask};
 use cascadia_grammar::{
     MaskRecvCache, MaskSendCache, MASK_MISS_MESSAGE, MASK_MISS_TOKEN, MASK_PROBE,
     MASK_PROBE_OK_TOKEN, MASK_PROBE_REPROBE_AFTER, MASK_PROBE_TIMEOUT, REPEAT,
+    STAGE_STILL_ANSWERING_MESSAGE,
 };
 use cascadia_ov_genai_shim::{
     DType as ShimDType, Error as OvError, PluginConfig, Runtime as OvRuntime,
@@ -1130,6 +1131,8 @@ enum GrammarFailure {
     Upgrade,
     /// Refused at once: the chain didn't acknowledge an earlier masked step.
     Latched,
+    /// Refused at once: a stalled masked step's reply is still owed.
+    StillAnswering,
 }
 
 impl GrammarFailure {
@@ -1140,6 +1143,7 @@ impl GrammarFailure {
             GrammarFailure::Nack => "a later stage could not apply the mask",
             GrammarFailure::Upgrade => "a later stage did not acknowledge the mask",
             GrammarFailure::Latched => "structured output is off on this pipeline",
+            GrammarFailure::StillAnswering => "a later stage still owes an earlier step's reply",
         }
     }
 }
@@ -1691,10 +1695,12 @@ async fn wait_plain_reply(
 /// link shows a frame starting (a peek, which consumes nothing). A
 /// zero-time read instead would cost a timer tick (about a millisecond) on
 /// every masked step, and miss bytes the driver hasn't recorded yet. A late
-/// control ack it discards pays one of `owed` (see [`wait_plain_reply`]).
+/// control ack it discards pays one of `owed` (see [`wait_plain_reply`]);
+/// any other reply settles `reply_owed` (see [`MaskLatch::reply_owed`]).
 async fn drain_late_replies(
     g: &mut ActivationClient,
     owed: &std::sync::atomic::AtomicU32,
+    reply_owed: &mut bool,
 ) -> EngineResult<bool> {
     use std::sync::atomic::Ordering::Relaxed;
     let mut late_ack = false;
@@ -1719,6 +1725,7 @@ async fn drain_late_replies(
                     ?reply,
                     "discarding a late reply to an earlier structured-output step"
                 );
+                *reply_owed = false;
                 // A late mask miss proves nothing about the chain.
                 late_ack |= matches!(
                     reply,
@@ -1751,6 +1758,9 @@ enum MaskedWait {
     ProbeOk,
     /// The link failed.
     Failed(EngineError),
+    /// Nothing sent: a stalled step's reply is still owed on the link (see
+    /// [`MaskLatch::reply_owed`]).
+    StillAnswering,
 }
 
 /// Extra wait per stage between this one and the last middle, on a masked
@@ -1866,6 +1876,12 @@ fn middle_reply(w: MaskedWait, below_masks: &mut bool) -> (StageReply, Option<En
         // This stage's link failed, not a stage's version: an acknowledged
         // NACK fails the head's task without disabling structured output.
         MaskedWait::Failed(e) => (StageReply::Nack, Some(e)),
+        // The stage below stalled with evidence (`below_masks`): an
+        // acknowledged NACK at once, nothing sent down.
+        MaskedWait::StillAnswering => (
+            StageReply::Nack,
+            Some(EngineError::Backend(STAGE_STILL_ANSWERING_MESSAGE.into())),
+        ),
     }
 }
 
@@ -1883,20 +1899,31 @@ struct StepFrames {
 /// it: discard late replies, send the step (a repeated mask as the marker,
 /// see [`send_step_cached`]), wait for its reply. The bool says a discarded
 /// late reply was acknowledged. Any outcome but a token clears `cache`.
+///
+/// `reply_owed` ([`MaskLatch::reply_owed`]): gemma4 replies carry no
+/// sequence number, so while a stalled step's reply is owed nothing is sent
+/// (`StillAnswering`), or that late reply would be read as this step's. A
+/// timeout with `proven` (the chain below acknowledged a mask) sets it.
 async fn masked_round(
     g: &mut ActivationClient,
     frames: &mut StepFrames,
     budget: Duration,
     owed: &std::sync::atomic::AtomicU32,
     cache: &mut MaskSendCache,
+    reply_owed: &mut bool,
+    proven: bool,
 ) -> (MaskedWait, bool) {
-    let late_ack = match drain_late_replies(g, owed).await {
+    let late_ack = match drain_late_replies(g, owed, reply_owed).await {
         Ok(late_ack) => late_ack,
         Err(e) => {
             cache.clear();
             return (MaskedWait::Failed(e), false);
         }
     };
+    if *reply_owed {
+        cache.clear();
+        return (MaskedWait::StillAnswering, late_ack);
+    }
     if let Err(e) = send_step_cached(g, frames, cache).await {
         return (
             MaskedWait::Failed(EngineError::Backend(e.to_string())),
@@ -1906,6 +1933,13 @@ async fn masked_round(
     let wait = wait_masked_reply(g, budget, owed).await;
     if !matches!(wait, MaskedWait::Token(_)) {
         cache.clear();
+    }
+    if proven && matches!(wait, MaskedWait::TimedOut(_)) {
+        warn!(
+            "gemma4: a structured-output step timed out on a link that acknowledged masks; \
+              refusing structured-output steps until its reply arrives"
+        );
+        *reply_owed = true;
     }
     (wait, late_ack)
 }
@@ -1923,11 +1957,21 @@ async fn middle_masked_step(
     owed: &std::sync::atomic::AtomicU32,
     cache: &mut MaskSendCache,
     below_masks: &mut bool,
+    reply_owed: &mut bool,
 ) -> (StageReply, Option<EngineError>, bool) {
     match prepared {
         Err(e) => (StageReply::Nack, Some(e), false),
         Ok(mut frames) => {
-            let (wait, late_ack) = masked_round(down, &mut frames, budget, owed, cache).await;
+            let (wait, late_ack) = masked_round(
+                down,
+                &mut frames,
+                budget,
+                owed,
+                cache,
+                reply_owed,
+                *below_masks,
+            )
+            .await;
             *below_masks |= late_ack;
             let (reply, err) = middle_reply(wait, below_masks);
             (reply, err, late_ack)
@@ -2026,6 +2070,15 @@ struct MaskLatch {
     /// A later stage has acknowledged a masked step or a mask-support probe
     /// since the last latch: no probe is needed.
     evidence: bool,
+    /// Head and middles: a masked step timed out on the downstream link
+    /// after the chain below acknowledged a mask (a stall), and its reply is
+    /// still owed. Replies carry no sequence number, so no masked step or
+    /// probe goes down until a reply is read from the link (any one: they
+    /// come in order) — by a drain before a masked step or at admission, or
+    /// by a plain step's wait. Meanwhile the head refuses structured-output
+    /// tasks at once with [`STAGE_STILL_ANSWERING_MESSAGE`] and a middle
+    /// answers an acknowledged NACK. Nothing is latched.
+    reply_owed: bool,
 }
 
 impl MaskLatch {
@@ -2057,6 +2110,27 @@ impl MaskLatch {
         self.evidence = true;
     }
 
+    /// A control ack was read from the downstream link; `late_ack`: an
+    /// acknowledged late reply was skipped on the way. Acks come in order
+    /// after replies, so an owed reply was skipped on the way or will never
+    /// come: it is settled.
+    #[cfg(feature = "kv_coord")]
+    fn on_control_ack(&mut self, late_ack: bool) {
+        self.reply_owed = false;
+        if late_ack {
+            self.clear();
+        }
+    }
+
+    /// How a refusal by [`Self::refusal`] is logged.
+    fn refusal_kind(&self) -> GrammarFailure {
+        if self.reply_owed {
+            GrammarFailure::StillAnswering
+        } else {
+            GrammarFailure::Latched
+        }
+    }
+
     /// A late acknowledged reply: the chain masks after all.
     fn clear(&mut self) {
         self.evidence = true;
@@ -2068,6 +2142,9 @@ impl MaskLatch {
     /// `Err` while latched; an expired latch is dropped (the next masked
     /// step probes the chain again).
     fn refusal(&mut self, now: std::time::Instant) -> EngineResult<()> {
+        if self.reply_owed {
+            return Err(EngineError::Backend(STAGE_STILL_ANSWERING_MESSAGE.into()));
+        }
         match self.since {
             Some(t) if now.saturating_duration_since(t) < self.reprobe_after => {
                 Err(EngineError::Backend(UPGRADE_EVERY_STAGE.into()))
@@ -2143,6 +2220,10 @@ fn head_masked_token(
             None,
         )),
         MaskedWait::Failed(e) => Err((e, None)),
+        MaskedWait::StillAnswering => Err((
+            EngineError::Backend(STAGE_STILL_ANSWERING_MESSAGE.into()),
+            Some(GrammarFailure::StillAnswering),
+        )),
     }
 }
 
@@ -2252,11 +2333,17 @@ async fn probe_round(
     frames: StepFrames,
     budget: Duration,
     owed: &std::sync::atomic::AtomicU32,
+    reply_owed: &mut bool,
 ) -> (MaskedWait, bool) {
-    let late_ack = match drain_late_replies(g, owed).await {
+    let late_ack = match drain_late_replies(g, owed, reply_owed).await {
         Ok(late_ack) => late_ack,
         Err(e) => return (MaskedWait::Failed(e), false),
     };
+    // A probe's answer carries no sequence number either (see
+    // [`masked_round`]).
+    if *reply_owed {
+        return (MaskedWait::StillAnswering, late_ack);
+    }
     if let Err(e) = send_step(g, &frames.pos, &frames.hid, &frames.header, &frames.cross).await {
         return (
             MaskedWait::Failed(EngineError::Backend(e.to_string())),
@@ -2279,8 +2366,9 @@ async fn middle_probe_step(
     budget: Duration,
     owed: &std::sync::atomic::AtomicU32,
     below_masks: &mut bool,
+    reply_owed: &mut bool,
 ) -> (StageReply, bool) {
-    let (wait, late_ack) = probe_round(down, frames, budget, owed).await;
+    let (wait, late_ack) = probe_round(down, frames, budget, owed, reply_owed).await;
     *below_masks |= late_ack || matches!(wait, MaskedWait::ProbeOk | MaskedWait::Nack);
     let reply = match wait {
         MaskedWait::ProbeOk => StageReply::ProbeOk,
@@ -2297,6 +2385,10 @@ async fn middle_probe_step(
             StageReply::Nack
         }
         MaskedWait::Nack => StageReply::Nack,
+        MaskedWait::StillAnswering => {
+            warn!("gemma4: the stage below still owes an earlier step's reply; NACKing a probe");
+            StageReply::Nack
+        }
         other => {
             warn!(
                 ?other,
@@ -2330,6 +2422,10 @@ fn head_probe_verdict(
             ))
         }
         MaskedWait::Failed(e) => Err((e, None)),
+        MaskedWait::StillAnswering => Err((
+            EngineError::Backend(STAGE_STILL_ANSWERING_MESSAGE.into()),
+            Some(GrammarFailure::StillAnswering),
+        )),
         // A stage that masks failed the probe: the chain masks; the task
         // fails as a lost step, nothing is latched.
         MaskedWait::Nack => {
@@ -2696,6 +2792,9 @@ impl Gemma4Engine {
                 let mut guard = downstream.lock().await;
                 plain_reply_settled(&mut guard, prefill, owed, cache).await
             })?;
+        // Replies come in order: a stalled step's owed reply came before this
+        // one (skipped) or will never come.
+        self.mask_latch.reply_owed = false;
         if late_ack {
             self.mask_latch.clear();
             self.owed_late_ack.on_ack_from_below();
@@ -2880,7 +2979,10 @@ impl Gemma4Engine {
             // A slow but new tail's late answer, already in the socket, clears
             // the latch first.
             let multi_stage = !(self.spec.is_first_stage && self.spec.is_last_stage);
-            if multi_stage && grammar.is_some() && self.mask_latch.since.is_some() {
+            if multi_stage
+                && grammar.is_some()
+                && (self.mask_latch.since.is_some() || self.mask_latch.reply_owed)
+            {
                 self.drain_late_downstream_replies();
             }
             if let Err(e) = latched_refusal(
@@ -2889,7 +2991,7 @@ impl Gemma4Engine {
                 grammar.is_some(),
                 std::time::Instant::now(),
             ) {
-                self.grammar_failure = Some(GrammarFailure::Latched);
+                self.grammar_failure = Some(self.mask_latch.refusal_kind());
                 return Err(e.for_task(task.task_id.clone()));
             }
             // No evidence yet that every later stage masks: probe now, before
@@ -3108,7 +3210,7 @@ impl Gemma4Engine {
             has_grammar,
             std::time::Instant::now(),
         ) {
-            self.grammar_failure = Some(GrammarFailure::Latched);
+            self.grammar_failure = Some(self.mask_latch.refusal_kind());
             return Err(e);
         }
 
@@ -3253,10 +3355,21 @@ impl Gemma4Engine {
             let budget = masked_wait_budget(prefill, self.stages_below);
             let owed = &self.control_acks_owed;
             let cache = &mut self.mask_send;
+            let proven = self.mask_latch.evidence;
+            let reply_owed = &mut self.mask_latch.reply_owed;
             let (wait, late_ack) =
                 crate::dist_spec::run_async_pub(&self.runtime_handle, async move {
                     let mut guard = downstream.lock().await;
-                    masked_round(&mut guard, &mut frames, budget, owed, cache).await
+                    masked_round(
+                        &mut guard,
+                        &mut frames,
+                        budget,
+                        owed,
+                        cache,
+                        reply_owed,
+                        proven,
+                    )
+                    .await
                 });
             if late_ack {
                 self.mask_latch.clear();
@@ -3490,10 +3603,19 @@ impl Gemma4Engine {
         let budget = probe_wait_budget(self.mask_probe_timeout, self.stages_below);
         let owed = &self.control_acks_owed;
         let below = &mut self.below_masks;
+        let reply_owed = &mut self.mask_latch.reply_owed;
         let (reply, late_ack) = match self.downstream.clone() {
             Some(downstream) => crate::dist_spec::run_async_pub(&self.runtime_handle, async move {
                 let mut guard = downstream.lock().await;
-                middle_probe_step(&mut guard, probe_frames(&tags), budget, owed, below).await
+                middle_probe_step(
+                    &mut guard,
+                    probe_frames(&tags),
+                    budget,
+                    owed,
+                    below,
+                    reply_owed,
+                )
+                .await
             }),
             None => (StageReply::Nack, false),
         };
@@ -3511,9 +3633,10 @@ impl Gemma4Engine {
         let budget = probe_wait_budget(self.mask_probe_timeout, self.stages_below);
         let t0 = std::time::Instant::now();
         let owed = &self.control_acks_owed;
+        let reply_owed = &mut self.mask_latch.reply_owed;
         let (wait, late_ack) = crate::dist_spec::run_async_pub(&self.runtime_handle, async move {
             let mut guard = downstream.lock().await;
-            probe_round(&mut guard, probe_frames(&tags), budget, owed).await
+            probe_round(&mut guard, probe_frames(&tags), budget, owed, reply_owed).await
         });
         if late_ack {
             self.mask_latch.clear();
@@ -3535,9 +3658,10 @@ impl Gemma4Engine {
             return;
         };
         let owed = &self.control_acks_owed;
+        let reply_owed = &mut self.mask_latch.reply_owed;
         let drained = crate::dist_spec::run_async_pub(&self.runtime_handle, async move {
             let mut guard = downstream.lock().await;
-            drain_late_replies(&mut guard, owed).await
+            drain_late_replies(&mut guard, owed, reply_owed).await
         });
         match drained {
             Ok(true) => self.mask_latch.clear(),
@@ -3598,10 +3722,12 @@ impl Gemma4Engine {
         let owed = &self.control_acks_owed;
         let cache = &mut self.mask_send;
         let below = &mut self.below_masks;
+        let reply_owed = &mut self.mask_latch.reply_owed;
         let (reply, err, late_ack) = match self.downstream.clone() {
             Some(downstream) => crate::dist_spec::run_async_pub(&self.runtime_handle, async move {
                 let mut guard = downstream.lock().await;
-                middle_masked_step(&mut guard, prepared, budget, owed, cache, below).await
+                middle_masked_step(&mut guard, prepared, budget, owed, cache, below, reply_owed)
+                    .await
             }),
             None => (
                 StageReply::Nack,
@@ -4047,8 +4173,8 @@ impl Gemma4Engine {
                 control_exchange(&mut g, &frame, owed).await
             })
             .map_err(|e| EngineError::Backend(e.to_string()))?;
+        self.mask_latch.on_control_ack(late_ack);
         if late_ack {
-            self.mask_latch.clear();
             self.owed_late_ack.on_ack_from_below();
         }
         Ok(ack)
@@ -5043,7 +5169,9 @@ mod tests {
         let owed = std::sync::atomic::AtomicU32::new(0);
         owe_a_late_ack(&mut client, &mut peer, &owed).await;
         until_readable(&client).await;
-        assert!(!super::drain_late_replies(&mut client, &owed).await.unwrap());
+        assert!(!super::drain_late_replies(&mut client, &owed, &mut false)
+            .await
+            .unwrap());
         assert_eq!(owed.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
 
@@ -6099,6 +6227,35 @@ mod tests {
         out
     }
 
+    /// [`masked_round`] on a link with no owed reply and no evidence.
+    async fn unproven_round(
+        g: &mut ActivationClient,
+        frames: &mut StepFrames,
+        budget: Duration,
+        owed: &std::sync::atomic::AtomicU32,
+        cache: &mut MaskSendCache,
+    ) -> (MaskedWait, bool) {
+        masked_round(g, frames, budget, owed, cache, &mut false, false).await
+    }
+
+    /// [`probe_round`] on a link with no owed reply.
+    async fn unowed_probe_round(
+        g: &mut ActivationClient,
+        frames: StepFrames,
+        budget: Duration,
+        owed: &std::sync::atomic::AtomicU32,
+    ) -> (MaskedWait, bool) {
+        probe_round(g, frames, budget, owed, &mut false).await
+    }
+
+    /// [`drain_late_replies`] on a link with no owed reply.
+    async fn drain_unowed(
+        g: &mut ActivationClient,
+        owed: &std::sync::atomic::AtomicU32,
+    ) -> EngineResult<bool> {
+        drain_late_replies(g, owed, &mut false).await
+    }
+
     async fn link() -> (ActivationServer, ActivationClient) {
         let mut server = ActivationServer::new("127.0.0.1", 0);
         server.start().await.unwrap();
@@ -6234,6 +6391,7 @@ mod tests {
             budget,
             &Default::default(),
             &mut MaskSendCache::default(),
+            &mut false,
             &mut false,
         )
         .await;
@@ -6592,9 +6750,7 @@ mod tests {
         let mut fastest = Duration::MAX;
         for _ in 0..20 {
             let t = std::time::Instant::now();
-            assert!(!drain_late_replies(client, &Default::default())
-                .await
-                .unwrap());
+            assert!(!drain_unowed(client, &Default::default()).await.unwrap());
             fastest = fastest.min(t.elapsed());
         }
         assert!(fastest < Duration::from_micros(500), "{fastest:?}");
@@ -6621,7 +6777,7 @@ mod tests {
             .await
             .unwrap();
         std::thread::sleep(Duration::from_millis(2));
-        assert!(drain_late_replies(&mut client, &Default::default())
+        assert!(drain_unowed(&mut client, &Default::default())
             .await
             .unwrap());
         assert_empty_drains_dont_wait(&mut client).await;
@@ -6668,7 +6824,7 @@ mod tests {
                 });
                 std::thread::sleep(Duration::from_millis(20));
                 handle.block_on(async {
-                    assert!(drain_late_replies(&mut client, &Default::default())
+                    assert!(drain_unowed(&mut client, &Default::default())
                         .await
                         .unwrap());
                     assert_empty_drains_dont_wait(&mut client).await;
@@ -6768,10 +6924,10 @@ mod tests {
             .await
             .unwrap();
         until_readable(&client).await;
-        assert!(drain_late_replies(&mut client, &Default::default())
+        assert!(drain_unowed(&mut client, &Default::default())
             .await
             .unwrap());
-        assert!(!drain_late_replies(&mut client, &Default::default())
+        assert!(!drain_unowed(&mut client, &Default::default())
             .await
             .unwrap());
         server.send(&encode_token_reply(19)).await.unwrap();
@@ -6868,9 +7024,7 @@ mod tests {
             assert!(e.to_string().contains(UPGRADE_EVERY_STAGE));
             let _links = mid.await.unwrap();
             let _tail = tail.await.unwrap();
-            assert!(!drain_late_replies(&mut head, &Default::default())
-                .await
-                .unwrap());
+            assert!(!drain_unowed(&mut head, &Default::default()).await.unwrap());
         });
     }
 
@@ -6982,6 +7136,193 @@ mod tests {
         peer.await.unwrap();
     }
 
+    /// A stalled masked step's late reply, read by a control exchange
+    /// instead (the ABORT after the failed step): skipped on the way to the
+    /// ack. Acks come in order after replies, so that read settles the owed
+    /// reply: the next JSON step is admitted and served, not refused as still
+    /// answering. `middle`: the stage above the tail is a middle relaying the
+    /// ABORT below (its own owed state); else the head.
+    #[cfg(feature = "kv_coord")]
+    async fn a_control_ack_settles_an_owed_reply(middle: bool) {
+        let (mut mid_up, mut head) = link().await;
+        let (mut tail_up, mut mid_down) = link().await;
+        let words = ok_words();
+        let now = std::time::Instant::now();
+        let (mut head_send, mut mid_send) = (MaskSendCache::default(), MaskSendCache::default());
+        let (mut mid_recv, mut tail_recv) = (MaskRecvCache::default(), MaskRecvCache::default());
+        // The stage above the tail: its latch (owed state) and evidence.
+        let mut above = MaskLatch::default();
+        let mut mid_below = false;
+        let mut head_latch = MaskLatch::default();
+
+        // 1. Served: the chain proves it masks.
+        let mut frames = sample_frames(Some(&words));
+        let w = if middle {
+            let ((w, _), _, _) = tokio::join!(
+                masked_round(
+                    &mut head,
+                    &mut frames,
+                    Duration::from_secs(10),
+                    &NOT_OWED,
+                    &mut head_send,
+                    &mut head_latch.reply_owed,
+                    head_latch.evidence
+                ),
+                cached_middle_step(
+                    &mut mid_up,
+                    &mut mid_down,
+                    &mut mid_recv,
+                    &mut mid_send,
+                    &mut mid_below,
+                    &mut above.reply_owed,
+                    false
+                ),
+                cached_tail_step(&mut tail_up, &mut tail_recv)
+            );
+            w
+        } else {
+            let ((w, _), _) = tokio::join!(
+                masked_round(
+                    &mut mid_down,
+                    &mut frames,
+                    Duration::from_secs(10),
+                    &NOT_OWED,
+                    &mut mid_send,
+                    &mut above.reply_owed,
+                    above.evidence
+                ),
+                cached_tail_step(&mut tail_up, &mut tail_recv)
+            );
+            w
+        };
+        if middle {
+            head_masked_token(w, &mut head_latch, now).unwrap();
+        } else {
+            head_masked_token(w, &mut above, now).unwrap();
+        }
+
+        // 2. The tail reads the next step and stalls.
+        let mut frames = sample_frames(Some(&words));
+        if middle {
+            let ((w, _), reply, _) = tokio::join!(
+                masked_round(
+                    &mut head,
+                    &mut frames,
+                    Duration::from_secs(10),
+                    &NOT_OWED,
+                    &mut head_send,
+                    &mut head_latch.reply_owed,
+                    head_latch.evidence
+                ),
+                cached_middle_step(
+                    &mut mid_up,
+                    &mut mid_down,
+                    &mut mid_recv,
+                    &mut mid_send,
+                    &mut mid_below,
+                    &mut above.reply_owed,
+                    false
+                ),
+                cached_stage_read(&mut tail_up, &mut tail_recv)
+            );
+            assert_eq!(reply, StageReply::Nack);
+            assert!(head_masked_token(w, &mut head_latch, now).is_err());
+        } else {
+            let ((w, _), _) = tokio::join!(
+                masked_round(
+                    &mut mid_down,
+                    &mut frames,
+                    Duration::from_millis(300),
+                    &NOT_OWED,
+                    &mut mid_send,
+                    &mut above.reply_owed,
+                    above.evidence
+                ),
+                cached_stage_read(&mut tail_up, &mut tail_recv)
+            );
+            assert!(head_masked_token(w, &mut above, now).is_err());
+        }
+        assert!(above.reply_owed, "the stage above the tail owes its reply");
+        assert!(above.refusal(now).is_err());
+
+        // 3. The ABORT: the tail answers the late reply, then the ack.
+        let tail = async {
+            let (t, _) = tail_up.recv().await.unwrap();
+            assert_eq!(t.data[0], G_OPCODE_ABORT);
+            tail_up
+                .send(&encode_masked_reply(StageReply::Token(5)))
+                .await
+                .unwrap();
+            tail_up
+                .send(&control_frame(G_OPCODE_ABORT_ACK, &[]))
+                .await
+                .unwrap();
+        };
+        let abort = control_frame(G_OPCODE_ABORT, &[]);
+        let (read, ()) = tokio::join!(control_exchange(&mut mid_down, &abort, &NOT_OWED), tail);
+        let (ack, late_ack) = read.unwrap();
+        assert_eq!(ack, control_frame(G_OPCODE_ABORT_ACK, &[]));
+        above.on_control_ack(late_ack);
+        assert!(
+            above.refusal(now).is_ok(),
+            "the control read consumed the late reply: admitted again"
+        );
+
+        // 4. The next JSON step is served.
+        let mut frames = sample_frames(Some(&words));
+        if middle {
+            let ((w, _), reply, _) = tokio::join!(
+                masked_round(
+                    &mut head,
+                    &mut frames,
+                    Duration::from_secs(10),
+                    &NOT_OWED,
+                    &mut head_send,
+                    &mut head_latch.reply_owed,
+                    head_latch.evidence
+                ),
+                cached_middle_step(
+                    &mut mid_up,
+                    &mut mid_down,
+                    &mut mid_recv,
+                    &mut mid_send,
+                    &mut mid_below,
+                    &mut above.reply_owed,
+                    false
+                ),
+                cached_tail_step(&mut tail_up, &mut tail_recv)
+            );
+            assert!(matches!(reply, StageReply::Token(_)), "{reply:?}");
+            head_masked_token(w, &mut head_latch, now).unwrap();
+        } else {
+            let ((w, _), _) = tokio::join!(
+                masked_round(
+                    &mut mid_down,
+                    &mut frames,
+                    Duration::from_secs(10),
+                    &NOT_OWED,
+                    &mut mid_send,
+                    &mut above.reply_owed,
+                    above.evidence
+                ),
+                cached_tail_step(&mut tail_up, &mut tail_recv)
+            );
+            head_masked_token(w, &mut above, now).unwrap();
+        }
+    }
+
+    #[cfg(feature = "kv_coord")]
+    #[tokio::test]
+    async fn a_control_ack_at_the_head_settles_an_owed_reply() {
+        a_control_ack_settles_an_owed_reply(false).await;
+    }
+
+    #[cfg(feature = "kv_coord")]
+    #[tokio::test]
+    async fn a_control_ack_at_a_middle_settles_an_owed_reply() {
+        a_control_ack_settles_an_owed_reply(true).await;
+    }
+
     /// Same through a middle: its RESTORE relay to the tail skips the late
     /// reply, so its ack upstream and the next plain token line up.
     #[cfg(feature = "kv_coord")]
@@ -7066,6 +7407,7 @@ mod tests {
             &Default::default(),
             &mut MaskSendCache::default(),
             &mut false,
+            &mut false,
         )
         .await;
         assert_eq!(reply, StageReply::Nack);
@@ -7095,6 +7437,7 @@ mod tests {
             Duration::from_secs(5),
             &Default::default(),
             &mut MaskSendCache::default(),
+            &mut false,
             &mut false,
         )
         .await;
@@ -7136,6 +7479,7 @@ mod tests {
             &Default::default(),
             &mut MaskSendCache::default(),
             &mut below,
+            &mut false,
         )
         .await;
         assert!(late_ack, "the drained reply was acknowledged");
@@ -7186,7 +7530,7 @@ mod tests {
             mask: Some(words.clone()),
         };
         let mut frames = frames;
-        let (w, late_ack) = masked_round(
+        let (w, late_ack) = unproven_round(
             &mut client,
             &mut frames,
             Duration::from_secs(5),
@@ -7317,7 +7661,7 @@ mod tests {
                 (hid, decoded)
             };
             let ((w, _), (hid, decoded)) = tokio::join!(
-                masked_round(
+                unproven_round(
                     &mut client,
                     &mut frames,
                     Duration::from_secs(5),
@@ -7408,7 +7752,7 @@ mod tests {
         let mut recv = MaskRecvCache::default();
         let mut frames = sample_frames(Some(&words));
         let ((w, late), got) = tokio::join!(
-            masked_round(
+            unproven_round(
                 &mut client,
                 &mut frames,
                 Duration::from_secs(5),
@@ -7442,7 +7786,7 @@ mod tests {
         // The next step goes full and succeeds.
         let mut frames = sample_frames(Some(&words));
         let ((w, _), got) = tokio::join!(
-            masked_round(
+            unproven_round(
                 &mut client,
                 &mut frames,
                 Duration::from_secs(5),
@@ -7479,6 +7823,8 @@ mod tests {
             short,
             &NOT_OWED,
             &mut send,
+            &mut latch.reply_owed,
+            latch.evidence,
         )
         .await;
         let (e, kind) = head_masked_token(w, &mut latch, now).unwrap_err();
@@ -7497,19 +7843,62 @@ mod tests {
             short,
             &NOT_OWED,
             &mut send,
+            &mut latch.reply_owed,
+            latch.evidence,
         )
         .await;
         let (e, kind) = head_masked_token(w, &mut latch, now).unwrap_err();
         assert!(!e.to_string().contains(UPGRADE_EVERY_STAGE), "{e}");
         assert_eq!(kind, None);
-        assert!(latch.refusal(now).is_ok(), "no latch: {e}");
         assert!(latch.evidence);
-
-        // The tail answers late, then the next step: served.
-        tail_up
-            .send(&encode_masked_reply(StageReply::Token(5)))
+        // Its reply is owed: JSON requests are refused at once, retryable,
+        // with no latch and no upgrade text.
+        match latch.refusal(now) {
+            Err(EngineError::Backend(m)) => assert_eq!(m, STAGE_STILL_ANSWERING_MESSAGE),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(latch.refusal_kind(), GrammarFailure::StillAnswering);
+        assert!(latch.since.is_none(), "no latch");
+        // The stalled tail has read that step (every frame of it).
+        while tokio::time::timeout(Duration::from_millis(100), tail_up.recv())
             .await
-            .unwrap();
+            .is_ok()
+        {}
+
+        // The next JSON request comes before the late reply, which lands
+        // during that step's wait: gemma4 replies carry no sequence number,
+        // so the late token must never be read as that step's answer.
+        let mut frames = sample_frames(Some(&words));
+        let ((w, _), ()) = tokio::join!(
+            masked_round(
+                &mut head,
+                &mut frames,
+                Duration::from_secs(5),
+                &NOT_OWED,
+                &mut send,
+                &mut latch.reply_owed,
+                latch.evidence
+            ),
+            async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                tail_up
+                    .send(&encode_masked_reply(StageReply::Token(5)))
+                    .await
+                    .unwrap();
+            }
+        );
+        assert!(
+            !matches!(w, MaskedWait::Token(5)),
+            "the late reply taken as this step's token: {w:?}"
+        );
+        assert!(matches!(w, MaskedWait::StillAnswering), "{w:?}");
+        let (e, kind) = head_masked_token(w, &mut latch, now).unwrap_err();
+        assert!(e.to_string().contains(STAGE_STILL_ANSWERING_MESSAGE), "{e}");
+        assert_eq!(kind, Some(GrammarFailure::StillAnswering));
+        let nothing = tokio::time::timeout(Duration::from_millis(100), tail_up.recv()).await;
+        assert!(nothing.is_err(), "no step went down while a reply is owed");
+
+        // Once the late reply is in, the next step drains it and is served.
         until_readable(&head).await;
         let mut frames = sample_frames(Some(&words));
         let ((w, late_ack), ()) = tokio::join!(
@@ -7518,7 +7907,9 @@ mod tests {
                 &mut frames,
                 Duration::from_secs(5),
                 &NOT_OWED,
-                &mut send
+                &mut send,
+                &mut latch.reply_owed,
+                latch.evidence
             ),
             async {
                 tokio::time::sleep(Duration::from_millis(200)).await;
@@ -7530,6 +7921,8 @@ mod tests {
         );
         assert!(late_ack);
         assert_eq!(head_masked_token(w, &mut latch, now).unwrap(), 7);
+        assert!(!latch.reply_owed);
+        assert!(latch.refusal(now).is_ok(), "admitted again");
 
         // A reply without the acknowledgement latches, evidence or not.
         let mut frames = sample_frames(Some(&words));
@@ -7539,7 +7932,9 @@ mod tests {
                 &mut frames,
                 Duration::from_secs(5),
                 &NOT_OWED,
-                &mut send
+                &mut send,
+                &mut latch.reply_owed,
+                latch.evidence
             ),
             async {
                 tokio::time::sleep(Duration::from_millis(200)).await;
@@ -7567,6 +7962,7 @@ mod tests {
         let (mut mid_recv, mut mid_send) = (MaskRecvCache::default(), MaskSendCache::default());
         let mut tail_recv = MaskRecvCache::default();
         let mut mid_below = false;
+        let mut mid_owed = false;
         let mut latch = MaskLatch::default();
         let now = std::time::Instant::now();
         let mut frames = sample_frames(Some(&words));
@@ -7576,7 +7972,9 @@ mod tests {
                 &mut frames,
                 Duration::from_secs(10),
                 &NOT_OWED,
-                &mut head_send
+                &mut head_send,
+                &mut latch.reply_owed,
+                latch.evidence
             ),
             cached_middle_step(
                 &mut mid_up,
@@ -7584,6 +7982,7 @@ mod tests {
                 &mut mid_recv,
                 &mut mid_send,
                 &mut mid_below,
+                &mut mid_owed,
                 false
             ),
             cached_tail_step(&mut tail_up, &mut tail_recv)
@@ -7599,7 +7998,9 @@ mod tests {
                 &mut frames,
                 Duration::from_secs(10),
                 &NOT_OWED,
-                &mut head_send
+                &mut head_send,
+                &mut latch.reply_owed,
+                latch.evidence
             ),
             cached_middle_step(
                 &mut mid_up,
@@ -7607,20 +8008,60 @@ mod tests {
                 &mut mid_recv,
                 &mut mid_send,
                 &mut mid_below,
+                &mut mid_owed,
                 false
             ),
             cached_stage_read(&mut tail_up, &mut tail_recv)
         );
         assert_eq!(mid_reply, StageReply::Nack, "acknowledged: the chain masks");
+        assert!(mid_owed, "the middle owes the tail's reply");
         let (e, _) = head_masked_token(w, &mut latch, now).unwrap_err();
         assert!(!e.to_string().contains(UPGRADE_EVERY_STAGE), "{e}");
         assert!(latch.refusal(now).is_ok(), "no latch: {e}");
 
-        // The tail answers late; the next step is served.
-        tail_up
-            .send(&encode_masked_reply(StageReply::Token(5)))
-            .await
-            .unwrap();
+        // The next JSON request comes before the tail's late reply, which
+        // lands during the middle's wait: never read as that step's answer.
+        let mut frames = sample_frames(Some(&words));
+        let ((w, _), mid_reply, ()) = tokio::join!(
+            masked_round(
+                &mut head,
+                &mut frames,
+                Duration::from_secs(10),
+                &NOT_OWED,
+                &mut head_send,
+                &mut latch.reply_owed,
+                latch.evidence
+            ),
+            cached_middle_step(
+                &mut mid_up,
+                &mut mid_down,
+                &mut mid_recv,
+                &mut mid_send,
+                &mut mid_below,
+                &mut mid_owed,
+                false
+            ),
+            async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                tail_up
+                    .send(&encode_masked_reply(StageReply::Token(5)))
+                    .await
+                    .unwrap();
+            }
+        );
+        assert!(
+            !matches!(w, MaskedWait::Token(5)),
+            "the late reply taken as this step's token: {w:?}"
+        );
+        assert_eq!(mid_reply, StageReply::Nack, "refused, acknowledged");
+        let (e, _) = head_masked_token(w, &mut latch, now).unwrap_err();
+        assert!(!e.to_string().contains(UPGRADE_EVERY_STAGE), "{e}");
+        assert!(latch.refusal(now).is_ok(), "no latch: {e}");
+        let nothing = tokio::time::timeout(Duration::from_millis(100), tail_up.recv()).await;
+        assert!(nothing.is_err(), "no step went down while a reply is owed");
+
+        // Once the late reply is in, the middle drains it; the next step is
+        // served.
         until_readable(&mid_down).await;
         let mut frames = sample_frames(Some(&words));
         let ((w, _), mid_reply, _) = tokio::join!(
@@ -7629,7 +8070,9 @@ mod tests {
                 &mut frames,
                 Duration::from_secs(10),
                 &NOT_OWED,
-                &mut head_send
+                &mut head_send,
+                &mut latch.reply_owed,
+                latch.evidence
             ),
             cached_middle_step(
                 &mut mid_up,
@@ -7637,12 +8080,14 @@ mod tests {
                 &mut mid_recv,
                 &mut mid_send,
                 &mut mid_below,
+                &mut mid_owed,
                 false
             ),
             cached_tail_step(&mut tail_up, &mut tail_recv)
         );
         assert!(matches!(mid_reply, StageReply::Token(_)), "{mid_reply:?}");
         head_masked_token(w, &mut latch, now).unwrap();
+        assert!(!mid_owed);
     }
 
     /// The middle's step as `step_middle` runs it on the cached wire (the
@@ -7655,6 +8100,7 @@ mod tests {
         recv: &mut MaskRecvCache,
         send: &mut MaskSendCache,
         below: &mut bool,
+        reply_owed: &mut bool,
         fail_own_step: bool,
     ) -> StageReply {
         let pos_t = up.recv().await.unwrap().0;
@@ -7684,6 +8130,7 @@ mod tests {
                     &Default::default(),
                     send,
                     below,
+                    reply_owed,
                 )
                 .await
                 .0
@@ -7706,12 +8153,13 @@ mod tests {
         let mut mid_recv = MaskRecvCache::default();
         let mut mid_send = MaskSendCache::default();
         let mut mid_below = false;
+        let mut mid_owed = false;
         // The middle believes the tail holds `words`; the tail is fresh.
         mid_send.record(0, &words);
         let mut tail_recv = MaskRecvCache::default();
         let mut frames = sample_frames(Some(&words));
         let ((w, _), mid_reply, tail_got) = tokio::join!(
-            masked_round(
+            unproven_round(
                 &mut head,
                 &mut frames,
                 Duration::from_secs(10),
@@ -7724,6 +8172,7 @@ mod tests {
                 &mut mid_recv,
                 &mut mid_send,
                 &mut mid_below,
+                &mut mid_owed,
                 false
             ),
             cached_tail_step(&mut tail_up, &mut tail_recv)
@@ -7745,7 +8194,7 @@ mod tests {
         // The next step goes full on both hops and succeeds.
         let mut frames = sample_frames(Some(&words));
         let ((w, _), mid_reply, tail_got) = tokio::join!(
-            masked_round(
+            unproven_round(
                 &mut head,
                 &mut frames,
                 Duration::from_secs(10),
@@ -7758,6 +8207,7 @@ mod tests {
                 &mut mid_recv,
                 &mut mid_send,
                 &mut mid_below,
+                &mut mid_owed,
                 false
             ),
             cached_tail_step(&mut tail_up, &mut tail_recv)
@@ -7782,6 +8232,7 @@ mod tests {
         let mut mid_recv = MaskRecvCache::default();
         let mut mid_send = MaskSendCache::default();
         let mut mid_below = false;
+        let mut mid_owed = false;
         let mut tail_recv = MaskRecvCache::default();
         let (hidden, shape) = sample_hidden();
         let mut tail_hids = Vec::new();
@@ -7816,6 +8267,7 @@ mod tests {
                     &mut mid_recv,
                     &mut mid_send,
                     &mut mid_below,
+                    &mut mid_owed,
                     fail
                 ),
                 tail
@@ -7870,7 +8322,7 @@ mod tests {
                 }
             };
             let ((w, _), ()) = tokio::join!(
-                masked_round(
+                unproven_round(
                     &mut client,
                     &mut frames,
                     // Short only where no reply comes.
@@ -7987,7 +8439,7 @@ mod tests {
             .await
             .expect("the late reply arrives")
             .unwrap();
-        assert!(!drain_late_replies(&mut client, &Default::default())
+        assert!(!drain_unowed(&mut client, &Default::default())
             .await
             .unwrap());
         // Drained: the link is empty again.
@@ -8031,6 +8483,7 @@ mod tests {
             probe_frames(&[10, 11]),
             budget,
             &Default::default(),
+            &mut false,
             &mut false,
         )
         .await;
@@ -8104,7 +8557,7 @@ mod tests {
         let mut recv = MaskRecvCache::default();
         let t0 = std::time::Instant::now();
         let ((wait, _), read) = tokio::join!(
-            probe_round(
+            unowed_probe_round(
                 &mut head,
                 probe_frames(&[10, 11]),
                 MASK_PROBE_TIMEOUT,
@@ -8132,7 +8585,7 @@ mod tests {
         };
         let mut send = MaskSendCache::default();
         let ((wait, _), _) = tokio::join!(
-            masked_round(
+            unproven_round(
                 &mut head,
                 &mut frames,
                 MASK_PROBE_TIMEOUT,
@@ -8158,7 +8611,7 @@ mod tests {
             let mut latch = MaskLatch::default();
             let t0 = std::time::Instant::now();
             let ((wait, _), old) = tokio::join!(
-                probe_round(&mut head, probe_frames(&[10, 11]), TEST_PROBE, &NOT_OWED),
+                unowed_probe_round(&mut head, probe_frames(&[10, 11]), TEST_PROBE, &NOT_OWED),
                 old_stage_read(&mut up, 2)
             );
             let took = t0.elapsed();
@@ -8203,7 +8656,7 @@ mod tests {
         let mut recv = MaskRecvCache::default();
         recv.commit(&words);
         let ((wait, _), _) = tokio::join!(
-            probe_round(
+            unowed_probe_round(
                 &mut head,
                 probe_frames(&[10, 11]),
                 MASK_PROBE_TIMEOUT,
@@ -8234,7 +8687,7 @@ mod tests {
         let mut recv = MaskRecvCache::default();
         let mut latch = MaskLatch::default();
         let ((wait, _), _, read) = tokio::join!(
-            probe_round(
+            unowed_probe_round(
                 &mut head,
                 probe_frames(&[10, 11]),
                 probe_wait_budget(MASK_PROBE_TIMEOUT, 2),
@@ -8266,7 +8719,7 @@ mod tests {
             let head_budget = probe_wait_budget(base, 2);
             let t0 = std::time::Instant::now();
             let ((wait, _), _, old) = tokio::join!(
-                probe_round(&mut head, probe_frames(&[10, 11]), head_budget, &NOT_OWED),
+                unowed_probe_round(&mut head, probe_frames(&[10, 11]), head_budget, &NOT_OWED),
                 new_middle_probe(&mut mid_up, &mut mid_down, probe_wait_budget(base, 1)),
                 old_stage_read(&mut tail_up, 2)
             );
@@ -8290,14 +8743,12 @@ mod tests {
             let (mut up, mut head) = link().await;
             let mut latch = MaskLatch::default();
             let ((wait, _), _) = tokio::join!(
-                probe_round(&mut head, probe_frames(&[10, 11]), TEST_PROBE, &NOT_OWED),
+                unowed_probe_round(&mut head, probe_frames(&[10, 11]), TEST_PROBE, &NOT_OWED),
                 new_stage_read(&mut up, 2)
             );
             assert!(head_probe_verdict(wait, &mut latch, std::time::Instant::now()).is_err());
             assert!(
-                !drain_late_replies(&mut head, &Default::default())
-                    .await
-                    .unwrap(),
+                !drain_unowed(&mut head, &Default::default()).await.unwrap(),
                 "{i}: nothing yet"
             );
             up.send(&encode_masked_reply(StageReply::ProbeOk))
@@ -8305,9 +8756,7 @@ mod tests {
                 .unwrap();
             until_readable(&head).await;
             assert!(
-                drain_late_replies(&mut head, &Default::default())
-                    .await
-                    .unwrap(),
+                drain_unowed(&mut head, &Default::default()).await.unwrap(),
                 "{i}: the late answer"
             );
             latch.clear();
@@ -8421,7 +8870,7 @@ mod tests {
             let mut latch = MaskLatch::default();
             let t0 = std::time::Instant::now();
             let ((wait, _), _) = tokio::join!(
-                probe_round(
+                unowed_probe_round(
                     &mut head,
                     probe_frames(&[10, 11]),
                     MASK_PROBE_TIMEOUT,

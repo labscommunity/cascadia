@@ -62,6 +62,14 @@ pub const MASK_PROBE_REPROBE_AFTER: std::time::Duration = std::time::Duration::f
 pub const MASK_MISS_MESSAGE: &str =
     "structured output: a pipeline stage lost its token-mask state; retry the request";
 
+/// What a structured-output task fails with, at once, while the reply to an
+/// earlier masked step that timed out on a link whose stages acknowledged
+/// masks is still owed (a stalled stage, not an older build). Nothing is
+/// latched: the next request is served once that reply has arrived, or any
+/// later reply shows the stage answers again.
+pub const STAGE_STILL_ANSWERING_MESSAGE: &str = "structured output: a later pipeline stage is \
+     still answering an earlier step; retry shortly";
+
 /// A masked frame's mask as it came off the wire.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WireMask {
