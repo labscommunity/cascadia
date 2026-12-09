@@ -220,6 +220,25 @@ struct cascadia_genconfig_t {
 };
 
 namespace {
+// The CASCADIA_CB_FINISH_* code of a GenAI finish reason.
+int32_t finish_code(ov::genai::GenerationFinishReason reason) {
+    switch (reason) {
+        case ov::genai::GenerationFinishReason::STOP:
+        // A tool call is a normal stop as far as the wire format goes.
+        case ov::genai::GenerationFinishReason::TOOL_CALL:
+            return CASCADIA_CB_FINISH_STOP;
+        case ov::genai::GenerationFinishReason::LENGTH:
+            return CASCADIA_CB_FINISH_LENGTH;
+        default:
+            return CASCADIA_CB_FINISH_NONE;
+    }
+}
+
+// The code of the first (only) sequence of a generate() result.
+int32_t first_finish_code(const std::vector<ov::genai::GenerationFinishReason>& reasons) {
+    return reasons.empty() ? CASCADIA_CB_FINISH_NONE : finish_code(reasons[0]);
+}
+
 // The request's own config (unchanged behaviour), plus only the model's stop
 // tokens from generation_config.json, so a multi-EOS model (e.g. Qwen3.6
 // [248046, 248044]) stops on every EOS. Sampling defaults in that file
@@ -582,13 +601,14 @@ void cascadia_genconfig_set_rng_seed(cascadia_genconfig_t* cfg, uint64_t v) {
 
 int32_t cascadia_pipeline_generate(
     cascadia_pipeline_t* handle, const char* prompt, const cascadia_genconfig_t* cfg,
-    char** out_text, uint32_t* out_token_count) {
+    char** out_text, uint32_t* out_token_count, int32_t* out_finish_reason) {
     if (!handle || (!handle->pipe && !handle->vlm) || !prompt || !out_text) {
         set_last_error("null arg in pipeline_generate"); return 1;
     }
     try {
         std::string text;
         uint32_t generated = 0;
+        int32_t finish = CASCADIA_CB_FINISH_NONE;
         if (handle->vlm) {
             // Text-only generate on a VLM-layout export; no image tensors.
             // Keep the model's multi-EOS stop tokens (see merge_genconfig).
@@ -601,6 +621,7 @@ int32_t cascadia_pipeline_generate(
                 std::string(prompt), std::vector<ov::Tensor>{}, gen_cfg,
                 ov::genai::StreamerVariant{std::monostate{}});
             text = results.texts.empty() ? std::string{} : results.texts[0];
+            finish = first_finish_code(results.finish_reasons);
             try {
                 generated = static_cast<uint32_t>(
                     results.perf_metrics.get_num_generated_tokens());
@@ -617,6 +638,7 @@ int32_t cascadia_pipeline_generate(
                 // added twice, and decode the way the string overload does.
                 ov::genai::EncodedResults results = handle->pipe->generate(*enc, gen_cfg);
                 text = results.tokens.empty() ? std::string{} : tok.decode(results.tokens[0]);
+                finish = first_finish_code(results.finish_reasons);
                 try {
                     generated = static_cast<uint32_t>(
                         results.perf_metrics.get_num_generated_tokens());
@@ -624,6 +646,7 @@ int32_t cascadia_pipeline_generate(
             } else {
                 ov::genai::DecodedResults results = handle->pipe->generate(p, gen_cfg);
                 text = results;
+                finish = first_finish_code(results.finish_reasons);
                 try {
                     generated = static_cast<uint32_t>(
                         results.perf_metrics.get_num_generated_tokens());
@@ -643,6 +666,9 @@ int32_t cascadia_pipeline_generate(
         *out_text = buf;
         if (out_token_count) {
             *out_token_count = generated;
+        }
+        if (out_finish_reason) {
+            *out_finish_reason = finish;
         }
         return 0;
     } catch (const std::exception& e) {
@@ -827,19 +853,7 @@ int32_t cascadia_cb_handle_read(
                 *out_status = CASCADIA_CB_STATUS_IGNORED;
                 break;
         }
-        switch (handle->finish_reason) {
-            case ov::genai::GenerationFinishReason::STOP:
-            // A tool call is a normal stop as far as the wire format goes.
-            case ov::genai::GenerationFinishReason::TOOL_CALL:
-                *out_finish_reason = CASCADIA_CB_FINISH_STOP;
-                break;
-            case ov::genai::GenerationFinishReason::LENGTH:
-                *out_finish_reason = CASCADIA_CB_FINISH_LENGTH;
-                break;
-            default:
-                *out_finish_reason = CASCADIA_CB_FINISH_NONE;
-                break;
-        }
+        *out_finish_reason = finish_code(handle->finish_reason);
 
         // Return the whole decode, not a delta. The caller diffs it against
         // what it has already emitted, which lets it notice a non-monotonic

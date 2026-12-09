@@ -10,9 +10,8 @@
 //!
 //! Token counting uses the LlmPipeline tokenizer (per the c57 lesson —
 //! `perf_metrics` defaults to `max_new_tokens` when EOS fires early on
-//! short greedy decodes, which inflates reported tok/s). Only the finish
-//! reason uses the pipeline's count: from GenAI 2026.2 it is the sum of the
-//! tokens each iteration sampled, EOS included (see `stateful_finish`).
+//! short greedy decodes, which inflates reported tok/s). The finish
+//! reason is the one the pipeline reports (see `stateful_finish`).
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -587,14 +586,25 @@ fn stateful_max_new(max_new: u32, prompt_tokens: Option<u32>, window: Option<u32
     }
 }
 
-/// Why one stateful `generate()` call ended: at its token limit (`length`) or
-/// before it (`stop`). `generated` is the pipeline's own count, 0 when it
-/// reports none; `text_tokens` is the decoded text encoded again. The text of
-/// a cut answer can encode to fewer tokens than were made, so the pipeline's
-/// count decides when it is known. The static NPU pipeline leaves its first
-/// token out of that count, so one short of the limit is also `length` when
-/// the text fills the limit.
-fn stateful_finish(max_new: u32, generated: u32, text_tokens: Option<u32>) -> FinishReason {
+/// Why one stateful `generate()` call ended: cut at its token limit (`length`)
+/// or ended by the model (`stop`). The reason the pipeline reported decides.
+///
+/// Only when it reported none do the counts decide, which is an estimate.
+/// `generated` is the pipeline's own count, 0 when it reports none. It can be
+/// wrong: the static NPU pipeline leaves its first token out, and speculative
+/// decoding can count a rejected draft token twice. `text_tokens` is the
+/// decoded text encoded again, which can be fewer tokens than were made.
+fn stateful_finish(
+    reported: CbFinish,
+    max_new: u32,
+    generated: u32,
+    text_tokens: Option<u32>,
+) -> FinishReason {
+    match reported {
+        CbFinish::Stop => return FinishReason::Stop,
+        CbFinish::Length => return FinishReason::Length,
+        CbFinish::Unknown => {}
+    }
     let text_at_limit = text_tokens.is_some_and(|n| n >= max_new);
     let at_limit = match generated {
         0 => text_at_limit,
@@ -707,8 +717,8 @@ impl Engine for OvGenaiEngine {
             self.max_tokens_default
         };
         let prompt_tokens = self.pipe.count_tokens(&task.prompt);
-        // The pipeline does not stop at the window itself; capped here, the
-        // inference below (`stateful_finish`) reports `length` there.
+        // The pipeline does not stop at the window itself; capped here,
+        // `stateful_finish` below reports `length` there.
         let max_new = stateful_max_new(max_new, prompt_tokens, self.context_window);
         let cfg = self.gen_config(
             max_new,
@@ -763,11 +773,7 @@ impl Engine for OvGenaiEngine {
         // (`skip_chat_template`) and a slight undercount when ov-genai
         // applies its own template internally (the template wrapping isn't
         // counted). None when the tokenizer is unavailable.
-        // finish_reason: ov-genai's GenResult doesn't report why it stopped,
-        // so infer — reaching the token cap is `length`, anything short of it
-        // (EOS / stop) is `stop`. Exact for the common case; an EOS landing
-        // exactly at the cap reports `length` (OpenAI is also ambiguous here).
-        let finish = stateful_finish(max_new, result.generated_tokens, text_tokens);
+        let finish = stateful_finish(result.finish, max_new, result.generated_tokens, text_tokens);
         let mut chunk = Chunk::final_marker(task.task_id.clone(), text)
             .with_n_tokens(tokens)
             .with_finish_reason(finish);
@@ -1470,7 +1476,30 @@ mod tests {
     }
 
     #[test]
-    fn stateful_finish_follows_the_pipeline_count() {
+    fn stateful_finish_follows_the_reported_reason() {
+        use FinishReason::{Length, Stop};
+        // (reported, max_new, generated, text_tokens) -> reason
+        for (reported, max_new, generated, text, want) in [
+            // An EOS that is the last permitted token.
+            (CbFinish::Stop, 8, 8, Some(7), Stop),
+            // Speculative decoding can count a rejected draft token twice.
+            (CbFinish::Stop, 8, 8, Some(5), Stop),
+            (CbFinish::Stop, 8, 9, None, Stop),
+            // Cut on the static NPU pipeline: its first token is not counted,
+            // and the text encodes short.
+            (CbFinish::Length, 8, 7, Some(6), Length),
+            (CbFinish::Length, 8, 0, None, Length),
+        ] {
+            assert_eq!(
+                stateful_finish(reported, max_new, generated, text),
+                want,
+                "{reported:?}, max_new {max_new}, generated {generated}, text {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn stateful_finish_falls_back_to_the_counts() {
         use FinishReason::{Length, Stop};
         // (max_new, generated, text_tokens) -> reason
         for (max_new, generated, text, want) in [
@@ -1492,16 +1521,17 @@ mod tests {
             (3096, 0, None, Stop),
         ] {
             assert_eq!(
-                stateful_finish(max_new, generated, text),
+                stateful_finish(CbFinish::Unknown, max_new, generated, text),
                 want,
                 "max_new {max_new}, generated {generated}, text {text:?}"
             );
         }
     }
 
-    /// Records the token limit of each `generate()` call.
+    /// Records the token limit of each `generate()` call, and fills that limit.
     struct MockStatefulPipe {
         limits: Arc<Mutex<Vec<u32>>>,
+        finish: CbFinish,
     }
 
     impl StatefulPipe for MockStatefulPipe {
@@ -1510,6 +1540,7 @@ mod tests {
             Ok(GenResult {
                 text: "answer".into(),
                 generated_tokens: cfg.max_new_tokens,
+                finish: self.finish,
             })
         }
         fn count_tokens(&self, text: &str) -> Option<u32> {
@@ -1526,6 +1557,7 @@ mod tests {
             let mut b = OvGenaiBuilder::new("no-model", "CPU").with_context_window(window);
             b.pipe = Some(Box::new(MockStatefulPipe {
                 limits: limits.clone(),
+                finish: CbFinish::Unknown,
             }));
             let mut e = Box::new(b).build().unwrap();
             e.submit(task("t1", 4096)).unwrap();
@@ -1533,6 +1565,28 @@ mod tests {
             assert_eq!(*limits.lock().unwrap(), [want], "window {window:?}");
             assert_eq!(out[0].1.finish_reason, Some(FinishReason::Length));
             assert_eq!(out[0].1.prompt_tokens, Some(1000));
+        }
+    }
+
+    /// The pipeline's own reason reaches the final chunk, also when the counts
+    /// say `length`. The token count stays the text's.
+    #[test]
+    fn stateful_step_reports_the_pipeline_finish_reason() {
+        for (finish, want) in [
+            (CbFinish::Stop, FinishReason::Stop),
+            (CbFinish::Length, FinishReason::Length),
+            (CbFinish::Unknown, FinishReason::Length),
+        ] {
+            let mut b = OvGenaiBuilder::new("no-model", "CPU");
+            b.pipe = Some(Box::new(MockStatefulPipe {
+                limits: Arc::default(),
+                finish,
+            }));
+            let mut e = Box::new(b).build().unwrap();
+            e.submit(task("t1", 8)).unwrap();
+            let out = e.step().unwrap();
+            assert_eq!(out[0].1.finish_reason, Some(want), "{finish:?}");
+            assert_eq!(out[0].1.n_tokens, Some(1), "{finish:?}");
         }
     }
 
