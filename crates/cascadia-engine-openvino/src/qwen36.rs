@@ -2348,19 +2348,20 @@ impl ExchangePhase {
     }
 }
 
-/// Read the header of the reply owed for `(kind, epoch)`, marking `phase` so a timeout can tell
-/// a frame-aligned wait from a cut frame. The first byte is read on its own for that reason:
+/// Read the header of the reply owed for `epoch` (one of `kinds`), marking `phase` so a timeout
+/// can tell a frame-aligned wait from a cut frame. The first byte is read on its own for that reason:
 /// `recv_raw`'s first read is cancel-safe, its remainder is not.
 ///
 /// On a clean link (`drain` false) the next frame is returned as is and the caller checks it as
 /// before. On an [`DownLink::Owed`] link, frames of earlier exchanges are skipped (body
-/// included) until `(kind, epoch)` arrives, bounded by [`MAX_STALE_REPLY_FRAMES`] and
+/// included) until a frame of one of `kinds` and `epoch` arrives (a masked step takes a plain
+/// TOKEN too: a middle that doesn't mask answers with one), bounded by [`MAX_STALE_REPLY_FRAMES`] and
 /// [`MAX_STALE_REPLY_BYTES`]; the caller's `recv_timeout` bounds the time.
 async fn recv_reply_header<G: RawRecv>(
     g: &mut G,
     phase: &ExchangePhase,
     drain: bool,
-    kind: u32,
+    kinds: &[u32],
     epoch: u32,
 ) -> Result<(u32, u32, u32), TransportError> {
     let mut frames = 0usize;
@@ -2371,13 +2372,13 @@ async fn recv_reply_header<G: RawRecv>(
         phase.set(ExchangePhase::READING);
         hb.extend(g.recv_raw(11).await?);
         let (k, e, p) = parse_header(&hb);
-        if !drain || (k == kind && e == epoch) {
+        if !drain || (kinds.contains(&k) && e == epoch) {
             return Ok((k, e, p));
         }
         frames += 1;
         if frames > MAX_STALE_REPLY_FRAMES {
             return Err(TransportError::Io(std::io::Error::other(format!(
-                "more than {MAX_STALE_REPLY_FRAMES} stale replies before kind {kind} epoch {epoch}"
+                "more than {MAX_STALE_REPLY_FRAMES} stale replies before kind {kinds:?} epoch {epoch}"
             ))));
         }
         bytes += 12 + skip_stale_body(g, k).await?;
@@ -2389,7 +2390,7 @@ async fn recv_reply_header<G: RawRecv>(
         warn!(
             stale_kind = k,
             stale_epoch = e,
-            kind,
+            ?kinds,
             epoch,
             "qwen36: skipped a late reply of an earlier task"
         );
@@ -3457,10 +3458,12 @@ impl Qwen36Engine {
         let res = self
             .run_exchange(&h, "TOKEN", Late::Skip, ph, async move {
                 let mut g = downstream.lock().await;
-                let (kind, reply) = if mask.is_some() {
-                    (FRAME_FORWARD_MASKED, FRAME_TOKEN_MASKED)
+                // A masked step's reply is TOKEN_MASKED, or a plain TOKEN from a chain that
+                // doesn't mask (checked below): either ends the wait on an owed link.
+                let (kind, replies): (u32, &[u32]) = if mask.is_some() {
+                    (FRAME_FORWARD_MASKED, &[FRAME_TOKEN_MASKED, FRAME_TOKEN])
                 } else {
-                    (FRAME_FORWARD, FRAME_TOKEN)
+                    (FRAME_FORWARD, &[FRAME_TOKEN])
                 };
                 let repeat = matches!(
                     (cache_ref.as_deref(), &lanes),
@@ -3478,7 +3481,7 @@ impl Qwen36Engine {
                 if let (Some(c), Some(l)) = (cache_ref.as_deref_mut(), &lanes) {
                     c.record(GENERATION, l);
                 }
-                let (kind, e, _) = recv_reply_header(&mut *g, ph, drain, reply, epoch).await?;
+                let (kind, e, _) = recv_reply_header(&mut *g, ph, drain, replies, epoch).await?;
                 let acked = mask.is_some() && kind == FRAME_TOKEN_MASKED;
                 if (kind != FRAME_TOKEN && !acked) || e != epoch {
                     return Err(TransportError::SocketClosed);
@@ -3566,7 +3569,8 @@ impl Qwen36Engine {
                 g.send_raw(&(payload.len() as u32).to_be_bytes()).await?;
                 g.send_raw(&payload).await?;
             }
-            let (kind, _, cap) = recv_reply_header(&mut *g, ph, false, FRAME_HELLO_ACK, 0).await?;
+            let (kind, _, cap) =
+                recv_reply_header(&mut *g, ph, false, &[FRAME_HELLO_ACK], 0).await?;
             match kind {
                 FRAME_HELLO_ACK => Ok((None, cap)),
                 FRAME_HELLO_NAK => {
@@ -3595,7 +3599,7 @@ impl Qwen36Engine {
             let mut g = downstream.lock().await;
             g.send_raw(&frame_header(FRAME_RESET, epoch, 0)).await?;
             let (kind, e, _) =
-                recv_reply_header(&mut *g, ph, drain, FRAME_RESET_ACK, epoch).await?;
+                recv_reply_header(&mut *g, ph, drain, &[FRAME_RESET_ACK], epoch).await?;
             if kind != FRAME_RESET_ACK || e != epoch {
                 return Err(TransportError::SocketClosed);
             }
@@ -3621,7 +3625,7 @@ impl Qwen36Engine {
             g.send_raw(&frame_header(FRAME_DECIDE, epoch, 0)).await?;
             g.send_raw(&body).await?;
             let (kind, e, _) =
-                recv_reply_header(&mut *g, ph, drain, FRAME_DECIDE_ACK, epoch).await?;
+                recv_reply_header(&mut *g, ph, drain, &[FRAME_DECIDE_ACK], epoch).await?;
             if kind != FRAME_DECIDE_ACK || e != epoch {
                 return Err(TransportError::SocketClosed);
             }
@@ -3653,7 +3657,8 @@ impl Qwen36Engine {
             let mut g = downstream.lock().await;
             g.send_raw(&frame_header(FRAME_DECIDE_RUN, epoch, 0))
                 .await?;
-            let (kind, e, _) = recv_reply_header(&mut *g, ph, drain, FRAME_DECISION, epoch).await?;
+            let (kind, e, _) =
+                recv_reply_header(&mut *g, ph, drain, &[FRAME_DECISION], epoch).await?;
             if kind != FRAME_DECISION || e != epoch {
                 return Err(TransportError::SocketClosed);
             }
@@ -3751,7 +3756,8 @@ impl Qwen36Engine {
             g.send_raw(&frame_header(kind, task_epoch, 0)).await?;
             g.send_raw(&(body.len() as u32).to_be_bytes()).await?;
             g.send_raw(&body).await?;
-            let (kind, _, _) = recv_reply_header(&mut *g, ph, drain, FRAME_CAPTURE_ACK, 0).await?;
+            let (kind, _, _) =
+                recv_reply_header(&mut *g, ph, drain, &[FRAME_CAPTURE_ACK], 0).await?;
             if kind != FRAME_CAPTURE_ACK {
                 return Err(TransportError::SocketClosed);
             }
@@ -3804,7 +3810,7 @@ impl Qwen36Engine {
                 g.send_raw(&blob).await?;
             }
             let (kind, _, verdict) =
-                recv_reply_header(&mut *g, ph, drain, FRAME_RESTORE_ACK, task_epoch).await?;
+                recv_reply_header(&mut *g, ph, drain, &[FRAME_RESTORE_ACK], task_epoch).await?;
             if kind != FRAME_RESTORE_ACK {
                 return Err(TransportError::SocketClosed);
             }
@@ -7612,6 +7618,47 @@ mod tests {
         assert!(err.contains("desynced") && err.contains("restart"), "{err}");
         cascadia_transport::set_activation_timeout_secs(0);
         rt.block_on(fake).unwrap();
+    }
+
+    /// A masked step on a link still draining an earlier task's late reply, answered by a
+    /// middle that doesn't mask with a plain TOKEN of this epoch: that TOKEN is this step's
+    /// reply (not acknowledged), not a stale frame. It fails this task with the upgrade
+    /// error with no wait to the bound, and the link is clean again (its own reply came back)
+    /// rather than left to desync.
+    #[test]
+    fn a_plain_reply_to_a_masked_step_on_an_owed_link_is_its_reply() {
+        let _knob = crate::timeout_knob_lock();
+        cascadia_transport::set_activation_timeout_secs(1);
+        let rt = pipe_rt();
+        let (mut e, mut server) = pipe_rank0(&rt);
+        e.down_link = DownLink::Owed;
+        let fake = rt.spawn(async move {
+            let s = &mut server;
+            let (k, ep, _) = parse_header(&s.recv_raw(12).await.unwrap());
+            assert_eq!((k, ep), (FRAME_FORWARD_MASKED, 2));
+            s.recv().await.unwrap(); // hidden
+            s.recv().await.unwrap(); // mask
+            fake_token(s, 1, 7).await; // task 1's late reply: stale
+            fake_token(s, 2, 9).await; // this step's unacknowledged reply
+                                       // Kept open, as a live middle is: a missed reply is a timeout, not a close.
+            server
+        });
+        let mask = WireTensor::new(WireDType::I32, [1, 1, 1], u32::MAX.to_le_bytes().to_vec());
+        e.epoch = 2;
+        let t = Instant::now();
+        let err = e
+            .send_forward_recv_token(one_row(&e), 1, 0, Some(mask))
+            .expect_err("an unacknowledged masked step fails its task")
+            .to_string();
+        assert!(err.contains(UPGRADE_EVERY_STAGE), "{err}");
+        assert!(
+            t.elapsed() < Duration::from_millis(900),
+            "{:?}",
+            t.elapsed()
+        );
+        assert_eq!(e.down_link, DownLink::Clean);
+        cascadia_transport::set_activation_timeout_secs(0);
+        let _server = rt.block_on(fake).unwrap();
     }
 
     #[test]
