@@ -132,8 +132,9 @@ struct Shared {
 
 #[derive(Default)]
 struct State {
-    waiting: bool,
-    /// The worker runs a synthetic infer. Set under the same lock as the check of `waiting`.
+    /// Start of the current wait; `None` when the rank does not wait.
+    wait_started: Option<Instant>,
+    /// The worker runs a synthetic infer. Set under the same lock as the check of `wait_started`.
     in_flight: bool,
 }
 
@@ -163,7 +164,20 @@ impl KeepAlive {
     /// Start the worker. `infer` runs one synthetic inference (`Err` ⇒ the worker logs once and
     /// stops; [`is_alive`](Self::is_alive) then reads false). `record_samples` keeps per-infer µs
     /// for the profiler.
-    pub fn spawn<F>(period: Duration, record_samples: bool, mut infer: F) -> Self
+    pub fn spawn<F>(period: Duration, record_samples: bool, infer: F) -> Self
+    where
+        F: FnMut() -> Result<(), String> + Send + 'static,
+    {
+        Self::spawn_with_max_wait(period, record_samples, MAX_CONTINUOUS_WAIT, infer)
+    }
+
+    /// [`spawn`](Self::spawn) with the limit that [`MAX_CONTINUOUS_WAIT`] sets.
+    fn spawn_with_max_wait<F>(
+        period: Duration,
+        record_samples: bool,
+        max_wait: Duration,
+        mut infer: F,
+    ) -> Self
     where
         F: FnMut() -> Result<(), String> + Send + 'static,
     {
@@ -183,21 +197,18 @@ impl KeepAlive {
         let thread = thread::Builder::new()
             .name("qwen36-gpu-keepalive".into())
             .spawn(move || {
-                let mut wait_started: Option<Instant> = None;
                 loop {
                     if s.load(Ordering::Relaxed) {
                         return;
                     }
                     let mut st = sh.lock();
-                    if !st.waiting {
+                    let Some(started) = st.wait_started else {
                         drop(st);
-                        wait_started = None;
                         // Parked until `begin_wait` unparks us (or the period elapses).
                         thread::park_timeout(period);
                         continue;
-                    }
-                    let started = *wait_started.get_or_insert_with(Instant::now);
-                    if started.elapsed() > MAX_CONTINUOUS_WAIT {
+                    };
+                    if started.elapsed() > max_wait {
                         drop(st);
                         // Between tasks, not between steps: stay quiet until this wait ends.
                         thread::park_timeout(period);
@@ -242,8 +253,9 @@ impl KeepAlive {
     }
 
     /// A blocking network wait starts: fire synthetic infers until [`end_wait`](Self::end_wait).
+    /// Each call starts a new [`MAX_CONTINUOUS_WAIT`] limit.
     pub fn begin_wait(&self) {
-        self.shared.lock().waiting = true;
+        self.shared.lock().wait_started = Some(Instant::now());
         if let Some(t) = &self.thread {
             t.thread().unpark();
         }
@@ -253,7 +265,7 @@ impl KeepAlive {
     /// [`END_WAIT_BOUND`]. After that bound it returns, and the infer can still be running.
     pub fn end_wait(&self) {
         let mut st = self.shared.lock();
-        st.waiting = false;
+        st.wait_started = None;
         let _ = self
             .shared
             .changed
@@ -420,6 +432,37 @@ mod tests {
             drop(release);
             assert!(returned.is_ok(), "end_wait did not return");
         });
+    }
+
+    /// A wait longer than the limit goes quiet. The next wait fires again, also when it begins
+    /// immediately after the end of the first one.
+    #[test]
+    fn a_new_wait_fires_again_after_the_limit() {
+        let max_wait = Duration::from_millis(500);
+        let fired = Arc::new(AtomicU64::new(0));
+        let f = Arc::clone(&fired);
+        let ka =
+            KeepAlive::spawn_with_max_wait(Duration::from_millis(1), false, max_wait, move || {
+                f.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            });
+        for _ in 0..2 {
+            let before = fired.load(Ordering::SeqCst);
+            ka.begin_wait();
+            wait_until("the new wait fires", || {
+                fired.load(Ordering::SeqCst) > before
+            });
+            // Quiet: no infer for 100 periods.
+            let last = std::cell::Cell::new((fired.load(Ordering::SeqCst), Instant::now()));
+            wait_until("the worker goes quiet", || {
+                let n = fired.load(Ordering::SeqCst);
+                if n != last.get().0 {
+                    last.set((n, Instant::now()));
+                }
+                last.get().1.elapsed() > Duration::from_millis(100)
+            });
+            ka.end_wait();
+        }
     }
 
     #[test]
