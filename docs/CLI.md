@@ -689,10 +689,14 @@ After that, JSON requests on that pipeline fail at once; the check runs
 again after 1 minute, or after 10 minutes when a stage answered a JSON
 request's step without acknowledging the mask (or, on a pipeline whose
 stages have not passed the probe, the step got no answer or the link
-broke). On a pipeline whose stages passed the probe, a JSON request whose
-step gets no answer in time (a stalled stage) or whose link breaks (a
-stage restarting) fails with that timeout or link error and blocks
-nothing. A stage that was only slow and answers the probe late
+broke). On a pipeline whose stages passed the probe or acknowledged an
+earlier JSON step, a JSON request whose step gets no answer in time (a
+stalled stage) or whose link breaks (a stage restarting) fails with that
+timeout or link error, or with the error the stage above the stalled one
+passes up, and blocks nothing. This holds on every engine: a stage
+between the head and the last stage that has seen the stages after it
+acknowledge a mask answers a stall or a break below it with that error,
+not as an older build. A stage that was only slow and answers the probe late
 clears the check on the next JSON request. `qwen35` knows from its
 connection handshake and fails JSON requests at once. When deploying, upgrade every
 stage before relying on `response_format`.

@@ -1738,9 +1738,13 @@ enum MaskedWait {
     Token(i32),
     /// An acknowledged NACK: the chain masks, but this step failed.
     Nack,
-    /// No acknowledgement (no reply in time, a plain reply, or a middle's
-    /// not-acknowledged reply): the chain can't mask.
+    /// No acknowledgement (a plain reply, or a middle's not-acknowledged
+    /// reply): the chain can't mask.
     Unacked(String),
+    /// No reply in time. An older stage is silent too, so without evidence
+    /// that the chain masks it counts as [`Self::Unacked`]; with that
+    /// evidence it is a stall, the step's own failure.
+    TimedOut(String),
     /// A stage below got a repeat marker with no mask to repeat.
     MaskMiss,
     /// The answer to a mask-support probe: every stage below masks.
@@ -1790,7 +1794,7 @@ async fn wait_masked_reply(
         let tensor = match g.recv_token(remaining).await {
             Ok((t, _)) => t,
             Err(cascadia_transport::TransportError::FrameStartTimeout(_)) => {
-                return MaskedWait::Unacked(format!(
+                return MaskedWait::TimedOut(format!(
                     "no reply within {budget:?} to a structured-output step"
                 ))
             }
@@ -1832,16 +1836,30 @@ async fn wait_masked_reply(
 }
 
 /// What a middle stage sends upstream after its own masked wait, and the
-/// error that still fails its step.
-fn middle_reply(w: MaskedWait) -> (StageReply, Option<EngineError>) {
+/// error that still fails its step. `below_masks` is the middle's evidence
+/// that the chain below masks: set by an acknowledged reply, it turns
+/// silence below into an acknowledged NACK (a stall, which the head fails
+/// without latching) instead of a not-acknowledged one.
+fn middle_reply(w: MaskedWait, below_masks: &mut bool) -> (StageReply, Option<EngineError>) {
     match w {
-        MaskedWait::Token(t) => (StageReply::Token(t), None),
-        MaskedWait::Nack => (StageReply::Nack, None),
+        MaskedWait::Token(t) => {
+            *below_masks = true;
+            (StageReply::Token(t), None)
+        }
+        MaskedWait::Nack => {
+            *below_masks = true;
+            (StageReply::Nack, None)
+        }
         // Passed up unchanged: the head fails the task without latching.
         MaskedWait::MaskMiss => (StageReply::MaskMiss, None),
         // Never the answer to a masked step (see `wait_masked_reply`).
         MaskedWait::ProbeOk => (StageReply::Nack, None),
-        MaskedWait::Unacked(why) => {
+        MaskedWait::TimedOut(why) if *below_masks => {
+            warn!(%why, "gemma4: the chain below acknowledged masks, then stalled on a \
+                  structured-output step; answering an acknowledged NACK");
+            (StageReply::Nack, Some(EngineError::Backend(why)))
+        }
+        MaskedWait::Unacked(why) | MaskedWait::TimedOut(why) => {
             warn!(%why, "gemma4: downstream did not acknowledge a structured-output step");
             (StageReply::NotAcked, None)
         }
@@ -1897,19 +1915,21 @@ async fn masked_round(
 /// reply it owes upstream (always one, so the head never waits out its
 /// deadline on a failed middle), the error that still fails its step, and
 /// whether the round discarded an acknowledged late reply from below (see
-/// [`OwedLateAck::after_masked_reply`]).
+/// [`OwedLateAck::after_masked_reply`]). `below_masks`: see [`middle_reply`].
 async fn middle_masked_step(
     down: &mut ActivationClient,
     prepared: EngineResult<StepFrames>,
     budget: Duration,
     owed: &std::sync::atomic::AtomicU32,
     cache: &mut MaskSendCache,
+    below_masks: &mut bool,
 ) -> (StageReply, Option<EngineError>, bool) {
     match prepared {
         Err(e) => (StageReply::Nack, Some(e), false),
         Ok(mut frames) => {
             let (wait, late_ack) = masked_round(down, &mut frames, budget, owed, cache).await;
-            let (reply, err) = middle_reply(wait);
+            *below_masks |= late_ack;
+            let (reply, err) = middle_reply(wait, below_masks);
             (reply, err, late_ack)
         }
     }
@@ -2101,7 +2121,16 @@ fn head_masked_token(
         // A stage below lost its mask state: fail the task (the client may
         // retry), never latch.
         MaskedWait::MaskMiss => Err((EngineError::Backend(MASK_MISS_MESSAGE.into()), None)),
-        MaskedWait::Unacked(why) => {
+        // Silence on a link whose chain acknowledged a mask: a stall (a hung
+        // stage), not an older build. The step fails with the timeout;
+        // nothing is latched and the evidence stays (a late answer is
+        // drained before the next step).
+        MaskedWait::TimedOut(why) if latch.evidence => {
+            warn!(%why, "gemma4: a structured-output step timed out on a link that \
+                  acknowledged masks; failing the step without latching");
+            Err((EngineError::Backend(why), None))
+        }
+        MaskedWait::Unacked(why) | MaskedWait::TimedOut(why) => {
             latch.trip(now);
             Err((
                 EngineError::Backend(format!("{why}; {UPGRADE_EVERY_STAGE}")),
@@ -2166,7 +2195,7 @@ async fn wait_probe_reply(
             Ok((t, _)) => t,
             Err(cascadia_transport::TransportError::FrameStartTimeout(_)) => {
                 return (
-                    MaskedWait::Unacked(format!(
+                    MaskedWait::TimedOut(format!(
                         "no answer within {budget:?} to a mask-support probe; {}",
                         cascadia_grammar::STAGE_LOADING_NOTE
                     )),
@@ -2242,16 +2271,24 @@ async fn probe_round(
 /// own probe) and wait. Returns the answer it owes upstream —
 /// [`StageReply::ProbeOk`] only when the stage below answered so, else
 /// [`StageReply::NotAcked`] — and whether the round discarded an
-/// acknowledged late reply from below.
+/// acknowledged late reply from below. `below_masks`: see [`middle_reply`];
+/// with it, silence below answers an acknowledged NACK.
 async fn middle_probe_step(
     down: &mut ActivationClient,
     frames: StepFrames,
     budget: Duration,
     owed: &std::sync::atomic::AtomicU32,
+    below_masks: &mut bool,
 ) -> (StageReply, bool) {
     let (wait, late_ack) = probe_round(down, frames, budget, owed).await;
+    *below_masks |= late_ack || matches!(wait, MaskedWait::ProbeOk | MaskedWait::Nack);
     let reply = match wait {
         MaskedWait::ProbeOk => StageReply::ProbeOk,
+        MaskedWait::TimedOut(why) if *below_masks => {
+            warn!(%why, "gemma4: the chain below acknowledged masks, then stalled on a \
+                  mask-support probe; answering an acknowledged NACK");
+            StageReply::Nack
+        }
         // This stage's link below failed, or a stage below that masks failed
         // the probe: an acknowledged NACK, so the head fails the task without
         // taking it for an older stage.
@@ -2285,7 +2322,7 @@ fn head_probe_verdict(
             latch.on_evidence();
             Ok(())
         }
-        MaskedWait::Unacked(why) => {
+        MaskedWait::Unacked(why) | MaskedWait::TimedOut(why) => {
             latch.trip_probe(now);
             Err((
                 EngineError::Backend(format!("{why}; {UPGRADE_EVERY_STAGE}")),
@@ -2398,6 +2435,9 @@ pub struct Gemma4Engine {
     mask_recv: MaskRecvCache,
     /// Middles: see [`OwedLateAck`].
     owed_late_ack: OwedLateAck,
+    /// Middles: the chain below has acknowledged a mask (see
+    /// [`middle_reply`]). The downstream link never re-dials.
+    below_masks: bool,
     /// Pipeline stages after this one (0 on the tail); sizes masked waits.
     stages_below: u32,
     /// How long the stage just before the tail waits for the answer to a
@@ -3449,10 +3489,11 @@ impl Gemma4Engine {
         let tags: Vec<i64> = self.cross_kv_out.iter().map(|o| o.tag).collect();
         let budget = probe_wait_budget(self.mask_probe_timeout, self.stages_below);
         let owed = &self.control_acks_owed;
+        let below = &mut self.below_masks;
         let (reply, late_ack) = match self.downstream.clone() {
             Some(downstream) => crate::dist_spec::run_async_pub(&self.runtime_handle, async move {
                 let mut guard = downstream.lock().await;
-                middle_probe_step(&mut guard, probe_frames(&tags), budget, owed).await
+                middle_probe_step(&mut guard, probe_frames(&tags), budget, owed, below).await
             }),
             None => (StageReply::Nack, false),
         };
@@ -3556,10 +3597,11 @@ impl Gemma4Engine {
         let budget = masked_wait_budget(prefill_reply, self.stages_below);
         let owed = &self.control_acks_owed;
         let cache = &mut self.mask_send;
+        let below = &mut self.below_masks;
         let (reply, err, late_ack) = match self.downstream.clone() {
             Some(downstream) => crate::dist_spec::run_async_pub(&self.runtime_handle, async move {
                 let mut guard = downstream.lock().await;
-                middle_masked_step(&mut guard, prepared, budget, owed, cache).await
+                middle_masked_step(&mut guard, prepared, budget, owed, cache, below).await
             }),
             None => (
                 StageReply::Nack,
@@ -4673,6 +4715,7 @@ impl Builder for Gemma4Builder {
             mask_send: MaskSendCache::default(),
             mask_recv: MaskRecvCache::default(),
             owed_late_ack: OwedLateAck::default(),
+            below_masks: false,
             mask_probe_timeout: MASK_PROBE_TIMEOUT,
             stages_below: self.total.saturating_sub(self.rank + 1),
             #[cfg(feature = "kv_coord")]
@@ -6191,6 +6234,7 @@ mod tests {
             budget,
             &Default::default(),
             &mut MaskSendCache::default(),
+            &mut false,
         )
         .await;
         up.send(&encode_masked_reply(reply)).await.unwrap();
@@ -6524,7 +6568,7 @@ mod tests {
             wait_masked_reply(&mut client, Duration::from_millis(200), &Default::default()).await;
         let mut latch = MaskLatch::default();
         let now = std::time::Instant::now();
-        assert!(matches!(&w, MaskedWait::Unacked(_)), "{w:?}");
+        assert!(matches!(&w, MaskedWait::TimedOut(_)), "{w:?}");
         let (e, _) = head_masked_token(w, &mut latch, now).unwrap_err();
         assert!(e.to_string().contains(UPGRADE_EVERY_STAGE));
         assert!(latch.refusal(now).is_err());
@@ -6693,7 +6737,7 @@ mod tests {
         // A slow new tail: the masked wait expires, then its reply lands.
         let w =
             wait_masked_reply(&mut client, Duration::from_millis(100), &Default::default()).await;
-        assert!(matches!(w, MaskedWait::Unacked(_)));
+        assert!(matches!(w, MaskedWait::TimedOut(_)));
         server
             .send(&encode_masked_reply(StageReply::Token(34)))
             .await
@@ -6830,17 +6874,47 @@ mod tests {
         });
     }
 
+    /// A middle acknowledges upward only what the chain below acknowledged;
+    /// silence below is acknowledged (a stall) only once the chain below has
+    /// acknowledged a mask, and a reply without the acknowledgement never is.
     #[test]
     fn a_middle_relays_the_acknowledgement_only_when_its_downstream_acked() {
-        assert_eq!(middle_reply(MaskedWait::Token(5)).0, StageReply::Token(5));
-        assert_eq!(middle_reply(MaskedWait::Nack).0, StageReply::Nack);
+        let x = || "x".to_string();
+        let mut below = false;
         assert_eq!(
-            middle_reply(MaskedWait::Unacked("x".into())).0,
+            middle_reply(MaskedWait::TimedOut(x()), &mut below).0,
             StageReply::NotAcked
         );
-        let (r, e) = middle_reply(MaskedWait::Failed(EngineError::Backend("x".into())));
+        assert_eq!(
+            middle_reply(MaskedWait::Unacked(x()), &mut below).0,
+            StageReply::NotAcked
+        );
+        assert_eq!(
+            middle_reply(MaskedWait::MaskMiss, &mut below).0,
+            StageReply::MaskMiss
+        );
+        assert!(!below, "neither proves the chain below masks");
+        let (r, e) = middle_reply(MaskedWait::Failed(EngineError::Backend(x())), &mut below);
         assert_eq!(r, StageReply::Nack);
         assert!(e.is_some());
+        assert_eq!(
+            middle_reply(MaskedWait::Token(5), &mut below).0,
+            StageReply::Token(5)
+        );
+        assert!(below);
+        let (r, e) = middle_reply(MaskedWait::TimedOut(x()), &mut below);
+        assert_eq!(r, StageReply::Nack, "a stall below a chain that masks");
+        assert!(e.is_some());
+        assert_eq!(
+            middle_reply(MaskedWait::Unacked(x()), &mut below).0,
+            StageReply::NotAcked
+        );
+        let mut below = false;
+        assert_eq!(
+            middle_reply(MaskedWait::Nack, &mut below).0,
+            StageReply::Nack
+        );
+        assert!(below);
     }
 
     #[test]
@@ -6991,6 +7065,7 @@ mod tests {
             Duration::from_secs(5),
             &Default::default(),
             &mut MaskSendCache::default(),
+            &mut false,
         )
         .await;
         assert_eq!(reply, StageReply::Nack);
@@ -7020,6 +7095,7 @@ mod tests {
             Duration::from_secs(5),
             &Default::default(),
             &mut MaskSendCache::default(),
+            &mut false,
         )
         .await;
         assert_eq!(reply, StageReply::Nack);
@@ -7028,7 +7104,11 @@ mod tests {
 
     /// A middle's masked round drains a late acknowledged reply from below,
     /// then its own step goes unanswered. The drained acknowledgement is not
-    /// dropped: the middle passes it up before its next plain reply.
+    /// dropped: it is evidence that the chain below masks, so the middle
+    /// answers the stall with an acknowledged NACK at once and owes nothing.
+    /// A not-acknowledged answer with a drained acknowledgement (a plain
+    /// reply below) owes it: the middle passes it up before its next plain
+    /// reply.
     #[tokio::test]
     async fn a_middle_keeps_the_late_acknowledgement_its_masked_round_drained() {
         let (mut server, mut down) = link().await;
@@ -7048,20 +7128,26 @@ mod tests {
             mask: Some(words.clone()),
         };
         // The tail reads nothing and never answers: the wait times out.
+        let mut below = false;
         let (reply, err, late_ack) = middle_masked_step(
             &mut down,
             Ok(frames),
             Duration::from_millis(100),
             &Default::default(),
             &mut MaskSendCache::default(),
+            &mut below,
         )
         .await;
-        assert_eq!(reply, StageReply::NotAcked);
-        assert!(err.is_none());
         assert!(late_ack, "the drained reply was acknowledged");
-
+        assert!(below, "and is evidence that the chain below masks");
+        assert_eq!(reply, StageReply::Nack);
+        assert!(err.is_some());
         let mut owed = OwedLateAck::default();
         owed.after_masked_reply(reply, late_ack);
+        assert_eq!(owed, OwedLateAck::Nothing);
+
+        let mut owed = OwedLateAck::default();
+        owed.after_masked_reply(StageReply::NotAcked, true);
         assert_eq!(owed, OwedLateAck::Proven);
         let frames = upstream_plain_frames(&mut owed, encode_token_reply(7));
         assert_eq!(frames.len(), 2, "the acknowledged NACK goes up first");
@@ -7372,6 +7458,193 @@ mod tests {
         );
     }
 
+    /// A tail that proved it masks, then stalls on a masked step (a hung
+    /// device): the head fails the step with its timeout and latches
+    /// nothing, and the next step is served once the tail answers again.
+    /// Without that evidence the same silence latches (an older stage), and
+    /// a reply without the acknowledgement latches either way.
+    #[tokio::test]
+    async fn a_stall_on_a_proven_link_fails_the_step_without_a_latch() {
+        let words = ok_words();
+        let now = std::time::Instant::now();
+        let short = Duration::from_millis(100);
+
+        // No evidence: silence latches.
+        let (_tail_up, mut head) = link().await;
+        let mut send = MaskSendCache::default();
+        let mut latch = MaskLatch::default();
+        let (w, _) = masked_round(
+            &mut head,
+            &mut sample_frames(Some(&words)),
+            short,
+            &NOT_OWED,
+            &mut send,
+        )
+        .await;
+        let (e, kind) = head_masked_token(w, &mut latch, now).unwrap_err();
+        assert!(e.to_string().contains(UPGRADE_EVERY_STAGE), "{e}");
+        assert_eq!(kind, Some(GrammarFailure::Upgrade));
+        assert!(latch.refusal(now).is_err());
+
+        // Evidence: the timeout, no latch.
+        let (mut tail_up, mut head) = link().await;
+        let mut send = MaskSendCache::default();
+        let mut latch = MaskLatch::default();
+        latch.on_evidence();
+        let (w, _) = masked_round(
+            &mut head,
+            &mut sample_frames(Some(&words)),
+            short,
+            &NOT_OWED,
+            &mut send,
+        )
+        .await;
+        let (e, kind) = head_masked_token(w, &mut latch, now).unwrap_err();
+        assert!(!e.to_string().contains(UPGRADE_EVERY_STAGE), "{e}");
+        assert_eq!(kind, None);
+        assert!(latch.refusal(now).is_ok(), "no latch: {e}");
+        assert!(latch.evidence);
+
+        // The tail answers late, then the next step: served.
+        tail_up
+            .send(&encode_masked_reply(StageReply::Token(5)))
+            .await
+            .unwrap();
+        until_readable(&head).await;
+        let mut frames = sample_frames(Some(&words));
+        let ((w, late_ack), ()) = tokio::join!(
+            masked_round(
+                &mut head,
+                &mut frames,
+                Duration::from_secs(5),
+                &NOT_OWED,
+                &mut send
+            ),
+            async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                tail_up
+                    .send(&encode_masked_reply(StageReply::Token(7)))
+                    .await
+                    .unwrap();
+            }
+        );
+        assert!(late_ack);
+        assert_eq!(head_masked_token(w, &mut latch, now).unwrap(), 7);
+
+        // A reply without the acknowledgement latches, evidence or not.
+        let mut frames = sample_frames(Some(&words));
+        let ((w, _), ()) = tokio::join!(
+            masked_round(
+                &mut head,
+                &mut frames,
+                Duration::from_secs(5),
+                &NOT_OWED,
+                &mut send
+            ),
+            async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                tail_up.send(&encode_token_reply(BAD as i32)).await.unwrap();
+            }
+        );
+        let (e, kind) = head_masked_token(w, &mut latch, now).unwrap_err();
+        assert!(e.to_string().contains(UPGRADE_EVERY_STAGE), "{e}");
+        assert_eq!(kind, Some(GrammarFailure::Upgrade));
+        assert!(latch.refusal(now).is_err());
+    }
+
+    /// Head → middle → tail, all new: the tail proves it masks, then
+    /// stalls. The middle, with its own evidence that the chain below masks,
+    /// answers an acknowledged NACK, so the head fails the step without
+    /// latching; the next step is served once the tail answers again. (A
+    /// middle without that evidence answers not-acknowledged:
+    /// `a_middle_keeps_the_late_acknowledgement_its_masked_round_drained`.)
+    #[tokio::test]
+    async fn a_stall_below_a_proven_middle_is_not_an_upgrade() {
+        let (mut mid_up, mut head) = link().await;
+        let (mut tail_up, mut mid_down) = link().await;
+        let words = ok_words();
+        let mut head_send = MaskSendCache::default();
+        let (mut mid_recv, mut mid_send) = (MaskRecvCache::default(), MaskSendCache::default());
+        let mut tail_recv = MaskRecvCache::default();
+        let mut mid_below = false;
+        let mut latch = MaskLatch::default();
+        let now = std::time::Instant::now();
+        let mut frames = sample_frames(Some(&words));
+        let ((w, _), mid_reply, _) = tokio::join!(
+            masked_round(
+                &mut head,
+                &mut frames,
+                Duration::from_secs(10),
+                &NOT_OWED,
+                &mut head_send
+            ),
+            cached_middle_step(
+                &mut mid_up,
+                &mut mid_down,
+                &mut mid_recv,
+                &mut mid_send,
+                &mut mid_below,
+                false
+            ),
+            cached_tail_step(&mut tail_up, &mut tail_recv)
+        );
+        assert!(matches!(mid_reply, StageReply::Token(_)), "{mid_reply:?}");
+        head_masked_token(w, &mut latch, now).unwrap();
+
+        // The tail reads the step and stalls.
+        let mut frames = sample_frames(Some(&words));
+        let ((w, _), mid_reply, _) = tokio::join!(
+            masked_round(
+                &mut head,
+                &mut frames,
+                Duration::from_secs(10),
+                &NOT_OWED,
+                &mut head_send
+            ),
+            cached_middle_step(
+                &mut mid_up,
+                &mut mid_down,
+                &mut mid_recv,
+                &mut mid_send,
+                &mut mid_below,
+                false
+            ),
+            cached_stage_read(&mut tail_up, &mut tail_recv)
+        );
+        assert_eq!(mid_reply, StageReply::Nack, "acknowledged: the chain masks");
+        let (e, _) = head_masked_token(w, &mut latch, now).unwrap_err();
+        assert!(!e.to_string().contains(UPGRADE_EVERY_STAGE), "{e}");
+        assert!(latch.refusal(now).is_ok(), "no latch: {e}");
+
+        // The tail answers late; the next step is served.
+        tail_up
+            .send(&encode_masked_reply(StageReply::Token(5)))
+            .await
+            .unwrap();
+        until_readable(&mid_down).await;
+        let mut frames = sample_frames(Some(&words));
+        let ((w, _), mid_reply, _) = tokio::join!(
+            masked_round(
+                &mut head,
+                &mut frames,
+                Duration::from_secs(10),
+                &NOT_OWED,
+                &mut head_send
+            ),
+            cached_middle_step(
+                &mut mid_up,
+                &mut mid_down,
+                &mut mid_recv,
+                &mut mid_send,
+                &mut mid_below,
+                false
+            ),
+            cached_tail_step(&mut tail_up, &mut tail_recv)
+        );
+        assert!(matches!(mid_reply, StageReply::Token(_)), "{mid_reply:?}");
+        head_masked_token(w, &mut latch, now).unwrap();
+    }
+
     /// The middle's step as `step_middle` runs it on the cached wire (the
     /// model an identity): a miss from upstream answers the mask-miss reply
     /// and sends nothing down; else it re-encodes with its own send cache.
@@ -7381,6 +7654,7 @@ mod tests {
         down: &mut ActivationClient,
         recv: &mut MaskRecvCache,
         send: &mut MaskSendCache,
+        below: &mut bool,
         fail_own_step: bool,
     ) -> StageReply {
         let pos_t = up.recv().await.unwrap().0;
@@ -7409,6 +7683,7 @@ mod tests {
                     Duration::from_secs(5),
                     &Default::default(),
                     send,
+                    below,
                 )
                 .await
                 .0
@@ -7430,6 +7705,7 @@ mod tests {
         let mut head_send = MaskSendCache::default();
         let mut mid_recv = MaskRecvCache::default();
         let mut mid_send = MaskSendCache::default();
+        let mut mid_below = false;
         // The middle believes the tail holds `words`; the tail is fresh.
         mid_send.record(0, &words);
         let mut tail_recv = MaskRecvCache::default();
@@ -7447,6 +7723,7 @@ mod tests {
                 &mut mid_down,
                 &mut mid_recv,
                 &mut mid_send,
+                &mut mid_below,
                 false
             ),
             cached_tail_step(&mut tail_up, &mut tail_recv)
@@ -7480,6 +7757,7 @@ mod tests {
                 &mut mid_down,
                 &mut mid_recv,
                 &mut mid_send,
+                &mut mid_below,
                 false
             ),
             cached_tail_step(&mut tail_up, &mut tail_recv)
@@ -7503,6 +7781,7 @@ mod tests {
         let mut head_send = MaskSendCache::default();
         let mut mid_recv = MaskRecvCache::default();
         let mut mid_send = MaskSendCache::default();
+        let mut mid_below = false;
         let mut tail_recv = MaskRecvCache::default();
         let (hidden, shape) = sample_hidden();
         let mut tail_hids = Vec::new();
@@ -7536,6 +7815,7 @@ mod tests {
                     &mut mid_down,
                     &mut mid_recv,
                     &mut mid_send,
+                    &mut mid_below,
                     fail
                 ),
                 tail
@@ -7746,8 +8026,14 @@ mod tests {
     ) {
         let (hidden_in, _) = new_stage_read(up, 2).await;
         assert_eq!(hidden_in, HiddenIn::Probe);
-        let (reply, _) =
-            middle_probe_step(down, probe_frames(&[10, 11]), budget, &Default::default()).await;
+        let (reply, _) = middle_probe_step(
+            down,
+            probe_frames(&[10, 11]),
+            budget,
+            &Default::default(),
+            &mut false,
+        )
+        .await;
         up.send(&encode_masked_reply(reply)).await.unwrap();
     }
 
@@ -8059,7 +8345,7 @@ mod tests {
             .await
             .unwrap();
         let (wait, late_ack) = wait_probe_reply(&mut head, TEST_PROBE, &Default::default()).await;
-        assert!(matches!(wait, MaskedWait::Unacked(_)), "{wait:?}");
+        assert!(matches!(wait, MaskedWait::TimedOut(_)), "{wait:?}");
         assert!(!late_ack);
 
         up.send(&encode_masked_reply(StageReply::ProbeOk))
