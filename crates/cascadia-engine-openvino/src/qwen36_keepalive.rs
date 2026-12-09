@@ -47,10 +47,21 @@ pub const DROP_BOUND: Duration = Duration::from_secs(2);
 pub const SYNTHETIC_WIDTH: usize = 16;
 
 /// The env var's value as a period: `None` for unset, empty, 0, or anything that is not a
-/// positive integer number of milliseconds.
+/// positive integer number of milliseconds. A value that does not parse is logged, so that an
+/// operator can tell a typing error from the default.
 pub fn parse_keepalive_ms(raw: Option<&str>) -> Option<Duration> {
-    let ms: u64 = raw?.trim().parse().ok()?;
-    (ms > 0).then(|| Duration::from_millis(ms))
+    let raw = raw.filter(|s| !s.trim().is_empty())?;
+    match raw.trim().parse::<u64>() {
+        Ok(ms) => (ms > 0).then(|| Duration::from_millis(ms)),
+        Err(_) => {
+            warn!(
+                value = %raw,
+                "CASCADIA_QWEN36_GPU_KEEPALIVE_MS is not a number of milliseconds (e.g. 2); \
+                 keep-alive stays OFF"
+            );
+            None
+        }
+    }
 }
 
 /// The configured period: the flag when it is non-zero, else [`KEEPALIVE_ENV`] from the
@@ -334,6 +345,53 @@ mod tests {
             parse_keepalive_ms(Some(" 5 ")),
             Some(Duration::from_millis(5))
         );
+    }
+
+    /// Collects the fields of each event as text.
+    struct Capture(Arc<Mutex<Vec<String>>>);
+
+    impl tracing::Subscriber for Capture {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut line = event.metadata().level().to_string();
+            event.record(&mut |f: &tracing::field::Field, v: &dyn std::fmt::Debug| {
+                line.push_str(&format!(" {f}={v:?}"));
+            });
+            self.0.lock().unwrap().push(line);
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// A value that does not parse gives one warn line with the variable and the value. Unset,
+    /// empty, 0 and a correct value give none.
+    #[test]
+    fn env_value_that_does_not_parse_is_logged() {
+        let warnings = |raw: Option<&str>| {
+            let lines = Arc::new(Mutex::new(Vec::new()));
+            tracing::subscriber::with_default(Capture(Arc::clone(&lines)), || {
+                parse_keepalive_ms(raw)
+            });
+            let lines = lines.lock().unwrap().clone();
+            lines
+        };
+        for raw in ["2ms", "-5"] {
+            let lines = warnings(Some(raw));
+            assert_eq!(lines.len(), 1, "{raw}: {lines:?}");
+            assert!(lines[0].starts_with("WARN"), "{lines:?}");
+            assert!(lines[0].contains(KEEPALIVE_ENV), "{lines:?}");
+            assert!(lines[0].contains(&format!("value={raw}")), "{lines:?}");
+        }
+        for raw in [None, Some(""), Some(" "), Some("0"), Some(" 5 ")] {
+            assert_eq!(warnings(raw), Vec::<String>::new(), "{raw:?}");
+        }
     }
 
     /// The flag wins when set; 0 defers to the env var (which the test does not set, so: off).
