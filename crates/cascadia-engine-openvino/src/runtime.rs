@@ -8352,6 +8352,10 @@ mod tests {
                 .unwrap_err();
         let outer = t0.elapsed();
         assert!(err.to_string().contains("RESTORE ack timed out"), "{err}");
+        assert!(
+            outer < RESTORE_ACK_TIMEOUT,
+            "the wait ignored the 50 ms budget: {outer:?}"
+        );
         let got = lock_link_rate(&timeout_rate).expect("a timed-out carried RESTORE records");
         let bytes = frame.data.len() as f64;
         let (lo, hi) = (bytes / outer.as_secs_f64(), bytes / short.as_secs_f64());
