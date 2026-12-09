@@ -2167,7 +2167,8 @@ async fn wait_probe_reply(
             Err(cascadia_transport::TransportError::FrameStartTimeout(_)) => {
                 return (
                     MaskedWait::Unacked(format!(
-                        "no answer within {budget:?} to a mask-support probe"
+                        "no answer within {budget:?} to a mask-support probe; {}",
+                        cascadia_grammar::STAGE_LOADING_NOTE
                     )),
                     late_ack,
                 )
@@ -2192,13 +2193,15 @@ async fn wait_probe_reply(
             Ok(StageReply::Nack) => return (MaskedWait::Nack, late_ack),
             Ok(StageReply::NotAcked) => {
                 return (
-                    MaskedWait::Unacked(
+                    // Silence below that middle included: a stage still
+                    // loading its model answers the same way.
+                    MaskedWait::Unacked(format!(
                         "a later stage relayed a mask-support probe to a stage that did not \
-                         acknowledge it"
-                            .into(),
-                    ),
+                         acknowledge it; {}",
+                        cascadia_grammar::STAGE_LOADING_NOTE
+                    )),
                     late_ack,
-                )
+                );
             }
             Ok(reply) => {
                 debug!(
@@ -7881,6 +7884,12 @@ mod tests {
             let (e, kind) =
                 head_probe_verdict(wait, &mut latch, std::time::Instant::now()).unwrap_err();
             assert!(e.to_string().contains(UPGRADE_EVERY_STAGE), "{e}");
+            // A restarted new stage still loading its model is silent too.
+            assert!(
+                e.to_string()
+                    .contains("a stage that is still loading its model answers the same way"),
+                "{e}"
+            );
             assert_eq!(kind, Some(GrammarFailure::Upgrade));
             assert!(took >= TEST_PROBE, "{i}: {took:?}");
             assert!(took < Duration::from_secs(5), "{i}: {took:?}");

@@ -1873,7 +1873,9 @@ impl MaskLink {
 
     /// A mask-support probe got no acknowledged answer in time. Latches like
     /// [`Self::on_unacked`], for [`MASK_PROBE_REPROBE_AFTER`]: an acknowledged
-    /// late answer clears it sooner.
+    /// late answer clears it sooner. The error says a stage still loading its
+    /// model is as silent (a middle relays its silence below as an
+    /// unacknowledged answer).
     fn on_probe_unanswered(&mut self, now: std::time::Instant, cause: &EngineError) -> EngineError {
         if self.latched_at.is_none() {
             warn!(cause = %cause, "structured output: the mask-support probe got no acknowledged \
@@ -1882,7 +1884,9 @@ impl MaskLink {
         }
         self.latch(now, MASK_PROBE_REPROBE_AFTER);
         EngineError::Backend(format!(
-            "{MASK_UPGRADE_ERROR} (the mask-support probe got no acknowledged answer: {cause})"
+            "{MASK_UPGRADE_ERROR} (the mask-support probe got no acknowledged answer: {cause}; \
+             {})",
+            cascadia_grammar::STAGE_LOADING_NOTE
         ))
     }
 
@@ -12439,6 +12443,12 @@ mod tests {
                 assert!(!answered, "an old stage never answers a probe");
                 let err = head.unwrap_err();
                 assert!(err.to_string().contains(MASK_UPGRADE_ERROR), "{err}");
+                // A restarted new stage still loading its model is silent too.
+                assert!(
+                    err.to_string()
+                        .contains("a stage that is still loading its model answers the same way"),
+                    "{err}"
+                );
                 assert!(!err.is_connection_fatal(), "{err}");
                 assert!(took >= TEST_PROBE, "{i}: {took:?}");
                 assert!(took < decode_budget() / 4, "{i}: {took:?}");
@@ -12796,7 +12806,11 @@ mod tests {
             acked: true,
             ..MaskLink::default()
         };
-        let _ = link.on_unacked(now, &cause);
+        let err = link.on_unacked(now, &cause);
+        assert!(
+            !err.to_string().contains("still loading"),
+            "a masked step's: {err}"
+        );
         assert!(link.refusal(now + MASK_PROBE_REPROBE_AFTER).is_some());
         assert!(link.refusal(now + MASK_REPROBE_AFTER - sec).is_some());
         assert!(link.refusal(now + MASK_REPROBE_AFTER).is_none());

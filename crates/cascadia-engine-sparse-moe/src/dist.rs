@@ -3731,8 +3731,7 @@ enum AckWait {
 /// restarted connects before it loads its model and reads nothing until the
 /// load ends, so it is as silent as an older build. Never added to a close
 /// at the probe, which only an older build does.
-const PROBE_LOADING_NOTE: &str = "a stage that is still loading its model answers the same way, \
-                                  so retry shortly if every stage is already upgraded";
+const PROBE_LOADING_NOTE: &str = cascadia_grammar::STAGE_LOADING_NOTE;
 
 /// Why a mask-support probe got no acknowledged answer.
 #[derive(Clone, Debug, PartialEq, Eq)]

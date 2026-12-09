@@ -31,6 +31,14 @@ use toktrie_hf_tokenizers::ByteTokenizer;
 pub const STAGE_UPGRADE_MESSAGE: &str =
     "a later pipeline stage runs a build without structured-output support; upgrade every stage";
 
+/// Added to the detail of a refusal whose mask-support probe went
+/// unanswered: a restarted stage on a new build takes its upstream's
+/// connection before it loads its model and reads nothing until the load
+/// ends, so it is as silent as an older build. Never added where only an
+/// older build can be the cause (a link closed at the probe).
+pub const STAGE_LOADING_NOTE: &str = "a stage that is still loading its model answers the same \
+     way, so retry shortly if every stage is already upgraded";
+
 /// Why a schema with an integer llguidance can't build is refused. The
 /// value is compared as a 64-bit float, so a value the client wrote just
 /// above -2^63 (-9223372036854775807) is refused too.
