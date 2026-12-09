@@ -447,8 +447,14 @@ fn model_may_be_recurrent(dir: &str) -> bool {
 
 /// Whether a config (top level or `text_config`) has linear-attention or other recurrent layers:
 /// a `layer_types` entry that is not an attention type (`full_attention`, `sliding_attention`, …),
-/// or, without `layer_types`, a `full_attention_interval` above 1. Neither key: no such layers.
+/// or, without `layer_types`, a key that only hybrid and SSM models have (Nemotron-H, Zamba2, …)
+/// or a `full_attention_interval` above 1. None of these keys: no such layers.
 fn has_recurrent_layers(cfg: &serde_json::Value) -> bool {
+    const HYBRID_KEYS: [&str; 3] = [
+        "hybrid_override_pattern",
+        "layers_block_type",
+        "hybrid_layer_ids",
+    ];
     [cfg, &cfg["text_config"]]
         .into_iter()
         .any(|c| match c["layer_types"].as_array() {
@@ -456,7 +462,16 @@ fn has_recurrent_layers(cfg: &serde_json::Value) -> bool {
                 !t.as_str()
                     .is_some_and(|t| t.ends_with("attention") && t != "linear_attention")
             }),
-            None => c["full_attention_interval"].as_u64().is_some_and(|n| n > 1),
+            None => {
+                c["full_attention_interval"].as_u64().is_some_and(|n| n > 1)
+                    || c.as_object().is_some_and(|c| {
+                        c.keys().any(|k| {
+                            HYBRID_KEYS.contains(&k.as_str())
+                                || k.starts_with("mamba_")
+                                || k.starts_with("ssm_")
+                        })
+                    })
+            }
         })
 }
 
@@ -2278,9 +2293,23 @@ mod tests {
         assert!(!types(&["chunked_attention", "attention"]));
         assert!(check(serde_json::json!({"full_attention_interval": 4})));
         assert!(!check(serde_json::json!({"full_attention_interval": 1})));
-        // `layer_types` wins over the interval.
+        // Hybrid configs without `layer_types`, for example Nemotron-H and Zamba2.
+        for cfg in [
+            serde_json::json!({"hybrid_override_pattern": "M-M-M*-"}),
+            serde_json::json!({"layers_block_type": ["mamba", "attention"]}),
+            serde_json::json!({"hybrid_layer_ids": [6, 12]}),
+            serde_json::json!({"mamba_d_conv": 4}),
+            serde_json::json!({"ssm_state_size": 128}),
+        ] {
+            assert!(check(cfg.clone()), "{cfg}");
+        }
+        // `layer_types` wins over all other keys. granite-4.0-micro has `mamba_*` keys and only
+        // attention layers.
         assert!(!check(serde_json::json!({
             "layer_types": ["full_attention"], "full_attention_interval": 4
+        })));
+        assert!(!check(serde_json::json!({
+            "layer_types": ["attention", "attention"], "mamba_d_conv": 4, "mamba_expand": 2
         })));
         assert!(!check(serde_json::json!({"num_hidden_layers": 32})));
     }
