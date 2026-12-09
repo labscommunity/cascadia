@@ -255,15 +255,18 @@ BOUNDED = {
 
 
 def case_bounded(base):
-    # Only finite choices: any model, even one with random weights, must close this object within
-    # a few dozen tokens, so a pass shows the grammar alone forces the shape.
+    # Only finite choices: any model, even one with random weights, must close this object, so a
+    # pass shows the grammar alone forces the shape. The token cap leaves room for the whitespace a
+    # grammar allows between tokens: llama-server's allows up to 2 newlines and 20 tabs or spaces at
+    # each of the object's ~10 gaps, and Llama-3.2-1B on b12207 fills them (111 tokens at
+    # temperature 0), so 64 would cut a valid answer short.
     run_json_case(
         base,
         "json_schema_bounded",
         BOUNDED,
         rf_schema(BOUNDED, "choice"),
         [{"role": "user", "content": "Pick a color and a digit."}],
-        max_tokens=64,
+        max_tokens=320,
     )
 
 
