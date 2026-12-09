@@ -2227,70 +2227,74 @@ fn preflight_model_path(args: &WorkerArgs) -> Result<()> {
     Ok(())
 }
 
+/// The ov-genai builder for `args`, as its own type so tests can read what the
+/// flags and the model directory set on it.
+fn ov_genai_builder(args: &WorkerArgs) -> Result<OvGenaiBuilder> {
+    if args.total != 1 {
+        return Err(anyhow!("ov-genai is single-stage only; use --total 1"));
+    }
+    if args.draft_model.is_some() && args.prompt_lookup > 0 {
+        return Err(anyhow!(
+            "--draft-model and --prompt-lookup are mutually exclusive"
+        ));
+    }
+    if args.cb && (args.draft_model.is_some() || args.prompt_lookup > 0) {
+        return Err(anyhow!(
+            "--cb is incompatible with --draft-model / --prompt-lookup"
+        ));
+    }
+    let mut b = OvGenaiBuilder::new(&args.model, &args.device);
+    if args.cb {
+        b = b.with_continuous_batching(cascadia_ov_genai_shim::CbSchedulerConfig {
+            cache_size_gb: args.cb_cache_size,
+            max_num_seqs: args.cb_max_num_seqs,
+            max_num_batched_tokens: args.cb_max_batched_tokens,
+            dynamic_split_fuse: args.cb_dynamic_split_fuse,
+            enable_prefix_caching: args.cb_prefix_caching,
+        });
+    }
+    if let Some(dir) = resolve_ov_cache_dir(args.ov_cache_dir.as_deref()) {
+        b = b.with_cache_dir(&dir);
+    }
+    if let Some(prec) = &args.ov_kv_precision {
+        b = b.with_kv_cache_precision(prec);
+    }
+    if let Some(group) = &args.ov_dyn_quant_group {
+        b = b.with_dyn_quant_group(group);
+    }
+    b = b.with_ov_properties(ov_perf_properties(args));
+    if let Some(draft) = &args.draft_model {
+        let device = args
+            .draft_device
+            .clone()
+            .unwrap_or_else(|| args.device.clone());
+        b = b.with_draft(draft, &device, args.spec_k);
+    } else if args.prompt_lookup > 0 {
+        b = b.with_prompt_lookup(args.prompt_lookup);
+    }
+    // If the model ships a chat template that minijinja can parse, the
+    // API renders it (honoring enable_thinking) and the engine tells
+    // ov-genai to skip its own internal apply. No parseable template →
+    // leave ov-genai's apply on as a safe fallback.
+    let api_renders_template = ovgenai_chat_template(&args.model)
+        .template
+        .as_deref()
+        .is_some_and(cascadia_api::chat_template_is_parseable);
+    b = b.with_prompt_pretemplated(api_renders_template);
+    // Without --cb one generate() call makes the whole answer, so the
+    // engine cuts its limit to what the prompt leaves of the window.
+    let info = cascadia_api::read_model_generation_info(std::path::Path::new(&args.model));
+    b = b.with_context_window(resolve_generation_defaults(args, &info).0.context_window);
+    Ok(b)
+}
+
 /// `prefix_cache_bytes` is resolved by the caller before the model loads (see
 /// [`cmd_worker`]); only the qwen35 arm has anywhere to put it.
 fn build_builder(args: &WorkerArgs, prefix_cache_bytes: usize) -> Result<Box<dyn Builder>> {
     warn_ignored_ov_perf_flags(args);
     match args.engine {
         EngineKind::Mock => Ok(Box::new(MockBuilder::new())),
-        EngineKind::OvGenai => {
-            if args.total != 1 {
-                return Err(anyhow!("ov-genai is single-stage only; use --total 1"));
-            }
-            if args.draft_model.is_some() && args.prompt_lookup > 0 {
-                return Err(anyhow!(
-                    "--draft-model and --prompt-lookup are mutually exclusive"
-                ));
-            }
-            if args.cb && (args.draft_model.is_some() || args.prompt_lookup > 0) {
-                return Err(anyhow!(
-                    "--cb is incompatible with --draft-model / --prompt-lookup"
-                ));
-            }
-            let mut b = OvGenaiBuilder::new(&args.model, &args.device);
-            if args.cb {
-                b = b.with_continuous_batching(cascadia_ov_genai_shim::CbSchedulerConfig {
-                    cache_size_gb: args.cb_cache_size,
-                    max_num_seqs: args.cb_max_num_seqs,
-                    max_num_batched_tokens: args.cb_max_batched_tokens,
-                    dynamic_split_fuse: args.cb_dynamic_split_fuse,
-                    enable_prefix_caching: args.cb_prefix_caching,
-                });
-            }
-            if let Some(dir) = resolve_ov_cache_dir(args.ov_cache_dir.as_deref()) {
-                b = b.with_cache_dir(&dir);
-            }
-            if let Some(prec) = &args.ov_kv_precision {
-                b = b.with_kv_cache_precision(prec);
-            }
-            if let Some(group) = &args.ov_dyn_quant_group {
-                b = b.with_dyn_quant_group(group);
-            }
-            b = b.with_ov_properties(ov_perf_properties(args));
-            if let Some(draft) = &args.draft_model {
-                let device = args
-                    .draft_device
-                    .clone()
-                    .unwrap_or_else(|| args.device.clone());
-                b = b.with_draft(draft, &device, args.spec_k);
-            } else if args.prompt_lookup > 0 {
-                b = b.with_prompt_lookup(args.prompt_lookup);
-            }
-            // If the model ships a chat template that minijinja can parse, the
-            // API renders it (honoring enable_thinking) and the engine tells
-            // ov-genai to skip its own internal apply. No parseable template →
-            // leave ov-genai's apply on as a safe fallback.
-            let api_renders_template = ovgenai_chat_template(&args.model)
-                .template
-                .as_deref()
-                .is_some_and(cascadia_api::chat_template_is_parseable);
-            b = b.with_prompt_pretemplated(api_renders_template);
-            // Without --cb one generate() call makes the whole answer, so the
-            // engine cuts its limit to what the prompt leaves of the window.
-            let info = cascadia_api::read_model_generation_info(std::path::Path::new(&args.model));
-            b = b.with_context_window(resolve_generation_defaults(args, &info).0.context_window);
-            Ok(Box::new(b))
-        }
+        EngineKind::OvGenai => Ok(Box::new(ov_genai_builder(args)?)),
         EngineKind::OvRuntime => {
             let mut b = OvRuntimeBuilder::new(&args.model, args.rank, args.total, &args.device);
             if let Some(dev) = &args.prefill_device {
@@ -6299,6 +6303,20 @@ mod generation_defaults_tests {
         let (d, s) = resolve(&worker(EngineKind::OvGenai, "GPU"), info);
         assert_eq!(d.max_tokens, 32768);
         assert_eq!(s.max_tokens, DefaultSource::ConfigJson);
+    }
+
+    #[test]
+    fn ov_genai_builder_gets_the_served_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = worker(EngineKind::OvGenai, "CPU");
+        w.model = dir.path().to_str().unwrap().into();
+        assert_eq!(ov_genai_builder(&w).unwrap().context_window, None);
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{"max_position_embeddings": 4096}"#,
+        )
+        .unwrap();
+        assert_eq!(ov_genai_builder(&w).unwrap().context_window, Some(4096));
     }
 
     #[test]

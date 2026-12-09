@@ -21,7 +21,7 @@ use async_trait::async_trait;
 use cascadia_engine::{Builder, Engine, EngineError, EngineResult, LoadStream};
 use cascadia_ov_genai_shim::{
     CbFinish, CbHandle, CbPipeline, CbRead, CbSchedulerConfig, CbStatus, Error as OvError,
-    GenConfig, LlmPipeline, PluginConfig,
+    GenConfig, GenResult, LlmPipeline, PluginConfig,
 };
 use cascadia_types::{
     Chunk, FinishReason, GenerationTask, LoadProgress, PeerLayout, SamplingParams, ShardSpec,
@@ -63,7 +63,7 @@ pub struct OvGenaiBuilder {
     /// call makes the whole answer, so its limit is cut to what the prompt
     /// leaves of this window.
     pub context_window: Option<u32>,
-    pipe: Option<LlmPipeline>,
+    pipe: Option<Box<dyn StatefulPipe>>,
     cb_pipe: Option<CbPipeline>,
 }
 
@@ -382,7 +382,7 @@ impl Builder for OvGenaiBuilder {
         };
         progress.push(LoadProgress::ready());
 
-        self.pipe = Some(pipe);
+        self.pipe = Some(Box::new(pipe));
         Ok(Box::pin(stream::iter(progress)))
     }
 
@@ -607,8 +607,24 @@ fn stateful_finish(max_new: u32, generated: u32, text_tokens: Option<u32>) -> Fi
     }
 }
 
+/// The slice of [`LlmPipeline`] the stateful engine actually uses. As
+/// [`CbPipe`], it exists so the engine is testable without OpenVINO.
+trait StatefulPipe: Send {
+    fn generate(&self, prompt: &str, cfg: &GenConfig) -> Result<GenResult, OvError>;
+    fn count_tokens(&self, text: &str) -> Option<u32>;
+}
+
+impl StatefulPipe for LlmPipeline {
+    fn generate(&self, prompt: &str, cfg: &GenConfig) -> Result<GenResult, OvError> {
+        LlmPipeline::generate(self, prompt, cfg)
+    }
+    fn count_tokens(&self, text: &str) -> Option<u32> {
+        LlmPipeline::count_tokens(self, text)
+    }
+}
+
 pub struct OvGenaiEngine {
-    pipe: LlmPipeline,
+    pipe: Box<dyn StatefulPipe>,
     speculative_k: u32,
     prompt_lookup_ngram: u32,
     prompt_pretemplated: bool,
@@ -1480,6 +1496,43 @@ mod tests {
                 want,
                 "max_new {max_new}, generated {generated}, text {text:?}"
             );
+        }
+    }
+
+    /// Records the token limit of each `generate()` call.
+    struct MockStatefulPipe {
+        limits: Arc<Mutex<Vec<u32>>>,
+    }
+
+    impl StatefulPipe for MockStatefulPipe {
+        fn generate(&self, _prompt: &str, cfg: &GenConfig) -> Result<GenResult, OvError> {
+            self.limits.lock().unwrap().push(cfg.max_new_tokens);
+            Ok(GenResult {
+                text: "answer".into(),
+                generated_tokens: cfg.max_new_tokens,
+            })
+        }
+        fn count_tokens(&self, text: &str) -> Option<u32> {
+            Some(if text == "hello" { 1000 } else { 1 })
+        }
+    }
+
+    /// The window set on the builder reaches the pipeline as the token limit,
+    /// and an answer cut there says `length`.
+    #[test]
+    fn stateful_step_caps_generate_at_the_builder_window() {
+        for (window, want) in [(Some(4096), 3096), (None, 4096)] {
+            let limits = Arc::new(Mutex::new(Vec::new()));
+            let mut b = OvGenaiBuilder::new("no-model", "CPU").with_context_window(window);
+            b.pipe = Some(Box::new(MockStatefulPipe {
+                limits: limits.clone(),
+            }));
+            let mut e = Box::new(b).build().unwrap();
+            e.submit(task("t1", 4096)).unwrap();
+            let out = e.step().unwrap();
+            assert_eq!(*limits.lock().unwrap(), [want], "window {window:?}");
+            assert_eq!(out[0].1.finish_reason, Some(FinishReason::Length));
+            assert_eq!(out[0].1.prompt_tokens, Some(1000));
         }
     }
 
