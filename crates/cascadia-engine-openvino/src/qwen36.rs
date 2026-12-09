@@ -692,11 +692,9 @@ impl Qwen36Builder {
             rt.infer().map_err(|e| e.to_string())?;
             Ok::<Runtime, String>(rt)
         };
-        // A new private directory: the temp directory is shared with other users. It is removed
-        // after the infer in `compile_ready`. Windows can refuse that while the `.bin` is mapped.
-        let synthetic = tempfile::Builder::new()
-            .prefix("cascadia-qwen36-keepalive-")
-            .tempdir()
+        // The directory is removed after the infer in `compile_ready`. Windows can refuse that
+        // while the `.bin` is mapped.
+        let synthetic = keepalive_ir_dir()
             .and_then(|tmp| Ok((keepalive::write_synthetic_ir(tmp.path())?, tmp)))
             .map_err(|e| e.to_string())
             .and_then(|(xml, _tmp)| {
@@ -735,6 +733,16 @@ impl Qwen36Builder {
             move || rt.infer().map_err(|e| e.to_string()),
         ))
     }
+}
+
+/// A new private directory for the synthetic keep-alive IR. The temp directory can be shared with
+/// other users, so on unix only the owner gets access. On Windows it is per user.
+fn keepalive_ir_dir() -> std::io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("cascadia-qwen36-keepalive-");
+    #[cfg(unix)]
+    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    builder.tempdir()
 }
 
 fn read_eos(dir: &Path) -> Vec<u32> {
@@ -10278,6 +10286,16 @@ mod tests {
         assert_span_ended(&e);
         cascadia_transport::set_activation_timeout_secs(0);
         rt.block_on(fake).unwrap();
+    }
+
+    /// Other users must not write in the directory of the keep-alive IR, with any umask.
+    #[cfg(unix)]
+    #[test]
+    fn the_keepalive_ir_directory_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = keepalive_ir_dir().unwrap();
+        let mode = dir.path().metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700, "mode {mode:o}");
     }
 
     /// The temp directory is shared: a path that another user can predict must not be written to.
