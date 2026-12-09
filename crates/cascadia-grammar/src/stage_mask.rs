@@ -70,6 +70,14 @@ pub const MASK_MISS_MESSAGE: &str =
 pub const STAGE_STILL_ANSWERING_MESSAGE: &str = "structured output: a later pipeline stage is \
      still answering an earlier step; retry shortly";
 
+/// What a structured-output task fails with when a later stage answered its
+/// step with an acknowledged NACK: the chain masks, but this step failed
+/// there (a middle refusing while the stage below it still owes a reply, a
+/// stage's own failure, or a link below a middle that broke). The NACK
+/// carries no reason, so this text is true for each. Nothing is latched.
+pub const STAGE_STEP_FAILED_MESSAGE: &str =
+    "structured output: a later pipeline stage failed this step; retry the request";
+
 /// A masked frame's mask as it came off the wire.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WireMask {
