@@ -3093,13 +3093,16 @@ pub async fn recv_stream_tokens_ack_body_client(
 /// json request only a short wait.
 #[derive(Debug, Default)]
 pub struct MaskLatch {
-    /// When it was set, and for how long it refuses.
-    at: std::sync::Mutex<Option<(std::time::Instant, std::time::Duration)>>,
+    /// When it was set, for how long it refuses, and whether it outlives a
+    /// new downstream connection (see [`MaskLatch::set_probe_closed`]).
+    at: std::sync::Mutex<Option<(std::time::Instant, std::time::Duration, bool)>>,
     owed: std::sync::atomic::AtomicBool,
 }
 
 impl MaskLatch {
-    fn slot(&self) -> std::sync::MutexGuard<'_, Option<(std::time::Instant, std::time::Duration)>> {
+    fn slot(
+        &self,
+    ) -> std::sync::MutexGuard<'_, Option<(std::time::Instant, std::time::Duration, bool)>> {
         self.at.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -3113,7 +3116,7 @@ impl MaskLatch {
     }
 
     pub fn set_at(&self, at: std::time::Instant) {
-        *self.slot() = Some((at, MASK_REPROBE));
+        *self.slot() = Some((at, MASK_REPROBE, false));
     }
 
     /// Set by an unanswered mask-support probe.
@@ -3122,7 +3125,31 @@ impl MaskLatch {
     }
 
     pub fn set_probe_at(&self, at: std::time::Instant) {
-        *self.slot() = Some((at, cascadia_grammar::MASK_PROBE_REPROBE_AFTER));
+        *self.slot() = Some((at, cascadia_grammar::MASK_PROBE_REPROBE_AFTER, false));
+    }
+
+    /// Set by a probe the downstream answered by closing the link
+    /// ([`ProbeFailure::ClosedAtProbe`]): refuses as long as an unanswered
+    /// probe's latch, and outlives the re-dial that close brings, since it
+    /// is about a stage's build, not about the old connection.
+    pub fn set_probe_closed(&self) {
+        self.set_probe_closed_at(std::time::Instant::now());
+    }
+
+    pub fn set_probe_closed_at(&self, at: std::time::Instant) {
+        *self.slot() = Some((at, cascadia_grammar::MASK_PROBE_REPROBE_AFTER, true));
+    }
+
+    /// A new downstream connection: clear the latch, unless a probe the
+    /// downstream closed the link at set it and it still refuses.
+    pub fn forget_link(&self) {
+        let mut slot = self.slot();
+        let keep = slot.is_some_and(|(t, window, outlives)| {
+            outlives && std::time::Instant::now().saturating_duration_since(t) < window
+        });
+        if !keep {
+            *slot = None;
+        }
     }
 
     pub fn clear(&self) {
@@ -3140,7 +3167,7 @@ impl MaskLatch {
 
     pub fn refuses_at(&self, now: std::time::Instant) -> bool {
         self.slot()
-            .is_some_and(|(t, window)| now.saturating_duration_since(t) < window)
+            .is_some_and(|(t, window, _)| now.saturating_duration_since(t) < window)
     }
 }
 
@@ -3424,9 +3451,10 @@ impl MaskRecvLink {
 /// single-row `Forward` that carries no mask words. Every stage on this
 /// build acknowledges it without touching any state; a stage on an older
 /// build fails to decode it, survives (a failed `Forward` is not fatal on
-/// any older worker), and never answers. `Err` says why there was no
-/// acknowledgement, telling a failed link apart; the socket is kept as on
-/// any masked step.
+/// any older worker), and never answers; a stage on a later older build
+/// (one that drops its links on a failed frame) closes the link instead.
+/// `Err` says why there was no acknowledgement, telling a failed link apart;
+/// the socket is kept as on any masked step.
 pub async fn probe_mask_support(
     down: &Mutex<ActivationClient>,
     h: usize,
@@ -3436,6 +3464,15 @@ pub async fn probe_mask_support(
 ) -> Result<(), ProbeFailure> {
     let mut cols = MaskCols::new(1, 0);
     cols.set(0, tag, &[]);
+    // A link with bytes or an EOF on it before the probe goes is dead or out
+    // of step already: a close the wait then reads says nothing about how
+    // the stages answer the probe.
+    let idle = {
+        let c = down.lock().await;
+        tokio::time::timeout(std::time::Duration::from_millis(1), c.wait_readable())
+            .await
+            .is_err()
+    };
     send_forward_step(
         down,
         FrameKind::Forward,
@@ -3458,7 +3495,10 @@ pub async fn probe_mask_support(
             "unknown acknowledgement status 0x{s:08x}"
         ))),
         AckWait::NoAck(reason) => Err(ProbeFailure::Unanswered(reason)),
-        AckWait::LinkFailed(reason) => Err(ProbeFailure::Link(reason)),
+        AckWait::Closed(_) if idle => Err(ProbeFailure::ClosedAtProbe(
+            "a later stage closed the link at the mask-support probe".into(),
+        )),
+        AckWait::LinkFailed(reason) | AckWait::Closed(reason) => Err(ProbeFailure::Link(reason)),
     }
 }
 
@@ -3525,8 +3565,11 @@ enum AckWait {
     /// No acknowledged reply: silence within the deadline, or a reply
     /// without the acknowledgement.
     NoAck(String),
-    /// The link closed, or the stream went out of step, before a reply.
+    /// The stream went out of step, or the receive failed, before a reply.
     LinkFailed(String),
+    /// The downstream closed the link cleanly (an EOF where a reply would
+    /// start) before a reply.
+    Closed(String),
 }
 
 /// Why a mask-support probe got no acknowledged answer.
@@ -3535,15 +3578,21 @@ pub enum ProbeFailure {
     /// Silence, or an answer without the acknowledgement: a later stage is
     /// likely on an older build.
     Unanswered(String),
-    /// The link failed (closed, out of step, a send error): says nothing
-    /// about the stages' builds.
+    /// The link failed (out of step, an I/O error, a send error, or a close
+    /// on a link already dead before the probe): says nothing about the
+    /// stages' builds.
     Link(String),
+    /// The downstream closed an idle, healthy link in answer to the probe: a
+    /// later stage on an older build that drops its links on a frame it
+    /// can't decode. Read like [`Self::Unanswered`]; the link is gone, so no
+    /// late answer is owed.
+    ClosedAtProbe(String),
 }
 
 impl std::fmt::Display for ProbeFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Unanswered(r) | Self::Link(r) => f.write_str(r),
+            Self::Unanswered(r) | Self::Link(r) | Self::ClosedAtProbe(r) => f.write_str(r),
         }
     }
 }
@@ -3565,7 +3614,7 @@ async fn wait_token_ack(
                 Ok(Some(FrameKind::TokenAck)) => {
                     let (token, got, status) = recv_token_ack_body_client(down)
                         .await
-                        .map_err(|e| (format!("recv_token_ack: {e}"), true, true))?;
+                        .map_err(|e| (true, AckWait::LinkFailed(format!("recv_token_ack: {e}"))))?;
                     if got != tag {
                         note_stale_ack(latch, status, &[token]);
                         continue;
@@ -3575,39 +3624,47 @@ async fn wait_token_ack(
                 Ok(Some(FrameKind::StreamTokensAck)) => {
                     let (_, status, stale_rows) = recv_stream_tokens_ack_body_client(down)
                         .await
-                        .map_err(|e| (format!("recv_stream_tokens_ack: {e}"), true, true))?;
+                        .map_err(|e| {
+                            (
+                                true,
+                                AckWait::LinkFailed(format!("recv_stream_tokens_ack: {e}")),
+                            )
+                        })?;
                     note_stale_ack(latch, status, &rows_tokens(&stale_rows));
                 }
                 Ok(Some(FrameKind::Token)) => {
                     recv_token_body_client(down)
                         .await
-                        .map_err(|e| (format!("recv_token: {e}"), true, true))?;
-                    return Err(("a reply without acknowledgement".to_string(), false, false));
-                }
-                Ok(Some(other)) => return Err((format!("unexpected {other:?} reply"), true, true)),
-                Ok(None) => {
+                        .map_err(|e| (true, AckWait::LinkFailed(format!("recv_token: {e}"))))?;
                     return Err((
-                        "downstream closed before the reply".to_string(),
                         false,
+                        AckWait::NoAck("a reply without acknowledgement".to_string()),
+                    ));
+                }
+                Ok(Some(other)) => {
+                    return Err((
                         true,
+                        AckWait::LinkFailed(format!("unexpected {other:?} reply")),
                     ))
                 }
-                Err(e) => return Err((format!("recv_kind: {e}"), true, true)),
+                Ok(None) => {
+                    return Err((
+                        false,
+                        AckWait::Closed("downstream closed before the reply".to_string()),
+                    ))
+                }
+                Err(e) => return Err((true, AckWait::LinkFailed(format!("recv_kind: {e}")))),
             }
         }
     })
     .await;
     match waited {
         Ok(Ok((token, status))) => AckWait::Acked(token, status),
-        Ok(Err((reason, out_of_step, link))) => {
+        Ok(Err((out_of_step, wait))) => {
             if out_of_step {
                 down.lock().await.close().await;
             }
-            if link {
-                AckWait::LinkFailed(reason)
-            } else {
-                AckWait::NoAck(reason)
-            }
+            wait
         }
         Err(_) => AckWait::NoAck(format!("no reply within {deadline:?}")),
     }
@@ -3633,7 +3690,9 @@ pub async fn recv_token_reply_masked(
         AckWait::Acked(_, s) => {
             MaskedReply::Unconfirmed(format!("unknown acknowledgement status 0x{s:08x}"))
         }
-        AckWait::NoAck(reason) | AckWait::LinkFailed(reason) => MaskedReply::Unconfirmed(reason),
+        AckWait::NoAck(reason) | AckWait::LinkFailed(reason) | AckWait::Closed(reason) => {
+            MaskedReply::Unconfirmed(reason)
+        }
     }
 }
 
@@ -3654,7 +3713,7 @@ pub async fn relay_masked_token_reply(
 ) -> Result<(), String> {
     let (token, status) = match wait_token_ack(down, deadline, tag, Some(late)).await {
         AckWait::Acked(token, status) => (token, status),
-        AckWait::NoAck(reason) | AckWait::LinkFailed(reason) => {
+        AckWait::NoAck(reason) | AckWait::LinkFailed(reason) | AckWait::Closed(reason) => {
             tracing::warn!(%reason, "masked step not acknowledged downstream");
             (-1, MASK_UNCONFIRMED)
         }
@@ -5078,22 +5137,91 @@ mod mask_probe_tests {
         assert!(!drain_idle_link(&mut *cli.lock().await, &owed).await);
     }
 
-    /// A probe whose link closes before an answer is a link failure, not a
-    /// stage that can't mask; silence is.
+    /// A downstream that closes a healthy idle link when it reads the probe
+    /// (main's build drops its links on a frame it can't decode) is a stage
+    /// that can't mask, as silence is; not a failed link.
     #[tokio::test]
-    async fn a_closed_link_fails_the_probe_as_a_link_error() {
+    async fn a_link_closed_at_the_probe_reads_as_an_older_stage() {
         let latch = MaskLatch::default();
         let (srv, cli) = pair().await;
         let tail = tokio::spawn(async move {
             recv_kind_server(&srv).await.unwrap();
-            let _ = recv_forward_step_body_server(&srv).await.unwrap();
-            srv.lock().await.close().await;
+            assert!(recv_forward_body_server(&srv).await.is_err());
+            srv.lock().await.disconnect().await;
         });
-        let got = probe_mask_support(&cli, 4, Duration::from_secs(5), 3, &latch).await;
+        let got = probe_mask_support(&cli, 4, MASK_PROBE_TIMEOUT, 3, &latch).await;
         tail.await.unwrap();
-        assert!(matches!(got, Err(ProbeFailure::Link(_))), "{got:?}");
+        assert!(
+            matches!(got, Err(ProbeFailure::ClosedAtProbe(_))),
+            "{got:?}"
+        );
         let (_srv, cli) = pair().await;
         let got = probe_mask_support(&cli, 4, Duration::from_millis(50), 4, &latch).await;
         assert!(matches!(got, Err(ProbeFailure::Unanswered(_))), "{got:?}");
+    }
+
+    /// A dead link stays a link failure: one already closed before the probe
+    /// goes, one that answers out of step (a frame that isn't a reply), and
+    /// one the probe can't be sent on.
+    #[tokio::test]
+    async fn a_dead_or_out_of_step_link_fails_the_probe_as_a_link_error() {
+        let latch = MaskLatch::default();
+        let (srv, cli) = pair().await;
+        srv.lock().await.close().await;
+        readable(&cli).await;
+        let got = probe_mask_support(&cli, 4, MASK_PROBE_TIMEOUT, 3, &latch).await;
+        assert!(
+            matches!(got, Err(ProbeFailure::Link(_))),
+            "closed before: {got:?}"
+        );
+
+        let (srv, cli) = pair().await;
+        let tail = tokio::spawn(async move {
+            recv_kind_server(&srv).await.unwrap();
+            let _ = recv_forward_step_body_server(&srv).await.unwrap();
+            srv.lock()
+                .await
+                .send_raw(&[0xde, 0xad, 0xbe, 0xef])
+                .await
+                .unwrap();
+            srv
+        });
+        let got = probe_mask_support(&cli, 4, MASK_PROBE_TIMEOUT, 4, &latch).await;
+        let _srv = tail.await.unwrap();
+        assert!(
+            matches!(got, Err(ProbeFailure::Link(_))),
+            "out of step: {got:?}"
+        );
+
+        let cli = Mutex::new(ActivationClient::new("127.0.0.1", 1));
+        let got = probe_mask_support(&cli, 4, MASK_PROBE_TIMEOUT, 5, &latch).await;
+        assert!(
+            matches!(got, Err(ProbeFailure::Link(_))),
+            "not sent: {got:?}"
+        );
+        assert!(!latch.is_set(), "the probe never sets the latch itself");
+    }
+
+    /// The latch a close at the probe set outlives a new connection while it
+    /// refuses; every other latch, and an expired one, goes with the link.
+    #[test]
+    fn a_probe_close_latch_outlives_a_new_connection_while_it_refuses() {
+        let latch = MaskLatch::default();
+        latch.set_probe_closed();
+        latch.forget_link();
+        assert!(latch.refuses());
+        latch.set_probe_closed_at(std::time::Instant::now() - MASK_PROBE_REPROBE_AFTER);
+        latch.forget_link();
+        assert!(!latch.is_set());
+        latch.set_probe();
+        latch.forget_link();
+        assert!(!latch.is_set());
+        latch.set();
+        latch.forget_link();
+        assert!(!latch.is_set());
+        let t0 = std::time::Instant::now();
+        latch.set_probe_closed_at(t0);
+        assert!(latch.refuses_at(t0 + MASK_PROBE_REPROBE_AFTER - Duration::from_secs(1)));
+        assert!(!latch.refuses_at(t0 + MASK_PROBE_REPROBE_AFTER));
     }
 }

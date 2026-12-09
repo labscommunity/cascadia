@@ -769,6 +769,8 @@ struct TailLog {
     repeats: std::sync::atomic::AtomicUsize,
     /// Mask-support probes a new stage answered.
     probes: std::sync::atomic::AtomicUsize,
+    /// Links a relinking old stage dropped on a frame it can't decode.
+    closes: std::sync::atomic::AtomicUsize,
 }
 
 impl TailLog {
@@ -786,6 +788,9 @@ impl TailLog {
     }
     fn probes(&self) -> usize {
         self.probes.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn closes(&self) -> usize {
+        self.closes.load(std::sync::atomic::Ordering::SeqCst)
     }
     fn masked(&self, kind: FrameKind) -> usize {
         self.frames()
@@ -2593,4 +2598,183 @@ fn a_new_connection_drops_the_owed_answer_and_the_latch() {
     let out = drive(&mut head, &["j"]);
     assert_eq!(final_chunk(&out["j"]).error, None);
     assert_eq!(log.probes(), 1, "the new link was probed");
+}
+
+// ---- a last stage on main's build: it closes the link at the probe ---------
+
+/// A last stage on main's build: it reads frames with the original decoders
+/// and, on a frame it can't decode (the probe), drops the link and takes the
+/// head's re-dialed one (main's worker re-link), instead of skipping the
+/// frame as the base build does. Plain frames get `a`.
+fn relinking_old_tail(
+    rt: &tokio::runtime::Runtime,
+    srv: Arc<TokioMutex<ActivationServer>>,
+) -> Arc<TailLog> {
+    use crate::dist::*;
+    let log = Arc::new(TailLog::default());
+    let l = log.clone();
+    let handle = rt.handle().clone();
+    std::thread::spawn(move || {
+        handle.block_on(async move {
+            loop {
+                let Ok(Some(kind)) = recv_kind_server(&srv).await else {
+                    return;
+                };
+                let sample = matches!(
+                    kind,
+                    FrameKind::Forward | FrameKind::StreamOpen | FrameKind::StreamDecode
+                );
+                let ok = match kind {
+                    FrameKind::Reset => {
+                        l.saw(kind, false);
+                        continue;
+                    }
+                    FrameKind::StreamClose => {
+                        recv_stream_close_body_server(&srv).await.unwrap();
+                        l.saw(kind, false);
+                        continue;
+                    }
+                    FrameKind::Forward | FrameKind::ForwardNoSample => {
+                        match recv_forward_body_server(&srv).await {
+                            Ok(_) => {
+                                let t = if sample { i64::from(b'a') } else { -1 };
+                                send_token_upstream(&srv, t).await.unwrap();
+                                true
+                            }
+                            Err(_) => false,
+                        }
+                    }
+                    FrameKind::StreamOpen | FrameKind::StreamFeed | FrameKind::StreamDecode => {
+                        let got = match kind {
+                            FrameKind::StreamOpen => recv_stream_open_body_server(&srv)
+                                .await
+                                .map(|(b, s, ..)| (b, vec![s])),
+                            FrameKind::StreamFeed => recv_stream_feed_body_server(&srv)
+                                .await
+                                .map(|(b, s, ..)| (b, vec![s])),
+                            _ => recv_stream_decode_body_server(&srv)
+                                .await
+                                .map(|(b, rows, _)| (b, rows.iter().map(|r| r.0).collect())),
+                        };
+                        match got {
+                            Ok((bid, slots)) => {
+                                if kind != FrameKind::StreamFeed {
+                                    let toks: Vec<(u32, i64)> =
+                                        slots.iter().map(|&s| (s, i64::from(b'a'))).collect();
+                                    send_stream_tokens_upstream(&srv, bid, &toks).await.unwrap();
+                                }
+                                true
+                            }
+                            Err(_) => false,
+                        }
+                    }
+                    _ => return,
+                };
+                l.saw(kind, !ok);
+                if !ok {
+                    // Main's worker: the failed frame drops its links; it
+                    // re-accepts the re-dialed upstream.
+                    l.closes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let mut g = srv.lock().await;
+                    g.disconnect().await;
+                    if g.accept().await.is_err() {
+                        return;
+                    }
+                }
+            }
+        })
+    });
+    log
+}
+
+/// A last stage on main's build closes the link when it reads the probe.
+/// The first json request gets the upgrade message within seconds (not the
+/// retry-it link message) and the probe latch is set; a plain request after
+/// it runs on the re-dialed link; a second json request while latched gets
+/// the upgrade message at once, without a second probe; after the re-probe
+/// interval the next json request probes again and gets the same answer.
+/// On the one-task path and with streams.
+#[test]
+fn a_tail_closing_the_link_at_the_probe_gets_the_upgrade_message() {
+    for streams in [0, 2] {
+        let rt = runtime();
+        let mut l = links(&rt, 1);
+        let log = relinking_old_tail(&rt, l[0].0.clone());
+        let mut head = head_engine_with(
+            &rt,
+            JsonStub::new(),
+            l.remove(0).1,
+            2,
+            streams,
+            ANSWERED_PROBE,
+            Duration::from_secs(3600),
+        );
+        let (j, took) = timed(&mut head, json_task("j1", 8));
+        let e = final_chunk(&j).error.clone().expect("error chunk");
+        assert!(e.ends_with(UPGRADE_EVERY_STAGE), "{streams}: {e}");
+        assert!(e.contains("closed the link"), "{streams}: {e}");
+        assert!(j.tokens.is_empty());
+        assert!(took < Duration::from_secs(5), "{streams}: {took:?}");
+        assert!(head.stage_masks.latch.refuses(), "{streams}: latched");
+        assert!(!head.owed_late.is_owed(), "{streams}: the link is gone");
+        assert_eq!(log.closes(), 1);
+
+        let (p, _) = timed(&mut head, plain_task("p1", 4));
+        assert_eq!(final_chunk(&p).error, None, "{streams}");
+        assert_eq!(p.tokens, vec![u32::from(b'a'); 4], "{streams}: re-dialed");
+
+        let (j, _) = timed(&mut head, json_task("j2", 8));
+        assert_eq!(
+            final_chunk(&j).error.as_deref(),
+            Some(UPGRADE_EVERY_STAGE),
+            "{streams}: still latched"
+        );
+        assert_eq!(log.closes(), 1, "{streams}: no second probe");
+
+        let past = Instant::now() - cascadia_grammar::MASK_PROBE_REPROBE_AFTER;
+        head.stage_masks.latch.set_probe_at(past);
+        let (j, _) = timed(&mut head, json_task("j3", 8));
+        let e = final_chunk(&j).error.clone().expect("error chunk");
+        assert!(e.ends_with(UPGRADE_EVERY_STAGE), "{streams}: {e}");
+        assert_eq!(log.closes(), 2, "{streams}: probed again");
+        assert!(head.stage_masks.latch.refuses());
+
+        let (p, _) = timed(&mut head, plain_task("p2", 4));
+        assert_eq!(final_chunk(&p).error, None, "{streams}");
+        assert_eq!(p.tokens, vec![u32::from(b'a'); 4], "{streams}");
+    }
+}
+
+/// The SparseMoE head's json admission against a main-build tail that
+/// closes the link at the probe: the upgrade message and the latch, no late
+/// answer owed; the next json task is refused where the head takes it off
+/// the queue, before it touches the closed link; a plain task re-dials the
+/// link first, as `begin_generation_sparse` does, and runs.
+#[test]
+fn the_sparse_moe_head_reads_a_link_closed_at_the_probe_as_an_older_stage() {
+    let rt = runtime();
+    let mut l = links(&rt, 1);
+    let (srv, down) = l.remove(0);
+    let log = relinking_old_tail(&rt, srv);
+    let (mut masks, mut evidence) = (StageMasks::default(), false);
+    let owed = crate::dist::OwedLateReply::default();
+    let (r, took) = admit(&rt, &down, ANSWERED_PROBE, &mut masks, &mut evidence, &owed);
+    let e = r.unwrap_err();
+    assert!(e.ends_with(UPGRADE_EVERY_STAGE), "{e}");
+    assert!(e.contains("closed the link"), "{e}");
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    assert!(masks.latch.refuses());
+    assert!(!owed.is_owed());
+    assert!(!evidence);
+
+    let r = refuse_dequeued_json(rt.handle(), Some(&down), &mut masks, &owed);
+    assert_eq!(r.unwrap_err(), UPGRADE_EVERY_STAGE);
+    let (r, _) = admit(&rt, &down, ANSWERED_PROBE, &mut masks, &mut evidence, &owed);
+    assert_eq!(r.unwrap_err(), UPGRADE_EVERY_STAGE);
+    assert_eq!(log.closes(), 1, "no second probe");
+
+    assert_eq!(rt.block_on(relink_idle_downstream(&down)).ok(), Some(true));
+    assert_eq!(plain_round(&rt, &down, &masks), i64::from(b'a'));
+    let r = refuse_dequeued_json(rt.handle(), Some(&down), &mut masks, &owed);
+    assert_eq!(r.unwrap_err(), UPGRADE_EVERY_STAGE, "still latched");
 }

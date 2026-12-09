@@ -1512,6 +1512,15 @@ pub(crate) async fn admit_json_task(
             warn!(%reason, "mask-support probe not acknowledged; json requests refused for a while");
             Err(unconfirmed_step(&reason))
         }
+        Err(crate::dist::ProbeFailure::ClosedAtProbe(reason)) => {
+            // An older stage dropped its links on the probe: latched like an
+            // unanswered probe, with no late answer owed (the link is gone).
+            // The next request re-dials the closed link before it sends.
+            masks.latch.set_probe_closed();
+            owed.settle();
+            warn!(%reason, "mask-support probe answered by a closed link; json requests refused for a while");
+            Err(unconfirmed_step(&reason))
+        }
     }
 }
 
@@ -7634,6 +7643,18 @@ impl<R: StagedRunner> PipelineEngine<R> {
                 warn!(%reason, "mask-support probe not acknowledged; json requests refused for a while");
                 Err(unconfirmed_step(&reason))
             }
+            Err(crate::dist::ProbeFailure::ClosedAtProbe(reason)) => {
+                // An older stage dropped its links on the probe: latched like
+                // an unanswered probe (the latch outlives the re-dial), with
+                // no late answer owed; the link is re-dialed as after any
+                // close, so plain requests go on.
+                self.stage_masks.latch.set_probe_closed();
+                self.owed_late.settle();
+                self.peer_disconnected = true;
+                self.redial_next = None;
+                warn!(%reason, "mask-support probe answered by a closed link; json requests refused for a while");
+                Err(unconfirmed_step(&reason))
+            }
         }
     }
 
@@ -8020,11 +8041,13 @@ impl<R: StagedRunner> PipelineEngine<R> {
     /// A new downstream connection: what the old one proved does not carry
     /// over, and a late probe answer owed on the old one never arrives on
     /// it, so the latch that answer would have cleared goes too (the next
-    /// json request probes the new connection).
+    /// json request probes the new connection). A latch a stage set by
+    /// closing the link at the probe stays for its time: the re-dial is that
+    /// close's own.
     fn forget_old_connection(&mut self) {
         self.mask_evidence = false;
         self.owed_late.settle();
-        self.stage_masks.latch.clear();
+        self.stage_masks.latch.forget_link();
     }
 
     /// Rank 0 only. The downstream link dropped: a neighbour restarted, or the
