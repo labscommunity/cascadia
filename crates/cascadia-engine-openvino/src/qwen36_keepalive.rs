@@ -43,6 +43,9 @@ pub const END_WAIT_BOUND: Duration = Duration::from_secs(1);
 /// wedged GPU cannot stop the process from exiting.
 pub const DROP_BOUND: Duration = Duration::from_secs(2);
 
+/// The longest time that the worker sleeps before it checks again if it must stop.
+const STOP_CHECK_INTERVAL: Duration = Duration::from_millis(50);
+
 /// Width of the synthetic model's `[1, SYNTHETIC_WIDTH]` f32 input.
 pub const SYNTHETIC_WIDTH: usize = 16;
 
@@ -141,7 +144,7 @@ pub fn write_synthetic_ir(dir: &Path) -> std::io::Result<PathBuf> {
 #[derive(Default)]
 struct Shared {
     state: Mutex<State>,
-    /// Notified when `in_flight` clears or `stop` is set.
+    /// Notified when `in_flight` clears.
     changed: Condvar,
 }
 
@@ -251,10 +254,16 @@ impl KeepAlive {
                         f.store(true, Ordering::Release);
                         break;
                     }
-                    // The period, cut short by `stop`.
-                    let _ = sh
-                        .changed
-                        .wait_timeout_while(sh.lock(), period, |st| !st.stop);
+                    // The period, cut short by `stop`. Not a Condvar timeout: on Windows that
+                    // rounds up to the clock tick (~15 ms). `thread::sleep` is precise there.
+                    let t0 = Instant::now();
+                    while !sh.lock().stop {
+                        let left = period.saturating_sub(t0.elapsed());
+                        if left.is_zero() {
+                            break;
+                        }
+                        thread::sleep(left.min(STOP_CHECK_INTERVAL));
+                    }
                 }
                 if sh.lock().detached {
                     std::mem::forget(infer);
@@ -313,7 +322,6 @@ impl KeepAlive {
 impl Drop for KeepAlive {
     fn drop(&mut self) {
         self.shared.lock().stop = true;
-        self.shared.changed.notify_all();
         if let Some(t) = self.thread.take() {
             t.thread().unpark();
             let deadline = Instant::now() + DROP_BOUND;
@@ -552,12 +560,37 @@ mod tests {
             .is_ok()
     }
 
-    /// Drop does not wait for the rest of the period: the worker ends and frees its model.
+    /// A 2 ms period is not rounded up to the Windows clock tick of ~15 ms: 10 periods take less
+    /// than 100 ms at least once. Only Windows can fail this test.
+    #[test]
+    fn a_short_period_is_not_rounded_up() {
+        let starts = Arc::new(Mutex::new(Vec::new()));
+        let s = Arc::clone(&starts);
+        let ka = KeepAlive::spawn_with_max_wait(
+            Duration::from_millis(2),
+            false,
+            Duration::from_secs(60),
+            move || {
+                s.lock().unwrap().push(Instant::now());
+                Ok(())
+            },
+        );
+        ka.begin_wait();
+        wait_until("10 short periods in a row", || {
+            let starts = starts.lock().unwrap();
+            starts
+                .windows(11)
+                .any(|w| w[10] - w[0] < Duration::from_millis(100))
+        });
+    }
+
+    /// Drop does not wait for the rest of the period: the worker ends and frees its model. The
+    /// period is the largest one that the flag accepts.
     #[test]
     fn drop_interrupts_a_long_period() {
         let model = Arc::new(());
         let m = Arc::clone(&model);
-        let ka = KeepAlive::spawn(Duration::from_secs(3600), false, move || {
+        let ka = KeepAlive::spawn(Duration::from_millis(u64::MAX), false, move || {
             let _ = &m;
             Ok(())
         });
