@@ -882,7 +882,8 @@ fn token_recv_deadline(recv_timeout: std::time::Duration, prefill: bool) -> std:
 #[cfg(feature = "kv_coord")]
 const RESTORE_FLOOR_LINK_BYTES_PER_SEC: u64 = 1 << 20;
 
-/// Budget for one RESTORE ack wait, counted from before the frame is sent.
+/// Budget for one RESTORE exchange, counted from before the frame is sent. `restore_exchange`
+/// extends it when the send leaves less than [`RESTORE_ACK_TIMEOUT`] of it for the ack wait.
 ///
 /// A cross-chain RESTORE carries the tail's KV slice inline (~97 MB for a ~1,500-token Llama-8B
 /// prompt). Once that frame is on the wire the tail cannot read anything else until it has the
@@ -4861,21 +4862,23 @@ async fn capture_exchange(
 
 /// The wire body of `send_restore_downstream`: send the RESTORE frame, await the ack within
 /// `budget` (counted from before the send, see `restore_ack_budget`), and read the chain verdict.
-/// A free function over the downstream link so the loopback tests can drive it.
+/// The send can use up the whole budget on a slow link, so the wait after it never gets less than
+/// `floor`. A free function over the downstream link so the loopback tests can drive it.
 #[cfg(feature = "kv_coord")]
 async fn restore_exchange(
     downstream: &Arc<tokio::sync::Mutex<ActivationClient>>,
     frame: &WireTensor,
     budget: Duration,
+    floor: Duration,
     owed: &OwedAcks,
 ) -> EngineResult<bool> {
     let started = std::time::Instant::now();
-    let deadline_at = started + budget;
     let ack = {
         let mut g = downstream.lock().await;
         g.send(frame)
             .await
             .map_err(|e| EngineError::Backend(e.to_string()))?;
+        let budget = budget.max(started.elapsed() + floor);
         info!(
             frame_bytes = frame.data.len(),
             budget_s = budget.as_secs_f64(),
@@ -4884,7 +4887,7 @@ async fn restore_exchange(
         );
         recv_control_ack(
             &mut g,
-            deadline_at,
+            started + budget,
             budget,
             owed,
             OPCODE_RESTORE_ACK,
@@ -4917,11 +4920,12 @@ async fn timed_restore_exchange(
     downstream: &Arc<tokio::sync::Mutex<ActivationClient>>,
     frame: &WireTensor,
     budget: Duration,
+    floor: Duration,
     owed: &OwedAcks,
     link_rate: &LinkRate,
 ) -> EngineResult<bool> {
     let started = std::time::Instant::now();
-    let res = restore_exchange(downstream, frame, budget, owed).await;
+    let res = restore_exchange(downstream, frame, budget, floor, owed).await;
     let elapsed = started.elapsed();
     let timed_out = matches!(&res, Err(e) if e.to_string().contains("RESTORE ack timed out"));
     if res.is_ok() || timed_out {
@@ -5076,6 +5080,7 @@ impl OvRuntimeEngine {
             &downstream,
             &t,
             budget,
+            RESTORE_ACK_TIMEOUT,
             &self.control_acks_owed,
             &self.restore_link_rate,
         ))
@@ -7112,6 +7117,7 @@ mod tests {
             &downstream,
             &restore_frame(7),
             Duration::from_millis(50),
+            Duration::from_millis(50),
             &owed,
         )
         .await
@@ -7156,6 +7162,7 @@ mod tests {
         assert!(restore_exchange(
             &downstream,
             &restore_frame(7),
+            Duration::from_millis(50),
             Duration::from_millis(50),
             &owed
         )
@@ -7234,6 +7241,7 @@ mod tests {
             &downstream,
             &restore_frame(9),
             Duration::from_secs(5),
+            Duration::from_secs(5),
             &owed,
         )
         .await
@@ -7265,6 +7273,7 @@ mod tests {
         let ok = restore_exchange(
             &downstream,
             &restore_frame(9),
+            Duration::from_secs(5),
             Duration::from_secs(5),
             &owed,
         )
@@ -7305,7 +7314,7 @@ mod tests {
 
         let budget = Duration::from_secs(5);
         let started = std::time::Instant::now();
-        let ok = restore_exchange(&downstream, &restore_frame(9), budget, &owed)
+        let ok = restore_exchange(&downstream, &restore_frame(9), budget, budget, &owed)
             .await
             .unwrap();
         assert!(ok, "the RESTORE must read its own verdict");
@@ -7344,6 +7353,7 @@ mod tests {
         let ok = restore_exchange(
             &downstream,
             &restore_frame(9),
+            Duration::from_secs(5),
             Duration::from_secs(5),
             &owed,
         )
@@ -8256,9 +8266,10 @@ mod tests {
         });
         let budget = Duration::from_secs(5);
 
-        let ok = timed_restore_exchange(&downstream, &restore_frame(7), budget, &owed, &rate)
-            .await
-            .unwrap();
+        let ok =
+            timed_restore_exchange(&downstream, &restore_frame(7), budget, budget, &owed, &rate)
+                .await
+                .unwrap();
         assert!(ok);
         assert_eq!(
             lock_link_rate(&rate),
@@ -8267,7 +8278,7 @@ mod tests {
         );
 
         let frame = carried_restore_frame(7, LINK_RATE_MIN_FRAME_BYTES);
-        let ok = timed_restore_exchange(&downstream, &frame, budget, &owed, &rate)
+        let ok = timed_restore_exchange(&downstream, &frame, budget, budget, &owed, &rate)
             .await
             .unwrap();
         assert!(ok);
@@ -8277,7 +8288,7 @@ mod tests {
         let timeout_rate = LinkRate::default();
         let short = Duration::from_millis(50);
         let t0 = std::time::Instant::now();
-        let err = timed_restore_exchange(&downstream, &frame, short, &owed, &timeout_rate)
+        let err = timed_restore_exchange(&downstream, &frame, short, short, &owed, &timeout_rate)
             .await
             .unwrap_err();
         let outer = t0.elapsed();
@@ -8290,6 +8301,35 @@ mod tests {
             "sample {got} not bytes / elapsed in [{lo}, {hi}]"
         );
         let _ = hold.send(());
+        tail.await.unwrap();
+    }
+
+    /// A slow link: the send alone takes longer than the budget, and the ack comes shortly after the
+    /// send. The ack wait must still get its floor and read the verdict.
+    #[cfg(feature = "kv_coord")]
+    #[tokio::test]
+    async fn a_restore_send_longer_than_the_budget_still_gets_its_ack() {
+        let (client, mut tail) = loopback().await;
+        let downstream = Arc::new(tokio::sync::Mutex::new(client));
+        let owed = OwedAcks::default();
+        let budget = Duration::from_millis(100);
+        let tail = tokio::spawn(async move {
+            // The frame does not fit in the socket buffers, so the send blocks until this read.
+            tokio::time::sleep(budget * 3).await;
+            let (restore, _) = tail.recv().await.unwrap();
+            assert_eq!(restore.data.first(), Some(&OPCODE_RESTORE));
+            tokio::time::sleep(budget).await;
+            let ack = WireTensor::new(WireDType::I8, [1, 1, 2], vec![OPCODE_RESTORE_ACK, 1]);
+            tail.send(&ack).await.unwrap();
+        });
+
+        let frame = carried_restore_frame(7, 32 << 20);
+        let floor = Duration::from_secs(5);
+        let ok = restore_exchange(&downstream, &frame, budget, floor, &owed)
+            .await
+            .unwrap();
+        assert!(ok);
+        assert!(owed_now(&owed).is_empty());
         tail.await.unwrap();
     }
 
