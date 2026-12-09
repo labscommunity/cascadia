@@ -390,6 +390,48 @@ fn staged_max_seq(configured: Option<usize>, var: &str, default: usize) -> usize
         .unwrap_or_else(|| env_max_seq(var, default))
 }
 
+fn dsv4_max_seq(configured: Option<usize>) -> usize {
+    staged_max_seq(
+        configured,
+        "CASCADIA_DSV4_MAX_SEQ",
+        crate::dsv4::stage::DSV4_DEFAULT_MAX_SEQ,
+    )
+}
+
+fn inkling_max_seq(configured: Option<usize>) -> usize {
+    staged_max_seq(
+        configured,
+        "CASCADIA_INKLING_MAX_SEQ",
+        crate::inkling::stage::INKLING_DEFAULT_MAX_SEQ,
+    )
+}
+
+fn glm5_max_seq(configured: Option<usize>) -> usize {
+    staged_max_seq(
+        configured,
+        "CASCADIA_GLM5_MAX_SEQ",
+        crate::glm::stage::GLM5_DEFAULT_MAX_SEQ,
+    )
+}
+
+/// The context budget `load` gives the model in `model_dir`, known before the
+/// load: the same resolver each staged arch's load calls. `None` for the
+/// archs that read no `max_seq` (Kimi K2.6, MiniMax-M2) and for a
+/// single-rank qwen4_moe that sizes its budget from the free RAM at load.
+pub fn context_budget(
+    model_dir: &std::path::Path,
+    configured: Option<usize>,
+    total: u32,
+) -> Option<usize> {
+    match peek_arch(model_dir)?.as_str() {
+        "deepseek_v4" => Some(dsv4_max_seq(configured)),
+        "inkling" => Some(inkling_max_seq(configured)),
+        "glm5" => Some(glm5_max_seq(configured)),
+        "qwen4_moe" => crate::qwen4::stage::known_max_seq(model_dir, configured, total),
+        _ => None,
+    }
+}
+
 impl SparseMoEBuilder {
     /// Rank 0 (the API rank) needs the tokenizer; workers drive themselves from
     /// the hidden states on the wire. Shared by every Rust-shell family.
@@ -581,11 +623,7 @@ impl Builder for SparseMoEBuilder {
             let rank = self.config.rank.min(total - 1);
             // Context budget sizes the rope table + KV/compressed/indexer
             // caches (memory scales with it).
-            let max_seq = staged_max_seq(
-                self.config.max_seq,
-                "CASCADIA_DSV4_MAX_SEQ",
-                crate::dsv4::stage::DSV4_DEFAULT_MAX_SEQ,
-            );
+            let max_seq = dsv4_max_seq(self.config.max_seq);
             if max_seq > 131072 {
                 warn!(
                     max_seq,
@@ -659,11 +697,7 @@ impl Builder for SparseMoEBuilder {
             }
             let total = self.config.total.max(1);
             let rank = self.config.rank.min(total - 1);
-            let max_seq = staged_max_seq(
-                self.config.max_seq,
-                "CASCADIA_INKLING_MAX_SEQ",
-                crate::inkling::stage::INKLING_DEFAULT_MAX_SEQ,
-            );
+            let max_seq = inkling_max_seq(self.config.max_seq);
             // Expert-parallel driver: every layer local, experts remote.
             let remote = if self.ep_clients.is_empty() {
                 None
@@ -716,11 +750,7 @@ impl Builder for SparseMoEBuilder {
         if arch.as_deref() == Some("glm5") {
             let total = self.config.total.max(1);
             let rank = self.config.rank.min(total - 1);
-            let max_seq = staged_max_seq(
-                self.config.max_seq,
-                "CASCADIA_GLM5_MAX_SEQ",
-                crate::glm::stage::GLM5_DEFAULT_MAX_SEQ,
-            );
+            let max_seq = glm5_max_seq(self.config.max_seq);
             let runner = crate::glm::stage::GlmRunner::load_staged(
                 &self.config.model_dir,
                 max_seq,
@@ -8933,6 +8963,34 @@ mod tests {
             "0 means unset"
         );
         assert_eq!(super::staged_max_seq(None, var, 4096), 4096);
+    }
+
+    #[test]
+    fn context_budget_is_what_each_arch_loads_with() {
+        let dir = tempfile::tempdir().unwrap();
+        let budget = |manifest: &str, configured, total| {
+            std::fs::write(dir.path().join("manifest.json"), manifest).unwrap();
+            super::context_budget(dir.path(), configured, total)
+        };
+        for arch in ["deepseek_v4", "inkling", "glm5"] {
+            let m = format!(r#"{{"arch":"{arch}"}}"#);
+            assert_eq!(budget(&m, Some(8192), 1), Some(8192), "{arch}");
+            assert_eq!(budget(&m, None, 1), Some(4096), "{arch}");
+        }
+        // Kimi K2.6 and MiniMax-M2 read no max_seq.
+        for m in [r#"{"arch":"kimi_k2.6"}"#, r#"{"arch":"minimax_m2"}"#] {
+            assert_eq!(budget(m, Some(8192), 1), None, "{m}");
+        }
+        // qwen4_moe: capped at the native window, fixed across ranks, and
+        // unknown when one rank sizes it from its RAM.
+        let m = crate::qwen4::loader::test_manifest_json(16, 8, 1_048_576).to_string();
+        assert_eq!(budget(&m, Some(262_144), 2), Some(262_144));
+        assert_eq!(budget(&m, Some(4_000_000), 1), Some(1_048_576));
+        assert_eq!(budget(&m, None, 2), Some(32_768));
+        assert_eq!(budget(&m, None, 1), None);
+        // No manifest at all.
+        std::fs::remove_file(dir.path().join("manifest.json")).unwrap();
+        assert_eq!(super::context_budget(dir.path(), Some(8192), 1), None);
     }
 
     /// A prompt over the runner's context budget is refused at submit, where the

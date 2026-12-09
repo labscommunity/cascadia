@@ -466,7 +466,8 @@ pub struct WorkerArgs {
     /// `max_completion_tokens` absent or null). Default: one context window
     /// (sycl-llama `--llama-ctx`; ov-genai on NPU `--npu-max-prompt-len` +
     /// `--npu-min-response-len`; an ov-runtime NPU export's `static_context`;
-    /// else `config.json`; else 4096). `256` restores the old cap.
+    /// staged sparse-moe `--max-seq` or the family's own default; else
+    /// `config.json`; else 4096). `256` restores the old cap.
     #[arg(long, value_name = "N")]
     pub default_max_tokens: Option<u32>,
 
@@ -1619,6 +1620,10 @@ const NPU_WINDOW_SOURCE: &str =
 const PACKED_WINDOW_SOURCE: &str =
     "per-slot KV region ((static_context - 1 - packed_prefix) / packed_slots)";
 
+/// The source label of a staged sparse-moe context budget.
+const SPARSE_MOE_WINDOW_SOURCE: &str =
+    "sparse-moe context budget (--max-seq, CASCADIA_<FAMILY>_MAX_SEQ, else the family's default)";
+
 /// Where a resolved [`cascadia_api::GenerationDefaults`] value came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DefaultSource {
@@ -1661,7 +1666,8 @@ struct GenerationDefaultSources {
 /// engine gets, so `--npu-*` or a later `--ov-config` entry, last write wins
 /// and the key matched without regard to case; else ov-genai's default, so
 /// 1024 + 128 when neither is set); an ov-runtime NPU export has a fixed
-/// `static_context` KV.
+/// `static_context` KV; a staged sparse-moe model (qwen4_moe, glm5,
+/// deepseek_v4, inkling) has the context budget its engine resolves.
 ///
 /// Returns the default answer limit, the context window and its source. They
 /// are the same number except with `--packed-slots`, where the limit is one
@@ -1713,6 +1719,19 @@ fn engine_window(
             let region = (past_len - prefix) / slots;
             (region > 0).then_some((region, region, PACKED_WINDOW_SOURCE))
         }),
+        // The staged families end at this budget themselves; the others read
+        // no --max-seq.
+        EngineKind::SparseMoe => cascadia_engine_sparse_moe::context_budget(
+            std::path::Path::new(&args.model),
+            args.max_seq,
+            args.total,
+        )
+        .map(|n| {
+            same((
+                u32::try_from(n).unwrap_or(u32::MAX),
+                SPARSE_MOE_WINDOW_SOURCE,
+            ))
+        }),
         _ => None,
     }
 }
@@ -1722,7 +1741,7 @@ fn engine_window(
 /// config.json window ?? 4096`, `temperature = flag ?? generation_config.json
 /// ?? 1.0`, `top_p = flag ?? generation_config.json ?? 1.0`, a file value out
 /// of the OpenAI range counting as absent (see [`file_sampling_warnings`]).
-/// `context_window` is the engine or config.json window only. Pure.
+/// `context_window` is the engine or config.json window only.
 fn resolve_generation_defaults(
     args: &WorkerArgs,
     info: &cascadia_api::ModelGenerationInfo,
@@ -6295,6 +6314,63 @@ mod generation_defaults_tests {
         let mut sycl = worker(EngineKind::SyclLlama, "GPU");
         sycl.llama_ctx = 8192;
         assert_eq!(resolve(&sycl, config).0.context_window, Some(8192));
+    }
+
+    #[test]
+    fn staged_sparse_moe_window_is_the_engine_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = |m: &str| std::fs::write(dir.path().join("manifest.json"), m).unwrap();
+        let mut w = worker(EngineKind::SparseMoe, "CPU");
+        w.model = dir.path().to_str().unwrap().into();
+        let budget = DefaultSource::EngineWindow(SPARSE_MOE_WINDOW_SOURCE);
+        let resolved = |w: &WorkerArgs| {
+            // The exports carry no config.json; one beside them does not win.
+            let (d, s) = resolve(
+                w,
+                ModelGenerationInfo {
+                    context_window: Some(131_072),
+                    ..Default::default()
+                },
+            );
+            (d.max_tokens, d.context_window, s.max_tokens)
+        };
+        for arch in ["inkling", "glm5", "deepseek_v4"] {
+            manifest(&format!(r#"{{"arch": "{arch}"}}"#));
+            w.max_seq = Some(8192);
+            assert_eq!(resolved(&w), (8192, Some(8192), budget), "{arch}");
+            w.max_seq = None;
+            assert_eq!(resolved(&w), (4096, Some(4096), budget), "{arch}");
+        }
+        // Kimi K2.6 and MiniMax-M2 do not read --max-seq.
+        w.max_seq = Some(8192);
+        for arch in ["kimi_k2.6", "minimax_m2"] {
+            manifest(&format!(r#"{{"arch": "{arch}"}}"#));
+            let want = (131_072, Some(131_072), DefaultSource::ConfigJson);
+            assert_eq!(resolved(&w), want, "{arch}");
+        }
+        manifest(
+            r#"{"arch": "qwen4_moe", "num_layers": 1, "hidden_size": 8, "vocab_size": 16,
+                "eos_token_ids": [0], "max_position_embeddings": 1048576, "hc_count": 2,
+                "hc_lowrank": 2, "rms_norm_eps": 1e-6, "full_attention_interval": 4,
+                "layer_types": ["linear_attention"], "linear_num_key_heads": 1,
+                "linear_key_head_dim": 4, "linear_num_value_heads": 1,
+                "linear_value_head_dim": 4, "linear_conv_kernel_dim": 4,
+                "num_attention_heads": 1, "num_key_value_heads": 1, "head_dim": 4,
+                "partial_rotary_factor": 0.5, "rope_theta": 10000.0, "indexer_n_heads": 1,
+                "indexer_kv_heads": 1, "indexer_head_dim": 4, "indexer_budget": 4,
+                "indexer_compress_ratio": 1, "num_experts": 2, "num_experts_per_tok": 1,
+                "moe_intermediate_size": 4, "shared_expert_intermediate_size": 4}"#,
+        );
+        w.total = 2;
+        w.max_seq = Some(262_144);
+        assert_eq!(resolved(&w), (262_144, Some(262_144), budget));
+        w.max_seq = None;
+        assert_eq!(resolved(&w), (32_768, Some(32_768), budget));
+        // One rank sizes its budget from the free RAM at load: not known here.
+        w.total = 1;
+        let (d, s) = resolve(&w, ModelGenerationInfo::default());
+        assert_eq!((d.max_tokens, d.context_window), (4096, None));
+        assert_eq!(s.max_tokens, DefaultSource::Fallback);
     }
 
     #[test]

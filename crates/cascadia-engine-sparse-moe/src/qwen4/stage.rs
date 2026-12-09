@@ -167,6 +167,24 @@ pub fn resolve_max_seq(
         .min(m.max_position_embeddings.max(1))
 }
 
+/// [`resolve_max_seq`] for a model not loaded yet; `None` when the manifest
+/// does not load or the load would size the window from this machine's RAM.
+pub(crate) fn known_max_seq(
+    model_dir: &Path,
+    configured: Option<usize>,
+    total: u32,
+) -> Option<usize> {
+    let m = read_manifest(model_dir).ok()?;
+    let mut ram_sized = false;
+    let env = std::env::var("CASCADIA_QWEN4_MAX_SEQ").ok();
+    // The layer range only counts when the RAM sizes the window.
+    let max_seq = resolve_max_seq(&m, 0, m.num_layers, total, configured, env, || {
+        ram_sized = true;
+        None
+    });
+    (!ram_sized).then_some(max_seq)
+}
+
 /// Compute a generous, max-fitting context window up to the model's native
 /// `max_position_embeddings` (`1,048,576`) without artificially capping at 128K.
 ///

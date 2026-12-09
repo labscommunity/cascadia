@@ -246,7 +246,16 @@ context window still ends an answer where the prompt plus the answer fill it
   later `--ov-config MAX_PROMPT_LEN=…` / `MIN_RESPONSE_LEN=…`, the last write
   winning and the key matched without regard to case; an unset one counts as
   ov-genai's default, 1024 / 128, so 1152 with neither); an ov-runtime NPU
-  export's `static_context` (`stage_<r>/stage_config.json`); the model's
+  export's `static_context` (`stage_<r>/stage_config.json`); for the staged
+  sparse-moe families (`qwen4_moe`, `glm5`, `deepseek_v4`, `inkling`) the
+  context budget the engine runs with: `--max-seq`, else
+  `CASCADIA_QWEN4_MAX_SEQ` / `CASCADIA_GLM5_MAX_SEQ` / `CASCADIA_DSV4_MAX_SEQ` /
+  `CASCADIA_INKLING_MAX_SEQ`, else the family's default (4096; 32768 for
+  `qwen4_moe` with `--total 2` or more), with `qwen4_moe` capped at the
+  model's native window (a `qwen4_moe` model on one rank with neither set
+  sizes its budget from the free RAM when it loads, so that budget is not
+  known here and the next source applies; Kimi K2.6 and MiniMax-M2 read no
+  `--max-seq`); the model's
   `config.json` window (`max_position_embeddings` and similar, `text_config`
   first, then the top level; model root, then `tokenizer/`; with that
   object's `rope_scaling` (or `rope_parameters`) applied as vLLM does: a
