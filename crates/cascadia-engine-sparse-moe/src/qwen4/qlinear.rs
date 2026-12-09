@@ -3394,12 +3394,25 @@ mod tests {
 
     // ---- bench_int4_gemm_split ----------------------------------------
 
-    /// `gemm_weights_outer`'s first pass, verbatim except that `STORE`
-    /// chooses between the driver's real inner store (`to_bf16` and the
-    /// strided write into `scratch`, `round_bf16 = true` as the MoE passes it)
-    /// and only handing the tile results to `black_box` (no rounding, no
-    /// store; `scratch` only gives the chunk layout and is never written).
-    fn split_drive<K, const STORE: bool>(
+    /// [`split_drive`] modes: tile results only to `black_box`.
+    const SPLIT_KERNEL: u8 = 0;
+    /// [`split_drive`] mode: `to_bf16` on each result, then `black_box`.
+    const SPLIT_ROUND: u8 = 1;
+    /// [`split_drive`] mode: the old `half` rounding
+    /// (`bf16::from_f32(v).to_f32()`) on each result, then `black_box`.
+    const SPLIT_ROUND_OLD: u8 = 2;
+    /// [`split_drive`] mode: the driver's real inner store.
+    const SPLIT_ROUND_STORE: u8 = 3;
+
+    /// `gemm_weights_outer`'s first pass, verbatim except that `MODE`
+    /// chooses between the driver's real inner store (`SPLIT_ROUND_STORE`:
+    /// `to_bf16` and the strided write into `scratch`, `round_bf16 = true` as
+    /// the MoE passes it), rounding without the store (`SPLIT_ROUND` with
+    /// `to_bf16`, `SPLIT_ROUND_OLD` with half's branchy rounding) and only
+    /// handing the tile results to `black_box` (`SPLIT_KERNEL`: no rounding,
+    /// no store). Outside `SPLIT_ROUND_STORE`, `scratch` only gives the chunk
+    /// layout and is never written.
+    fn split_drive<K, const MODE: u8>(
         rows: usize,
         tiles: &[(usize, usize)],
         row_chunk: usize,
@@ -3418,12 +3431,27 @@ mod tests {
                 for (ti, &(t0, b)) in tiles.iter().enumerate() {
                     for off in 0..n_here {
                         kernel(r0 + off, ti, &mut acc[..b]);
-                        if STORE {
-                            for k in 0..b {
-                                dst[(t0 + k) * n_here + off] = to_bf16(acc[k]);
+                        match MODE {
+                            SPLIT_ROUND_STORE => {
+                                for k in 0..b {
+                                    dst[(t0 + k) * n_here + off] = to_bf16(acc[k]);
+                                }
                             }
-                        } else {
-                            std::hint::black_box(&acc[..b]);
+                            SPLIT_ROUND => {
+                                for v in &mut acc[..b] {
+                                    *v = to_bf16(*v);
+                                }
+                                std::hint::black_box(&acc[..b]);
+                            }
+                            SPLIT_ROUND_OLD => {
+                                for v in &mut acc[..b] {
+                                    *v = bf16::from_f32(*v).to_f32();
+                                }
+                                std::hint::black_box(&acc[..b]);
+                            }
+                            _ => {
+                                std::hint::black_box(&acc[..b]);
+                            }
                         }
                     }
                 }
@@ -3466,6 +3494,9 @@ mod tests {
     /// - `quantize`: the `Q8Tile` per token tile that `int4_gemm_raw` builds.
     /// - `kernel_only`: every (row chunk, tile, row) tile-kernel call of the
     ///   driver, results only given to `black_box`.
+    /// - `kernel_round`: the same plus `to_bf16` on each result (no store);
+    ///   `kernel_round_old`: the same with half's branchy
+    ///   `bf16::from_f32(v).to_f32()` instead, so one run shows both.
     /// - `kernel_round_store`: the same plus the driver's `to_bf16` and
     ///   strided store into a (reused, warm) scratch.
     /// - `copy_out`: the scratch → output copy pass alone.
@@ -3474,7 +3505,8 @@ mod tests {
     ///   faults land here, not in the store steps.
     ///
     /// The derived line gives `round_store_ms` (kernel_round_store −
-    /// kernel_only) and `sum_parts_ms` (quantize + kernel_round_store +
+    /// kernel_only), `round_ms` (kernel_round − kernel_only), `round_old_ms`
+    /// (kernel_round_old − kernel_only) and `sum_parts_ms` (quantize + kernel_round_store +
     /// copy_out + alloc_zero) against `full`. Runs on a 1-worker pool pinned
     /// to the first core of the server's fast-core mask when that applies.
     /// Off the `u4 x s8` path (e.g. the Mac's scalar path) it splits the
@@ -3616,9 +3648,13 @@ mod tests {
                     let mut sc = vec![0.0f32; n];
                     let mut got = vec![f32::NAN; n];
                     pool.install(|| {
-                        split_drive::<_, true>(rows, &tiles, row_chunk, &mut sc, &|r, ti, acc| {
-                            kern(j, r, ti, acc)
-                        });
+                        split_drive::<_, SPLIT_ROUND_STORE>(
+                            rows,
+                            &tiles,
+                            row_chunk,
+                            &mut sc,
+                            &|r, ti, acc| kern(j, r, ti, acc),
+                        );
                         split_copy_out(&sc, &mut got, out_dim, rows, row_chunk);
                     });
                     assert_eq!(
@@ -3712,7 +3748,33 @@ mod tests {
                         "kernel_only",
                         layer_ms(&mut |i| {
                             let j = i % MATS;
-                            split_drive::<_, false>(
+                            split_drive::<_, SPLIT_KERNEL>(
+                                rows,
+                                &tiles,
+                                row_chunk,
+                                &mut scratch,
+                                &|r, ti, acc| kern(j, r, ti, acc),
+                            );
+                        }),
+                    ));
+                    res.push((
+                        "kernel_round",
+                        layer_ms(&mut |i| {
+                            let j = i % MATS;
+                            split_drive::<_, SPLIT_ROUND>(
+                                rows,
+                                &tiles,
+                                row_chunk,
+                                &mut scratch,
+                                &|r, ti, acc| kern(j, r, ti, acc),
+                            );
+                        }),
+                    ));
+                    res.push((
+                        "kernel_round_old",
+                        layer_ms(&mut |i| {
+                            let j = i % MATS;
+                            split_drive::<_, SPLIT_ROUND_OLD>(
                                 rows,
                                 &tiles,
                                 row_chunk,
@@ -3725,7 +3787,7 @@ mod tests {
                         "kernel_round_store",
                         layer_ms(&mut |i| {
                             let j = i % MATS;
-                            split_drive::<_, true>(
+                            split_drive::<_, SPLIT_ROUND_STORE>(
                                 rows,
                                 &tiles,
                                 row_chunk,
@@ -3775,9 +3837,12 @@ mod tests {
                         ms * 1e3 / calls as f64,
                     );
                 }
-                let round_store = get("kernel_round_store").unwrap() - get("kernel_only").unwrap();
+                let kernel_only = get("kernel_only").unwrap();
+                let round_store = get("kernel_round_store").unwrap() - kernel_only;
+                let round = get("kernel_round").unwrap() - kernel_only;
+                let round_old = get("kernel_round_old").unwrap() - kernel_only;
                 println!(
-                    "SPLIT_BENCH shape={shape} out={out_dim} in={in_dim} rows={rows} step=derived round_store_ms={round_store:.2} sum_parts_ms={sum_parts:.2} full_ms={full:.2} residual_ms={:.2}",
+                    "SPLIT_BENCH shape={shape} out={out_dim} in={in_dim} rows={rows} step=derived round_store_ms={round_store:.2} round_ms={round:.2} round_old_ms={round_old:.2} sum_parts_ms={sum_parts:.2} full_ms={full:.2} residual_ms={:.2}",
                     full - sum_parts
                 );
             }
