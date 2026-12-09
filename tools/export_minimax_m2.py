@@ -739,8 +739,10 @@ def export_full_streaming(args, out: Path):
         "exported_layers": layer_ids,
     }
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2))
+    # generation_config.json: the server reads its default temperature / top_p from it.
     for fn in ("tokenizer.json", "tokenizer_config.json", "tokenizer.model",
-               "special_tokens_map.json", "vocab.json", "merges.txt"):
+               "special_tokens_map.json", "vocab.json", "merges.txt",
+               "generation_config.json"):
         src = md / fn
         if src.exists():
             shutil.copy(src, out / fn)
