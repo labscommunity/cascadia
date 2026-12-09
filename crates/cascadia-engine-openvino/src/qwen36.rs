@@ -3490,6 +3490,8 @@ impl Qwen36Engine {
                 let Some(t) = self.active.take() else {
                     return Vec::new();
                 };
+                let keepalive_infers = self.ka_take_infers();
+                self.prof_task_end(&t.task_id, keepalive_infers);
                 let n = t.prompt_ids.len() as u32;
                 self.reset_all();
                 vec![decision_final_chunk(t.task_id, n, logits)]
@@ -5031,9 +5033,10 @@ impl Qwen36Engine {
     }
 
     /// Final summary for the task (rank 0 / single-box) or for the span since the last RESET
-    /// (relays), then clear the accumulators. `keepalive_infers` is the span's keep-alive count
-    /// (0 when off), reported alongside.
+    /// (relays), then clear the accumulators and the keep-alive samples that no decode step took.
+    /// `keepalive_infers` is the span's keep-alive count (0 when off), reported alongside.
     fn prof_task_end(&mut self, task_id: &TaskId, keepalive_infers: u64) {
+        self.prof_drop_ka_samples();
         let rank = self.rank;
         if let Some(p) = self.prof.as_mut() {
             if !p.acc.is_empty() {
@@ -10222,6 +10225,48 @@ mod tests {
             fired.load(SeqCst) - in_prefill,
             "ka.infer holds the decode waits only"
         );
+        cascadia_transport::set_activation_timeout_secs(0);
+        rt.block_on(fake).unwrap();
+    }
+
+    /// The task ended: nothing of its span is left for the next one.
+    fn assert_span_ended(e: &Qwen36Engine) {
+        let p = e.prof.as_ref().unwrap();
+        assert!(p.acc.is_empty(), "{:?}", p.acc);
+        assert!(p.stage_last.is_empty() && p.down_last.is_none(), "{p:?}");
+        assert_eq!(p.task_steps, 0);
+        let ka = e.keepalive.as_ref().unwrap();
+        assert_eq!(ka.take_infers(), 0, "keep-alive infers");
+        assert_eq!(ka.take_samples().len(), 0, "keep-alive samples");
+    }
+
+    #[test]
+    fn a_pipeline_decision_ends_the_profile_span() {
+        let _knob = crate::timeout_knob_lock();
+        cascadia_transport::set_activation_timeout_secs(30);
+        let rt = pipe_rt();
+        let (mut e, mut server, fired) = hooked_head(&rt);
+        e.chain_caps = CAP_DECISION;
+        e.vocab = Some(MOCK_VOCAB);
+        let fake = rt.spawn(async move {
+            let s = &mut server;
+            fake_expect(s, FRAME_RESET, 1).await;
+            fake_ack(s, FRAME_RESET_ACK, 1).await;
+            fake_expect(s, FRAME_DECIDE, 1).await;
+            fake_ack(s, FRAME_DECIDE_ACK, 1).await;
+            fake_expect(s, FRAME_FORWARD, 1).await;
+            until_fired(&fired).await;
+            fake_token(s, 1, 1).await;
+            fake_expect(s, FRAME_DECIDE_RUN, 1).await;
+            fake_ack(s, FRAME_DECISION, 1).await;
+            s.send_raw(&crate::decision::encode_result(&Ok(vec![0.25, 0.75])))
+                .await
+                .unwrap();
+        });
+        e.pending.push(verbalizer_pass("d1"));
+        let out = e.step_pipe_first();
+        assert!(out[0].1.is_final && out[0].1.error.is_none(), "{out:?}");
+        assert_span_ended(&e);
         cascadia_transport::set_activation_timeout_secs(0);
         rt.block_on(fake).unwrap();
     }
