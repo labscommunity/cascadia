@@ -883,24 +883,24 @@ fn token_recv_deadline(recv_timeout: std::time::Duration, prefill: bool) -> std:
 const RESTORE_FLOOR_LINK_BYTES_PER_SEC: u64 = 1 << 20;
 
 /// Budget for one RESTORE exchange, counted from before the frame is sent. `restore_exchange`
-/// extends it when the send leaves less than [`RESTORE_ACK_TIMEOUT`] of it for the ack wait.
+/// extends it when the send leaves less than `floor` of it for the ack wait.
 ///
 /// A cross-chain RESTORE carries the tail's KV slice inline (~97 MB for a ~1,500-token Llama-8B
 /// prompt). Once that frame is on the wire the tail cannot read anything else until it has the
 /// whole frame, so giving up early never makes the turn faster: the cold prefill queues behind the
-/// same bytes. So the budget is [`RESTORE_ACK_TIMEOUT`] plus the frame's transfer time at a slow
-/// 1 MiB/s link (+1 s per MiB), capped at what a cold prefill reply may take
-/// (`token_recv_deadline(recv_timeout, true)`, 600 s at the default 60 s), and never below the
-/// 15 s floor.
+/// same bytes. So the budget is `floor` ([`RESTORE_ACK_TIMEOUT`] in production) plus the frame's
+/// transfer time at a slow 1 MiB/s link (+1 s per MiB), capped at what a cold prefill reply may
+/// take (`token_recv_deadline(recv_timeout, true)`, 600 s at the default 60 s), and never below
+/// `floor`.
 ///
 /// Pure, for testing.
 #[cfg(feature = "kv_coord")]
-fn restore_ack_budget(frame_bytes: usize, recv_timeout: Duration) -> Duration {
+fn restore_ack_budget(frame_bytes: usize, floor: Duration, recv_timeout: Duration) -> Duration {
     let transfer_ms = (frame_bytes as u64).saturating_mul(1000) / RESTORE_FLOOR_LINK_BYTES_PER_SEC;
-    RESTORE_ACK_TIMEOUT
+    floor
         .saturating_add(Duration::from_millis(transfer_ms))
         .min(token_recv_deadline(recv_timeout, true))
-        .max(RESTORE_ACK_TIMEOUT)
+        .max(floor)
 }
 
 // -------- warm-or-cold choice for a carried RESTORE --------
@@ -4904,9 +4904,10 @@ async fn restore_exchange(
     }
 }
 
-/// [`restore_exchange`], timed: a frame of at least [`LINK_RATE_MIN_FRAME_BYTES`] records a
-/// link-rate sample (frame bytes ÷ time from before the send to the ack) into `link_rate`. The
-/// time covers the downstream's read and apply as well as the wire, which is what a warm move costs.
+/// [`restore_exchange`] with the frame's [`restore_ack_budget`], timed: a frame of at least
+/// [`LINK_RATE_MIN_FRAME_BYTES`] records a link-rate sample (frame bytes ÷ time from before the
+/// send to the ack) into `link_rate`. The time covers the downstream's read and apply as well as
+/// the wire, which is what a warm move costs.
 ///
 /// A timed-out ack wait records bytes ÷ elapsed too, so that a very slow link learns to go cold.
 /// While the budget is under its cap, that sample is below 1 MiB/s whatever the link's speed
@@ -4919,11 +4920,12 @@ async fn restore_exchange(
 async fn timed_restore_exchange(
     downstream: &Arc<tokio::sync::Mutex<ActivationClient>>,
     frame: &WireTensor,
-    budget: Duration,
     floor: Duration,
+    recv_timeout: Duration,
     owed: &OwedAcks,
     link_rate: &LinkRate,
 ) -> EngineResult<bool> {
+    let budget = restore_ack_budget(frame.data.len(), floor, recv_timeout);
     let started = std::time::Instant::now();
     let res = restore_exchange(downstream, frame, budget, floor, owed).await;
     let elapsed = started.elapsed();
@@ -5075,12 +5077,11 @@ impl OvRuntimeEngine {
             data.extend_from_slice(&blob);
         }
         let t = WireTensor::new(WireDType::I8, [1, 1, data.len() as u32], data);
-        let budget = restore_ack_budget(t.data.len(), cascadia_transport::recv_timeout());
         self.block_on(timed_restore_exchange(
             &downstream,
             &t,
-            budget,
             RESTORE_ACK_TIMEOUT,
+            cascadia_transport::recv_timeout(),
             &self.control_acks_owed,
             &self.restore_link_rate,
         ))
@@ -7424,24 +7425,28 @@ mod tests {
     #[test]
     fn restore_ack_budget_grows_with_the_frame_and_is_capped() {
         let base = Duration::from_secs(60);
+        let floor = RESTORE_ACK_TIMEOUT;
         // An empty frame gets today's fixed bound.
-        assert_eq!(restore_ack_budget(0, base), RESTORE_ACK_TIMEOUT);
+        assert_eq!(restore_ack_budget(0, floor, base), RESTORE_ACK_TIMEOUT);
         // The rig's ~97 MB slice: 15 s + 97,061,017 B at 1 MiB/s (92.564 s).
         assert_eq!(
-            restore_ack_budget(97_061_017, base),
+            restore_ack_budget(97_061_017, floor, base),
             Duration::from_millis(15_000 + 92_564)
         );
         // A huge frame is capped at the cold prefill reply budget (600 s at the default 60 s).
         assert_eq!(
-            restore_ack_budget(usize::MAX, base),
+            restore_ack_budget(usize::MAX, floor, base),
             token_recv_deadline(base, true)
         );
         assert_eq!(token_recv_deadline(base, true), Duration::from_secs(600));
         // A tiny recv_timeout (cap 10 s) never drops the bound below the 15 s floor.
         let tiny = Duration::from_secs(1);
         assert_eq!(token_recv_deadline(tiny, true), Duration::from_secs(10));
-        assert_eq!(restore_ack_budget(0, tiny), RESTORE_ACK_TIMEOUT);
-        assert_eq!(restore_ack_budget(97_061_017, tiny), RESTORE_ACK_TIMEOUT);
+        assert_eq!(restore_ack_budget(0, floor, tiny), RESTORE_ACK_TIMEOUT);
+        assert_eq!(
+            restore_ack_budget(97_061_017, floor, tiny),
+            RESTORE_ACK_TIMEOUT
+        );
     }
 
     /// A matching echo returns that token. (Named for what it asserts — the
@@ -8285,12 +8290,14 @@ mod tests {
         assert!(lock_link_rate(&rate).expect("a carried RESTORE records a rate") > 0.0);
 
         // Timed out: the sample is bytes / elapsed, where budget <= elapsed <= the call's time.
+        // The tiny recv_timeout caps the budget at 50 ms.
         let timeout_rate = LinkRate::default();
         let short = Duration::from_millis(50);
         let t0 = std::time::Instant::now();
-        let err = timed_restore_exchange(&downstream, &frame, short, short, &owed, &timeout_rate)
-            .await
-            .unwrap_err();
+        let err =
+            timed_restore_exchange(&downstream, &frame, short, short / 10, &owed, &timeout_rate)
+                .await
+                .unwrap_err();
         let outer = t0.elapsed();
         assert!(err.to_string().contains("RESTORE ack timed out"), "{err}");
         let got = lock_link_rate(&timeout_rate).expect("a timed-out carried RESTORE records");
@@ -8301,6 +8308,34 @@ mod tests {
             "sample {got} not bytes / elapsed in [{lo}, {hi}]"
         );
         let _ = hold.send(());
+        tail.await.unwrap();
+    }
+
+    /// The ack wait grows with the frame: the ack of a 4 MiB frame comes long after the floor, but
+    /// within the +1 s per MiB, so the exchange must still read the verdict.
+    #[cfg(feature = "kv_coord")]
+    #[tokio::test]
+    async fn a_carried_restore_waits_longer_than_the_floor_for_its_ack() {
+        let (client, mut tail) = loopback().await;
+        let downstream = Arc::new(tokio::sync::Mutex::new(client));
+        let owed = OwedAcks::default();
+        let rate = LinkRate::default();
+        let floor = Duration::from_millis(50);
+        let tail = tokio::spawn(async move {
+            let (restore, _) = tail.recv().await.unwrap();
+            assert_eq!(restore.data.first(), Some(&OPCODE_RESTORE));
+            tokio::time::sleep(floor * 10).await;
+            let ack = WireTensor::new(WireDType::I8, [1, 1, 2], vec![OPCODE_RESTORE_ACK, 1]);
+            tail.send(&ack).await.unwrap();
+        });
+
+        let frame = carried_restore_frame(7, 4 << 20);
+        let base = Duration::from_secs(60);
+        let ok = timed_restore_exchange(&downstream, &frame, floor, base, &owed, &rate)
+            .await
+            .unwrap();
+        assert!(ok);
+        assert!(owed_now(&owed).is_empty());
         tail.await.unwrap();
     }
 
