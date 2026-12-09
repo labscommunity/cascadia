@@ -2323,6 +2323,18 @@ fn ov_genai_builder(args: &WorkerArgs) -> Result<OvGenaiBuilder> {
     Ok(b)
 }
 
+/// The sparse-moe config's model, placement and window, as its own function so
+/// tests can read the window the model directory sets on it.
+fn sparse_moe_base_config(args: &WorkerArgs) -> SparseMoEBuilderConfig {
+    // Kimi K2.6 and MiniMax-M2 make some answers in one step, which the API
+    // cannot cut, so the engine cuts its limit to what the prompt leaves.
+    let info = cascadia_api::read_model_generation_info(std::path::Path::new(&args.model));
+    SparseMoEBuilderConfig::new(&args.model, &args.device)
+        .with_rank(args.rank, args.total)
+        .with_kv_prefix_cache_size(args.kv_prefix_cache_size)
+        .with_context_window(resolve_generation_defaults(args, &info).0.context_window)
+}
+
 /// `prefix_cache_bytes` is resolved by the caller before the model loads (see
 /// [`cmd_worker`]); only the qwen35 arm has anywhere to put it.
 fn build_builder(args: &WorkerArgs, prefix_cache_bytes: usize) -> Result<Box<dyn Builder>> {
@@ -2405,9 +2417,7 @@ fn build_builder(args: &WorkerArgs, prefix_cache_bytes: usize) -> Result<Box<dyn
             }
         }
         EngineKind::SparseMoe => {
-            let mut cfg = SparseMoEBuilderConfig::new(&args.model, &args.device)
-                .with_rank(args.rank, args.total)
-                .with_kv_prefix_cache_size(args.kv_prefix_cache_size);
+            let mut cfg = sparse_moe_base_config(args);
             if let Some(dir) = resolve_ov_cache_dir(args.ov_cache_dir.as_deref()) {
                 cfg.cache_dir = Some(dir);
             }
@@ -6458,6 +6468,16 @@ mod generation_defaults_tests {
         )
         .unwrap();
         assert_eq!(ov_genai_builder(&w).unwrap().context_window, Some(4096));
+    }
+
+    #[test]
+    fn sparse_moe_config_gets_the_served_window() {
+        let dir = dir_with_window(4096);
+        let mut w = worker(EngineKind::SparseMoe, "CPU");
+        w.model = dir.path().to_str().unwrap().into();
+        assert_eq!(sparse_moe_base_config(&w).context_window, Some(4096));
+        w.model = "/nonexistent/model".into();
+        assert_eq!(sparse_moe_base_config(&w).context_window, None);
     }
 
     #[test]

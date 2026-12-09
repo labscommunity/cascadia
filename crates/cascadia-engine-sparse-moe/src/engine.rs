@@ -72,6 +72,10 @@ pub struct SparseMoEBuilderConfig {
     /// Context budget for the staged arches (glm5, dsv4, inkling). `None` or 0 → that arch's
     /// `CASCADIA_<ARCH>_MAX_SEQ`, else its default ([`crate::glm::stage::GLM5_DEFAULT_MAX_SEQ`] for glm5).
     pub max_seq: Option<usize>,
+    /// The server's known context window. The Kimi K2.6 and MiniMax-M2 paths
+    /// that make the whole answer in one step cut its limit to what the prompt
+    /// leaves of this window.
+    pub context_window: Option<u32>,
     /// KV-prefix-cache depth. `None` → `CASCADIA_GLM5_PREFIX_CACHE` (0 = off).
     pub prefix_cache_depth: Option<u32>,
     /// bf16 MLA latent / k_pe KV cache. `None` → `CASCADIA_GLM5_BF16_KV` (off).
@@ -196,6 +200,7 @@ impl SparseMoEBuilderConfig {
             // All `None` = "defer to env", so constructing a config changes
             // nothing for existing env-driven deployments.
             max_seq: None,
+            context_window: None,
             prefix_cache_depth: None,
             bf16_kv: None,
             f32_head: None,
@@ -229,6 +234,12 @@ impl SparseMoEBuilderConfig {
     pub fn with_rank(mut self, rank: u32, total: u32) -> Self {
         self.rank = rank;
         self.total = total;
+        self
+    }
+
+    /// The server's known context window (see [`Self::context_window`]).
+    pub fn with_context_window(mut self, window: Option<u32>) -> Self {
+        self.context_window = window;
         self
     }
 
@@ -1157,6 +1168,7 @@ impl Builder for SparseMoEBuilder {
                 rank,
                 total,
                 ov_kv_cache,
+                self.config.context_window,
             )));
         }
         let runner = self.runner.ok_or(EngineError::NotLoaded)?;
@@ -1268,6 +1280,7 @@ impl Builder for SparseMoEBuilder {
             last_rank_rng: 0,
             last_rank_rng_seeded: false,
             spec_decode_k,
+            context_window: self.config.context_window,
             kv_prefix_cache,
             #[cfg(feature = "kv_coord")]
             kv_offers: crate::kv_coordination::KvOfferStash::new(
@@ -1313,6 +1326,17 @@ fn finish_reason_for(n_tokens: usize, max_new: usize) -> FinishReason {
         FinishReason::Length
     } else {
         FinishReason::Stop
+    }
+}
+
+/// The answer limit for a path that makes the whole answer in one step:
+/// `max_new`, cut to what `prompt` tokens leave of the server's known context
+/// window. The API cannot cut such an answer. Unchanged with no known window,
+/// or when the prompt alone reaches it (that window is not the real limit).
+fn one_shot_max_new(max_new: usize, prompt: usize, window: Option<u32>) -> usize {
+    match window.map(|w| w as usize) {
+        Some(window) if prompt < window => max_new.min(window - prompt),
+        _ => max_new,
     }
 }
 
@@ -1832,6 +1856,9 @@ pub struct SparseMoEEngine {
     /// decode with draft K. Only honored when `total == 1` — checked at
     /// engine construction. None = plain greedy / sampled generate.
     spec_decode_k: Option<u32>,
+    /// The server's known context window, for the single-stage path and the
+    /// multi-stage speculative driver (see [`one_shot_max_new`]).
+    context_window: Option<u32>,
     /// Single-stage static-prompt KV-prefix cache. Empty + capacity=0
     /// when the user didn't pass `--kv-prefix-cache-size` (default).
     /// Holds at most `capacity` packed snapshots; on lookup we restore
@@ -2170,6 +2197,7 @@ impl SparseMoEEngine {
             chunk.finish_reason = Some(FinishReason::Length);
             return vec![(task.task_id, chunk)];
         }
+        let max_new = one_shot_max_new(max_new, prompt_ids.len(), self.context_window);
         // Choose generate path: spec-decode if configured (and the
         // sampling config is greedy — the spec-decode helper falls
         // back to plain generate on temp>0 anyway, but this keeps the
@@ -2517,6 +2545,9 @@ impl SparseMoEEngine {
                 draft_k = k,
                 "using n-gram speculative decode (pipeline-parallel)"
             );
+            // The whole answer lands on one chunk here, unlike the per-token
+            // driver below.
+            let max_new = one_shot_max_new(max_new, prompt_ids.len(), self.context_window);
             let result_tokens = match self.drive_generation_first_spec(
                 &prompt_ids,
                 max_new,
@@ -4204,6 +4235,9 @@ pub struct OvMoeEngine {
     /// without `kv_coord`. f32-native (`ov_kv_cache`) — the OV-IR KV is
     /// host-held `f32`, so the snapshot is byte-identical to a cold prefill.
     kv_prefix_cache: crate::ov_kv_cache::OvMoeKvPrefixCache,
+    /// The server's known context window, for the single-stage path (see
+    /// [`one_shot_max_new`]).
+    context_window: Option<u32>,
     /// Worker ranks: `epoch → (prompt tokens, this rank's KV snapshot)`,
     /// stashed on a CAPTURE frame and restored on a matching RESTORE. Bounded
     /// by the prefix-cache capacity.
@@ -4243,6 +4277,7 @@ impl OvMoeEngine {
         rank: u32,
         total: u32,
         kv_prefix_cache: crate::ov_kv_cache::OvMoeKvPrefixCache,
+        context_window: Option<u32>,
     ) -> Self {
         // Build the holder mirror before `runner`/`kv_prefix_cache` move into the struct literal
         // (fingerprint()/capacity() are `&self`).
@@ -4267,6 +4302,7 @@ impl OvMoeEngine {
             last_rank_rng: 0,
             last_rank_rng_seeded: false,
             kv_prefix_cache,
+            context_window,
             #[cfg(feature = "kv_coord")]
             kv_capture: std::collections::HashMap::new(),
             #[cfg(feature = "kv_coord")]
@@ -4373,7 +4409,11 @@ impl OvMoeEngine {
                 )];
             }
         };
-        let max_new = task.max_tokens.max(1) as usize;
+        let max_new = one_shot_max_new(
+            task.max_tokens.max(1) as usize,
+            prompt_ids.len(),
+            self.context_window,
+        );
         let sampling_cfg = sampling_from_task(&task);
         // Warm-resume + capture via the prefix cache (Issue-34 Phase 2). Disabled cache ⇒
         // byte-identical to a plain `generate`. On a fresh prompt, `_cached` is the prompt's KV
@@ -8963,6 +9003,21 @@ mod tests {
             "0 means unset"
         );
         assert_eq!(super::staged_max_seq(None, var, 4096), 4096);
+    }
+
+    #[test]
+    fn one_shot_answer_ends_where_prompt_and_answer_fill_the_window() {
+        // The default limit is the whole window: 3000 of 4096 leave 1096.
+        assert_eq!(one_shot_max_new(4096, 3000, Some(4096)), 1096);
+        assert_eq!(
+            finish_reason_for(1096, one_shot_max_new(4096, 3000, Some(4096))),
+            FinishReason::Length
+        );
+        assert_eq!(one_shot_max_new(100, 3000, Some(4096)), 100);
+        // A prompt that reaches the window, or no known window, cuts nothing.
+        assert_eq!(one_shot_max_new(4096, 4096, Some(4096)), 4096);
+        assert_eq!(one_shot_max_new(4096, 5000, Some(4096)), 4096);
+        assert_eq!(one_shot_max_new(4096, 3000, None), 4096);
     }
 
     #[test]

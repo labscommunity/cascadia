@@ -308,6 +308,10 @@ context window still ends an answer where the prompt plus the answer fill it
     (no template found for the API to apply), the prompt is counted without
     the template's wrapping, so the answer can end a few tokens past the
     window.
+  - Kimi K2.6 and MiniMax-M2 on sparse-moe do the same where they make the
+    whole answer in one step: with `--total 1`, and Kimi K2.6 with
+    `--prompt-lookup` on any number of stages. The other sparse-moe families
+    stop at their context budget themselves.
   - An ov-genai continuous-batching request whose KV cache runs out after it
     produced output ends with `length`, keeping its text; it is an error only
     if nothing was produced. It used to be an HTTP 503 (or an SSE error
