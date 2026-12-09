@@ -248,9 +248,9 @@ pub fn query_gpu_budgets() -> Result<Vec<GpuBudget>, String> {
 /// The adapter whose budget applies to one OpenVINO GPU. `device_luid` is the device's
 /// `DEVICE_LUID` property. `None` or all zeros means that OpenVINO does not know the LUID.
 ///
-/// The adapter with the same LUID is used. If there is none, the only adapter that reported a
-/// budget is used. Otherwise the budget is unknown, and `Err` gives the reason. The adapter in
-/// `Ok` always has a non-zero budget.
+/// The adapter with the same LUID is used. If the LUID is unknown, the only adapter is used; an
+/// adapter that reported no budget counts too. Otherwise the budget is unknown, and `Err` gives
+/// the reason. The adapter in `Ok` always has a non-zero budget.
 pub fn budget_for_device<'a>(
     budgets: &'a [GpuBudget],
     device_luid: Option<&str>,
@@ -258,22 +258,23 @@ pub fn budget_for_device<'a>(
     let luid = device_luid
         .map(str::trim)
         .filter(|l| l.bytes().any(|c| c != b'0'));
-    if let Some(b) = budgets.iter().find(|b| Some(&*b.openvino_luid) == luid) {
-        if b.budget_bytes == 0 {
-            return Err(format!("adapter {} reported no WDDM budget", b.luid));
+    let adapter = match (luid, budgets) {
+        (Some(l), _) => budgets
+            .iter()
+            .find(|b| b.openvino_luid == l)
+            .ok_or_else(|| format!("no WDDM adapter has the DEVICE_LUID {l}"))?,
+        (None, [only]) => only,
+        (None, _) => {
+            return Err(format!(
+                "the DEVICE_LUID is unknown and there are {} WDDM adapters",
+                budgets.len()
+            ))
         }
-        return Ok(b);
+    };
+    if adapter.budget_bytes == 0 {
+        return Err(format!("adapter {} reported no WDDM budget", adapter.luid));
     }
-    let reported: Vec<&GpuBudget> = budgets.iter().filter(|b| b.budget_bytes > 0).collect();
-    match reported[..] {
-        [only] => Ok(only),
-        _ => Err(format!(
-            "could not match the device to a WDDM adapter (DEVICE_LUID {}, {} adapters with a \
-             budget)",
-            luid.unwrap_or("unknown"),
-            reported.len()
-        )),
-    }
+    Ok(adapter)
 }
 
 /// Placement budget for a GPU: OpenVINO's `GPU_DEVICE_TOTAL_MEM_SIZE` capped at the WDDM
@@ -414,23 +415,35 @@ mod tests {
     }
 
     #[test]
-    fn no_match_uses_the_only_adapter_with_a_budget() {
+    fn an_unknown_luid_uses_the_only_adapter() {
         let silent = adapter(7, 0, 0);
-        for luid in [None, Some(ZERO_LUID), Some(DGPU_LUID)] {
+        for luid in [None, Some(""), Some(ZERO_LUID)] {
             assert_eq!(budget_for_device(&[igpu()], luid), Ok(&igpu()));
-            assert_eq!(
-                budget_for_device(&[silent.clone(), igpu()], luid),
-                Ok(&igpu())
-            );
+            assert!(budget_for_device(std::slice::from_ref(&silent), luid).is_err());
+            assert!(budget_for_device(&[igpu(), dgpu()], luid).is_err());
+            assert!(budget_for_device(&[], luid).is_err());
         }
     }
 
+    /// The iGPU's budget query failed and its LUID is unknown: it must not get the dGPU's budget.
     #[test]
-    fn no_match_with_two_adapters_is_unknown() {
-        for luid in [None, Some(ZERO_LUID), Some("0900000000000000")] {
-            assert!(budget_for_device(&[igpu(), dgpu()], luid).is_err());
+    fn an_adapter_without_a_budget_still_counts() {
+        let silent = GpuBudget {
+            budget_bytes: 0,
+            ..igpu()
+        };
+        for luid in [None, Some(ZERO_LUID)] {
+            assert!(budget_for_device(&[silent.clone(), dgpu()], luid).is_err());
         }
-        assert!(budget_for_device(&[], Some(IGPU_LUID)).is_err());
+    }
+
+    /// A known LUID that no adapter has: the budget of a different adapter is not used.
+    #[test]
+    fn a_known_luid_without_a_match_is_unknown() {
+        for budgets in [&[][..], &[igpu()], &[igpu(), dgpu()]] {
+            let err = budget_for_device(budgets, Some("0900000000000000")).unwrap_err();
+            assert!(err.contains("0900000000000000"), "{err}");
+        }
     }
 
     /// All zeros means "no LUID". It is not a LUID that can match.
