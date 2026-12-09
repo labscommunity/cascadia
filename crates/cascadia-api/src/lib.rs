@@ -3633,7 +3633,7 @@ async fn stream_text_completion(
                     let payload = serde_json::json!({
                         "id": task_id,
                         "object": "error",
-                        "error": { "message": reason, "type": stream_error_type(&chunk) },
+                        "error": { "message": client_reason(reason), "type": stream_error_type(&chunk) },
                     });
                     tokio::task::yield_now().await;
                     return Ok::<Bytes, std::convert::Infallible>(Bytes::from(format!("data: {payload}\n\n")));
@@ -3833,7 +3833,7 @@ async fn stream_completion(
                     let payload = serde_json::json!({
                         "id": task_id,
                         "object": "error",
-                        "error": { "message": reason, "type": stream_error_type(&chunk) },
+                        "error": { "message": client_reason(reason), "type": stream_error_type(&chunk) },
                     });
                     tokio::task::yield_now().await;
                     return Ok::<Bytes, std::convert::Infallible>(Bytes::from(format!("data: {payload}\n\n")));
@@ -4010,7 +4010,7 @@ impl ToolStream {
                 let payload = serde_json::json!({
                     "id": self.task_id,
                     "object": "error",
-                    "error": { "message": reason, "type": stream_error_type(&chunk) },
+                    "error": { "message": client_reason(reason), "type": stream_error_type(&chunk) },
                 });
                 tokio::task::yield_now().await;
                 return Some(Bytes::from(format!("data: {payload}\n\n")));
@@ -4163,6 +4163,18 @@ fn content_frame(
     format!("data: {payload}\n\n")
 }
 
+/// What a client is told for a failed task: the engine's reason as is, except
+/// that the upgrade-every-stage refusal loses the "backend error: " its
+/// `EngineError::Backend` text carries (people read it; callers that look for
+/// the refusal match it by `contains(STAGE_UPGRADE_MESSAGE)`).
+fn client_reason(reason: &str) -> &str {
+    if reason.contains(cascadia_grammar::STAGE_UPGRADE_MESSAGE) {
+        reason.strip_prefix("backend error: ").unwrap_or(reason)
+    } else {
+        reason
+    }
+}
+
 /// The `type` of a stream's error event for a failed task: the streamed
 /// counterpart of [`failed_task_response`]'s 400 versus 503.
 fn stream_error_type(chunk: &cascadia_types::Chunk) -> &'static str {
@@ -4188,7 +4200,11 @@ fn failed_task_response(
         warn!(task = %task_id, reason = %reason, "engine failed task; returning 503");
         StatusCode::SERVICE_UNAVAILABLE
     };
-    let mut resp = (status, Json(serde_json::json!({ "error": reason }))).into_response();
+    let mut resp = (
+        status,
+        Json(serde_json::json!({ "error": client_reason(reason) })),
+    )
+        .into_response();
     if reason == cascadia_engine::PIPELINE_REBUILD_INTERRUPTED {
         resp.extensions_mut().insert(PlannedPause);
     }
@@ -4261,7 +4277,12 @@ fn engine_error_response(err: cascadia_engine::EngineError) -> axum::response::R
         EngineError::BatchAborted(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
     let planned = matches!(err, EngineError::Unavailable(_));
-    let mut resp = (status, Json(serde_json::json!({"error": err.to_string()}))).into_response();
+    let reason = err.to_string();
+    let mut resp = (
+        status,
+        Json(serde_json::json!({"error": client_reason(&reason)})),
+    )
+        .into_response();
     if planned {
         resp.extensions_mut().insert(PlannedPause);
     }
@@ -7371,6 +7392,159 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let bytes = to_bytes(response.into_body(), 65536).await.unwrap();
         String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    /// A head whose pipeline can't apply masks: it refuses the task at
+    /// `submit`, or fails it on its first step with the error's own text
+    /// (`EngineError::Backend(..).to_string()`, as the OpenVINO heads do).
+    struct UpgradeEngine {
+        at_submit: bool,
+        pending: Option<cascadia_types::TaskId>,
+    }
+
+    fn upgrade_error() -> cascadia_engine::EngineError {
+        cascadia_engine::EngineError::Backend(format!(
+            "{} (the mask-support probe got no acknowledged answer)",
+            cascadia_grammar::STAGE_UPGRADE_MESSAGE
+        ))
+    }
+
+    impl cascadia_engine::Engine for UpgradeEngine {
+        fn warmup(&mut self) {}
+        fn submit(&mut self, task: GenerationTask) -> cascadia_engine::EngineResult<()> {
+            if self.at_submit {
+                return Err(upgrade_error());
+            }
+            self.pending = Some(task.task_id);
+            Ok(())
+        }
+        fn step(&mut self) -> cascadia_engine::EngineResult<Vec<(cascadia_types::TaskId, Chunk)>> {
+            Ok(self
+                .pending
+                .take()
+                .map(|id| {
+                    let c = Chunk::error(id.clone(), upgrade_error().to_string());
+                    vec![(id, c)]
+                })
+                .unwrap_or_default())
+        }
+    }
+
+    struct UpgradeBuilder(bool);
+
+    #[::async_trait::async_trait]
+    impl cascadia_engine::Builder for UpgradeBuilder {
+        async fn connect(&mut self, _peers: PeerLayout) -> cascadia_engine::EngineResult<()> {
+            Ok(())
+        }
+        async fn load(
+            &mut self,
+            _shard: ShardSpec,
+        ) -> cascadia_engine::EngineResult<cascadia_engine::LoadStream> {
+            Ok(Box::pin(stream::empty()))
+        }
+        fn build(
+            self: Box<Self>,
+        ) -> cascadia_engine::EngineResult<Box<dyn cascadia_engine::Engine>> {
+            Ok(Box::new(UpgradeEngine {
+                at_submit: self.0,
+                pending: None,
+            }))
+        }
+    }
+
+    async fn upgrade_app(at_submit: bool) -> Router {
+        let runner = Runner::new(Box::new(UpgradeBuilder(at_submit)));
+        runner
+            .start(
+                PeerLayout::single_stage(),
+                ShardSpec::single_stage("mock-model", "CPU"),
+            )
+            .await
+            .unwrap();
+        let cfg = Config {
+            chat_template: ChatTemplateConfig {
+                template: Some("{% for m in messages %}{{ m.content }}{% endfor %}".into()),
+                bos_token: None,
+                eos_token: None,
+            },
+            ..Config::default()
+        };
+        make_router_with_config(Arc::new(runner), "mock-model", cfg)
+    }
+
+    /// The upgrade-every-stage refusal reaches people as the engine's own
+    /// words: a 503 whose error starts with them, with no "backend error: "
+    /// in front, whether the engine refused at submit or failed the task.
+    #[tokio::test]
+    async fn the_upgrade_503_carries_the_engines_words() {
+        for at_submit in [true, false] {
+            for uri in ["/v1/chat/completions", "/v1/completions"] {
+                let payload = serde_json::json!({"model": "mock-model", "stream": false,
+                    "messages": [{"role": "user", "content": "hi"}], "prompt": "hi"});
+                let resp = upgrade_app(at_submit)
+                    .await
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri(uri)
+                            .header("content-type", "application/json")
+                            .body(Body::from(payload.to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    resp.status(),
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "{at_submit} {uri}"
+                );
+                let bytes = to_bytes(resp.into_body(), 65536).await.unwrap();
+                let body: Value = serde_json::from_slice(&bytes).unwrap();
+                let e = body["error"].as_str().unwrap_or_default();
+                assert!(
+                    e.starts_with("a later pipeline stage"),
+                    "{at_submit} {uri}: {body}"
+                );
+            }
+        }
+    }
+
+    /// The same refusal on a stream that has started: the error event's
+    /// message starts with the engine's words, on every stream path.
+    #[tokio::test]
+    async fn a_streamed_upgrade_refusal_carries_the_engines_words() {
+        let tools = serde_json::json!([{"type": "function", "function": {"name": "x"}}]);
+        let msgs = serde_json::json!([{"role": "user", "content": "hi"}]);
+        let cases = [
+            (
+                "/v1/chat/completions",
+                serde_json::json!({"model": "mock-model", "stream": true, "messages": msgs}),
+            ),
+            (
+                "/v1/completions",
+                serde_json::json!({"model": "mock-model", "stream": true, "prompt": "hi"}),
+            ),
+            (
+                "/v1/chat/completions",
+                serde_json::json!({"model": "mock-model", "stream": true, "messages": msgs,
+                    "tool_choice": "auto", "tools": tools}),
+            ),
+        ];
+        for (uri, payload) in cases {
+            let body = post_stream(upgrade_app(false).await, uri, payload.clone()).await;
+            let event: Value = body
+                .lines()
+                .filter_map(|l| l.strip_prefix("data: "))
+                .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+                .find(|v| v["object"] == "error")
+                .unwrap_or_else(|| panic!("{uri} {payload}: no error event: {body}"));
+            let e = event["error"]["message"].as_str().unwrap_or_default();
+            assert!(
+                e.starts_with("a later pipeline stage"),
+                "{uri} {payload}: {body}"
+            );
+        }
     }
 
     #[tokio::test]
