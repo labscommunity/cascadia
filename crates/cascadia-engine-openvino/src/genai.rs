@@ -4329,14 +4329,18 @@ mod tests {
         assert_eq!(st.lock().unwrap().validate_calls, 0);
     }
 
+    /// A new schema whose step fails beside plain requests: every request in
+    /// the step fails, the failure is blamed on the schema (refused at once)
+    /// and not counted as the device's, and the worker keeps admitting.
     #[test]
-    fn cb_bad_schema_batched_with_plain_requests_cannot_latch() {
+    fn cb_a_new_schema_failing_beside_plain_requests_is_blamed_not_counted() {
         let st = Arc::new(Mutex::new(MockState {
             step_fails: true,
             ..Default::default()
         }));
         let mut e = mock_engine(&st);
-        for i in 0..=MAX_REBUILD_FAILURES {
+        // A few rounds in a row, so each one starts after a failed step.
+        for i in 0..4 {
             let schema = numbered_schema(i);
             e.submit(schema_task(&format!("s{i}"), &schema)).unwrap();
             e.submit(task(&format!("p{i}"), 8)).unwrap();
@@ -4379,8 +4383,12 @@ mod tests {
         format!(r#"{{"type":"object","properties":{{"p{i}":{{"type":"string"}}}}}}"#)
     }
 
+    /// Failed steps in a row, each with a new schema: each failure is blamed
+    /// on its schema (one alone in its failed step is refused from then on)
+    /// and counted as suspect, not as the device's, and the worker keeps
+    /// admitting plain and new-schema requests.
     #[test]
-    fn cb_consecutive_failures_with_new_schemas_do_not_latch() {
+    fn cb_failures_with_new_schemas_quarantine_each_schema_and_keep_admitting() {
         let st = Arc::new(Mutex::new(MockState {
             step_fails: true,
             ..Default::default()
@@ -4417,8 +4425,12 @@ mod tests {
         }
     }
 
+    /// Ten failed steps, each with a new schema, on a device whose canary
+    /// succeeds: every schema is blamed, one canary runs at the eighth
+    /// suspect failure and restarts the count, none is counted as the
+    /// device's, and a plain request is still admitted.
     #[test]
-    fn cb_many_new_schema_failures_on_a_healthy_device_never_latch() {
+    fn cb_new_schema_failures_on_a_healthy_device_blame_each_schema_and_run_one_canary() {
         let st = Arc::new(Mutex::new(MockState {
             step_fails: true,
             fail_only_with_grammar: true,
@@ -4442,8 +4454,11 @@ mod tests {
         e.submit(task("plain", 8)).unwrap();
     }
 
+    /// Eight failed steps with new schemas, then a failed canary: the eighth
+    /// counts as the device's step failure (a log counter, nothing latches)
+    /// and blames no schema: that step's schema is still admitted.
     #[test]
-    fn cb_dead_device_backstop_counts_after_a_failed_canary() {
+    fn cb_a_failed_canary_counts_the_step_and_blames_no_schema() {
         let st = Arc::new(Mutex::new(MockState {
             step_fails: true,
             default_read: Some(finished_read()),
