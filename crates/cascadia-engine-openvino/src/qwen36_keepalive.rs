@@ -429,7 +429,8 @@ mod tests {
     }
 
     /// The worker fires only between `begin_wait` and `end_wait`, counts what it fired, and
-    /// stops cleanly on drop.
+    /// stops cleanly on drop. The two sleeps only give a faulty worker time to fire: a slow machine
+    /// cannot make the test fail.
     #[test]
     fn worker_fires_only_while_waiting() {
         let fired = Arc::new(AtomicU64::new(0));
@@ -441,22 +442,18 @@ mod tests {
         thread::sleep(Duration::from_millis(30));
         assert_eq!(fired.load(Ordering::Relaxed), 0, "idle before any wait");
         ka.begin_wait();
-        thread::sleep(Duration::from_millis(60));
+        wait_until("fired during the wait", || {
+            fired.load(Ordering::Relaxed) > 0
+        });
         ka.end_wait();
+        // The worker updates its counters before it clears `in_flight`.
+        wait_until("no infer in flight", || !ka.shared.lock().in_flight);
         let n = ka.take_infers();
-        assert!(n > 0, "fired during the wait");
         assert_eq!(n, fired.load(Ordering::Relaxed));
         assert_eq!(ka.take_samples().len() as u64, n);
         assert_eq!(ka.take_infers(), 0, "take resets");
-        // Give the worker time to observe end_wait, then make sure it stays quiet.
-        thread::sleep(Duration::from_millis(10));
-        let settled = fired.load(Ordering::Relaxed);
         thread::sleep(Duration::from_millis(40));
-        assert_eq!(
-            fired.load(Ordering::Relaxed),
-            settled,
-            "idle after the wait"
-        );
+        assert_eq!(fired.load(Ordering::Relaxed), n, "idle after the wait");
         assert!(ka.is_alive());
         drop(ka);
     }
