@@ -313,9 +313,12 @@ impl StageMasks {
         unconfirmed_step(&reason)
     }
 
-    /// The token of a masked step's reply, or the task's error; latches on
-    /// a reply without acknowledgement.
-    pub(crate) fn outcome(&self, reply: MaskedReply) -> Result<i64, String> {
+    /// The token of a masked step's reply, or the task's error, decided as
+    /// the stream path decides a masked frame: a reply without the
+    /// acknowledgement always latches; a failed link or no reply within the
+    /// deadline latches only without `evidence` that every stage masks
+    /// ([`Self::stream_failure`]).
+    pub(crate) fn outcome(&self, reply: MaskedReply, evidence: bool) -> Result<i64, String> {
         match reply {
             MaskedReply::Token(t) => Ok(t),
             MaskedReply::Refused => Err(REFUSED_STEP.to_string()),
@@ -326,6 +329,10 @@ impl StageMasks {
                 self.latch.set();
                 warn!(%reason, "masked step not acknowledged; json requests refused until a stage acknowledges or the re-probe interval passes");
                 Err(unconfirmed_step(&reason))
+            }
+            MaskedReply::LinkFailed(reason) | MaskedReply::TimedOut(reason) => {
+                warn!(%reason, evidence, "a masked step failed on its link");
+                Err(self.stream_failure(reason, evidence))
             }
         }
     }

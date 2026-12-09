@@ -677,12 +677,23 @@ requests are unaffected. On `ov-runtime`, `gemma4` and `sparse-moe` the
 first stage checks the pipeline with a short probe before the first JSON
 request on it (an older stage reads the probe, ignores it and stays in
 step; an older `sparse-moe` stage may instead close the link, which the
-first stage re-dials), so that request fails within about 10 s (a few
+stage above it re-dials, so normal requests carry on), so that request fails within about 10 s (a few
 seconds more on a `gemma4` pipeline of more than two stages), not at its
 token deadline.
+On `sparse-moe`, a stage on this build that has just restarted takes its
+connection before it loads its model and answers nothing until the load
+ends, so for that time it fails the probe like an older build: the error
+says so (`a stage that is still loading its model answers the same way, so
+retry shortly if every stage is already upgraded`). A stage that closes
+the link at the probe is always an older build.
 After that, JSON requests on that pipeline fail at once; the check runs
-again after 1 minute, or after 10 minutes when a JSON request's own step
-went unanswered. A stage that was only slow and answers the probe late
+again after 1 minute, or after 10 minutes when a stage answered a JSON
+request's step without acknowledging the mask (or, on a pipeline whose
+stages have not passed the probe, the step got no answer or the link
+broke). On a pipeline whose stages passed the probe, a JSON request whose
+step gets no answer in time (a stalled stage) or whose link breaks (a
+stage restarting) fails with that timeout or link error and blocks
+nothing. A stage that was only slow and answers the probe late
 clears the check on the next JSON request. `qwen35` knows from its
 connection handshake and fails JSON requests at once. When deploying, upgrade every
 stage before relying on `response_format`.

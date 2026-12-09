@@ -3093,7 +3093,9 @@ pub async fn recv_stream_tokens_ack_body_client(
 ///
 /// On a middle stage the same record notes a late acknowledged reply it
 /// dropped ([`MaskLatch::take_owed`]), so it can tell the stages above with
-/// its next reply (see [`send_owed_late_ack`]).
+/// its next reply (see [`send_owed_late_ack`]), and whether the stages
+/// below acknowledged a mask on the current connection below
+/// ([`MaskLatch::below_masks`]).
 ///
 /// A latch set by an unanswered mask-support probe refuses for
 /// [`cascadia_grammar::MASK_PROBE_REPROBE_AFTER`] instead: a probe costs a
@@ -3104,6 +3106,9 @@ pub struct MaskLatch {
     /// new downstream connection (see [`MaskLatch::set_probe_closed`]).
     at: std::sync::Mutex<Option<(std::time::Instant, std::time::Duration, bool)>>,
     owed: std::sync::atomic::AtomicBool,
+    /// A middle stage: the stages below acknowledged a mask (a relayed probe
+    /// or masked step) on the current connection below.
+    below_masks: std::sync::atomic::AtomicBool,
 }
 
 impl MaskLatch {
@@ -3145,6 +3150,26 @@ impl MaskLatch {
 
     pub fn set_probe_closed_at(&self, at: std::time::Instant) {
         *self.slot() = Some((at, cascadia_grammar::MASK_PROBE_REPROBE_AFTER, true));
+    }
+
+    /// A middle stage: whether the stages below acknowledged a mask on the
+    /// current connection below. With it, silence or a failed link below on
+    /// a masked step or probe is a link failure (`MASK_LINK_DOWN`), not an
+    /// older build.
+    pub fn below_masks(&self) -> bool {
+        self.below_masks.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn note_below_masks(&self) {
+        self.below_masks
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// A middle stage's connection below is gone or replaced (a failed
+    /// link, a re-dial, a re-link): its evidence goes with it.
+    pub fn forget_below(&self) {
+        self.below_masks
+            .store(false, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// A new downstream connection: clear the latch, unless a probe the
@@ -3528,13 +3553,19 @@ pub async fn probe_mask_support(
     .map_err(|e| ProbeFailure::Link(format!("send mask probe: {e}")))?;
     match wait_token_ack(down, deadline, tag, Some(latch)).await {
         AckWait::Acked(_, MASK_ACK) => Ok(()),
-        AckWait::Acked(_, MASK_UNCONFIRMED) => Err(ProbeFailure::Unanswered(
-            "a later stage did not acknowledge the mask".into(),
-        )),
+        // A middle whose own wait below ran out: silent below, as a
+        // restarted stage still loading its model is.
+        AckWait::Acked(_, MASK_UNCONFIRMED) => Err(ProbeFailure::Unanswered(format!(
+            "a later stage did not acknowledge the mask-support probe; {PROBE_LOADING_NOTE}"
+        ))),
         AckWait::Acked(_, s) => Err(ProbeFailure::Unanswered(format!(
             "unknown acknowledgement status 0x{s:08x}"
         ))),
         AckWait::NoAck(reason) => Err(ProbeFailure::Unanswered(reason)),
+        AckWait::TimedOut(_) => Err(ProbeFailure::Unanswered(format!(
+            "the mask-support probe got no acknowledged answer within {deadline:?}; \
+             {PROBE_LOADING_NOTE}"
+        ))),
         AckWait::Closed(_) if idle => Err(ProbeFailure::ClosedAtProbe(
             "a later stage closed the link at the mask-support probe".into(),
         )),
@@ -3585,21 +3616,44 @@ pub async fn answer_mask_probe(
     .await
     {
         // The link below is down: say so (the caller then drops its links).
+        mid_late.forget_below();
         let _ = send_token_ack_upstream(up, -1, tag, MASK_LINK_DOWN).await;
         return Err(format!("relay mask probe: {e}"));
     }
+    let mut closed_at_probe = false;
+    // Stages below that acknowledged a mask on this connection are not an
+    // older build: their silence or a close is a link failure.
+    let proven = mid_late.below_masks();
     let (token, status) = match wait_token_ack(down, budget, tag, Some(mid_late)).await {
-        AckWait::Acked(token, status) => (token, status),
-        AckWait::NoAck(reason) => {
+        AckWait::Acked(token, status) => {
+            if status == MASK_ACK {
+                mid_late.note_below_masks();
+            }
+            (token, status)
+        }
+        AckWait::TimedOut(reason) if proven => {
+            tracing::warn!(%reason, "the stages below acknowledged masks, then left a probe unanswered");
+            (-1, MASK_LINK_DOWN)
+        }
+        AckWait::NoAck(reason) | AckWait::TimedOut(reason) => {
             tracing::warn!(%reason, "mask-support probe not acknowledged downstream");
             (-1, MASK_UNCONFIRMED)
         }
         AckWait::Closed(reason) if idle => {
-            tracing::warn!(%reason, "the stage below closed the link at the mask-support probe");
-            (-1, MASK_UNCONFIRMED)
+            tracing::warn!(%reason, proven, "the stage below closed the link at the mask-support probe");
+            closed_at_probe = true;
+            (
+                -1,
+                if proven {
+                    MASK_LINK_DOWN
+                } else {
+                    MASK_UNCONFIRMED
+                },
+            )
         }
         AckWait::LinkFailed(reason) | AckWait::Closed(reason) => {
             tracing::warn!(%reason, "the link below failed a mask-support probe");
+            mid_late.forget_below();
             (-1, MASK_LINK_DOWN)
         }
     };
@@ -3608,7 +3662,33 @@ pub async fn answer_mask_probe(
         .map_err(|e| format!("relay late ack: {e}"))?;
     send_token_ack_upstream(up, token, tag, status)
         .await
-        .map_err(|e| format!("relay probe answer: {e}"))
+        .map_err(|e| format!("relay probe answer: {e}"))?;
+    if closed_at_probe {
+        mid_late.forget_below();
+        redial_after_probe_close(down).await;
+    }
+    Ok(())
+}
+
+/// How long a middle stage tries to re-dial the stage below after it closed
+/// the link at a probe (an older build drops its links on the probe frame,
+/// then takes a new connection).
+const PROBE_CLOSE_REDIAL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// A middle stage whose link below was closed at the mask-support probe:
+/// dial it again now, so the next frame (a plain request) is not relayed
+/// onto the closed socket. A failed dial leaves the link closed; the next
+/// frame then fails and the worker re-links both sides.
+async fn redial_after_probe_close(down: &Mutex<ActivationClient>) {
+    let mut cli = down.lock().await;
+    cli.close().await;
+    match tokio::time::timeout(PROBE_CLOSE_REDIAL, cli.try_connect()).await {
+        Ok(Ok(())) => tracing::info!("re-dialed the stage below after it closed at the probe"),
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "re-dial after a close at the probe failed")
+        }
+        Err(_) => tracing::warn!("re-dial after a close at the probe timed out"),
+    }
 }
 
 /// How a masked step's reply wait ended.
@@ -3619,10 +3699,16 @@ pub enum MaskedReply {
     /// The stages apply masks, but the last one could not serve this step
     /// (its mask columns did not fit, or nothing in the row was allowed).
     Refused,
-    /// No acknowledgement: a timeout, a closed link, a reply without an ack,
-    /// or a middle stage whose downstream did not acknowledge. The likely
-    /// cause is a stage on an older build.
+    /// A reply without an ack, or a middle stage whose downstream did not
+    /// acknowledge. The likely cause is a stage on an older build.
     Unconfirmed(String),
+    /// No reply within the deadline: a stage on an older build that never
+    /// answers, or, on a link whose stages proved they mask, a stalled one.
+    TimedOut(String),
+    /// The link failed before the reply: it closed, broke, or a later stage
+    /// said its own link went down. An older build is the likely cause only
+    /// on a link without evidence that every stage masks.
+    LinkFailed(String),
     /// A stage got a repeat marker with no mask to repeat (the mask-miss
     /// token, acknowledged).
     MaskMiss,
@@ -3630,15 +3716,23 @@ pub enum MaskedReply {
 
 enum AckWait {
     Acked(i64, u32),
-    /// No acknowledged reply: silence within the deadline, or a reply
-    /// without the acknowledgement.
+    /// A reply without the acknowledgement.
     NoAck(String),
+    /// No reply within the deadline (the socket is kept).
+    TimedOut(String),
     /// The stream went out of step, or the receive failed, before a reply.
     LinkFailed(String),
     /// The downstream closed the link cleanly (an EOF where a reply would
     /// start) before a reply.
     Closed(String),
 }
+
+/// Added to an unanswered probe's error: a stage on this build that
+/// restarted connects before it loads its model and reads nothing until the
+/// load ends, so it is as silent as an older build. Never added to a close
+/// at the probe, which only an older build does.
+const PROBE_LOADING_NOTE: &str = "a stage that is still loading its model answers the same way, \
+                                  so retry shortly if every stage is already upgraded";
 
 /// Why a mask-support probe got no acknowledged answer.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3683,7 +3777,9 @@ async fn wait_token_ack(
                     let (token, got, status) = recv_token_ack_body_client(down)
                         .await
                         .map_err(|e| (true, AckWait::LinkFailed(format!("recv_token_ack: {e}"))))?;
-                    if status == MASK_LINK_DOWN {
+                    // A link-down answer tagged for an earlier step is
+                    // stale; tag 0 is sent before a close and fails any wait.
+                    if status == MASK_LINK_DOWN && (got == tag || got == LATE_ACK_TAG) {
                         return Err((
                             false,
                             AckWait::LinkFailed("a later stage's link failed".to_string()),
@@ -3740,7 +3836,7 @@ async fn wait_token_ack(
             }
             wait
         }
-        Err(_) => AckWait::NoAck(format!("no reply within {deadline:?}")),
+        Err(_) => AckWait::TimedOut(format!("no reply within {deadline:?}")),
     }
 }
 
@@ -3764,9 +3860,9 @@ pub async fn recv_token_reply_masked(
         AckWait::Acked(_, s) => {
             MaskedReply::Unconfirmed(format!("unknown acknowledgement status 0x{s:08x}"))
         }
-        AckWait::NoAck(reason) | AckWait::LinkFailed(reason) | AckWait::Closed(reason) => {
-            MaskedReply::Unconfirmed(reason)
-        }
+        AckWait::NoAck(reason) => MaskedReply::Unconfirmed(reason),
+        AckWait::TimedOut(reason) => MaskedReply::TimedOut(reason),
+        AckWait::LinkFailed(reason) | AckWait::Closed(reason) => MaskedReply::LinkFailed(reason),
     }
 }
 
@@ -3785,11 +3881,33 @@ pub async fn relay_masked_token_reply(
     late: &MaskLatch,
     link: Option<&MaskSendLink>,
 ) -> Result<(), String> {
+    let proven = late.below_masks();
     let (token, status) = match wait_token_ack(down, deadline, tag, Some(late)).await {
-        AckWait::Acked(token, status) => (token, status),
-        AckWait::NoAck(reason) | AckWait::LinkFailed(reason) | AckWait::Closed(reason) => {
+        AckWait::Acked(token, status) => {
+            if status == MASK_ACK {
+                late.note_below_masks();
+            }
+            (token, status)
+        }
+        // Stages below that acknowledged a mask on this connection and then
+        // stall (a hung device) are not an older build: a link failure,
+        // which rank 0 with evidence reads as its own timeout would read.
+        AckWait::TimedOut(reason) if proven => {
+            tracing::warn!(%reason, "the stages below acknowledged masks, then left a masked step unanswered");
+            (-1, MASK_LINK_DOWN)
+        }
+        // Silence below without that evidence, or a reply without the
+        // acknowledgement: rank 0 reads it as a reply without the
+        // acknowledgement, as on the stream path.
+        AckWait::NoAck(reason) | AckWait::TimedOut(reason) => {
             tracing::warn!(%reason, "masked step not acknowledged downstream");
             (-1, MASK_UNCONFIRMED)
+        }
+        // Rank 0 reads it as a link failure, as it would its own.
+        AckWait::LinkFailed(reason) | AckWait::Closed(reason) => {
+            tracing::warn!(%reason, "the link below failed a masked step");
+            late.forget_below();
+            (-1, MASK_LINK_DOWN)
         }
     };
     if token < 0 || status != MASK_ACK {
@@ -4421,13 +4539,42 @@ mod mask_wire_tests {
         assert!(!latch.is_set());
     }
 
+    /// A link-down answer counts for the step it answers (its tag) or for
+    /// no step in particular (tag 0, sent before a close); one tagged for an
+    /// earlier step is stale and dropped like any stale reply.
+    #[tokio::test]
+    async fn only_a_current_or_untagged_link_down_answer_fails_the_step() {
+        let (srv, cli) = pair().await;
+        let latch = MaskLatch::default();
+        send_token_ack_upstream(&srv, -1, 9, MASK_LINK_DOWN)
+            .await
+            .unwrap();
+        send_token_ack_upstream(&srv, 5, 10, MASK_ACK)
+            .await
+            .unwrap();
+        assert_eq!(
+            recv_token_reply_masked(&cli, SHORT, 10, &latch).await,
+            MaskedReply::Token(5)
+        );
+        send_token_ack_upstream(&srv, -1, 11, MASK_LINK_DOWN)
+            .await
+            .unwrap();
+        let r = recv_token_reply_masked(&cli, SHORT, 11, &latch).await;
+        assert!(matches!(r, MaskedReply::LinkFailed(_)), "{r:?}");
+        send_token_ack_upstream(&srv, -1, LATE_ACK_TAG, MASK_LINK_DOWN)
+            .await
+            .unwrap();
+        let r = recv_token_reply_masked(&cli, SHORT, 12, &latch).await;
+        assert!(matches!(r, MaskedReply::LinkFailed(_)), "{r:?}");
+    }
+
     #[tokio::test]
     async fn masked_timeout_keeps_the_socket_and_the_late_ack_is_dropped() {
         let (srv, cli) = pair().await;
         let latch = MaskLatch::default();
         let r = recv_token_reply_masked(&cli, SHORT, 11, &latch).await;
         assert!(
-            matches!(r, MaskedReply::Unconfirmed(ref m) if m.starts_with("no reply within")),
+            matches!(r, MaskedReply::TimedOut(ref m) if m.starts_with("no reply within")),
             "{r:?}"
         );
         latch.set();
@@ -4527,6 +4674,57 @@ mod mask_wire_tests {
             recv_token_ack_body_client(&cli_up).await.unwrap(),
             (-1, 7, MASK_UNCONFIRMED)
         );
+        // The link below closed: a link failure, which rank 0 reads as
+        // its own (no latch on a link with evidence).
+        srv_dn.lock().await.disconnect().await;
+        relay_masked_token_reply(&srv_up, &cli_dn, SHORT, 8, &MaskLatch::default(), None)
+            .await
+            .unwrap();
+        recv_kind_client_raw(&cli_up).await.unwrap();
+        assert_eq!(
+            recv_token_ack_body_client(&cli_up).await.unwrap(),
+            (-1, 8, MASK_LINK_DOWN)
+        );
+    }
+
+    /// A middle's evidence that the stages below mask lasts one connection
+    /// below. Without it, silence on a masked step answers unconfirmed (an
+    /// older stage); after an acknowledged step, silence answers link-down
+    /// (a stall); a closed link answers link-down and forgets the evidence,
+    /// so on the next connection silence answers unconfirmed again.
+    #[tokio::test]
+    async fn a_middles_evidence_below_lasts_one_connection() {
+        let (srv_up, cli_up) = pair().await;
+        let (srv_dn, cli_dn) = pair().await;
+        let mid = MaskLatch::default();
+        let relayed = |tag: u32| {
+            let (srv_up, cli_up, cli_dn, mid) = (&srv_up, &cli_up, &cli_dn, &mid);
+            async move {
+                relay_masked_token_reply(srv_up, cli_dn, SHORT, tag, mid, None)
+                    .await
+                    .unwrap();
+                recv_kind_client_raw(cli_up).await.unwrap();
+                recv_token_ack_body_client(cli_up).await.unwrap()
+            }
+        };
+        assert_eq!(relayed(1).await, (-1, 1, MASK_UNCONFIRMED));
+        send_token_ack_upstream(&srv_dn, 5, 2, MASK_ACK)
+            .await
+            .unwrap();
+        assert_eq!(relayed(2).await, (5, 2, MASK_ACK));
+        assert!(mid.below_masks());
+        assert_eq!(relayed(3).await, (-1, 3, MASK_LINK_DOWN));
+        assert!(mid.below_masks(), "a stall keeps the connection");
+        srv_dn.lock().await.disconnect().await;
+        assert_eq!(relayed(4).await, (-1, 4, MASK_LINK_DOWN));
+        assert!(!mid.below_masks());
+        // A new connection below: nothing acknowledged on it yet.
+        let s = srv_dn.clone();
+        let accept = tokio::spawn(async move { s.lock().await.accept().await.unwrap() });
+        cli_dn.lock().await.close().await;
+        cli_dn.lock().await.try_connect().await.unwrap();
+        accept.await.unwrap();
+        assert_eq!(relayed(5).await, (-1, 5, MASK_UNCONFIRMED));
     }
 
     /// A masked step's reply that lands late must not shift any later
