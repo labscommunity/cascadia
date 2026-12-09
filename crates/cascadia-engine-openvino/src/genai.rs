@@ -138,6 +138,13 @@ impl OvGenaiBuilder {
         self
     }
 
+    /// Whether a draft-model or prompt-lookup pipeline must get a `scheduler_config` with
+    /// prefix caching off. Not when a device is "NPU" (the exact name GenAI compares): GenAI
+    /// then uses its stateful pipeline, which does not accept the `scheduler_config` property.
+    fn disable_prefix_caching(&self) -> bool {
+        self.device != "NPU" && self.draft_device.as_deref() != Some("NPU")
+    }
+
     fn build_plugin_config(&self) -> PluginConfig {
         let mut cfg = PluginConfig::new();
         if let Some(dir) = &self.cache_dir {
@@ -310,8 +317,14 @@ impl Builder for OvGenaiBuilder {
                 },
                 self.device
             )));
-            LlmPipeline::vlm(&self.model_path, &self.device, prompt_lookup, &plugin)
-                .map_err(map_ov_err)?
+            LlmPipeline::vlm(
+                &self.model_path,
+                &self.device,
+                prompt_lookup,
+                prompt_lookup && self.disable_prefix_caching(),
+                &plugin,
+            )
+            .map_err(map_ov_err)?
         } else if let Some(dpath) = &self.draft_model_path {
             progress.push(LoadProgress::message(format!(
                 "loading draft model {dpath}"
@@ -325,6 +338,7 @@ impl Builder for OvGenaiBuilder {
                 &self.device,
                 dpath,
                 self.draft_device.as_deref().unwrap_or(&self.device),
+                self.disable_prefix_caching(),
                 &plugin,
             )
             .map_err(map_ov_err)?
@@ -333,8 +347,13 @@ impl Builder for OvGenaiBuilder {
                 "compiling LLMPipeline + prompt_lookup (n={}) on {}",
                 self.prompt_lookup_ngram, self.device
             )));
-            LlmPipeline::with_prompt_lookup(&self.model_path, &self.device, &plugin)
-                .map_err(map_ov_err)?
+            LlmPipeline::with_prompt_lookup(
+                &self.model_path,
+                &self.device,
+                self.disable_prefix_caching(),
+                &plugin,
+            )
+            .map_err(map_ov_err)?
         } else {
             progress.push(LoadProgress::message(format!(
                 "compiling LLMPipeline on {}",
@@ -2190,6 +2209,19 @@ mod tests {
         b.speculative_k = 101;
         let res = b.load(ShardSpec::single_stage("model", "CPU")).await;
         assert!(matches!(res, Err(EngineError::ModelNotFound(_))));
+    }
+
+    #[test]
+    fn no_scheduler_config_when_a_device_is_npu() {
+        let lookup = |dev: &str| OvGenaiBuilder::new("/m", dev).with_prompt_lookup(3);
+        let draft =
+            |dev: &str, ddev: &str| OvGenaiBuilder::new("/m", dev).with_draft("/d", ddev, 5);
+        assert!(!lookup("NPU").disable_prefix_caching());
+        assert!(!draft("NPU", "NPU").disable_prefix_caching());
+        assert!(!draft("NPU", "CPU").disable_prefix_caching());
+        assert!(!draft("GPU", "NPU").disable_prefix_caching());
+        assert!(lookup("GPU").disable_prefix_caching());
+        assert!(draft("GPU", "CPU").disable_prefix_caching());
     }
 
     #[tokio::test]

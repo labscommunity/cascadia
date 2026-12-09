@@ -452,6 +452,7 @@ int32_t cascadia_pipeline_create(
 int32_t cascadia_pipeline_create_with_draft(
     const char* model_path, const char* device,
     const char* draft_model_path, const char* draft_device,
+    int32_t disable_prefix_caching,
     const char* const* properties_kv, size_t properties_count,
     cascadia_pipeline_t** out_handle) {
     if (!model_path || !device || !draft_model_path || !out_handle) {
@@ -465,7 +466,9 @@ int32_t cascadia_pipeline_create_with_draft(
         auto draft_kv = ov::genai::draft_model(
             std::filesystem::path(draft_model_path), draft_dev);
         props.emplace(draft_kv.first, draft_kv.second);
-        props[ov::genai::scheduler_config.name()] = speculative_scheduler_config();
+        if (disable_prefix_caching) {
+            props[ov::genai::scheduler_config.name()] = speculative_scheduler_config();
+        }
         auto pipe = std::make_unique<ov::genai::LLMPipeline>(
             std::filesystem::path(model_path), std::string(device), props);
         *out_handle = new cascadia_pipeline_t{std::move(pipe)};
@@ -479,7 +482,7 @@ int32_t cascadia_pipeline_create_with_draft(
 }
 
 int32_t cascadia_pipeline_create_with_prompt_lookup(
-    const char* model_path, const char* device,
+    const char* model_path, const char* device, int32_t disable_prefix_caching,
     const char* const* properties_kv, size_t properties_count,
     cascadia_pipeline_t** out_handle) {
     if (!model_path || !device || !out_handle) {
@@ -488,7 +491,9 @@ int32_t cascadia_pipeline_create_with_prompt_lookup(
     try {
         auto props = collect_properties(properties_kv, properties_count);
         props[ov::genai::prompt_lookup.name()] = true;
-        props[ov::genai::scheduler_config.name()] = speculative_scheduler_config();
+        if (disable_prefix_caching) {
+            props[ov::genai::scheduler_config.name()] = speculative_scheduler_config();
+        }
         auto pipe = std::make_unique<ov::genai::LLMPipeline>(
             std::filesystem::path(model_path), std::string(device), props);
         *out_handle = new cascadia_pipeline_t{std::move(pipe)};
@@ -503,6 +508,7 @@ int32_t cascadia_pipeline_create_with_prompt_lookup(
 
 int32_t cascadia_pipeline_create_vlm(
     const char* model_path, const char* device, int32_t enable_prompt_lookup,
+    int32_t disable_prefix_caching,
     const char* const* properties_kv, size_t properties_count,
     cascadia_pipeline_t** out_handle) {
     if (!model_path || !device || !out_handle) {
@@ -513,7 +519,9 @@ int32_t cascadia_pipeline_create_vlm(
         if (enable_prompt_lookup) {
             props[ov::genai::prompt_lookup.name()] = true;
             // Same GenAI assertion as the LLM path.
-            props[ov::genai::scheduler_config.name()] = speculative_scheduler_config();
+            if (disable_prefix_caching) {
+                props[ov::genai::scheduler_config.name()] = speculative_scheduler_config();
+            }
         }
         auto vlm = std::make_unique<ov::genai::VLMPipeline>(
             std::filesystem::path(model_path), std::string(device), props);
