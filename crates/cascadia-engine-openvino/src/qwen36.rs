@@ -3626,6 +3626,7 @@ impl Qwen36Engine {
     /// Rank 0 driver step: same task lifecycle as the single-box step,
     /// with the downstream stage + argmax behind the wire.
     fn step_pipe_first(&mut self) -> Vec<(TaskId, Chunk)> {
+        self.prof_drop_ka_samples();
         if self.active.is_none() {
             if self.pending.is_empty() {
                 return Vec::new();
@@ -4028,6 +4029,7 @@ impl Qwen36Engine {
             .clone()
             .ok_or_else(|| EngineError::Backend("last rank has no upstream".into()))?;
         let h = self.handle()?;
+        self.prof_drop_ka_samples();
         let t_wait = self.prof.is_some().then(Instant::now);
         // Blocked on the upstream frame: the GPU keep-alive may fire until it lands (a wait
         // longer than its idle valve — between tasks — silences it; see `qwen36_keepalive`).
@@ -4972,20 +4974,26 @@ fn argmax(row: &[f32]) -> u32 {
 // Every hook is a no-op when `prof` is `None`; the callers only take an `Instant` when it is
 // `Some`, so the unprofiled hot path runs no clock reads.
 impl Qwen36Engine {
-    /// A downstream FORWARD→TOKEN exchange returned: its round trip (`down.rtt`) and the wire
-    /// share, RTT minus the peer-reported infer time (`down.wire`).
+    /// A downstream FORWARD→TOKEN exchange returned: keep its round trip (`down.rtt`) and the wire
+    /// share, RTT minus the peer-reported infer time (`down.wire`), for the step hook.
     fn prof_record_rtt(&mut self, started: Option<Instant>, infer_us: Option<u32>) {
-        if let (Some(p), Some(t)) = (self.prof.as_mut(), started) {
+        if let (Some(p), Some(t), Some(us)) = (self.prof.as_mut(), started, infer_us) {
             let rtt_us = t.elapsed().as_micros() as f64;
-            p.acc.record("down.rtt", rtt_us);
-            if let Some(us) = infer_us {
-                p.acc.record("down.wire", (rtt_us - us as f64).max(0.0));
-            }
+            p.down_last = Some((rtt_us, (rtt_us - us as f64).max(0.0)));
         }
     }
 
-    /// One decode step finished on this rank: fold the pass's embed / per-stage timings plus
-    /// `extra` samples in, log the periodic summary, and fire the one-off `PERF_COUNT` dump.
+    /// Drop the keep-alive samples that no decode step took, so that the next one does not record
+    /// them.
+    fn prof_drop_ka_samples(&self) {
+        if let (Some(_), Some(ka)) = (&self.prof, &self.keepalive) {
+            ka.take_samples();
+        }
+    }
+
+    /// One decode step finished on this rank: fold the pass's embed / per-stage / downstream
+    /// timings plus `extra` samples in, log the periodic summary, and fire the one-off
+    /// `PERF_COUNT` dump.
     fn prof_decode_step(&mut self, extra: &[(&str, f64)]) {
         let rank = self.rank;
         let perf_count = self.perf_count;
@@ -5696,6 +5704,7 @@ impl cascadia_engine::KvCoordination for Qwen36Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
     thread_local! {
         /// The `what` of the bounded call whose helper thread "cannot be started" on this test's
@@ -10046,5 +10055,174 @@ mod tests {
         assert_eq!(text(&got), "€", "{got:?}");
         assert_eq!(got.len(), want.len());
         assert_eq!(got.last().unwrap().prompt_tokens, Some(3));
+    }
+
+    // ---- Keep-alive and profiler hooks ----
+
+    /// Give `e` a profiler and a 1 ms keep-alive. Returns the number of synthetic infers so far.
+    fn hook(e: &mut Qwen36Engine) -> Arc<AtomicU64> {
+        let fired = Arc::new(AtomicU64::new(0));
+        let f = Arc::clone(&fired);
+        e.prof = Some(ProfileState::default());
+        e.keepalive = Some(KeepAlive::spawn(
+            Duration::from_millis(1),
+            true,
+            move || {
+                f.fetch_add(1, SeqCst);
+                Ok(())
+            },
+        ));
+        fired
+    }
+
+    /// Return after one more synthetic infer. Only a keep-alive that does not fire reaches the
+    /// deadline.
+    async fn until_fired(fired: &AtomicU64) {
+        let seen = fired.load(SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while fired.load(SeqCst) == seen {
+            assert!(Instant::now() < deadline, "the keep-alive does not fire");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    /// A hooked rank 0 over one mock stage, and its scripted rank 1.
+    fn hooked_head(
+        rt: &tokio::runtime::Runtime,
+    ) -> (Qwen36Engine, ActivationServer, Arc<AtomicU64>) {
+        let (mut e, server) = pipe_rank0(rt);
+        e.hidden = MOCK_HIDDEN;
+        e.tokenizer = Some(tiny_tokenizer());
+        let emb = MockStage::new(&["input_ids"], MOCK_HIDDEN, None);
+        let s0 = MockStage::new(&FIRST_STAGE_INPUTS, MOCK_HIDDEN, None);
+        e.emb = Some(OvStage::Mock(emb));
+        e.stages = vec![OvStage::Mock(s0)];
+        let fired = hook(&mut e);
+        (e, server, fired)
+    }
+
+    /// A task at the start of a prompt of three chunks. The last chunk has one token.
+    fn three_chunk_task(max_tokens: usize) -> ActiveTask {
+        let mut t = finalizable_task(max_tokens, 0);
+        t.prompt_ids = vec![0; 2 * PREFILL_CHUNK + 1];
+        t.prefill_idx = 0;
+        t.step = 0;
+        t
+    }
+
+    /// Fake rank 1: answer `n` FORWARDs of epoch 0, each after one more synthetic infer.
+    async fn fake_slow_tokens(s: &mut ActivationServer, fired: &AtomicU64, n: usize) {
+        for _ in 0..n {
+            fake_expect(s, FRAME_FORWARD, 0).await;
+            until_fired(fired).await;
+            fake_token(s, 0, 1).await;
+        }
+    }
+
+    fn samples(e: &Qwen36Engine, key: &str) -> usize {
+        e.prof.as_ref().unwrap().acc.count(key)
+    }
+
+    /// The network wait of a prefill chunk adds nothing to the decode series.
+    #[test]
+    fn rank0_profiles_the_round_trips_of_decode_steps_only() {
+        const STEPS: usize = 4;
+        let _knob = crate::timeout_knob_lock();
+        cascadia_transport::set_activation_timeout_secs(30);
+        let rt = pipe_rt();
+        let (mut e, mut server, fired) = hooked_head(&rt);
+        let f = Arc::clone(&fired);
+        let fake = rt.spawn(async move { fake_slow_tokens(&mut server, &f, 3 + STEPS).await });
+        e.active = Some(three_chunk_task(STEPS));
+        assert!(e.step_pipe_first().is_empty(), "prefill done, no error");
+        let in_prefill = fired.load(SeqCst);
+        for _ in 0..STEPS {
+            assert!(e.step_pipe_first()[0].1.error.is_none());
+        }
+        for key in ["down.rtt", "down.wire", "wire.net", "s0.infer"] {
+            assert_eq!(samples(&e, key), STEPS, "{key}");
+        }
+        assert_eq!(
+            samples(&e, "ka.infer") as u64,
+            fired.load(SeqCst) - in_prefill,
+            "ka.infer holds the decode waits only"
+        );
+        cascadia_transport::set_activation_timeout_secs(0);
+        rt.block_on(fake).unwrap();
+    }
+
+    /// A connected loopback link: the upstream end of the lower rank, and the upper rank's client.
+    fn loopback(rt: &tokio::runtime::Runtime) -> (ActivationServer, ActivationClient) {
+        rt.block_on(async {
+            let mut server = ActivationServer::new("127.0.0.1", 0);
+            server.start().await.unwrap();
+            let mut client = ActivationClient::new("127.0.0.1", server.port());
+            let (c, a) = tokio::join!(client.connect(), server.accept());
+            c.unwrap();
+            a.unwrap();
+            (server, client)
+        })
+    }
+
+    /// A hooked rank 1 of `total` over one mock stage, and the client of its scripted rank 0.
+    fn hooked_relay(
+        rt: &tokio::runtime::Runtime,
+        total: u32,
+    ) -> (Qwen36Engine, ActivationClient, Arc<AtomicU64>) {
+        let (server, client) = loopback(rt);
+        let mut e = bare_engine(total, "{}");
+        e.hidden = MOCK_HIDDEN;
+        e.upstream = Some(Arc::new(tokio::sync::Mutex::new(server)));
+        e.runtime_handle = Some(rt.handle().clone());
+        let s = MockStage::new(&LAST_STAGE_INPUTS, MOCK_HIDDEN, Some(1));
+        e.stages = vec![OvStage::Mock(s)];
+        let fired = hook(&mut e);
+        (e, client, fired)
+    }
+
+    /// Fake rank 0: send a FORWARD of `n` tokens, epoch 0.
+    async fn fake_forward(c: &mut ActivationClient, n: usize) {
+        c.send_raw(&frame_header(FRAME_FORWARD, 0, 0))
+            .await
+            .unwrap();
+        let t = WireTensor::new(
+            WireDType::F32,
+            [1, n as u32, MOCK_HIDDEN as u32],
+            le_bytes_f32(&vec![0.0; n * MOCK_HIDDEN]),
+        );
+        c.send(&t).await.unwrap();
+    }
+
+    /// The same for a middle rank: both of its waits in a prefill frame stay out.
+    #[test]
+    fn a_middle_rank_profiles_the_waits_of_decode_frames_only() {
+        let _knob = crate::timeout_knob_lock();
+        cascadia_transport::set_activation_timeout_secs(30);
+        let rt = pipe_rt();
+        let (mut e, mut head, fired) = hooked_relay(&rt, 3);
+        let (mut last, down_client) = loopback(&rt);
+        e.downstream = Some(Arc::new(tokio::sync::Mutex::new(down_client)));
+        let f = Arc::clone(&fired);
+        let fake = rt.spawn(async move {
+            for n in [2, 1] {
+                until_fired(&f).await;
+                fake_forward(&mut head, n).await;
+                fake_slow_tokens(&mut last, &f, 1).await;
+                head.recv_raw(20).await.unwrap(); // the TOKEN
+            }
+        });
+        e.step_pipe_relay().expect("the prefill frame");
+        let in_prefill = fired.load(SeqCst);
+        e.step_pipe_relay().expect("the decode frame");
+        for key in ["down.rtt", "down.wire", "up.wait", "s0.infer"] {
+            assert_eq!(samples(&e, key), 1, "{key}");
+        }
+        assert_eq!(
+            samples(&e, "ka.infer") as u64,
+            fired.load(SeqCst) - in_prefill,
+            "ka.infer holds the decode waits only"
+        );
+        cascadia_transport::set_activation_timeout_secs(0);
+        rt.block_on(fake).unwrap();
     }
 }

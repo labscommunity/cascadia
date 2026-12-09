@@ -105,12 +105,14 @@ pub struct ProfileState {
     pub stage_last: Vec<(u64, u64, u64)>,
     /// The last `embed_seq` µs (rank 0 / single-box); 0 = none pending.
     pub embed_last_us: u64,
+    /// The last downstream exchange's `(round trip, wire share)` µs, folded the same way.
+    pub down_last: Option<(f64, f64)>,
     /// The `PERF_COUNT` dump already ran for this task.
     pub perf_dumped: bool,
 }
 
 impl ProfileState {
-    /// Fold the pending embed / per-stage timings and `extra` samples into the accumulator and
+    /// Fold the pending embed / per-stage / downstream timings and `extra` samples into the accumulator and
     /// count the step. Returns `(summary_due, perf_dump_due)`: whether a periodic summary line
     /// is owed (the counter is reset here) and whether the one-off `PERF_COUNT` dump should fire
     /// now (`perf_count` says the stages were compiled for it; marked done here).
@@ -123,6 +125,10 @@ impl ProfileState {
             self.acc.record(&format!("s{j}.set"), *set as f64);
             self.acc.record(&format!("s{j}.infer"), *infer as f64);
             self.acc.record(&format!("s{j}.out"), *out as f64);
+        }
+        if let Some((rtt, wire)) = self.down_last.take() {
+            self.acc.record("down.rtt", rtt);
+            self.acc.record("down.wire", wire);
         }
         for (k, v) in extra {
             self.acc.record(k, *v);
@@ -148,6 +154,7 @@ impl ProfileState {
         self.perf_dumped = false;
         self.stage_last.clear();
         self.embed_last_us = 0;
+        self.down_last = None;
     }
 }
 
