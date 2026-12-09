@@ -141,8 +141,14 @@ impl OvGenaiBuilder {
     /// Whether a draft-model or prompt-lookup pipeline must get a `scheduler_config` with
     /// prefix caching off. Not when a device is "NPU" (the exact name GenAI compares): GenAI
     /// then uses its stateful pipeline, which does not accept the `scheduler_config` property.
+    /// Elsewhere only when the main or the draft model has recurrent layers: GenAI refuses prefix
+    /// caching with candidate tokens for those models only, so all others keep its default.
     fn disable_prefix_caching(&self) -> bool {
-        self.device != "NPU" && self.draft_device.as_deref() != Some("NPU")
+        self.device != "NPU"
+            && self.draft_device.as_deref() != Some("NPU")
+            && std::iter::once(&self.model_path)
+                .chain(&self.draft_model_path)
+                .any(|dir| model_may_be_recurrent(dir))
     }
 
     fn build_plugin_config(&self) -> PluginConfig {
@@ -419,6 +425,39 @@ impl Builder for OvGenaiBuilder {
             max_tokens_default: 256,
         }))
     }
+}
+
+/// `has_recurrent_layers` of `dir`'s config.json. True when the file cannot be read or parsed:
+/// prefix caching on a recurrent model can stop the pipeline for good, so "off" is the safe side.
+fn model_may_be_recurrent(dir: &str) -> bool {
+    let cfg = std::fs::read_to_string(std::path::Path::new(dir).join("config.json"))
+        .map_err(|e| e.to_string())
+        .and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string()));
+    match cfg {
+        Ok(cfg) => has_recurrent_layers(&cfg),
+        Err(error) => {
+            info!(
+                model = dir,
+                error, "ov-genai: config.json is not readable; prefix caching is off"
+            );
+            true
+        }
+    }
+}
+
+/// Whether a config (top level or `text_config`) has linear-attention or other recurrent layers:
+/// a `layer_types` entry that is not an attention type (`full_attention`, `sliding_attention`, …),
+/// or, without `layer_types`, a `full_attention_interval` above 1. Neither key: no such layers.
+fn has_recurrent_layers(cfg: &serde_json::Value) -> bool {
+    [cfg, &cfg["text_config"]]
+        .into_iter()
+        .any(|c| match c["layer_types"].as_array() {
+            Some(types) => types.iter().any(|t| {
+                !t.as_str()
+                    .is_some_and(|t| t.ends_with("attention") && t != "linear_attention")
+            }),
+            None => c["full_attention_interval"].as_u64().is_some_and(|n| n > 1),
+        })
 }
 
 /// The prompt limit when the embedder sets none: on NPU the `MAX_PROMPT_LEN` GenAI is
@@ -2222,6 +2261,59 @@ mod tests {
         assert!(!draft("GPU", "NPU").disable_prefix_caching());
         assert!(lookup("GPU").disable_prefix_caching());
         assert!(draft("GPU", "CPU").disable_prefix_caching());
+    }
+
+    #[test]
+    fn recurrent_layers_come_from_the_config() {
+        let check = |cfg: serde_json::Value| {
+            let nested = has_recurrent_layers(&serde_json::json!({ "text_config": cfg }));
+            assert_eq!(has_recurrent_layers(&cfg), nested, "{cfg}");
+            nested
+        };
+        let types = |t: &[&str]| check(serde_json::json!({ "layer_types": t }));
+        assert!(types(&["linear_attention", "full_attention"]));
+        assert!(types(&["full_attention", "conv"]));
+        assert!(types(&["mamba", "attention"]));
+        assert!(!types(&["full_attention", "sliding_attention"]));
+        assert!(!types(&["chunked_attention", "attention"]));
+        assert!(check(serde_json::json!({"full_attention_interval": 4})));
+        assert!(!check(serde_json::json!({"full_attention_interval": 1})));
+        // `layer_types` wins over the interval.
+        assert!(!check(serde_json::json!({
+            "layer_types": ["full_attention"], "full_attention_interval": 4
+        })));
+        assert!(!check(serde_json::json!({"num_hidden_layers": 32})));
+    }
+
+    #[test]
+    fn prefix_caching_is_off_only_for_recurrent_or_unknown_models() {
+        let model = |config: Option<&str>| {
+            let dir = tempfile::tempdir().unwrap();
+            if let Some(text) = config {
+                std::fs::write(dir.path().join("config.json"), text).unwrap();
+            }
+            dir
+        };
+        let plain = model(Some(r#"{"num_hidden_layers": 32}"#));
+        let linear = model(Some(r#"{"layer_types": ["linear_attention"]}"#));
+        let (missing, broken) = (model(None), model(Some("{")));
+        let lookup = |m: &tempfile::TempDir| {
+            OvGenaiBuilder::new(m.path().to_str().unwrap(), "GPU").with_prompt_lookup(3)
+        };
+        let draft = |m: &tempfile::TempDir, d: &tempfile::TempDir| {
+            OvGenaiBuilder::new(m.path().to_str().unwrap(), "GPU").with_draft(
+                d.path().to_str().unwrap(),
+                "CPU",
+                5,
+            )
+        };
+        assert!(!lookup(&plain).disable_prefix_caching());
+        assert!(!draft(&plain, &plain).disable_prefix_caching());
+        assert!(lookup(&linear).disable_prefix_caching());
+        assert!(draft(&linear, &plain).disable_prefix_caching());
+        assert!(draft(&plain, &linear).disable_prefix_caching());
+        assert!(lookup(&missing).disable_prefix_caching());
+        assert!(lookup(&broken).disable_prefix_caching());
     }
 
     #[tokio::test]
