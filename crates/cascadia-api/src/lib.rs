@@ -1041,6 +1041,35 @@ pub enum StopSpec {
     Multiple(Vec<String>),
 }
 
+/// The most `stop` strings a request may send (OpenAI permits 4), and the
+/// most bytes they may hold together. [`StopMatcher`] steps every stop string
+/// for each output byte on an async worker, so an unbounded list would stall
+/// the server.
+const MAX_STOPS: usize = 64;
+const MAX_STOP_BYTES: usize = 8 * 1024;
+
+/// Refuses a `stop` over [`MAX_STOPS`] or [`MAX_STOP_BYTES`] (a 400).
+fn validate_stop(stop: Option<&StopSpec>) -> Result<(), String> {
+    let stops = match stop {
+        None => return Ok(()),
+        Some(StopSpec::Single(s)) => std::slice::from_ref(s),
+        Some(StopSpec::Multiple(v)) => v,
+    };
+    if stops.len() > MAX_STOPS {
+        return Err(format!(
+            "stop has {} strings; max allowed is {MAX_STOPS}",
+            stops.len()
+        ));
+    }
+    let bytes: usize = stops.iter().map(String::len).sum();
+    if bytes > MAX_STOP_BYTES {
+        return Err(format!(
+            "stop is {bytes} bytes in total; max allowed is {MAX_STOP_BYTES}"
+        ));
+    }
+    Ok(())
+}
+
 /// OpenAI `stream_options`. Only `include_usage` is honored today.
 #[derive(Deserialize, Debug, Default)]
 pub struct StreamOptions {
@@ -3105,6 +3134,7 @@ async fn chat_completions(
     if let Err(e) = req
         .apply_legacy_functions()
         .and_then(|()| req.validate_tool_choice())
+        .and_then(|()| validate_stop(req.stop.as_ref()))
     {
         count_rejected("invalid_request");
         return (
@@ -3447,6 +3477,14 @@ async fn completions(
     State(state): State<AppState>,
     Json(req): Json<CompletionRequest>,
 ) -> axum::response::Response {
+    if let Err(e) = validate_stop(req.stop.as_ref()) {
+        count_rejected("invalid_request");
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response();
+    }
     // Multi-prompt batching needs cross-task batching infra the engines don't
     // have yet (one task per step). Reject the array form with a clean 400.
     let prompt = match &req.prompt {
@@ -3967,10 +4005,10 @@ async fn generate_in_window(
 /// held, so without a match nothing is delayed.
 ///
 /// The cut is at the first stop to complete; of several completing on the
-/// same byte, the one that starts earliest. Stop strings are client input of
-/// any length, so the work is linear: each stop is a KMP automaton fed byte
-/// by byte (O(stops) per byte, amortized), and the held tail is an offset
-/// into a buffer compacted as it is released, never rescanned.
+/// same byte, the one that starts earliest. Stop strings are client input (up
+/// to [`MAX_STOP_BYTES`]), so the work is linear: each stop is a KMP automaton
+/// fed byte by byte (O(stops) per byte, amortized), and the held tail is an
+/// offset into a buffer compacted as it is released, never rescanned.
 #[derive(Debug, Default)]
 struct StopMatcher {
     stops: Vec<StopAutomaton>,
@@ -12946,6 +12984,59 @@ level={{ effort_map[eff] }}";
         let out = pieces.iter().map(|p| m.push(p)).collect();
         let stopped = m.stopped();
         (out, stopped, m.finish())
+    }
+
+    /// The stop matcher does work for every stop string on every output byte,
+    /// so a `stop` over either cap is a 400 before the engine sees the
+    /// request; a list at both caps is served.
+    #[tokio::test]
+    async fn a_stop_list_over_the_caps_is_a_400() {
+        let at_caps = vec!["~".repeat(MAX_STOP_BYTES / MAX_STOPS); MAX_STOPS];
+        let mut one_byte_over = at_caps.clone();
+        one_byte_over[0].push('~');
+        let cases = [
+            (serde_json::json!(at_caps), None),
+            (serde_json::json!("~".repeat(MAX_STOP_BYTES)), None),
+            (
+                serde_json::json!(vec!["~"; MAX_STOPS + 1]),
+                Some("65 strings"),
+            ),
+            (serde_json::json!(one_byte_over), Some("8193 bytes")),
+            (
+                serde_json::json!("~".repeat(MAX_STOP_BYTES + 1)),
+                Some("8193 bytes"),
+            ),
+        ];
+        for uri in ["/v1/chat/completions", "/v1/completions"] {
+            for stream in [true, false] {
+                for (stop, refused) in &cases {
+                    let (app, log, _) = script_app_opts(&["hello"], ScriptOpts::default()).await;
+                    let mut payload = serde_json::json!({"model": "mock-model",
+                        "stream": stream, "stop": stop});
+                    if uri == "/v1/completions" {
+                        payload["prompt"] = serde_json::json!("hi");
+                    } else {
+                        payload["messages"] =
+                            serde_json::json!([{"role": "user", "content": "hi"}]);
+                    }
+                    let (status, body) = post_text(app, uri, &payload).await;
+                    let emitted = log.emitted.load(Ordering::SeqCst);
+                    match refused {
+                        None => {
+                            assert_eq!(status, StatusCode::OK, "{uri} {stream}: {body}");
+                            assert!(body.contains("hello"), "{uri} {stream}: {body}");
+                        }
+                        Some(what) => {
+                            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri} {stream}: {body}");
+                            let v: Value = serde_json::from_str(&body).unwrap();
+                            let error = v["error"].as_str().unwrap();
+                            assert!(error.contains(what), "{uri} {stream}: {error}");
+                            assert_eq!(emitted, 0, "{uri} {stream}: the engine ran");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

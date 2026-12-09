@@ -333,7 +333,9 @@ context window still ends an answer where the prompt plus the answer fill it
   (ov-runtime, gemma4, qwen35, dist-spec, ov-genai `--cb`, sparse-moe,
   sycl-llama) report it on their first token, and the one-shot ones (default
   ov-genai, single-stage sparse-moe) put everything on one final chunk. A cut
-  on sycl-llama is rare, because `llama-server` applies `stop` itself.
+  on sycl-llama is rare, because `llama-server` applies `stop` itself. A
+  request may send at most 64 `stop` strings, 8 KiB in total; one over either
+  cap gets a 400.
 - **What still runs to the window.** Two engines run a generation as one call
   that cannot be cancelled: the default (non-`--cb`) ov-genai path and
   single-stage sparse-moe. There an answer that never reaches end-of-sequence
