@@ -39,6 +39,10 @@ pub const MAX_CONTINUOUS_WAIT: Duration = Duration::from_secs(2);
 /// and the step path must not hang on it.
 pub const END_WAIT_BOUND: Duration = Duration::from_secs(1);
 
+/// The longest time that `Drop` waits for the worker thread. After it the thread is detached, so a
+/// wedged GPU cannot stop the process from exiting.
+pub const DROP_BOUND: Duration = Duration::from_secs(2);
+
 /// Width of the synthetic model's `[1, SYNTHETIC_WIDTH]` f32 input.
 pub const SYNTHETIC_WIDTH: usize = 16;
 
@@ -126,7 +130,7 @@ pub fn write_synthetic_ir(dir: &Path) -> std::io::Result<PathBuf> {
 #[derive(Default)]
 struct Shared {
     state: Mutex<State>,
-    /// Notified when `in_flight` clears.
+    /// Notified when `in_flight` clears or `stop` is set.
     changed: Condvar,
 }
 
@@ -136,6 +140,11 @@ struct State {
     wait_started: Option<Instant>,
     /// The worker runs a synthetic infer. Set under the same lock as the check of `wait_started`.
     in_flight: bool,
+    /// The worker must exit.
+    stop: bool,
+    /// `Drop` gave up on the worker: it must leak `infer`, not drop it. A native destructor must
+    /// not run on a faulted device from a stray thread.
+    detached: bool,
 }
 
 impl Shared {
@@ -152,7 +161,6 @@ impl Shared {
 /// [`end_wait`]: KeepAlive::end_wait
 pub struct KeepAlive {
     shared: Arc<Shared>,
-    stop: Arc<AtomicBool>,
     failed: Arc<AtomicBool>,
     infers: Arc<AtomicU64>,
     /// µs per keep-alive infer, drained by the profiler (`ka.infer`); only filled when asked.
@@ -182,14 +190,12 @@ impl KeepAlive {
         F: FnMut() -> Result<(), String> + Send + 'static,
     {
         let shared = Arc::new(Shared::default());
-        let stop = Arc::new(AtomicBool::new(false));
         let failed = Arc::new(AtomicBool::new(false));
         let infers = Arc::new(AtomicU64::new(0));
         let samples: Arc<Mutex<Vec<f64>>> = Arc::new(Mutex::new(Vec::new()));
         let period = period.max(Duration::from_millis(1));
-        let (sh, s, f, n, smp) = (
+        let (sh, f, n, smp) = (
             Arc::clone(&shared),
-            Arc::clone(&stop),
             Arc::clone(&failed),
             Arc::clone(&infers),
             Arc::clone(&samples),
@@ -198,10 +204,10 @@ impl KeepAlive {
             .name("qwen36-gpu-keepalive".into())
             .spawn(move || {
                 loop {
-                    if s.load(Ordering::Relaxed) {
-                        return;
-                    }
                     let mut st = sh.lock();
+                    if st.stop {
+                        break;
+                    }
                     let Some(started) = st.wait_started else {
                         drop(st);
                         // Parked until `begin_wait` unparks us (or the period elapses).
@@ -232,9 +238,15 @@ impl KeepAlive {
                     if let Err(e) = result {
                         warn!(error = %e, "qwen35 GPU keep-alive infer failed; keep-alive OFF");
                         f.store(true, Ordering::Release);
-                        return;
+                        break;
                     }
-                    thread::sleep(period);
+                    // The period, cut short by `stop`.
+                    let _ = sh
+                        .changed
+                        .wait_timeout_while(sh.lock(), period, |st| !st.stop);
+                }
+                if sh.lock().detached {
+                    std::mem::forget(infer);
                 }
             })
             .ok();
@@ -244,7 +256,6 @@ impl KeepAlive {
         }
         Self {
             shared,
-            stop,
             failed,
             infers,
             samples,
@@ -290,10 +301,20 @@ impl KeepAlive {
 
 impl Drop for KeepAlive {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        self.shared.lock().stop = true;
+        self.shared.changed.notify_all();
         if let Some(t) = self.thread.take() {
             t.thread().unpark();
-            let _ = t.join();
+            let deadline = Instant::now() + DROP_BOUND;
+            while !t.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(1));
+            }
+            if t.is_finished() {
+                let _ = t.join();
+            } else {
+                self.shared.lock().detached = true;
+                warn!("qwen35 GPU keep-alive thread did not stop in time; thread and model leaked");
+            }
         }
     }
 }
@@ -463,6 +484,55 @@ mod tests {
             });
             ka.end_wait();
         }
+    }
+
+    /// Drop `ka` on another thread. Returns false when the drop takes 10 s more than its bound.
+    fn drop_returns(ka: KeepAlive) -> bool {
+        let (done_tx, done) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            drop(ka);
+            let _ = done_tx.send(());
+        });
+        done.recv_timeout(DROP_BOUND + Duration::from_secs(10))
+            .is_ok()
+    }
+
+    /// Drop does not wait for the rest of the period: the worker ends and frees its model.
+    #[test]
+    fn drop_interrupts_a_long_period() {
+        let model = Arc::new(());
+        let m = Arc::clone(&model);
+        let ka = KeepAlive::spawn(Duration::from_secs(3600), false, move || {
+            let _ = &m;
+            Ok(())
+        });
+        ka.begin_wait();
+        wait_until("the first infer ends", || ka.take_infers() > 0);
+        assert!(drop_returns(ka), "drop waits for the period");
+        assert_eq!(Arc::strong_count(&model), 1, "the worker ended");
+    }
+
+    /// An infer that never returns holds Drop for its bound, not forever. When the infer returns
+    /// later, the worker leaks its model and does not run the destructor.
+    #[test]
+    fn drop_detaches_a_blocked_infer() {
+        let model = Arc::new(());
+        let m = Arc::clone(&model);
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let ka = KeepAlive::spawn(Duration::from_millis(1), false, move || {
+            let _ = &m;
+            let _ = started_tx.send(());
+            let _ = blocked.recv();
+            Err("device lost".into())
+        });
+        let worker = Arc::downgrade(&ka.shared);
+        ka.begin_wait();
+        started.recv().unwrap();
+        assert!(drop_returns(ka), "drop waits for the blocked infer");
+        drop(release);
+        wait_until("the detached worker ends", || worker.strong_count() == 0);
+        assert_eq!(Arc::strong_count(&model), 2, "the model is leaked");
     }
 
     #[test]
