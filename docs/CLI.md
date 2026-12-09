@@ -671,8 +671,9 @@ row): 16 bytes on a one-row step, 24 on a 3-row window, 4·r from 4 rows up,
 so a decode batch of 8 streams with one JSON row costs 32 bytes. A full mask costs about vocab/8 bytes
 (16 KB for a 128k vocabulary). Every stage
 must run a build with structured-output support. If a later stage runs an
-older build, a JSON request fails (5xx) with `a later pipeline stage runs a
-build without structured-output support; upgrade every stage`; normal
+older build, a JSON request fails (5xx) with text that contains `a later
+pipeline stage runs a build without structured-output support; upgrade every
+stage`, sometimes after the cause the first stage saw; normal
 requests are unaffected. On `ov-runtime`, `gemma4` and `sparse-moe` the
 first stage checks the pipeline with a short probe before the first JSON
 request on it (an older stage reads the probe, ignores it and stays in
@@ -698,10 +699,12 @@ between the head and the last stage that has seen the stages after it
 acknowledge a mask answers a stall or a break below it with that error,
 not as an older build. On an `ov-runtime` or `gemma4` pipeline, until the
 stalled stage's late answer to that step arrives (or any later answer
-shows it is responding again), a JSON request fails at once with `a later
-pipeline stage is still answering an earlier step; retry shortly` instead
-of waiting out the stall again; nothing is disabled, and normal requests
-carry on. A stage that was only slow and answers the probe late
+shows it is responding again), a JSON request fails at once with a 503
+`structured output: a later pipeline stage is still answering an earlier
+step; retry shortly` instead of waiting out the stall again (on a pipeline
+of three or more stages, when the stalled stage is below a middle one, the
+503 is `structured output: a later pipeline stage failed this step; retry
+the request`); nothing is disabled, and normal requests carry on. A stage that was only slow and answers the probe late
 clears the check on the next JSON request. `qwen35` knows from its
 connection handshake and fails JSON requests at once. When deploying, upgrade every
 stage before relying on `response_format`.
@@ -855,9 +858,11 @@ the 400s below and `engine_error` for anything else):
 | 503 | `this request was still running when the worker began rebuilding its structured-output pipeline; retry the request shortly` | `ov-genai --cb`: the request was still running 15 s after the worker stopped admitting work to rebuild its pipeline. Retry. `/health` stays ready. |
 | 500 | `backend error: ov-genai pipeline rebuild failed: <reason>; this worker serves no requests until it is restarted` | `ov-genai`: rebuilding the pipeline to clear a full schema budget failed. Every new request gets this until the worker is restarted, and `/health` reports `degraded`; a request that was waiting its turn (without `--cb`) gets 503 with the text after `backend error: `. |
 | 400 | `invalid configuration: response_format schema: <reason>` | The llguidance engines: llguidance could not build a grammar from the schema; The message is cut to one line of at most 300 characters. |
-| 5xx | `… a later pipeline stage runs a build without structured-output support; upgrade every stage` | Multi-stage `ov-runtime`, `gemma4`, `qwen35` or `sparse-moe`: a later stage runs an older build (see above). |
+| 5xx | `… a later pipeline stage runs a build without structured-output support; upgrade every stage` (the text may begin with the cause the head saw, and a note may follow) | Multi-stage `ov-runtime`, `gemma4`, `qwen35` or `sparse-moe`: a later stage runs an older build (see above). |
 | 5xx | `structured output: the downstream pipeline link failed before the request started; retry it` | Multi-stage `sparse-moe`: the link to the next stage was found dead (or out of step) when a JSON request was about to start, or a later stage on this build reported that its own link onward is down (for example, the last stage is restarting). This answer latches nothing; the head re-dials before the next request on that link. Retry. (A link the next stage closes without a word in answer to the probe means an older build: that request gets the upgrade message above instead, and JSON requests are refused for 1 minute, re-dials included.) |
 | 5xx | `structured output: a pipeline stage lost its token-mask state; retry the request` | Multi-stage `ov-runtime`, `gemma4`, `qwen35` or `sparse-moe`: a stage got a repeated-mask marker without the mask it repeats. Not expected in normal operation; only that request fails, and the next one sends full masks again. Retry. On a multi-stream `sparse-moe` pipeline, other JSON streams whose markers were already on their way when the last stage missed fail the same way, and a miss at a middle stage closes that link and fails every stream on it (neither is expected to happen). |
+| 503 | `structured output: a later pipeline stage is still answering an earlier step; retry shortly` | Multi-stage `ov-runtime` or `gemma4`: an earlier JSON request's step stalled on a pipeline whose stages acknowledged masks, and the stalled stage's late answer has not arrived yet (see above). Nothing is disabled; retry. On a stream, this is the error event. |
+| 503 | `structured output: a later pipeline stage failed this step; retry the request` | Multi-stage `ov-runtime` or `gemma4`: a later stage that applies masks failed this request's step: its own failure, a link below a middle stage that broke, or a middle stage refusing it while the stage below it still owes an earlier answer (on a pipeline of three or more stages, the head gets this instead of the text above). Nothing is disabled; retry. |
 | 400 | `invalid response_format: response_format schema is too complex to compile` | The llguidance engines: building the schema's grammar took longer than 2 seconds in the server's check before the request queues, or the grammar it built failed on the first token of an answer (a parser limit). |
 | 503 | `busy compiling response_format schemas; retry shortly` | The llguidance engines: the server's schema check had no free slot (2 builds at once) within half a second. Retry. |
 | 5xx | `… grammar: no token of the … is allowed` | The llguidance engines: decoding hit a state the grammar allows no token from. The request ends with this error, never with unconstrained output. |

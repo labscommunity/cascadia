@@ -49,7 +49,7 @@ use cascadia_grammar::{CompiledGrammar, GrammarMask};
 use cascadia_grammar::{
     MaskMiss, MaskRecvCache, MaskSendCache, WireMask, MASK_MISS_MESSAGE, MASK_MISS_TOKEN,
     MASK_PROBE, MASK_PROBE_OK_TOKEN, MASK_PROBE_REPROBE_AFTER, MASK_PROBE_TIMEOUT, REPEAT,
-    STAGE_STILL_ANSWERING_MESSAGE,
+    STAGE_STEP_FAILED_MESSAGE, STAGE_STILL_ANSWERING_MESSAGE,
 };
 use cascadia_ov_genai_shim::{
     advance_emitted, DType as ShimDType, Error as OvError, PluginConfig, Runtime as OvRuntime,
@@ -734,6 +734,27 @@ fn packed_abort_message(aborted: &EngineError) -> String {
     match aborted {
         EngineError::BatchAborted(_) => aborted.to_string(),
         fatal => format!("packed batch aborted: {fatal}"),
+    }
+}
+
+/// Why a packed batch was lost to a downstream NACK: the plain words, with no
+/// structured-output decline in front.
+const PACKED_NACK_WHY: &str = "downstream stage failed its packed step and NACKed this batch \
+                               (empty token frame); the pipeline link stays aligned";
+
+/// What one retired slot of an aborted packed batch is told. A
+/// structured-output decline (a later stage failed the masked step, or one
+/// still answering an earlier step) concerns the batch's grammar slots: a
+/// plain slot in the same mixed batch lost its step to that failure, but is
+/// told so without structured-output words — the plain packed-NACK text.
+fn packed_slot_abort_message(msg: &str, grammar_slot: bool) -> String {
+    let decline = [STAGE_STEP_FAILED_MESSAGE, STAGE_STILL_ANSWERING_MESSAGE]
+        .iter()
+        .any(|m| msg.contains(m));
+    if decline && !grammar_slot {
+        EngineError::BatchAborted(PACKED_NACK_WHY.into()).to_string()
+    } else {
+        msg.to_string()
     }
 }
 
@@ -1797,15 +1818,14 @@ fn packed_reply_outcome(reply: &WireTensor, masked: bool) -> Result<Vec<i32>, To
     // travels up a middle rank's relay loop, which must back off and keep
     // driving rather than exit for a supervisor rebuild.
     if is_packed_nack(reply) {
-        let lost = EngineError::BatchAborted(
-            "downstream stage failed its packed step and NACKed this batch (empty token \
-             frame); the pipeline link stays aligned"
-                .into(),
-        );
+        let why = PACKED_NACK_WHY;
+        // A masked plan's NACK is acknowledged: a retryable decline.
         return Err(if masked {
-            TokenWaitFailure::AckedNack(lost)
+            TokenWaitFailure::AckedNack(EngineError::BatchAborted(format!(
+                "{STAGE_STEP_FAILED_MESSAGE} ({why})"
+            )))
         } else {
-            TokenWaitFailure::Other(lost)
+            TokenWaitFailure::Other(EngineError::BatchAborted(why.into()))
         });
     }
     if !masked {
@@ -2935,9 +2955,10 @@ async fn recv_reply_of(
             // downstream). A failed step, not an older stage.
             if token < 0 {
                 return Err(TokenWaitFailure::AckedNack(EngineError::BatchAborted(
-                    "a later stage that masks failed the mask-support probe and NACKed it; the \
-                     pipeline link stays aligned"
-                        .into(),
+                    format!(
+                        "{STAGE_STEP_FAILED_MESSAGE} (a later stage that masks failed the \
+                     mask-support probe and NACKed it; the pipeline link stays aligned)"
+                    ),
                 )));
             }
             // Acknowledged, but no answer to a probe: skipped, as stale.
@@ -2966,10 +2987,15 @@ async fn recv_reply_of(
             )));
         }
         if token < 0 && masked {
+            // The chain masks, but this step failed below (a stage's own
+            // failure, a broken link below a middle, or a middle refusing
+            // while the stage below it still owes a reply): a retryable
+            // decline. `BatchAborted` keeps a middle's relay loop driving.
             return Err(TokenWaitFailure::AckedNack(EngineError::BatchAborted(
-                "downstream stage failed its structured-output step and NACKed this \
-                 generation; the pipeline link stays aligned"
-                    .into(),
+                format!(
+                    "{STAGE_STEP_FAILED_MESSAGE} (downstream stage NACKed this generation; the \
+                 pipeline link stays aligned)"
+                ),
             )));
         }
         if token < 0 {
@@ -4687,10 +4713,8 @@ impl OvRuntimeEngine {
         let packed = self.packed.as_mut().unwrap();
         for slot in 0..packed.slots.len() {
             if let Some(ps) = packed.retire(slot) {
-                out.push((
-                    ps.task.task_id.clone(),
-                    Chunk::error(ps.task.task_id, msg.clone()),
-                ));
+                let msg = packed_slot_abort_message(&msg, ps.grammar.is_some());
+                out.push((ps.task.task_id.clone(), Chunk::error(ps.task.task_id, msg)));
             }
         }
         Ok(out)
@@ -8220,6 +8244,53 @@ mod tests {
         }
     }
 
+    /// A mixed packed batch (plain and structured-output slots) whose masked
+    /// plan a later stage answered with an acknowledged NACK: only the
+    /// structured-output slots are told the retryable structured-output
+    /// decline; a plain slot gets the plain packed-NACK text, with no
+    /// structured-output wording.
+    #[test]
+    fn a_packed_acked_nack_names_the_decline_only_to_grammar_slots() {
+        let mut link = MaskLink::default();
+        link.on_acked();
+        let reply: Result<Vec<i32>, _> = packed_reply_outcome(&packed_acked_nack_frame(), true);
+        let e = link.verdict(std::time::Instant::now(), reply).unwrap_err();
+        assert!(e.to_string().contains(STAGE_STEP_FAILED_MESSAGE), "{e}");
+        let msg = packed_abort_message(&packed_abort_error(e));
+        let json = packed_slot_abort_message(&msg, true);
+        assert!(json.contains(STAGE_STEP_FAILED_MESSAGE), "{json}");
+        let plain = packed_slot_abort_message(&msg, false);
+        for structured in [
+            STAGE_STEP_FAILED_MESSAGE,
+            STAGE_STILL_ANSWERING_MESSAGE,
+            MASK_UPGRADE_ERROR,
+            MASK_MISS_MESSAGE,
+            "structured output",
+        ] {
+            assert!(!plain.contains(structured), "{plain}");
+        }
+        assert!(plain.contains("NACKed this batch"), "{plain}");
+    }
+
+    /// A probe a later stage answered with an acknowledged NACK (a middle
+    /// whose link below failed, or that refused while still owed a reply):
+    /// the retryable step-failed decline, and nothing latched.
+    #[tokio::test]
+    async fn a_probe_nack_is_the_step_failed_decline() {
+        let (client, mut server) = loopback().await;
+        server
+            .send(&encode_token_reply(NACK_TOKEN, 5, true))
+            .await
+            .unwrap();
+        let downstream = Arc::new(tokio::sync::Mutex::new(client));
+        let mut link = MaskLink::default();
+        let reply = probe_wait_reply(&downstream, 5, decode_budget(), &mut link).await;
+        let now = std::time::Instant::now();
+        let err = link.probe_verdict(now, reply).unwrap_err();
+        assert!(err.to_string().contains(STAGE_STEP_FAILED_MESSAGE), "{err}");
+        assert!(link.refusal(now).is_none(), "nothing latched");
+    }
+
     /// Aborting a packed batch types its cause, so classification never rides
     /// on the message text. A downstream NACK or a plain step failure lost the
     /// batch, not the link, and must not push a relay rank into a rebuild — but
@@ -10583,6 +10654,10 @@ mod tests {
         };
         let err = head.unwrap_err();
         assert!(!err.to_string().contains(MASK_UPGRADE_ERROR), "{err}");
+        assert!(
+            err.to_string().contains(STAGE_STEP_FAILED_MESSAGE),
+            "the middle's acknowledged NACK: {err}"
+        );
         let now = std::time::Instant::now();
         assert!(head_link.refusal(now).is_none(), "no latch: {err}");
 
@@ -10619,6 +10694,10 @@ mod tests {
         assert!(nothing_down, "no step went down while a reply is owed");
         let err = head.unwrap_err();
         assert!(!err.to_string().contains(MASK_UPGRADE_ERROR), "{err}");
+        assert!(
+            err.to_string().contains(STAGE_STEP_FAILED_MESSAGE),
+            "the middle's acknowledged NACK: {err}"
+        );
         assert!(
             head_link.refusal(std::time::Instant::now()).is_none(),
             "no latch: {err}"

@@ -47,7 +47,7 @@ use cascadia_grammar::{CompiledGrammar, GrammarMask};
 use cascadia_grammar::{
     MaskRecvCache, MaskSendCache, MASK_MISS_MESSAGE, MASK_MISS_TOKEN, MASK_PROBE,
     MASK_PROBE_OK_TOKEN, MASK_PROBE_REPROBE_AFTER, MASK_PROBE_TIMEOUT, REPEAT,
-    STAGE_STILL_ANSWERING_MESSAGE,
+    STAGE_STEP_FAILED_MESSAGE, STAGE_STILL_ANSWERING_MESSAGE,
 };
 use cascadia_ov_genai_shim::{
     DType as ShimDType, Error as OvError, PluginConfig, Runtime as OvRuntime,
@@ -2187,11 +2187,11 @@ fn head_masked_token(
             latch.on_evidence();
             Ok(t)
         }
+        // The chain masks, but this step failed below (a stage's own
+        // failure, a broken link below a middle, or a middle refusing while
+        // the stage below it still owes a reply): a retryable decline.
         MaskedWait::Nack => Err((
-            EngineError::Backend(
-                "a later pipeline stage could not apply the structured-output mask to this step"
-                    .into(),
-            ),
+            EngineError::Backend(STAGE_STEP_FAILED_MESSAGE.into()),
             Some(GrammarFailure::Nack),
         ))
         .inspect_err(|_| latch.on_evidence()),
@@ -2431,10 +2431,7 @@ fn head_probe_verdict(
         MaskedWait::Nack => {
             latch.on_evidence();
             Err((
-                EngineError::Backend(
-                    "a later pipeline stage failed the mask-support probe; retry the request"
-                        .into(),
-                ),
+                EngineError::Backend(STAGE_STEP_FAILED_MESSAGE.into()),
                 Some(GrammarFailure::Nack),
             ))
         }
@@ -6632,6 +6629,26 @@ mod tests {
         );
     }
 
+    /// An acknowledged NACK from below, to a masked step or to a probe: the
+    /// retryable step-failed decline, and nothing latched.
+    #[test]
+    fn an_acknowledged_nack_is_the_step_failed_decline() {
+        let now = std::time::Instant::now();
+        let mut latch = MaskLatch::default();
+        let (e, kind) = head_probe_verdict(MaskedWait::Nack, &mut latch, now).unwrap_err();
+        assert!(
+            matches!(&e, EngineError::Backend(m) if m == STAGE_STEP_FAILED_MESSAGE),
+            "{e}"
+        );
+        assert_eq!(kind, Some(GrammarFailure::Nack));
+        let (e, _) = head_masked_token(MaskedWait::Nack, &mut latch, now).unwrap_err();
+        assert!(
+            matches!(&e, EngineError::Backend(m) if m == STAGE_STEP_FAILED_MESSAGE),
+            "{e}"
+        );
+        assert!(latch.refusal(now).is_ok(), "nothing latched");
+    }
+
     #[tokio::test]
     async fn a_masked_wait_needs_the_acknowledgement() {
         let (mut server, mut client) = link().await;
@@ -8017,6 +8034,10 @@ mod tests {
         assert!(mid_owed, "the middle owes the tail's reply");
         let (e, _) = head_masked_token(w, &mut latch, now).unwrap_err();
         assert!(!e.to_string().contains(UPGRADE_EVERY_STAGE), "{e}");
+        assert!(
+            e.to_string().contains(STAGE_STEP_FAILED_MESSAGE),
+            "the middle's acknowledged NACK: {e}"
+        );
         assert!(latch.refusal(now).is_ok(), "no latch: {e}");
 
         // The next JSON request comes before the tail's late reply, which
@@ -8056,6 +8077,10 @@ mod tests {
         assert_eq!(mid_reply, StageReply::Nack, "refused, acknowledged");
         let (e, _) = head_masked_token(w, &mut latch, now).unwrap_err();
         assert!(!e.to_string().contains(UPGRADE_EVERY_STAGE), "{e}");
+        assert!(
+            e.to_string().contains(STAGE_STEP_FAILED_MESSAGE),
+            "the middle's acknowledged NACK: {e}"
+        );
         assert!(latch.refusal(now).is_ok(), "no latch: {e}");
         let nothing = tokio::time::timeout(Duration::from_millis(100), tail_up.recv()).await;
         assert!(nothing.is_err(), "no step went down while a reply is owed");

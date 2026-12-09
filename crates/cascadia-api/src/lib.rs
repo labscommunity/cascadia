@@ -4163,16 +4163,56 @@ fn content_frame(
     format!("data: {payload}\n\n")
 }
 
+/// The `cascadia_grammar` constants a pipeline stage's structured-output
+/// decline carries: the upgrade-every-stage refusal, and the retryable
+/// ones (a later stage still answering an earlier step, or a step a later
+/// stage failed).
+const STAGE_DECLINES: [&str; 3] = [
+    cascadia_grammar::STAGE_UPGRADE_MESSAGE,
+    cascadia_grammar::STAGE_STILL_ANSWERING_MESSAGE,
+    cascadia_grammar::STAGE_STEP_FAILED_MESSAGE,
+];
+
+/// A pipeline stage's structured-output decline ([`STAGE_DECLINES`]). This
+/// node can't serve the request now; a retry, here or on another node, may
+/// succeed: a 503.
+fn is_stage_decline(reason: &str) -> bool {
+    STAGE_DECLINES.iter().any(|m| reason.contains(m))
+}
+
+/// The text after one error wrapper an engine puts in front of a decline on
+/// its way to a task's reason: `EngineError::Task` ("task <id>: "),
+/// `Backend`, `BatchAborted`, or a packed batch aborted on another error.
+fn strip_error_wrapper(reason: &str) -> Option<&str> {
+    [
+        "backend error: ",
+        "batch aborted: ",
+        "the packed step failed: ",
+    ]
+    .iter()
+    .find_map(|p| reason.strip_prefix(p))
+    .or_else(|| {
+        let (id, rest) = reason.strip_prefix("task ")?.split_once(": ")?;
+        (!id.is_empty() && !id.contains(char::is_whitespace)).then_some(rest)
+    })
+}
+
 /// What a client is told for a failed task: the engine's reason as is, except
-/// that the upgrade-every-stage refusal loses the "backend error: " its
-/// `EngineError::Backend` text carries (people read it; callers that look for
-/// the refusal match it by `contains(STAGE_UPGRADE_MESSAGE)`).
+/// that a stage's decline ([`is_stage_decline`]) loses the error wrappers in
+/// front of it, in whatever order they came ([`strip_error_wrapper`]). Only
+/// those: what follows is kept whole, so a cause or hedge before the
+/// constant (sparse-moe's "likely cause: ", gemma4's reason) and another
+/// failure around a decline (the runner's "engine wedged …") reach the
+/// client.
 fn client_reason(reason: &str) -> &str {
-    if reason.contains(cascadia_grammar::STAGE_UPGRADE_MESSAGE) {
-        reason.strip_prefix("backend error: ").unwrap_or(reason)
-    } else {
-        reason
+    if !is_stage_decline(reason) {
+        return reason;
     }
+    let mut text = reason;
+    while let Some(rest) = strip_error_wrapper(text) {
+        text = rest;
+    }
+    text
 }
 
 /// The `type` of a stream's error event for a failed task: the streamed
@@ -4251,7 +4291,16 @@ fn engine_error_response(err: cascadia_engine::EngineError) -> axum::response::R
         | EngineError::ShardRejected(_)
         | EngineError::ModelNotFound(_) => "invalid_request",
     });
+    // A pipeline stage's structured-output decline (a later stage that
+    // can't apply a grammar mask, is still answering an earlier step, or
+    // failed this step): this node can't serve the request now, a retry may
+    // (the same 503 a client gets when the decline arrives mid-task).
+    let decline = matches!(
+        err,
+        EngineError::Backend(_) | EngineError::BatchAborted(_) | EngineError::Task { .. }
+    ) && is_stage_decline(&err.to_string());
     let status = match &err {
+        _ if decline => StatusCode::SERVICE_UNAVAILABLE,
         EngineError::QueueFull { .. } => StatusCode::SERVICE_UNAVAILABLE,
         EngineError::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
         EngineError::NotLoaded | EngineError::NotConnected => StatusCode::SERVICE_UNAVAILABLE,
@@ -4262,12 +4311,6 @@ fn engine_error_response(err: cascadia_engine::EngineError) -> axum::response::R
         | EngineError::PeerRejected(_)
         | EngineError::ShardRejected(_) => StatusCode::BAD_REQUEST,
         EngineError::ModelNotFound(_) => StatusCode::NOT_FOUND,
-        // A pipeline whose later stage can't apply a grammar mask: this node
-        // can't serve the request now, another may (the same 503 a client gets
-        // when the refusal arrives mid-task).
-        EngineError::Backend(msg) if msg.contains(cascadia_grammar::STAGE_UPGRADE_MESSAGE) => {
-            StatusCode::SERVICE_UNAVAILABLE
-        }
         EngineError::Backend(_) | EngineError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
         // A task-attributed step failure: the engine abandoned a task; the
         // underlying cause is a backend/transport failure.
@@ -7400,6 +7443,8 @@ mod tests {
     struct UpgradeEngine {
         at_submit: bool,
         pending: Option<cascadia_types::TaskId>,
+        /// The refusal it raises.
+        error: fn() -> cascadia_engine::EngineError,
     }
 
     fn upgrade_error() -> cascadia_engine::EngineError {
@@ -7413,7 +7458,7 @@ mod tests {
         fn warmup(&mut self) {}
         fn submit(&mut self, task: GenerationTask) -> cascadia_engine::EngineResult<()> {
             if self.at_submit {
-                return Err(upgrade_error());
+                return Err((self.error)());
             }
             self.pending = Some(task.task_id);
             Ok(())
@@ -7423,14 +7468,14 @@ mod tests {
                 .pending
                 .take()
                 .map(|id| {
-                    let c = Chunk::error(id.clone(), upgrade_error().to_string());
+                    let c = Chunk::error(id.clone(), (self.error)().to_string());
                     vec![(id, c)]
                 })
                 .unwrap_or_default())
         }
     }
 
-    struct UpgradeBuilder(bool);
+    struct UpgradeBuilder(bool, fn() -> cascadia_engine::EngineError);
 
     #[::async_trait::async_trait]
     impl cascadia_engine::Builder for UpgradeBuilder {
@@ -7449,12 +7494,127 @@ mod tests {
             Ok(Box::new(UpgradeEngine {
                 at_submit: self.0,
                 pending: None,
+                error: self.1,
             }))
         }
     }
 
     async fn upgrade_app(at_submit: bool) -> Router {
-        let runner = Runner::new(Box::new(UpgradeBuilder(at_submit)));
+        decline_app(at_submit, upgrade_error).await
+    }
+
+    /// The retryable declines a structured-output head raises: a stage still
+    /// answering an earlier step (`Backend`), and a step a later stage failed
+    /// (`Backend` on gemma4, `BatchAborted` on ov-runtime).
+    fn still_answering_error() -> cascadia_engine::EngineError {
+        cascadia_engine::EngineError::Backend(
+            cascadia_grammar::STAGE_STILL_ANSWERING_MESSAGE.into(),
+        )
+    }
+    fn step_failed_error() -> cascadia_engine::EngineError {
+        cascadia_engine::EngineError::Backend(cascadia_grammar::STAGE_STEP_FAILED_MESSAGE.into())
+    }
+    fn step_failed_batch_error() -> cascadia_engine::EngineError {
+        cascadia_engine::EngineError::BatchAborted(format!(
+            "{} (downstream stage NACKed this generation; the pipeline link stays aligned)",
+            cascadia_grammar::STAGE_STEP_FAILED_MESSAGE
+        ))
+    }
+    /// The same declines as the real heads raise them: attributed to their
+    /// task (`EngineError::Task`, which reads "task <id>: backend error: …"),
+    /// so a failed task's reason carries both prefixes.
+    fn still_answering_task_error() -> cascadia_engine::EngineError {
+        still_answering_error().for_task("chatcmpl-1".into())
+    }
+    fn step_failed_task_error() -> cascadia_engine::EngineError {
+        step_failed_error().for_task("chatcmpl-1".into())
+    }
+    fn step_failed_batch_task_error() -> cascadia_engine::EngineError {
+        step_failed_batch_error().for_task("chatcmpl-1".into())
+    }
+    fn upgrade_task_error() -> cascadia_engine::EngineError {
+        upgrade_error().for_task("chatcmpl-1".into())
+    }
+    /// A packed head that fails its step on a non-`BatchAborted` decline
+    /// aborts the batch with "the packed step failed: …" around it.
+    fn still_answering_packed_error() -> cascadia_engine::EngineError {
+        cascadia_engine::EngineError::BatchAborted(format!(
+            "the packed step failed: {}",
+            still_answering_error()
+        ))
+    }
+    /// sparse-moe's unacknowledged masked step (`unconfirmed_step`): a cause
+    /// and a hedge before the upgrade constant.
+    fn sparse_moe_unconfirmed_text() -> String {
+        format!(
+            "structured output: the pipeline did not acknowledge the masked step (no \
+             reply within 30s); likely cause: {}",
+            cascadia_grammar::STAGE_UPGRADE_MESSAGE
+        )
+    }
+    fn sparse_moe_unconfirmed_error() -> cascadia_engine::EngineError {
+        cascadia_engine::EngineError::Backend(sparse_moe_unconfirmed_text())
+            .for_task("chatcmpl-1".into())
+    }
+    /// gemma4's upgrade refusal: "{why}; {upgrade}".
+    fn gemma4_upgrade_text() -> String {
+        format!(
+            "the reply to a structured-output step did not acknowledge the mask; {}",
+            cascadia_grammar::STAGE_UPGRADE_MESSAGE
+        )
+    }
+    fn gemma4_upgrade_error() -> cascadia_engine::EngineError {
+        cascadia_engine::EngineError::Backend(gemma4_upgrade_text()).for_task("chatcmpl-1".into())
+    }
+    /// A decline, and the exact text a client is told for it: the engine's
+    /// words with only the wrappers in front taken off.
+    type Decline = (fn() -> cascadia_engine::EngineError, fn() -> String);
+    const DECLINES: [Decline; 11] = [
+        (still_answering_error, || {
+            cascadia_grammar::STAGE_STILL_ANSWERING_MESSAGE.into()
+        }),
+        (step_failed_error, || {
+            cascadia_grammar::STAGE_STEP_FAILED_MESSAGE.into()
+        }),
+        (step_failed_batch_error, || {
+            format!(
+                "{} (downstream stage NACKed this generation; the pipeline link stays aligned)",
+                cascadia_grammar::STAGE_STEP_FAILED_MESSAGE
+            )
+        }),
+        (upgrade_error, || {
+            format!(
+                "{} (the mask-support probe got no acknowledged answer)",
+                cascadia_grammar::STAGE_UPGRADE_MESSAGE
+            )
+        }),
+        (still_answering_task_error, || {
+            cascadia_grammar::STAGE_STILL_ANSWERING_MESSAGE.into()
+        }),
+        (step_failed_task_error, || {
+            cascadia_grammar::STAGE_STEP_FAILED_MESSAGE.into()
+        }),
+        (step_failed_batch_task_error, || {
+            format!(
+                "{} (downstream stage NACKed this generation; the pipeline link stays aligned)",
+                cascadia_grammar::STAGE_STEP_FAILED_MESSAGE
+            )
+        }),
+        (upgrade_task_error, || {
+            format!(
+                "{} (the mask-support probe got no acknowledged answer)",
+                cascadia_grammar::STAGE_UPGRADE_MESSAGE
+            )
+        }),
+        (still_answering_packed_error, || {
+            cascadia_grammar::STAGE_STILL_ANSWERING_MESSAGE.into()
+        }),
+        (sparse_moe_unconfirmed_error, sparse_moe_unconfirmed_text),
+        (gemma4_upgrade_error, gemma4_upgrade_text),
+    ];
+
+    async fn decline_app(at_submit: bool, error: fn() -> cascadia_engine::EngineError) -> Router {
+        let runner = Runner::new(Box::new(UpgradeBuilder(at_submit, error)));
         runner
             .start(
                 PeerLayout::single_stage(),
@@ -7508,6 +7668,102 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A stage's decline (a stage still answering an earlier step, a step a
+    /// later stage failed, or an older stage) is a 503 whose error starts
+    /// with its constant, whatever wraps it ("task <id>: ", "backend error: ",
+    /// "batch aborted: "), whether the engine refused at submit or failed the
+    /// task: the text says retry, so the status must too.
+    #[tokio::test]
+    async fn a_retryable_decline_is_a_503_with_the_engines_words() {
+        for (error, words) in DECLINES {
+            let words = words();
+            for at_submit in [true, false] {
+                for uri in ["/v1/chat/completions", "/v1/completions"] {
+                    let payload = serde_json::json!({"model": "mock-model", "stream": false,
+                        "messages": [{"role": "user", "content": "hi"}], "prompt": "hi"});
+                    let resp = decline_app(at_submit, error)
+                        .await
+                        .oneshot(
+                            Request::builder()
+                                .method("POST")
+                                .uri(uri)
+                                .header("content-type", "application/json")
+                                .body(Body::from(payload.to_string()))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    let status = resp.status();
+                    let bytes = to_bytes(resp.into_body(), 65536).await.unwrap();
+                    let body: Value = serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(
+                        status,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "{at_submit} {uri}: {body}"
+                    );
+                    let e = body["error"].as_str().unwrap_or_default();
+                    assert_eq!(e, words, "{at_submit} {uri}: {body}");
+                }
+            }
+        }
+    }
+
+    /// The same declines on a stream that has started: the error event's
+    /// message starts with the engine's words, on every stream path.
+    #[tokio::test]
+    async fn a_streamed_retryable_decline_carries_the_engines_words() {
+        let tools = serde_json::json!([{"type": "function", "function": {"name": "x"}}]);
+        let msgs = serde_json::json!([{"role": "user", "content": "hi"}]);
+        let cases = [
+            (
+                "/v1/chat/completions",
+                serde_json::json!({"model": "mock-model", "stream": true, "messages": msgs}),
+            ),
+            (
+                "/v1/completions",
+                serde_json::json!({"model": "mock-model", "stream": true, "prompt": "hi"}),
+            ),
+            (
+                "/v1/chat/completions",
+                serde_json::json!({"model": "mock-model", "stream": true, "messages": msgs,
+                    "tool_choice": "auto", "tools": tools}),
+            ),
+        ];
+        for (error, words) in DECLINES {
+            let words = words();
+            for (uri, payload) in &cases {
+                let body = post_stream(decline_app(false, error).await, uri, payload.clone()).await;
+                let event: Value = body
+                    .lines()
+                    .filter_map(|l| l.strip_prefix("data: "))
+                    .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+                    .find(|v| v["object"] == "error")
+                    .unwrap_or_else(|| panic!("{uri} {payload}: no error event: {body}"));
+                let e = event["error"]["message"].as_str().unwrap_or_default();
+                assert_eq!(e, words, "{uri} {payload}: {body}");
+                assert_eq!(event["error"]["type"], "engine_error", "{body}");
+            }
+        }
+    }
+
+    /// A decline inside another failure keeps that failure's words: the
+    /// runner's "engine wedged …" text, which it sends to a healthy stream
+    /// when the engine keeps failing another task with a decline, reaches the
+    /// client whole (a 503, since a decline is in it).
+    #[tokio::test]
+    async fn a_decline_inside_another_failure_keeps_its_words() {
+        let wedged = format!(
+            "engine wedged re-failing task chatcmpl-9 for 8 consecutive steps: {}",
+            still_answering_task_error()
+        );
+        assert_eq!(client_reason(&wedged), wedged);
+        let resp = failed_task_response("chatcmpl-1", &wedged, false);
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let bytes = to_bytes(resp.into_body(), 65536).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"], wedged.as_str(), "{body}");
     }
 
     /// The same refusal on a stream that has started: the error event's
@@ -10136,7 +10392,23 @@ level={{ effort_map[eff] }}";
             cascadia_grammar::STAGE_UPGRADE_MESSAGE
         )));
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        // The retryable declines, however the engine raised them.
+        for (error, _) in DECLINES {
+            assert_eq!(
+                engine_error_response(error()).status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{}",
+                error()
+            );
+            let attributed = error().for_task("t1".into());
+            assert_eq!(
+                engine_error_response(attributed).status(),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+        }
         let resp = engine_error_response(cascadia_engine::EngineError::Backend("boom".into()));
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let resp = engine_error_response(cascadia_engine::EngineError::BatchAborted("x".into()));
         assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 
