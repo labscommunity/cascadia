@@ -969,6 +969,23 @@ fn final_chunk(
     }
 }
 
+/// The streamed, non-final chunk for decoded token `next` of task `t` (already
+/// pushed onto `generated`).
+fn decode_token_chunk(task_id: TaskId, next: i32, delta: String, t: &ActiveTask) -> Chunk {
+    // Explicit count: a token whose text lands in the next chunk (BPE
+    // splitting a glyph) would otherwise count 0 via the non-empty fallback.
+    let chunk = Chunk::token(task_id, next as i64, delta)
+        .with_n_tokens(1)
+        .with_token_ids(vec![next as i64]);
+    // The first new token carries the prompt count too, as the final
+    // chunk does, so a consumer that stops early has it.
+    if t.generated.len() == t.resume_seed_len + 1 {
+        chunk.with_prompt_tokens(t.prompt_ids.len() as u32)
+    } else {
+        chunk
+    }
+}
+
 pub struct Gemma4Engine {
     spec: ShardSpec,
     /// Count of layers whose own KV lives entirely in stage_0 and is SHARED by later stages
@@ -1812,18 +1829,7 @@ impl Gemma4Engine {
                 is_eos,
             )
         } else {
-            // Explicit count: a token whose text lands in the next chunk (BPE
-            // splitting a glyph) would otherwise count 0 via the non-empty fallback.
-            let chunk = Chunk::token(task_id.clone(), next_token as i64, delta)
-                .with_n_tokens(1)
-                .with_token_ids(vec![next_token as i64]);
-            // The first new token carries the prompt count too, as the final
-            // chunk does, so a consumer that stops early has it.
-            if active.generated.len() == active.resume_seed_len + 1 {
-                chunk.with_prompt_tokens(active.prompt_ids.len() as u32)
-            } else {
-                chunk
-            }
+            decode_token_chunk(task_id.clone(), next_token, delta, active)
         };
 
         if is_final {
@@ -3524,6 +3530,38 @@ mod tests {
         let c = final_chunk("t1".to_string(), 106, String::new(), 93, true);
         assert_eq!(c.n_tokens, Some(1));
         assert_eq!(c.token_count(), 1);
+    }
+
+    /// The prompt count rides the first NEW token (past a resume seed), and
+    /// only that one, so an answer cut before its final chunk still has it.
+    #[test]
+    fn first_decoded_token_carries_the_prompt_count() {
+        let mut t = ActiveTask {
+            task: GenerationTask::new("t1", "hello"),
+            prompt_ids: vec![1, 2, 3],
+            generated: vec![9, 5],
+            last_text: String::new(),
+            prefilled: true,
+            last_token: 5,
+            resume_seed_len: 1,
+            kv_seq: 0,
+            warm_prefix: 0,
+            started: std::time::Instant::now(),
+            t_alpha_compute: std::time::Duration::ZERO,
+            t_wire: std::time::Duration::ZERO,
+        };
+        let c = decode_token_chunk("t1".into(), 5, String::new(), &t);
+        assert_eq!(c.prompt_tokens, Some(3));
+        assert_eq!(c.token_ids, vec![5]);
+        assert_eq!(c.token_count(), 1);
+        assert!(!c.is_final);
+        t.generated.push(6);
+        let c = decode_token_chunk("t1".into(), 6, "y".into(), &t);
+        assert_eq!(c.prompt_tokens, None);
+        t.resume_seed_len = 0;
+        t.generated = vec![5];
+        let c = decode_token_chunk("t1".into(), 5, "x".into(), &t);
+        assert_eq!(c.prompt_tokens, Some(3));
     }
 
     /// `[kvh, ctx, hd]` f32 tensor whose every value names its (seed, head,

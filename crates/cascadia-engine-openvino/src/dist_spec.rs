@@ -1622,6 +1622,27 @@ struct ActiveSpec {
     initialized: bool,
 }
 
+/// The non-final chunk for `active`'s first sampled token.
+fn first_token_chunk(token: i64, text: String, active: &ActiveSpec) -> Chunk {
+    Chunk {
+        task_id: active.task.task_id.clone(),
+        token_id: token,
+        text,
+        is_final: false,
+        logprobs: None,
+        n_tokens: Some(1),
+        // The first chunk carries the prompt count (as sent,
+        // resume ids included), as the final one does.
+        prompt_tokens: Some(active.prompt_tokens),
+        completion_tokens: None,
+        error: None,
+        token_ids: Vec::new(),
+        decision_logits: None,
+        warm_prefix: None,
+        finish_reason: None,
+    }
+}
+
 pub struct OvDistSpecEngine {
     target: DistributedMaskedReq,
     draft: MaskedReq,
@@ -1804,26 +1825,7 @@ impl Engine for OvDistSpecEngine {
             if finished {
                 self.finish_task(task_id.clone(), new_text, 1)
             } else {
-                vec![(
-                    task_id,
-                    Chunk {
-                        task_id: active.task.task_id.clone(),
-                        token_id: first_new,
-                        text: new_text,
-                        is_final: false,
-                        logprobs: None,
-                        n_tokens: Some(1),
-                        // The first chunk carries the prompt count (as sent,
-                        // resume ids included), as the final one does.
-                        prompt_tokens: Some(active.prompt_tokens),
-                        completion_tokens: None,
-                        error: None,
-                        token_ids: Vec::new(),
-                        decision_logits: None,
-                        warm_prefix: None,
-                        finish_reason: None,
-                    },
-                )]
+                vec![(task_id, first_token_chunk(first_new, new_text, active))]
             }
         } else {
             // Subsequent steps: do one full spec round.
@@ -3614,6 +3616,30 @@ mod tests {
         assert_eq!(spec_finish_reason(Some(2), &eos, 3, 4), Stop);
         assert_eq!(spec_finish_reason(Some(2), &eos, 4, 4), Stop);
         assert_eq!(spec_finish_reason(None, &eos, 0, 4), Stop);
+    }
+
+    /// The prompt count rides the first chunk, so an answer cut before its
+    /// final chunk still has it.
+    #[test]
+    fn first_chunk_carries_the_prompt_count() {
+        let active = ActiveSpec {
+            task: GenerationTask::new("t", "hello"),
+            #[cfg(feature = "kv_coord")]
+            prompt_ids: vec![1, 2, 3],
+            prompt_tokens: 3,
+            out: vec![5],
+            resume_seed_len: 0,
+            emitted: Vec::new(),
+            prev_correction: 5,
+            d_last_logit: Vec::new(),
+            stats: SpecDecodeStats::default(),
+            initialized: true,
+        };
+        let c = first_token_chunk(5, String::new(), &active);
+        assert_eq!(c.prompt_tokens, Some(3));
+        assert_eq!(c.token_id, 5);
+        assert_eq!(c.token_count(), 1);
+        assert!(!c.is_final);
     }
 
     /// `decode_delta` used to remember a byte LENGTH and slice `full[len..]`.

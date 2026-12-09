@@ -3245,16 +3245,7 @@ impl OvRuntimeEngine {
         }
 
         if !is_final {
-            // Explicit count for the same reason: a token whose text lands in
-            // the next chunk (BPE splitting a glyph) would otherwise count 0.
-            let mut chunk = Chunk::token(task_id.clone(), token as i64, delta)
-                .with_n_tokens(1)
-                .with_token_ids(vec![token as i64]);
-            // The prompt count rides the first token too, so a consumer that
-            // stops early still has it; the final chunk repeats it.
-            if t.generated.len() == 1 {
-                chunk = chunk.with_prompt_tokens(t.prompt_ids.len() as u32);
-            }
+            let chunk = packed_token_chunk(task_id.clone(), token, delta, t);
             return Ok(Some((task_id, chunk)));
         }
         let n_tokens = t.generated.len() as u32;
@@ -6153,6 +6144,29 @@ impl Builder for OvRuntimeBuilder {
     }
 }
 
+/// The non-final chunk the packed path streams for decoded token `token` of
+/// slot `t` (already pushed onto `generated`).
+fn packed_token_chunk(
+    task_id: TaskId,
+    token: i32,
+    delta: String,
+    t: &crate::packed_exec::PackedSlot,
+) -> Chunk {
+    // Explicit count for the same reason as on the final chunk: a token whose
+    // text lands in the next chunk (BPE splitting a glyph) would otherwise
+    // count 0.
+    let chunk = Chunk::token(task_id, token as i64, delta)
+        .with_n_tokens(1)
+        .with_token_ids(vec![token as i64]);
+    // The prompt count rides the first token too, so a consumer that
+    // stops early still has it; the final chunk repeats it.
+    if t.generated.len() == 1 {
+        chunk.with_prompt_tokens(t.prompt_ids.len() as u32)
+    } else {
+        chunk
+    }
+}
+
 /// The chunk the single-task path streams for one decoded token: final at
 /// the stop conditions, carrying the prompt count on the first new token and
 /// on the final one. `n_tokens` is this chunk's one token, set explicitly so
@@ -6226,6 +6240,30 @@ mod tests {
         assert_eq!(chunks[1].prompt_tokens, None);
         assert_eq!(chunks[2].prompt_tokens, Some(7));
         assert!(chunks[2].is_final);
+    }
+
+    /// The prompt count rides a packed slot's first token, and only that one,
+    /// so an answer cut before its final chunk still has it.
+    #[test]
+    fn packed_first_token_carries_the_prompt_count() {
+        let mut t = crate::packed_exec::PackedSlot {
+            task: GenerationTask::new("t", "hello"),
+            prompt_ids: vec![1, 2, 3],
+            prompt_fed: 3,
+            generated: vec![5],
+            emitted: Vec::new(),
+            last_token: 5,
+            started: std::time::Instant::now(),
+            t_prefill: std::time::Duration::ZERO,
+        };
+        let c = packed_token_chunk("t".into(), 5, String::new(), &t);
+        assert_eq!(c.prompt_tokens, Some(3));
+        assert_eq!(c.token_ids, vec![5]);
+        assert_eq!(c.token_count(), 1);
+        assert!(!c.is_final);
+        t.generated.push(6);
+        let c = packed_token_chunk("t".into(), 6, "y".into(), &t);
+        assert_eq!(c.prompt_tokens, None);
     }
 
     /// The final chunk says why the answer ended: EOS is `stop`, reaching
