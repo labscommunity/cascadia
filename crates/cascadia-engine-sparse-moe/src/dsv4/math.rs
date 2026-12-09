@@ -10,8 +10,6 @@
 //! - everything accumulates in f32 and rounds to bf16 at the same points the
 //!   bf16 reference does.
 
-use half::bf16;
-
 /// Per-section decode profiler, gated by the `DSV4_PROFILE` env var. When the
 /// var is unset `add`/`dump` are no-ops (only a cheap cached-bool check and an
 /// unused `Instant`), so it is safe to leave wired into the hot path in
@@ -93,9 +91,25 @@ pub mod prof {
 }
 
 /// Round an f32 to the nearest bf16 value, returned as f32 (RNE).
+///
+/// Bit-identical to `half::bf16::from_f32(v).to_f32()` for every f32 input,
+/// NaN payloads included (a NaN keeps its top 16 bits and gets the quiet bit
+/// 0x0040 set, as half does); `to_bf16_matches_half_for_every_f32` checks all
+/// 2^32 bit patterns. half decides "round up?" with a data-dependent branch on
+/// bit 15, which mispredicts about half the time on real activations; here
+/// round-to-nearest-even is plain integer arithmetic (add 0x7FFF plus the
+/// lowest kept bit, then truncate) and the NaN case is a select, so the
+/// compiler emits no branch and the batched GEMM store loop stays cheap.
 #[inline]
 pub fn to_bf16(v: f32) -> f32 {
-    bf16::from_f32(v).to_f32()
+    let x = v.to_bits();
+    let rounded = x.wrapping_add(0x7FFF + ((x >> 16) & 1)) & 0xFFFF_0000;
+    let nan = ((x >> 16) | 0x40) << 16;
+    f32::from_bits(if x & 0x7FFF_FFFF > 0x7F80_0000 {
+        nan
+    } else {
+        rounded
+    })
 }
 
 /// In-place bf16 rounding of a whole buffer.
@@ -574,6 +588,7 @@ unsafe fn bf16_rows_avx2<const ROWS: usize>(w: &[u16], x: &[f32], y: &mut [f32])
 #[cfg(all(test, target_arch = "x86_64"))]
 mod bf16_tiled_tests {
     use super::*;
+    use half::bf16;
 
     #[test]
     fn tiled_rows_preserve_production_dot_bits_including_tails() {
@@ -614,6 +629,33 @@ mod bf16_tiled_tests {
                     );
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        ignore = "walks all 2^32 f32 bit patterns; run with --release"
+    )]
+    fn to_bf16_matches_half_for_every_f32() {
+        use rayon::prelude::*;
+        const CHUNK: u64 = 1 << 20;
+        let first_mismatch = (0..(1u64 << 32) / CHUNK)
+            .into_par_iter()
+            .filter_map(|c| {
+                (c * CHUNK..(c + 1) * CHUNK).map(|x| x as u32).find(|&x| {
+                    let v = f32::from_bits(x);
+                    to_bf16(v).to_bits() != half::bf16::from_f32(v).to_f32().to_bits()
+                })
+            })
+            .min();
+        if let Some(x) = first_mismatch {
+            panic!("to_bf16 differs from half for f32 bits {x:#010x} (first mismatch)");
         }
     }
 }
