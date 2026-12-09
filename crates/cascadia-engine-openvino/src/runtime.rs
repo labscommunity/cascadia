@@ -7330,6 +7330,58 @@ mod tests {
         tail.await.unwrap();
     }
 
+    /// A CAPTURE ack that never comes, then a matching token: the token clears the owed queue, so the
+    /// next CAPTUREs read their own acks rather than skip them as "late".
+    #[cfg(feature = "kv_coord")]
+    #[tokio::test]
+    async fn a_matching_token_clears_the_owed_acks_for_the_next_captures() {
+        let (client, mut tail) = loopback().await;
+        let downstream = Arc::new(tokio::sync::Mutex::new(client));
+        let owed = OwedAcks::default();
+        let (done, finished) = tokio::sync::oneshot::channel::<()>();
+        let tail = tokio::spawn(async move {
+            // The tail rejects the first CAPTURE and sends nothing back.
+            let (capture, _) = tail.recv().await.unwrap();
+            assert_eq!(capture.data.first(), Some(&OPCODE_CAPTURE));
+            for _ in 0..2 {
+                let (lead, _) = tail.recv().await.unwrap();
+                let (seq, _) = decode_wire_lead(&lead, false).unwrap();
+                let _hidden = tail.recv().await.unwrap();
+                tail.send(&encode_token_with_seq(42, seq)).await.unwrap();
+                let (capture, _) = tail.recv().await.unwrap();
+                assert_eq!(capture.data.first(), Some(&OPCODE_CAPTURE));
+                let ack = WireTensor::new(WireDType::I8, [1, 1, 1], vec![OPCODE_CAPTURE_ACK]);
+                tail.send(&ack).await.unwrap();
+            }
+            // Keep the link open, so a skipped ack shows as a timeout.
+            let _ = finished.await;
+        });
+
+        let capture = WireTensor::new(WireDType::I8, [1, 1, 1], vec![OPCODE_CAPTURE]);
+        capture_exchange(&downstream, &capture, Duration::from_millis(50), &owed)
+            .await
+            .unwrap_err();
+        assert_eq!(owed_now(&owed), [OPCODE_CAPTURE_ACK]);
+
+        for seq in 1..=2 {
+            let hid = WireTensor::new(WireDType::F16, [1, 1, 2], vec![1, 2, 3, 4]);
+            send_hidden_frames(&downstream, seq, None, hid)
+                .await
+                .unwrap();
+            let tok = recv_token_seq_checked(&downstream, seq, false, &owed)
+                .await
+                .map_err(TokenWaitFailure::into_error)
+                .unwrap();
+            assert_eq!(tok, 42);
+            capture_exchange(&downstream, &capture, Duration::from_secs(2), &owed)
+                .await
+                .expect("the CAPTURE must read its own ack");
+            assert!(owed_now(&owed).is_empty());
+        }
+        let _ = done.send(());
+        tail.await.unwrap();
+    }
+
     /// A left-over RESTORE ack and ABORT ack (owed [4, 6]) ahead of a new RESTORE's ack: both are
     /// skipped in order and the new RESTORE reads its own verdict.
     #[cfg(feature = "kv_coord")]
