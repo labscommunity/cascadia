@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <new>
 #include <optional>
@@ -413,13 +414,17 @@ int32_t cascadia_debug_property_int64_kind(
 
 // ===================== LLMPipeline (genai) =====================
 
-// GenAI 2026.4.1 asserts `!m_scheduler->get_config().enable_prefix_caching` inside its
-// draft-model (speculative) and prompt-lookup continuous-batching implementations, while the
-// LLMPipeline's default SchedulerConfig has prefix caching ON — so the SECOND request with the
-// same prompt (a prefix-cache hit) died on that Check. Those pipeline kinds get an explicit
-// SchedulerConfig with prefix caching off (dynamic_split_fuse / cache_size at their defaults).
+// A `scheduler_config` property replaces GenAI's whole latency-oriented default
+// (max_num_batched_tokens = SIZE_MAX, enable_prefix_caching = true). A bare SchedulerConfig has
+// max_num_batched_tokens = 256, which cuts a long prefill into 256-token steps, so set the
+// unlimited value again. The draft pipeline copies this config.
+// Prefix caching is off because GenAI's draft-model and prompt-lookup pipelines assert
+// `!enable_prefix_caching` for a model with a linear-attention cache (Qwen3.5/3.6) when a request
+// has candidate tokens, and the pipeline then fails for good. 2026.5 relaxes the assertion for
+// greedy requests only.
 static ov::genai::SchedulerConfig speculative_scheduler_config() {
     ov::genai::SchedulerConfig sched;
+    sched.max_num_batched_tokens = std::numeric_limits<size_t>::max();
     sched.enable_prefix_caching = false;
     return sched;
 }
@@ -507,7 +512,7 @@ int32_t cascadia_pipeline_create_vlm(
         auto props = collect_properties(properties_kv, properties_count);
         if (enable_prompt_lookup) {
             props[ov::genai::prompt_lookup.name()] = true;
-            // Same GenAI 2026.4.1 assertion as the LLM path: prompt lookup refuses prefix caching.
+            // Same GenAI assertion as the LLM path.
             props[ov::genai::scheduler_config.name()] = speculative_scheduler_config();
         }
         auto vlm = std::make_unique<ov::genai::VLMPipeline>(
