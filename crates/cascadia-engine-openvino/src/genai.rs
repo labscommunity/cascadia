@@ -10,7 +10,9 @@
 //!
 //! Token counting uses the LlmPipeline tokenizer (per the c57 lesson —
 //! `perf_metrics` defaults to `max_new_tokens` when EOS fires early on
-//! short greedy decodes, which inflates reported tok/s).
+//! short greedy decodes, which inflates reported tok/s). Only the finish
+//! reason uses the pipeline's count: from GenAI 2026.2 it is the sum of the
+//! tokens each iteration sampled, EOS included (see `stateful_finish`).
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -585,6 +587,26 @@ fn stateful_max_new(max_new: u32, prompt_tokens: Option<u32>, window: Option<u32
     }
 }
 
+/// Why one stateful `generate()` call ended: at its token limit (`length`) or
+/// before it (`stop`). `generated` is the pipeline's own count, 0 when it
+/// reports none; `text_tokens` is the decoded text encoded again. The text of
+/// a cut answer can encode to fewer tokens than were made, so the pipeline's
+/// count decides when it is known. The static NPU pipeline leaves its first
+/// token out of that count, so one short of the limit is also `length` when
+/// the text fills the limit.
+fn stateful_finish(max_new: u32, generated: u32, text_tokens: Option<u32>) -> FinishReason {
+    let text_at_limit = text_tokens.is_some_and(|n| n >= max_new);
+    let at_limit = match generated {
+        0 => text_at_limit,
+        n => n >= max_new || (n + 1 == max_new && text_at_limit),
+    };
+    if at_limit {
+        FinishReason::Length
+    } else {
+        FinishReason::Stop
+    }
+}
+
 pub struct OvGenaiEngine {
     pipe: LlmPipeline,
     speculative_k: u32,
@@ -670,7 +692,7 @@ impl Engine for OvGenaiEngine {
         };
         let prompt_tokens = self.pipe.count_tokens(&task.prompt);
         // The pipeline does not stop at the window itself; capped here, the
-        // `tokens >= max_new` inference below reports `length` there.
+        // inference below (`stateful_finish`) reports `length` there.
         let max_new = stateful_max_new(max_new, prompt_tokens, self.context_window);
         let cfg = self.gen_config(
             max_new,
@@ -702,10 +724,8 @@ impl Engine for OvGenaiEngine {
             text = stripped.trim_start().to_string();
         }
         // Prefer tokenizer-based count; fall back to perf_metrics value.
-        let tokens = self
-            .pipe
-            .count_tokens(&text)
-            .unwrap_or(result.generated_tokens);
+        let text_tokens = self.pipe.count_tokens(&text);
+        let tokens = text_tokens.unwrap_or(result.generated_tokens);
         let tok_s = if elapsed > 0.0 {
             tokens as f64 / elapsed
         } else {
@@ -731,11 +751,7 @@ impl Engine for OvGenaiEngine {
         // so infer — reaching the token cap is `length`, anything short of it
         // (EOS / stop) is `stop`. Exact for the common case; an EOS landing
         // exactly at the cap reports `length` (OpenAI is also ambiguous here).
-        let finish = if tokens >= max_new {
-            FinishReason::Length
-        } else {
-            FinishReason::Stop
-        };
+        let finish = stateful_finish(max_new, result.generated_tokens, text_tokens);
         let mut chunk = Chunk::final_marker(task.task_id.clone(), text)
             .with_n_tokens(tokens)
             .with_finish_reason(finish);
@@ -1433,6 +1449,36 @@ mod tests {
                 stateful_max_new(max_new, prompt, window),
                 want,
                 "max_new {max_new}, prompt {prompt:?}, window {window:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn stateful_finish_follows_the_pipeline_count() {
+        use FinishReason::{Length, Stop};
+        // (max_new, generated, text_tokens) -> reason
+        for (max_new, generated, text, want) in [
+            // Cut at the limit, but the text encodes to fewer tokens.
+            (3096, 3096, Some(3090), Length),
+            (3096, 3096, Some(3096), Length),
+            (3096, 3096, None, Length),
+            // A model stop, the EOS counted by the pipeline only.
+            (3096, 12, Some(11), Stop),
+            (3096, 3095, Some(3094), Stop),
+            // A model stop whose text encodes to more tokens than were made.
+            (3096, 3000, Some(3100), Stop),
+            // The static NPU pipeline does not count its first token.
+            (3096, 3095, Some(3096), Length),
+            // No pipeline count: the text decides.
+            (3096, 0, Some(3096), Length),
+            (3096, 0, Some(11), Stop),
+            (1, 0, Some(1), Length),
+            (3096, 0, None, Stop),
+        ] {
+            assert_eq!(
+                stateful_finish(max_new, generated, text),
+                want,
+                "max_new {max_new}, generated {generated}, text {text:?}"
             );
         }
     }
