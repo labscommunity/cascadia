@@ -53,3 +53,41 @@ def test_tokenizer_src_finds_tokenizer_json(tmp_path, where):
     (tmp_path / where / "tokenizer.json").write_text("{}")
     expected = tmp_path / "tokenizer-compat" if where != "." else tmp_path
     assert export_qwen4._tokenizer_src(tmp_path) == expected
+
+
+def test_generation_config_is_copied_from_the_model_dir(tmp_path, monkeypatch):
+    # The server reads its default temperature / top_p from the export's file.
+    model_dir = tmp_path / "ckpt"
+    compat = model_dir / "tokenizer-compat"
+    compat.mkdir(parents=True)
+    sizes = dict.fromkeys(
+        (
+            "hidden_size vocab_size linear_num_key_heads linear_key_head_dim "
+            "linear_num_value_heads linear_value_head_dim num_attention_heads "
+            "num_key_value_heads head_dim indexer_n_heads indexer_head_dim indexer_budget "
+            "num_experts num_experts_per_tok moe_intermediate_size "
+            "shared_expert_intermediate_size"
+        ).split(),
+        1,
+    )
+    (model_dir / "config.json").write_text(
+        json.dumps({"num_hidden_layers": 1, "layer_types": ["linear_attention"], **sizes})
+    )
+    (compat / "tokenizer.json").write_text("{}")
+    (compat / "generation_config.json").write_text('{"temperature": 0.1}')
+    gen_cfg = '{"eos_token_id": [7, 8], "temperature": 0.6, "top_p": 0.95}'
+    (model_dir / "generation_config.json").write_text(gen_cfg)
+
+    class ReachedWeights(Exception):
+        pass
+
+    def no_weights(*_args, **_kwargs):
+        raise ReachedWeights
+
+    # The side files are written before the first weight is read; stop there.
+    monkeypatch.setattr(export_qwen4, "_ShardPool", no_weights)
+    out_dir = tmp_path / "out"
+    with pytest.raises(ReachedWeights):
+        _export(model_dir, out_dir)
+    assert json.loads((out_dir / "manifest.json").read_text())["eos_token_ids"] == [7, 8]
+    assert (out_dir / "generation_config.json").read_text() == gen_cfg

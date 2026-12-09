@@ -865,6 +865,9 @@ def export_hf_model(
             src = model_dir / fname
         if src.exists():
             shutil.copy2(src, out_dir / fname)
+    # The server reads its default temperature / top_p from this file.
+    if gen_cfg_path.exists():
+        shutil.copy2(gen_cfg_path, out_dir / "generation_config.json")
 
     pool = _ShardPool(model_dir, max_open=4)
     try:
