@@ -238,4 +238,4 @@ Intel's INF installs the second one at 57; the Intel Graphics Software "Shared G
 reg add "HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers\MemoryManager" /v SystemPartitionCommitLimitPercentage /t REG_DWORD /d 85 /f
 ```
 
-`cascadia doctor` reports the result: per GPU it prints the WDDM shared segment and per-process budget next to OpenVINO's `GPU_DEVICE_TOTAL_MEM_SIZE`, and warns (`⚠ GPU memory — OpenVINO total … exceeds the WDDM per-process budget …`) with the registry value above when the two disagree. `cascadia profile-stages` places against the smaller of the two numbers on Windows, so a placement never assumes more GPU residency than the budget allows.
+`cascadia doctor` reports the result: per GPU it prints the WDDM shared segment and per-process budget next to OpenVINO's `GPU_DEVICE_TOTAL_MEM_SIZE`, and warns (`⚠ GPU memory — OpenVINO total … exceeds the WDDM per-process budget …`) when the OpenVINO total is larger. For an integrated GPU the warning also names the registry value above. `cascadia profile-stages` places against the smaller of the two numbers on Windows, so a placement never assumes more GPU residency than the budget allows.

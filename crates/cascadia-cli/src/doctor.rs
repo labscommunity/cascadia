@@ -535,10 +535,20 @@ fn check_gpu_budget(r: &mut Report, ov_gpu_totals: &[(String, u64)]) {
             ),
         );
     }
-    let Some(budget) = wddm::largest_budget(&budgets) else {
-        return;
-    };
     for (dev, total) in ov_gpu_totals {
+        let luid = cascadia_ov_genai_shim::device_property(dev, "DEVICE_LUID").ok();
+        let adapter = match wddm::budget_for_device(&budgets, luid.as_deref()) {
+            Ok(a) => a,
+            Err(reason) => {
+                r.line(
+                    Level::Info,
+                    &format!("{dev} memory"),
+                    &format!("WDDM budget unknown: {reason}"),
+                );
+                continue;
+            }
+        };
+        let budget = adapter.budget_bytes;
         if *total > budget {
             r.line(
                 Level::Warn,
@@ -549,6 +559,10 @@ fn check_gpu_budget(r: &mut Report, ov_gpu_totals: &[(String, u64)]) {
                     gib(budget)
                 ),
             );
+            // The registry value sets the limit of shared system memory, not of VRAM.
+            if !adapter.is_integrated() {
+                continue;
+            }
             r.note("GPU_DEVICE_TOTAL_MEM_SIZE follows the Intel driver's GMM pinning limit, but residency");
             r.note("is capped by dxgkrnl's per-process budget: a stage sized to the OpenVINO number pages");
             r.note("(measured 17x slower decode). Raise the budget (DWORD, percent of RAM; Intel's INF");

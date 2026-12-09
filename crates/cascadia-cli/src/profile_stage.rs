@@ -387,9 +387,17 @@ mod openvino_impl {
         if !device.to_ascii_uppercase().starts_with("GPU") {
             return ov_total;
         }
-        let budget = crate::wddm::query_gpu_budgets()
-            .ok()
-            .and_then(|b| crate::wddm::largest_budget(&b));
+        let luid = shim::device_property(device, "DEVICE_LUID").ok();
+        let budget = crate::wddm::query_gpu_budgets().ok().and_then(|budgets| {
+            match crate::wddm::budget_for_device(&budgets, luid.as_deref()) {
+                Ok(adapter) => Some(adapter.budget_bytes),
+                Err(reason) => {
+                    warn!(device, ov_total_bytes = ov_total, %reason,
+                        "WDDM budget of the device is unknown; using the OpenVINO total");
+                    None
+                }
+            }
+        });
         let capped = crate::wddm::gpu_budget_cap(ov_total, budget);
         if capped < ov_total {
             warn!(
@@ -397,7 +405,7 @@ mod openvino_impl {
                 ov_total_bytes = ov_total,
                 wddm_budget_bytes = budget.unwrap_or(0),
                 "GPU_DEVICE_TOTAL_MEM_SIZE exceeds the WDDM per-process budget; placing against \
-                 the budget (`cascadia doctor` prints the registry fix)"
+                 the budget (see `cascadia doctor`)"
             );
         }
         capped

@@ -127,6 +127,8 @@ extern "system" {
 pub struct GpuBudget {
     /// Adapter LUID as `hhhhhhhh-llllllll`, for telling two adapters apart in a report.
     pub luid: String,
+    /// The same LUID in the format of OpenVINO's `DEVICE_LUID` property.
+    pub openvino_luid: String,
     /// Shared system memory segment (what dxdiag calls "Shared Memory").
     pub shared_system_bytes: u64,
     /// Dedicated video memory (0 on an iGPU, VRAM on a dGPU).
@@ -136,6 +138,26 @@ pub struct GpuBudget {
     pub budget_bytes: u64,
     /// The calling process' current LOCAL usage.
     pub current_usage_bytes: u64,
+}
+
+impl GpuBudget {
+    /// True for an integrated GPU: it has a shared segment and less than 1 GiB of dedicated
+    /// memory. The limit allows for a small firmware carve-out. Discrete GPUs have more.
+    /// `SystemPartitionCommitLimitPercentage` raises the budget of these adapters only.
+    pub fn is_integrated(&self) -> bool {
+        self.shared_system_bytes > 0 && self.dedicated_video_bytes < 1 << 30
+    }
+}
+
+/// OpenVINO's `DEVICE_LUID` format: the 8 bytes of the `LUID` in memory order, as hex digits.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn openvino_luid(luid: Luid) -> String {
+    let low = luid.low_part.to_le_bytes();
+    let high = luid.high_part.to_le_bytes();
+    low.iter()
+        .chain(&high)
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// Every hardware (non-software) display adapter's segment sizes and the calling process'
@@ -205,6 +227,7 @@ pub fn query_gpu_budgets() -> Result<Vec<GpuBudget>, String> {
                             "{:08x}-{:08x}",
                             a.adapter_luid.high_part as u32, a.adapter_luid.low_part
                         ),
+                        openvino_luid: openvino_luid(a.adapter_luid),
                         shared_system_bytes: seg.shared_system_memory_size,
                         dedicated_video_bytes: seg.dedicated_video_memory_size,
                         budget_bytes: v.budget,
@@ -221,15 +244,35 @@ pub fn query_gpu_budgets() -> Result<Vec<GpuBudget>, String> {
     }
 }
 
-/// The largest reported per-process budget across adapters (an AI PC has one iGPU; with a dGPU
-/// beside it the bigger budget is the one a large stage would be placed under). `None` when no
-/// adapter reported a non-zero budget.
-pub fn largest_budget(budgets: &[GpuBudget]) -> Option<u64> {
-    budgets
-        .iter()
-        .map(|b| b.budget_bytes)
-        .filter(|&b| b > 0)
-        .max()
+/// The adapter whose budget applies to one OpenVINO GPU. `device_luid` is the device's
+/// `DEVICE_LUID` property. `None` or all zeros means that OpenVINO does not know the LUID.
+///
+/// The adapter with the same LUID is used. If there is none, the only adapter that reported a
+/// budget is used. Otherwise the budget is unknown, and `Err` gives the reason. The adapter in
+/// `Ok` always has a non-zero budget.
+pub fn budget_for_device<'a>(
+    budgets: &'a [GpuBudget],
+    device_luid: Option<&str>,
+) -> Result<&'a GpuBudget, String> {
+    let luid = device_luid
+        .map(str::trim)
+        .filter(|l| l.bytes().any(|c| c != b'0'));
+    if let Some(b) = budgets.iter().find(|b| Some(&*b.openvino_luid) == luid) {
+        if b.budget_bytes == 0 {
+            return Err(format!("adapter {} reported no WDDM budget", b.luid));
+        }
+        return Ok(b);
+    }
+    let reported: Vec<&GpuBudget> = budgets.iter().filter(|b| b.budget_bytes > 0).collect();
+    match reported[..] {
+        [only] => Ok(only),
+        _ => Err(format!(
+            "could not match the device to a WDDM adapter (DEVICE_LUID {}, {} adapters with a \
+             budget)",
+            luid.unwrap_or("unknown"),
+            reported.len()
+        )),
+    }
 }
 
 /// Placement budget for a GPU: OpenVINO's `GPU_DEVICE_TOTAL_MEM_SIZE` capped at the WDDM
@@ -302,14 +345,32 @@ mod tests {
         assert_eq!(offset_of!(QueryVideoMemoryInfo, physical_adapter_index), 48);
     }
 
-    fn budget(bytes: u64) -> GpuBudget {
+    const GIB: u64 = 1 << 30;
+
+    fn adapter(low_part: u32, dedicated: u64, budget: u64) -> GpuBudget {
         GpuBudget {
-            luid: "0-1".into(),
-            shared_system_bytes: 0,
-            dedicated_video_bytes: 0,
-            budget_bytes: bytes,
+            luid: format!("{:08x}-{low_part:08x}", 0),
+            openvino_luid: openvino_luid(Luid {
+                low_part,
+                high_part: 0,
+            }),
+            shared_system_bytes: 18 * GIB,
+            dedicated_video_bytes: dedicated,
+            budget_bytes: budget,
             current_usage_bytes: 0,
         }
+    }
+
+    const IGPU_LUID: &str = "b3a2010000000000";
+    const DGPU_LUID: &str = "c4b3020000000000";
+    const ZERO_LUID: &str = "0000000000000000";
+
+    fn igpu() -> GpuBudget {
+        adapter(0x0001_a2b3, 128 << 20, 17 * GIB)
+    }
+
+    fn dgpu() -> GpuBudget {
+        adapter(0x0002_b3c4, 32 * GIB, 31 * GIB)
     }
 
     /// The measured 32 GB Panther Lake numbers: a 24.77 GiB OpenVINO total against a 17.23 GiB
@@ -324,11 +385,87 @@ mod tests {
         assert_eq!(gpu_budget_cap(gib(24.77), Some(0)), gib(24.77));
     }
 
+    /// OpenVINO prints the LUID bytes in memory order: the low part, then the high part.
     #[test]
-    fn largest_budget_skips_zero_and_picks_the_max() {
-        assert_eq!(largest_budget(&[]), None);
-        assert_eq!(largest_budget(&[budget(0)]), None);
-        assert_eq!(largest_budget(&[budget(0), budget(5), budget(3)]), Some(5));
+    fn openvino_luid_is_the_bytes_in_memory_order() {
+        let luid = |low_part, high_part| {
+            openvino_luid(Luid {
+                low_part,
+                high_part,
+            })
+        };
+        assert_eq!(luid(0x0001_a2b3, 0), IGPU_LUID);
+        assert_eq!(luid(0x0001_a2b3, 0x0405_0607), "b3a2010007060504");
+    }
+
+    #[test]
+    fn a_single_igpu_gets_its_budget() {
+        assert_eq!(budget_for_device(&[igpu()], Some(IGPU_LUID)), Ok(&igpu()));
+    }
+
+    /// The iGPU must not get the larger budget of the dGPU beside it, in either order.
+    #[test]
+    fn each_gpu_gets_the_budget_of_its_own_adapter() {
+        for both in [[igpu(), dgpu()], [dgpu(), igpu()]] {
+            assert_eq!(budget_for_device(&both, Some(IGPU_LUID)), Ok(&igpu()));
+            assert_eq!(budget_for_device(&both, Some(DGPU_LUID)), Ok(&dgpu()));
+        }
+    }
+
+    #[test]
+    fn no_match_uses_the_only_adapter_with_a_budget() {
+        let silent = adapter(7, 0, 0);
+        for luid in [None, Some(ZERO_LUID), Some(DGPU_LUID)] {
+            assert_eq!(budget_for_device(&[igpu()], luid), Ok(&igpu()));
+            assert_eq!(
+                budget_for_device(&[silent.clone(), igpu()], luid),
+                Ok(&igpu())
+            );
+        }
+    }
+
+    #[test]
+    fn no_match_with_two_adapters_is_unknown() {
+        for luid in [None, Some(ZERO_LUID), Some("0900000000000000")] {
+            assert!(budget_for_device(&[igpu(), dgpu()], luid).is_err());
+        }
+        assert!(budget_for_device(&[], Some(IGPU_LUID)).is_err());
+    }
+
+    /// All zeros means "no LUID". It is not a LUID that can match.
+    #[test]
+    fn a_zero_luid_matches_no_adapter() {
+        let zero = adapter(0, 0, 5 * GIB);
+        assert_eq!(zero.openvino_luid, ZERO_LUID);
+        assert!(budget_for_device(&[zero, dgpu()], Some(ZERO_LUID)).is_err());
+    }
+
+    /// A matched adapter without a budget is unknown. The other adapter's budget is not used.
+    #[test]
+    fn a_matched_adapter_without_a_budget_is_unknown() {
+        let silent = GpuBudget {
+            budget_bytes: 0,
+            ..igpu()
+        };
+        let err = budget_for_device(&[silent, dgpu()], Some(IGPU_LUID)).unwrap_err();
+        assert!(err.contains("00000000-0001a2b3"), "{err}");
+    }
+
+    #[test]
+    fn only_an_adapter_without_its_own_memory_is_integrated() {
+        assert!(igpu().is_integrated());
+        assert!(adapter(1, 0, GIB).is_integrated());
+        assert!(!dgpu().is_integrated());
+        // The segment query failed: the kind of adapter is not known.
+        let unknown = GpuBudget {
+            shared_system_bytes: 0,
+            ..adapter(1, 0, GIB)
+        };
+        assert!(!unknown.is_integrated());
+    }
+
+    #[test]
+    fn gib_converts_bytes() {
         assert!((gib(1 << 30) - 1.0).abs() < 1e-12);
     }
 }
