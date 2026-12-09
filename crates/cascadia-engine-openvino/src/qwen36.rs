@@ -7541,6 +7541,8 @@ mod tests {
         abandoned: bool,
         /// The infer (counted from 0) that never returns.
         hang_infer_at: Option<usize>,
+        /// The duration of each infer.
+        infer_takes: Duration,
         /// Counts drops of this stage (a recompile must never drop the old
         /// one: its native destructor could wait forever on the stuck request).
         drops: Arc<std::sync::atomic::AtomicUsize>,
@@ -7587,6 +7589,7 @@ mod tests {
                 cancelled: false,
                 abandoned: false,
                 hang_infer_at: None,
+                infer_takes: Duration::ZERO,
                 drops: Default::default(),
                 folded: 0,
                 ran: false,
@@ -7703,6 +7706,7 @@ mod tests {
             if self.hang_infer_at == Some(self.infers - 1) {
                 hang_forever();
             }
+            std::thread::sleep(self.infer_takes);
             let at = Some(self.infers - 1);
             if self.fail_infer_at == at || self.fail_infer_again == at {
                 self.busy = self.busy_after_fail;
@@ -10062,7 +10066,12 @@ mod tests {
     // ---- Keep-alive and profiler hooks ----
 
     /// Give `e` a profiler and a 1 ms keep-alive. Returns the number of synthetic infers so far.
+    /// Each one is also a `keepalive` event of stage 0.
     fn hook(e: &mut Qwen36Engine) -> Arc<AtomicU64> {
+        let OvStage::Mock(stage) = &e.stages[0] else {
+            unreachable!()
+        };
+        let events = Arc::clone(&stage.events);
         let fired = Arc::new(AtomicU64::new(0));
         let f = Arc::clone(&fired);
         e.prof = Some(ProfileState::default());
@@ -10070,6 +10079,7 @@ mod tests {
             Duration::from_millis(1),
             true,
             move || {
+                events.lock().unwrap().push("keepalive");
                 f.fetch_add(1, SeqCst);
                 Ok(())
             },
@@ -10287,5 +10297,104 @@ mod tests {
         let found = std::fs::read_to_string(&file);
         let _ = std::fs::remove_dir_all(&planted);
         assert_eq!(found.unwrap(), "planted");
+    }
+
+    /// The keep-alive does not fire now. The sleep only gives a faulty one time to fire: a slow
+    /// machine cannot make this fail.
+    fn assert_quiet(fired: &AtomicU64) {
+        let n = fired.load(SeqCst);
+        std::thread::sleep(Duration::from_millis(40));
+        assert_eq!(fired.load(SeqCst), n, "the keep-alive fires outside a wait");
+    }
+
+    #[test]
+    fn rank0_keeps_the_gpu_busy_only_in_the_token_exchange() {
+        let _knob = crate::timeout_knob_lock();
+        cascadia_transport::set_activation_timeout_secs(30);
+        let rt = pipe_rt();
+        let (mut e, mut server, fired) = hooked_head(&rt);
+        let f = Arc::clone(&fired);
+        let fake = rt.spawn(async move {
+            fake_slow_tokens(&mut server, &f, 1).await;
+            // The next exchange ends with a closed socket.
+            fake_expect(&mut server, FRAME_FORWARD, 0).await;
+            until_fired(&f).await;
+        });
+        assert_quiet(&fired);
+        assert!(e.send_forward_recv_token(one_row(&e), 1, 0).is_ok());
+        assert_quiet(&fired);
+        assert!(e.send_forward_recv_token(one_row(&e), 1, 1).is_err());
+        assert_quiet(&fired);
+        cascadia_transport::set_activation_timeout_secs(0);
+        rt.block_on(fake).unwrap();
+    }
+
+    #[test]
+    fn a_relay_keeps_the_gpu_busy_only_in_the_upstream_wait() {
+        let _knob = crate::timeout_knob_lock();
+        cascadia_transport::set_activation_timeout_secs(30);
+        let rt = pipe_rt();
+        let (mut e, mut head, fired) = hooked_relay(&rt, 2);
+        let OvStage::Mock(stage) = &mut e.stages[0] else {
+            unreachable!()
+        };
+        stage.infer_takes = Duration::from_millis(40);
+        let events = Arc::clone(&stage.events);
+        let f = Arc::clone(&fired);
+        let fake = rt.spawn(async move {
+            for n in [2, 1] {
+                until_fired(&f).await;
+                fake_forward(&mut head, n).await;
+                head.recv_raw(20).await.unwrap(); // the TOKEN
+            }
+            // The last wait ends with a closed socket.
+            until_fired(&f).await;
+        });
+        for _ in 0..2 {
+            e.step_pipe_relay().expect("a FORWARD frame");
+            assert_eq!(
+                events.lock().unwrap().last(),
+                Some(&"infer"),
+                "no synthetic infer in or after the stage infer"
+            );
+            assert_quiet(&fired);
+        }
+        assert!(e.step_pipe_relay().is_err());
+        assert_quiet(&fired);
+        cascadia_transport::set_activation_timeout_secs(0);
+        rt.block_on(fake).unwrap();
+    }
+
+    #[test]
+    fn each_rank0_task_end_clears_the_profile() {
+        const STEPS: usize = 3;
+        let _knob = crate::timeout_knob_lock();
+        cascadia_transport::set_activation_timeout_secs(30);
+        let rt = pipe_rt();
+        for end in ["finalize", "finalize_error", "cancel"] {
+            let (mut e, mut server, fired) = hooked_head(&rt);
+            let fake =
+                rt.spawn(async move { fake_slow_tokens(&mut server, &fired, 3 + STEPS).await });
+            let more = usize::from(end != "finalize");
+            e.active = Some(three_chunk_task(STEPS + more));
+            for _ in 0..1 + STEPS {
+                let out = e.step_pipe_first();
+                assert!(out.iter().all(|(_, c)| !c.is_final), "{end}: {out:?}");
+            }
+            for key in ["down.rtt", "wire.net", "s0.infer"] {
+                assert_eq!(samples(&e, key), STEPS, "{end}: {key}");
+            }
+            rt.block_on(fake).unwrap(); // and the fake's socket closes
+            if end == "cancel" {
+                e.cancel(&"t0".into());
+            } else {
+                let out = e.step_pipe_first();
+                assert!(out[0].1.is_final, "{end}: {out:?}");
+                assert_eq!(out[0].1.error.is_some(), end == "finalize_error", "{out:?}");
+            }
+            assert!(e.active.is_none());
+            assert_span_ended(&e);
+        }
+        cascadia_transport::set_activation_timeout_secs(0);
     }
 }
