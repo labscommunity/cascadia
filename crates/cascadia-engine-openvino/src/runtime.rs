@@ -49,6 +49,7 @@ use cascadia_grammar::{CompiledGrammar, GrammarMask};
 use cascadia_grammar::{
     MaskMiss, MaskRecvCache, MaskSendCache, WireMask, MASK_MISS_MESSAGE, MASK_MISS_TOKEN,
     MASK_PROBE, MASK_PROBE_OK_TOKEN, MASK_PROBE_REPROBE_AFTER, MASK_PROBE_TIMEOUT, REPEAT,
+    STAGE_STILL_ANSWERING_MESSAGE,
 };
 use cascadia_ov_genai_shim::{
     advance_emitted, DType as ShimDType, Error as OvError, PluginConfig, Runtime as OvRuntime,
@@ -1612,6 +1613,10 @@ trait RelayStage {
     /// A middle: the chain below just acknowledged a masked step or probe
     /// (see [`proves_masking`]); [`Self::link_acked`] from now on.
     fn note_acked_below(&mut self);
+    /// A middle: whether a stalled masked step's reply from below is still
+    /// owed ([`MaskLink::reply_owed`]), after reading, without waiting, any
+    /// reply already in the socket.
+    fn still_answering_below(&mut self) -> bool;
     /// Drop a warm resume armed for a step that won't run.
     fn drop_warm_resume(&mut self);
     /// A middle: send its own mask-support probe downstream (a fresh seq,
@@ -1698,6 +1703,21 @@ fn relay_middle_step<S: RelayStage>(
         None => None,
     };
     let masked = mask.is_some();
+    // The stage below stalled on an earlier masked step whose reply is still
+    // owed: refuse this one at once, acknowledged (the chain masks), with
+    // nothing run or forwarded, as for this stage's own failure.
+    if masked && stage.still_answering_below() {
+        warn!(
+            "structured output: the stage below still owes an earlier masked step's reply; \
+              refusing this one"
+        );
+        stage.drop_warm_resume();
+        let (step, vouch) = own_failure_answer(
+            EngineError::Backend(STAGE_STILL_ANSWERING_MESSAGE.into()),
+            true,
+        );
+        return stage.reply_upstream(step, masked, vouch);
+    }
     let (step, vouch) = match stage.run_and_forward(hidden, shape, pos, mask.as_deref()) {
         Err(e) => own_failure_answer(e, stage.link_acked()),
         Ok(prefill) => {
@@ -2004,6 +2024,14 @@ struct MaskLink {
     owed_late_ack: Option<u32>,
     /// An acknowledged reply from below arrived since `owed_late_ack` was set.
     acked_since_owed: bool,
+    /// A masked step on this link timed out after the chain below had
+    /// acknowledged a mask (a stall): its reply is still owed. Until any
+    /// reply is read from the link (replies come in order, so the owed one
+    /// has come or never will), structured-output tasks are refused at once
+    /// with [`STAGE_STILL_ANSWERING_MESSAGE`] instead of each waiting out a
+    /// hung stage's masked budget; a middle answers them with an
+    /// acknowledged NACK and sends nothing down. Nothing is latched.
+    reply_owed: bool,
     /// The last mask sent downstream on this link, so a repeat goes as the
     /// short marker. Cleared on every failed step, an ABORT and a latch.
     send: MaskSendCache,
@@ -2027,8 +2055,12 @@ impl MaskLink {
         self.owed_late_ack.take()
     }
 
-    /// The error a structured-output task gets now, while latched.
+    /// The error a structured-output task gets now: while a stalled step's
+    /// reply is owed, or while latched.
     fn refusal(&self, now: std::time::Instant) -> Option<EngineError> {
+        if self.reply_owed {
+            return Some(EngineError::Backend(STAGE_STILL_ANSWERING_MESSAGE.into()));
+        }
         self.latched_at
             .filter(|at| now.saturating_duration_since(*at) < self.reprobe_after)
             .map(|_| EngineError::Backend(MASK_UPGRADE_ERROR.into()))
@@ -2250,6 +2282,34 @@ async fn recv_hidden_frames(
     let _ = want_pos;
     let hid = guard.recv_reply().await?.0;
     Ok((lead, Some(hid)))
+}
+
+/// What a control-ack wait ([`recv_control_ack`]) saw on the link that
+/// [`MaskLink`] learns from.
+#[cfg(feature = "kv_coord")]
+#[derive(Clone, Copy, Debug, Default)]
+struct AckWaitSeen {
+    /// A late token reply skipped on the way was acknowledged: evidence the
+    /// chain masks.
+    stale_ack: bool,
+    /// The wait read a control frame. Acks come in order after replies, so an
+    /// owed reply ([`MaskLink::reply_owed`]) was skipped on the way or will
+    /// never come.
+    ack_read: bool,
+}
+
+/// What a [`recv_control_ack`] read tells the link: an acknowledged reply
+/// skipped on the way is evidence the chain masks, and an ack read settles
+/// an owed reply ([`MaskLink::reply_owed`]): acks come in order after
+/// replies, so the owed one was skipped on the way or will never come.
+#[cfg(feature = "kv_coord")]
+fn settle_control_ack(link: &mut MaskLink, seen: AckWaitSeen) {
+    if seen.stale_ack {
+        link.on_acked();
+    }
+    if seen.ack_read {
+        link.reply_owed = false;
+    }
 }
 
 /// Hard ceiling on the active token-response wait, independent of the body
@@ -2752,6 +2812,7 @@ async fn wait_token_reply(
     if stale_ack {
         link.on_acked();
     }
+    note_owed_reply(link, masked, &outcome);
     // Any failed step on the link may have left the receiver without the
     // last mask: the next masked step goes full.
     if outcome.is_err() {
@@ -2765,6 +2826,27 @@ async fn wait_token_reply(
         *streak = next_timeout_streak(*streak, timed_out);
     }
     outcome
+}
+
+/// What a wait's outcome says about a stalled step's owed reply
+/// ([`MaskLink::reply_owed`]): a masked step that timed out on a link that
+/// acknowledged masks owes one; a reply read for this wait settles it (the
+/// owed one came first, skipped as stale, or will never come). A dead link
+/// settles nothing: the stage exits for a rebuild.
+fn note_owed_reply<T>(link: &mut MaskLink, masked: bool, outcome: &Result<T, TokenWaitFailure>) {
+    match outcome {
+        Err(TokenWaitFailure::TimedOut(_)) => {
+            if masked && link.acked && !link.reply_owed {
+                warn!(
+                    "structured output: a masked step timed out on a link that acknowledged \
+                      masks; refusing structured-output tasks until its reply arrives"
+                );
+                link.reply_owed = true;
+            }
+        }
+        Err(TokenWaitFailure::Other(_)) => {}
+        _ => link.reply_owed = false,
+    }
 }
 
 /// Head: one masked step — the activation with its mask, the bounded wait
@@ -2827,6 +2909,12 @@ async fn probe_wait_reply(
     if stale_ack {
         link.on_acked();
     }
+    if !matches!(
+        outcome,
+        Err(TokenWaitFailure::TimedOut(_) | TokenWaitFailure::Other(_))
+    ) {
+        link.reply_owed = false;
+    }
     outcome
 }
 
@@ -2849,10 +2937,11 @@ async fn probe_exchange(
     link.probe_verdict(std::time::Instant::now(), reply)
 }
 
-/// Head: read, without waiting, every reply already in the socket and skip
-/// each as stale (no step is awaited). An acknowledged one (a slow but new
-/// tail's late answer) clears the latch; a late mask miss proves nothing.
-/// Stops at the first frame that isn't a token reply or a control ack.
+/// Read, without waiting, every reply already in the socket and skip each as
+/// stale (no step is awaited). An acknowledged one (a slow but new tail's
+/// late answer) clears the latch; a late mask miss proves nothing. Any one
+/// settles an owed reply ([`MaskLink::reply_owed`]). Stops at the first
+/// frame that isn't a token reply or a control ack.
 async fn drain_late_replies(
     downstream: &Arc<tokio::sync::Mutex<ActivationClient>>,
     link: &mut MaskLink,
@@ -2869,6 +2958,7 @@ async fn drain_late_replies(
         match decode_token_reply(&frame) {
             Ok((token, seq, acked)) => {
                 debug!(seq, acked, token, "late token reply drained");
+                link.reply_owed = false;
                 if acked && token != MASK_MISS_TOKEN {
                     link.on_acked();
                 }
@@ -2892,7 +2982,7 @@ fn latched_refusal(
     downstream: Option<&Arc<tokio::sync::Mutex<ActivationClient>>>,
     link: &mut MaskLink,
 ) -> Option<EngineError> {
-    if link.latched_at.is_some() {
+    if link.latched_at.is_some() || link.reply_owed {
         if let Some(downstream) = downstream {
             crate::dist_spec::run_async_pub(handle, drain_late_replies(downstream, link));
         }
@@ -6770,6 +6860,19 @@ impl RelayStage for OvRuntimeEngine {
         self.mask_link.on_acked();
     }
 
+    fn still_answering_below(&mut self) -> bool {
+        if !self.mask_link.reply_owed {
+            return false;
+        }
+        if let Some(down) = self.downstream.clone() {
+            crate::dist_spec::run_async_pub(
+                &self.runtime_handle,
+                drain_late_replies(&down, &mut self.mask_link),
+            );
+        }
+        self.mask_link.reply_owed
+    }
+
     fn drop_warm_resume(&mut self) {
         let _ = self.kv_consume_warm_pending();
     }
@@ -7474,8 +7577,8 @@ const OPCODE_CAPTURE_V2: u8 = 7;
 /// returned as is, so a wrong one stays a loud error.
 ///
 /// Token replies are read in either shape (plain or structured-output acknowledged, see
-/// [`decode_token_reply`]); `stale_ack` is set when a skipped one was acknowledged (a tail that
-/// masks, see [`MaskLink`]).
+/// [`decode_token_reply`]); `seen.stale_ack` is set when a skipped one was acknowledged (a tail
+/// that masks, see [`MaskLink`]), and `seen.ack_read` when a control frame is returned.
 #[cfg(feature = "kv_coord")]
 #[allow(clippy::too_many_arguments)]
 async fn recv_control_ack(
@@ -7486,7 +7589,7 @@ async fn recv_control_ack(
     own_ack: u8,
     what: &str,
     on_timeout: &str,
-    stale_ack: &mut bool,
+    seen: &mut AckWaitSeen,
 ) -> EngineResult<WireTensor> {
     let timed_out = || {
         owe_control_ack(owed, own_ack);
@@ -7520,7 +7623,7 @@ async fn recv_control_ack(
         }
         if let Ok((token, echo_seq, acked)) = decode_token_reply(&t) {
             // A late mask miss proves nothing about the chain.
-            *stale_ack |= acked && token != MASK_MISS_TOKEN;
+            seen.stale_ack |= acked && token != MASK_MISS_TOKEN;
             if orphans_skipped == 0 {
                 info!(
                     event = "ov_orphan_token_skipped_in_ack_wait",
@@ -7534,6 +7637,7 @@ async fn recv_control_ack(
             orphans_skipped += 1;
             continue;
         }
+        seen.ack_read = true;
         return Ok(t);
     }
 }
@@ -7560,7 +7664,7 @@ async fn capture_exchange(
     frame: &WireTensor,
     budget: Duration,
     owed: &OwedAcks,
-    stale_ack: &mut bool,
+    seen: &mut AckWaitSeen,
 ) -> EngineResult<()> {
     let deadline_at = std::time::Instant::now() + budget;
     let ack = {
@@ -7580,7 +7684,7 @@ async fn capture_exchange(
             OPCODE_CAPTURE_ACK,
             "CAPTURE",
             "turn not cached",
-            stale_ack,
+            seen,
         )
         .await?
     };
@@ -7603,7 +7707,7 @@ async fn restore_exchange(
     budget: Duration,
     floor: Duration,
     owed: &OwedAcks,
-    stale_ack: &mut bool,
+    seen: &mut AckWaitSeen,
 ) -> EngineResult<bool> {
     let started = std::time::Instant::now();
     let ack = {
@@ -7626,7 +7730,7 @@ async fn restore_exchange(
             OPCODE_RESTORE_ACK,
             "RESTORE",
             "cold reprefill",
-            stale_ack,
+            seen,
         )
         .await?
     };
@@ -7658,11 +7762,11 @@ async fn timed_restore_exchange(
     recv_timeout: Duration,
     owed: &OwedAcks,
     link_rate: &LinkRate,
-    stale_ack: &mut bool,
+    seen: &mut AckWaitSeen,
 ) -> EngineResult<bool> {
     let budget = restore_ack_budget(frame.data.len(), floor, recv_timeout);
     let started = std::time::Instant::now();
-    let res = restore_exchange(downstream, frame, budget, floor, owed, stale_ack).await;
+    let res = restore_exchange(downstream, frame, budget, floor, owed, seen).await;
     let elapsed = started.elapsed();
     let timed_out = matches!(&res, Err(e) if e.to_string().contains("RESTORE ack timed out"));
     if res.is_ok() || timed_out {
@@ -7691,7 +7795,7 @@ async fn abort_exchange(
     downstream: &Arc<tokio::sync::Mutex<ActivationClient>>,
     budget: Duration,
     owed: &OwedAcks,
-    stale_ack: &mut bool,
+    seen: &mut AckWaitSeen,
 ) -> EngineResult<()> {
     let deadline_at = std::time::Instant::now() + budget;
     let t = WireTensor::new(WireDType::I8, [1, 1, 1], vec![OPCODE_ABORT]);
@@ -7708,7 +7812,7 @@ async fn abort_exchange(
         OPCODE_ABORT_ACK,
         "ABORT",
         "best-effort",
-        stale_ack,
+        seen,
     )
     .await
     {
@@ -7752,15 +7856,15 @@ impl OvRuntimeEngine {
             ));
         }
         let t = WireTensor::new(WireDType::I8, [1, 1, data.len() as u32], data);
-        let mut stale_ack = false;
+        let mut seen = AckWaitSeen::default();
         let r = self.block_on(capture_exchange(
             &downstream,
             &t,
             RESTORE_ACK_TIMEOUT,
             &self.control_acks_owed,
-            &mut stale_ack,
+            &mut seen,
         ));
-        self.control_ack_seen(stale_ack);
+        self.control_ack_seen(seen);
         r
     }
 
@@ -7818,7 +7922,7 @@ impl OvRuntimeEngine {
             data.extend_from_slice(&blob);
         }
         let t = WireTensor::new(WireDType::I8, [1, 1, data.len() as u32], data);
-        let mut stale_ack = false;
+        let mut seen = AckWaitSeen::default();
         let r = self.block_on(timed_restore_exchange(
             &downstream,
             &t,
@@ -7826,9 +7930,9 @@ impl OvRuntimeEngine {
             cascadia_transport::recv_timeout(),
             &self.control_acks_owed,
             &self.restore_link_rate,
-            &mut stale_ack,
+            &mut seen,
         ));
-        self.control_ack_seen(stale_ack);
+        self.control_ack_seen(seen);
         r
     }
 
@@ -7869,23 +7973,20 @@ impl OvRuntimeEngine {
             .ok_or_else(|| EngineError::Backend("no downstream".into()))?;
         // The chain resets: the next masked step goes full.
         self.mask_link.send.clear();
-        let mut stale_ack = false;
+        let mut seen = AckWaitSeen::default();
         let r = self.block_on(abort_exchange(
             &downstream,
             RESTORE_ACK_TIMEOUT,
             &self.control_acks_owed,
-            &mut stale_ack,
+            &mut seen,
         ));
-        self.control_ack_seen(stale_ack);
+        self.control_ack_seen(seen);
         r
     }
 
-    /// After a control exchange: a late token reply it skipped that was
-    /// acknowledged proves the chain masks (clears the latch, see [`MaskLink`]).
-    fn control_ack_seen(&mut self, stale_ack: bool) {
-        if stale_ack {
-            self.mask_link.on_acked();
-        }
+    /// After a control exchange: see [`settle_control_ack`].
+    fn control_ack_seen(&mut self, seen: AckWaitSeen) {
+        settle_control_ack(&mut self.mask_link, seen);
     }
 
     /// Handle an inbound I8 control tensor on a worker (called transparently inside the recv loop).
@@ -13263,9 +13364,19 @@ mod tests {
         };
         let err = head.unwrap_err();
         assert!(!err.to_string().contains(MASK_UPGRADE_ERROR), "{err}");
-        let now = std::time::Instant::now();
-        assert!(link.refusal(now).is_none(), "no latch: {err}");
         assert!(link.acked, "the evidence stays");
+        // Its reply is owed: a JSON request is refused at once (retryable,
+        // no upgrade text, no latch) instead of waiting out the masked budget
+        // again on a hung stage.
+        drain_late_replies(&downstream, &mut link).await;
+        let now = std::time::Instant::now();
+        let refused = link
+            .refusal(now)
+            .expect("refused fast while the reply is owed");
+        assert!(
+            !refused.to_string().contains(MASK_UPGRADE_ERROR),
+            "{refused}"
+        );
 
         upstream
             .lock()
@@ -13273,6 +13384,12 @@ mod tests {
             .send(&relay_reply_frame(&Ok(b'"' as i32), stalled, true))
             .await
             .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drain_late_replies(&downstream, &mut link).await;
+        assert!(
+            link.refusal(std::time::Instant::now()).is_none(),
+            "the late reply arrived: admitted again"
+        );
         let (head, _) = tokio::join!(
             masked_exchange(
                 &downstream,
@@ -13294,6 +13411,186 @@ mod tests {
         let err = link.verdict(now, plain).unwrap_err();
         assert!(err.to_string().contains(MASK_UPGRADE_ERROR), "{err}");
         assert!(link.refusal(now).is_some());
+    }
+
+    /// A stalled masked step's late reply, read by a control-ack wait instead
+    /// (an ABORT after a failed warm-resumed step): the stage reading it
+    /// skips the reply on the way to the ack. Acks come in order after
+    /// replies, so that read settles the owed reply: the next JSON request is
+    /// admitted and served, not refused as still answering. `middle`: the
+    /// stage above the tail is a middle (it relays the ABORT below); else the
+    /// head. `above` is that stage's link to the tail.
+    #[cfg(feature = "kv_coord")]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_control_ack_settles_an_owed_reply(middle: bool) {
+        let words = ok_enum_words();
+        let w = test_factory().mask_width();
+        let logits = rows(&[bad_then(w, b'"')]);
+        let (head_down, mid_up, mid_down, tail_up) = three_stage_pipe().await;
+        let (mut head_link, mut above) = (MaskLink::default(), MaskLink::default());
+        let (mut mid_recv, mut tail_recv) = (MaskRecvCache::default(), MaskRecvCache::default());
+        let mut streak = 0;
+
+        // 1. Served: the link proves it masks.
+        let head = if middle {
+            tokio::join!(
+                masked_exchange(
+                    &head_down,
+                    1,
+                    None,
+                    &words,
+                    f16_hidden(1),
+                    decode_budget(),
+                    &mut streak,
+                    &mut head_link,
+                ),
+                cached_middle_step(&mid_up, &mid_down, 11, &mut mid_recv, &mut above, false),
+                tail_step(&tail_up, &mut tail_recv, &logits)
+            )
+            .0
+        } else {
+            tokio::join!(
+                masked_exchange(
+                    &mid_down,
+                    1,
+                    None,
+                    &words,
+                    f16_hidden(1),
+                    decode_budget(),
+                    &mut streak,
+                    &mut above,
+                ),
+                tail_step(&tail_up, &mut tail_recv, &logits)
+            )
+            .0
+        };
+        assert_eq!(head.unwrap(), b'"' as i32);
+
+        // 2. The tail reads the next step and stalls.
+        let stalled_tail = async {
+            let (lead, hid) = recv_hidden_frames(&tail_up, false).await.unwrap();
+            decode_upstream_step(&lead, &hid.unwrap(), false, &mut tail_recv)
+                .unwrap()
+                .seq
+        };
+        let stalled = {
+            let _knob = crate::timeout_knob_lock();
+            cascadia_transport::set_activation_timeout_secs(1);
+            let stalled = if middle {
+                tokio::join!(
+                    masked_exchange(
+                        &head_down,
+                        2,
+                        None,
+                        &words,
+                        f16_hidden(2),
+                        Duration::from_secs(4),
+                        &mut streak,
+                        &mut head_link,
+                    ),
+                    cached_middle_step(&mid_up, &mid_down, 12, &mut mid_recv, &mut above, false),
+                    stalled_tail
+                )
+                .2
+            } else {
+                tokio::join!(
+                    masked_exchange(
+                        &mid_down,
+                        2,
+                        None,
+                        &words,
+                        f16_hidden(2),
+                        decode_budget(),
+                        &mut streak,
+                        &mut above,
+                    ),
+                    stalled_tail
+                )
+                .1
+            };
+            cascadia_transport::set_activation_timeout_secs(0);
+            stalled
+        };
+        assert!(above.reply_owed, "the stage above the tail owes its reply");
+        assert!(above.refusal(std::time::Instant::now()).is_some());
+
+        // 3. The ABORT: the tail answers the late reply, then the ack; the
+        // stage above it reads both through its control-ack wait.
+        let abort = WireTensor::new(WireDType::I8, [1, 1, 1], vec![OPCODE_ABORT]);
+        mid_down.lock().await.send(&abort).await.unwrap();
+        let (lead, hid) = recv_hidden_frames(&tail_up, false).await.unwrap();
+        assert!(hid.is_none());
+        assert_eq!(lead.data, vec![OPCODE_ABORT]);
+        {
+            let mut g = tail_up.lock().await;
+            g.send(&relay_reply_frame(&Ok(b'"' as i32), stalled, true))
+                .await
+                .unwrap();
+            g.send(&WireTensor::new(
+                WireDType::I8,
+                [1, 1, 1],
+                vec![OPCODE_ABORT_ACK],
+            ))
+            .await
+            .unwrap();
+        }
+        let read = {
+            let mut g = mid_down.lock().await;
+            recv_control_ack(&mut g, Duration::from_secs(5), "ABORT").await
+        };
+        let ack = settle_control_ack(&mut above, read).unwrap();
+        assert_eq!(ack.data, vec![OPCODE_ABORT_ACK]);
+        assert!(
+            above.refusal(std::time::Instant::now()).is_none(),
+            "the control read consumed the late reply: admitted again"
+        );
+
+        // 4. The next JSON request is served.
+        let head = if middle {
+            tokio::join!(
+                masked_exchange(
+                    &head_down,
+                    3,
+                    None,
+                    &words,
+                    f16_hidden(3),
+                    decode_budget(),
+                    &mut streak,
+                    &mut head_link,
+                ),
+                cached_middle_step(&mid_up, &mid_down, 13, &mut mid_recv, &mut above, false),
+                tail_step(&tail_up, &mut tail_recv, &logits)
+            )
+            .0
+        } else {
+            tokio::join!(
+                masked_exchange(
+                    &mid_down,
+                    3,
+                    None,
+                    &words,
+                    f16_hidden(3),
+                    decode_budget(),
+                    &mut streak,
+                    &mut above,
+                ),
+                tail_step(&tail_up, &mut tail_recv, &logits)
+            )
+            .0
+        };
+        assert_eq!(head.unwrap(), b'"' as i32);
+    }
+
+    #[cfg(feature = "kv_coord")]
+    #[tokio::test]
+    async fn a_control_ack_at_the_head_settles_an_owed_reply() {
+        a_control_ack_settles_an_owed_reply(false).await;
+    }
+
+    #[cfg(feature = "kv_coord")]
+    #[tokio::test]
+    async fn a_control_ack_at_a_middle_settles_an_owed_reply() {
+        a_control_ack_settles_an_owed_reply(true).await;
     }
 
     /// Head → middle → tail, all new: the tail proves it masks, then stalls.
@@ -13360,6 +13657,44 @@ mod tests {
         let now = std::time::Instant::now();
         assert!(head_link.refusal(now).is_none(), "no latch: {err}");
 
+        // The next JSON request comes while the tail's reply is still owed:
+        // the middle refuses it at once (acknowledged, so the head doesn't
+        // latch) and sends nothing down.
+        let (head, _, nothing_down) = {
+            let _knob = crate::timeout_knob_lock();
+            cascadia_transport::set_activation_timeout_secs(1);
+            let r = tokio::join!(
+                masked_exchange(
+                    &head_down,
+                    3,
+                    None,
+                    &words,
+                    f16_hidden(3),
+                    Duration::from_secs(4),
+                    &mut streak,
+                    &mut head_link,
+                ),
+                cached_middle_step(&mid_up, &mid_down, 13, &mut mid_recv, &mut mid_link, false),
+                async {
+                    tokio::time::timeout(
+                        Duration::from_millis(300),
+                        recv_hidden_frames(&tail_up, false),
+                    )
+                    .await
+                    .is_err()
+                }
+            );
+            cascadia_transport::set_activation_timeout_secs(0);
+            r
+        };
+        assert!(nothing_down, "no step went down while a reply is owed");
+        let err = head.unwrap_err();
+        assert!(!err.to_string().contains(MASK_UPGRADE_ERROR), "{err}");
+        assert!(
+            head_link.refusal(std::time::Instant::now()).is_none(),
+            "no latch: {err}"
+        );
+
         tail_up
             .lock()
             .await
@@ -13369,15 +13704,15 @@ mod tests {
         let (head, _, _) = tokio::join!(
             masked_exchange(
                 &head_down,
-                3,
+                4,
                 None,
                 &words,
-                f16_hidden(3),
+                f16_hidden(4),
                 decode_budget(),
                 &mut streak,
                 &mut head_link,
             ),
-            cached_middle_step(&mid_up, &mid_down, 13, &mut mid_recv, &mut mid_link, false),
+            cached_middle_step(&mid_up, &mid_down, 14, &mut mid_recv, &mut mid_link, false),
             tail_step(&tail_up, &mut tail_recv, &logits)
         );
         assert_eq!(head.unwrap(), b'"' as i32);
@@ -13915,11 +14250,11 @@ mod tests {
         let downstream = Arc::new(tokio::sync::Mutex::new(client));
         let upstream = Arc::new(tokio::sync::Mutex::new(server));
         let mut warm = false;
-        // An old tail never acknowledged a mask on this link (links never
-        // re-dial). (On a link that did, the same silence is a stall: the
-        // step fails with its timeout, unlatched, and the ABORT below runs
-        // all the same, since any failed masked step settles a warm resume.)
+        // The link acknowledged a mask: a structured-output task warm-resumes
+        // only on such a link (`warm_resume_allowed`).
         let mut link = MaskLink::default();
+        link.on_acked();
+        assert!(warm_resume_allowed(true, true, link.acked));
         let mut streak = 0;
 
         // RESTORE arms the old tail warm.
@@ -13937,8 +14272,9 @@ mod tests {
         assert_eq!(ack.unwrap().data, vec![OPCODE_RESTORE_ACK, 1]);
         assert!(warm);
 
-        // The masked suffix prefill: rejected, never answered; the head's
-        // step fails and latches.
+        // The masked suffix prefill: the tail stalls on it (reads it, never
+        // answers). On a proven link that is the step's timeout, not an
+        // upgrade: no latch, and the reply is owed.
         let hid = WireTensor::new(WireDType::F16, [1, 3, 1], vec![0; 6]);
         let words = ok_enum_words();
         let failed = {
@@ -13960,11 +14296,15 @@ mod tests {
             cascadia_transport::set_activation_timeout_secs(0);
             r
         };
-        assert!(failed.unwrap_err().to_string().contains(MASK_UPGRADE_ERROR));
-        assert!(warm, "the old tail is still armed warm");
+        let err = failed.unwrap_err();
+        assert!(!err.to_string().contains(MASK_UPGRADE_ERROR), "{err}");
+        assert!(warm, "the tail is still armed warm");
+        let refused = link
+            .refusal(std::time::Instant::now())
+            .expect("JSON requests refused while the reply is owed");
         assert!(
-            link.refusal(std::time::Instant::now()).is_some(),
-            "latched: warm resume stays closed for structured-output tasks"
+            !refused.to_string().contains(MASK_UPGRADE_ERROR),
+            "{refused}"
         );
 
         // `settle_warm_resume`: the failed masked step ABORTs the chain.
@@ -13993,6 +14333,10 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(tok, 42, "cold prefill, not the stale warm state");
+        assert!(
+            link.refusal(std::time::Instant::now()).is_none(),
+            "a later reply proved the link answers: JSON requests admitted again"
+        );
     }
 
     /// A masked step that times out keeps the socket: a later plain request
@@ -14711,6 +15055,14 @@ mod tests {
         }
         fn note_acked_below(&mut self) {
             self.link.on_acked();
+        }
+        fn still_answering_below(&mut self) -> bool {
+            if self.link.reply_owed {
+                let down = self.down.clone().expect("a middle has a downstream");
+                self.handle
+                    .block_on(drain_late_replies(&down, &mut self.link));
+            }
+            self.link.reply_owed
         }
         fn drop_warm_resume(&mut self) {
             self.dropped_warm = true;
