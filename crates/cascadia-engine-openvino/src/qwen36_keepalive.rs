@@ -9,15 +9,17 @@
 //! idle device holding a 20-25 GB stage is charged ~0.5 s on its next real infer. So, while a
 //! rank is blocked on the network — a relay waiting for its next upstream frame or for its
 //! downstream TOKEN, rank 0 waiting for the downstream token — one worker thread keeps the
-//! device busy with a synthetic infer every `N` ms, and goes idle the moment the wait ends, so
-//! it never overlaps a real stage infer on the same device. With the 2 ms period the 122B
+//! device busy with a synthetic infer every `N` ms. When the wait ends, the rank waits for a
+//! synthetic infer that is still running before its real stage infer, so the two do not overlap.
+//! That wait is bounded ([`END_WAIT_BOUND`]): if the synthetic infer runs longer than that (a
+//! wedged GPU), the rank continues and the two can overlap. With the 2 ms period the 122B
 //! 3-stage chain went from 3.0 to 10.6 tok/s.
 //!
 //! Nothing is compiled or spawned when the period is off (the default) or on `--total 1`.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -31,6 +33,11 @@ pub const KEEPALIVE_ENV: &str = "CASCADIA_QWEN36_GPU_KEEPALIVE_MS";
 /// indefinitely), not between steps: the worker stops firing until the next wait begins, so an
 /// idle chain does not spin its GPUs forever.
 pub const MAX_CONTINUOUS_WAIT: Duration = Duration::from_secs(2);
+
+/// The longest time that [`KeepAlive::end_wait`] waits for the synthetic infer in flight. A healthy
+/// one takes ~2 ms, or ~0.5 s when the device was idle before it. Only a wedged GPU takes longer,
+/// and the step path must not hang on it.
+pub const END_WAIT_BOUND: Duration = Duration::from_secs(1);
 
 /// Width of the synthetic model's `[1, SYNTHETIC_WIDTH]` f32 input.
 pub const SYNTHETIC_WIDTH: usize = 16;
@@ -115,6 +122,27 @@ pub fn write_synthetic_ir(dir: &Path) -> std::io::Result<PathBuf> {
     Ok(xml)
 }
 
+/// What the worker and the step path share.
+#[derive(Default)]
+struct Shared {
+    state: Mutex<State>,
+    /// Notified when `in_flight` clears.
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct State {
+    waiting: bool,
+    /// The worker runs a synthetic infer. Set under the same lock as the check of `waiting`.
+    in_flight: bool,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
 /// The keep-alive worker: one thread that runs `infer` every `period` while [`begin_wait`] has
 /// been called more recently than [`end_wait`], and parks otherwise. Owns the synthetic request
 /// through the closure, so the stage requests are never touched from this thread.
@@ -122,7 +150,7 @@ pub fn write_synthetic_ir(dir: &Path) -> std::io::Result<PathBuf> {
 /// [`begin_wait`]: KeepAlive::begin_wait
 /// [`end_wait`]: KeepAlive::end_wait
 pub struct KeepAlive {
-    waiting: Arc<AtomicBool>,
+    shared: Arc<Shared>,
     stop: Arc<AtomicBool>,
     failed: Arc<AtomicBool>,
     infers: Arc<AtomicU64>,
@@ -139,14 +167,14 @@ impl KeepAlive {
     where
         F: FnMut() -> Result<(), String> + Send + 'static,
     {
-        let waiting = Arc::new(AtomicBool::new(false));
+        let shared = Arc::new(Shared::default());
         let stop = Arc::new(AtomicBool::new(false));
         let failed = Arc::new(AtomicBool::new(false));
         let infers = Arc::new(AtomicU64::new(0));
         let samples: Arc<Mutex<Vec<f64>>> = Arc::new(Mutex::new(Vec::new()));
         let period = period.max(Duration::from_millis(1));
-        let (w, s, f, n, smp) = (
-            Arc::clone(&waiting),
+        let (sh, s, f, n, smp) = (
+            Arc::clone(&shared),
             Arc::clone(&stop),
             Arc::clone(&failed),
             Arc::clone(&infers),
@@ -160,7 +188,9 @@ impl KeepAlive {
                     if s.load(Ordering::Relaxed) {
                         return;
                     }
-                    if !w.load(Ordering::Acquire) {
+                    let mut st = sh.lock();
+                    if !st.waiting {
+                        drop(st);
                         wait_started = None;
                         // Parked until `begin_wait` unparks us (or the period elapses).
                         thread::park_timeout(period);
@@ -168,21 +198,30 @@ impl KeepAlive {
                     }
                     let started = *wait_started.get_or_insert_with(Instant::now);
                     if started.elapsed() > MAX_CONTINUOUS_WAIT {
+                        drop(st);
                         // Between tasks, not between steps: stay quiet until this wait ends.
                         thread::park_timeout(period);
                         continue;
                     }
+                    // From here `end_wait` waits for this infer.
+                    st.in_flight = true;
+                    drop(st);
                     let t0 = Instant::now();
-                    if let Err(e) = infer() {
+                    let result = infer();
+                    if result.is_ok() {
+                        n.fetch_add(1, Ordering::Relaxed);
+                        if record_samples {
+                            smp.lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .push(t0.elapsed().as_micros() as f64);
+                        }
+                    }
+                    sh.lock().in_flight = false;
+                    sh.changed.notify_all();
+                    if let Err(e) = result {
                         warn!(error = %e, "qwen35 GPU keep-alive infer failed; keep-alive OFF");
                         f.store(true, Ordering::Release);
                         return;
-                    }
-                    n.fetch_add(1, Ordering::Relaxed);
-                    if record_samples {
-                        smp.lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .push(t0.elapsed().as_micros() as f64);
                     }
                     thread::sleep(period);
                 }
@@ -193,7 +232,7 @@ impl KeepAlive {
             failed.store(true, Ordering::Release);
         }
         Self {
-            waiting,
+            shared,
             stop,
             failed,
             infers,
@@ -204,15 +243,21 @@ impl KeepAlive {
 
     /// A blocking network wait starts: fire synthetic infers until [`end_wait`](Self::end_wait).
     pub fn begin_wait(&self) {
-        self.waiting.store(true, Ordering::Release);
+        self.shared.lock().waiting = true;
         if let Some(t) = &self.thread {
             t.thread().unpark();
         }
     }
 
-    /// The wait returned: stop firing before the next real infer on the device.
+    /// The wait returned: start no more synthetic infers, and wait for the one in flight, at most
+    /// [`END_WAIT_BOUND`]. After that bound it returns, and the infer can still be running.
     pub fn end_wait(&self) {
-        self.waiting.store(false, Ordering::Release);
+        let mut st = self.shared.lock();
+        st.waiting = false;
+        let _ = self
+            .shared
+            .changed
+            .wait_timeout_while(st, END_WAIT_BOUND, |st| st.in_flight);
     }
 
     /// Keep-alive infers since the last call (then zero).
@@ -323,6 +368,58 @@ mod tests {
         );
         assert!(ka.is_alive());
         drop(ka);
+    }
+
+    /// Poll `cond` until it is true. Fails after a deadline that only a hang can reach.
+    fn wait_until(what: &str, cond: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !cond() {
+            assert!(Instant::now() < deadline, "timed out: {what}");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// `end_wait` returns only after the synthetic infer that runs at that moment has ended.
+    #[test]
+    fn end_wait_waits_for_the_infer_in_flight() {
+        let busy = Arc::new(AtomicBool::new(false));
+        let b = Arc::clone(&busy);
+        let ka = KeepAlive::spawn(Duration::from_millis(1), false, move || {
+            b.store(true, Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(20));
+            b.store(false, Ordering::SeqCst);
+            Ok(())
+        });
+        for _ in 0..5 {
+            ka.begin_wait();
+            wait_until("an infer starts", || busy.load(Ordering::SeqCst));
+            ka.end_wait();
+            assert!(!busy.load(Ordering::SeqCst), "infer overlaps the next step");
+        }
+    }
+
+    /// An infer that never returns holds `end_wait` for its bound, not forever.
+    #[test]
+    fn end_wait_is_bounded_when_the_infer_blocks() {
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let ka = KeepAlive::spawn(Duration::from_millis(1), false, move || {
+            let _ = started_tx.send(());
+            let _ = blocked.recv();
+            Ok(())
+        });
+        ka.begin_wait();
+        started.recv().unwrap();
+        let (done_tx, done) = std::sync::mpsc::channel();
+        thread::scope(|s| {
+            s.spawn(|| {
+                ka.end_wait();
+                let _ = done_tx.send(());
+            });
+            let returned = done.recv_timeout(END_WAIT_BOUND + Duration::from_secs(10));
+            drop(release);
+            assert!(returned.is_ok(), "end_wait did not return");
+        });
     }
 
     #[test]

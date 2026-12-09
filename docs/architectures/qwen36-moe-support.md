@@ -452,7 +452,9 @@ its own device with the stages' PluginConfig, runs it once at load, and
 starts one worker thread that infers it every `N` ms while the rank is
 blocked on the network — a relay waiting for its next upstream frame or
 for its downstream TOKEN, rank 0 waiting for the downstream token — and
-parks otherwise, so it never overlaps a stage infer on the same device.
+parks otherwise. When the wait ends, the rank waits for a synthetic infer
+that is still running, so it does not overlap the next stage infer. That
+wait is at most 1 s: on a wedged GPU the rank continues and they can overlap.
 A wait longer than 2 s (idle between tasks) silences the worker until the
 next wait. Never started on `--total 1`.
 

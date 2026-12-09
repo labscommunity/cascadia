@@ -2072,7 +2072,7 @@ pub struct Qwen36Engine {
     perf_count: bool,
     /// GPU keep-alive worker (`--gpu-keepalive-ms`; pipeline ranks only, see
     /// `qwen36_keepalive`). Fires between `ka_begin` and `ka_end`, i.e. only while this rank is
-    /// blocked on the network, never during its own stage inference.
+    /// blocked on the network. `ka_end` waits for an infer in flight, with a bound.
     keepalive: Option<KeepAlive>,
 }
 
@@ -5042,7 +5042,8 @@ impl Qwen36Engine {
         }
     }
 
-    /// The wait returned; this rank's next stage infer follows, so the keep-alive stops first.
+    /// The wait returned; this rank's next stage infer follows, so the keep-alive stops first
+    /// (bounded: see `KeepAlive::end_wait`).
     fn ka_end(&self) {
         if let Some(k) = &self.keepalive {
             k.end_wait();

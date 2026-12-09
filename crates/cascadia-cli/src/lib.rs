@@ -415,9 +415,10 @@ pub struct WorkerArgs {
     /// device holding a large stage is charged ~0.5 s on its next steps; 2 is
     /// the measured setting (the 122B 3-stage chain went 3.0 → 10.6 tok/s).
     /// Period in ms between the synthetic infers; 0 = off, then the
-    /// `CASCADIA_QWEN36_GPU_KEEPALIVE_MS` env var is the fallback. Never runs
-    /// during this rank's own stage inference, and a single-process worker
-    /// (`--total 1`) never starts it.
+    /// `CASCADIA_QWEN36_GPU_KEEPALIVE_MS` env var is the fallback. No
+    /// synthetic infer starts during this rank's own stage inference. The rank
+    /// waits up to 1 s for one that is still running, then continues. A
+    /// single-process worker (`--total 1`) never starts it.
     #[arg(long, default_value_t = 0, value_name = "N")]
     pub gpu_keepalive_ms: u64,
 
