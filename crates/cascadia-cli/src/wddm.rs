@@ -162,7 +162,7 @@ fn openvino_luid(luid: Luid) -> String {
 
 /// Every hardware (non-software) display adapter's segment sizes and the calling process'
 /// LOCAL budget on it. `Err` only when the enumeration itself fails; an adapter whose budget
-/// query fails is skipped.
+/// query fails has `budget_bytes` 0, so `budget_for_device` can report it.
 #[cfg(windows)]
 pub fn query_gpu_budgets() -> Result<Vec<GpuBudget>, String> {
     let status = |st: i32| format!("NTSTATUS {:#010x}", st as u32);
@@ -221,19 +221,20 @@ pub fn query_gpu_budgets() -> Result<Vec<GpuBudget>, String> {
                     current_reservation: 0,
                     physical_adapter_index: 0,
                 };
-                if D3DKMTQueryVideoMemoryInfo(&mut v) == 0 {
-                    out.push(GpuBudget {
-                        luid: format!(
-                            "{:08x}-{:08x}",
-                            a.adapter_luid.high_part as u32, a.adapter_luid.low_part
-                        ),
-                        openvino_luid: openvino_luid(a.adapter_luid),
-                        shared_system_bytes: seg.shared_system_memory_size,
-                        dedicated_video_bytes: seg.dedicated_video_memory_size,
-                        budget_bytes: v.budget,
-                        current_usage_bytes: v.current_usage,
-                    });
+                if D3DKMTQueryVideoMemoryInfo(&mut v) != 0 {
+                    v.budget = 0;
                 }
+                out.push(GpuBudget {
+                    luid: format!(
+                        "{:08x}-{:08x}",
+                        a.adapter_luid.high_part as u32, a.adapter_luid.low_part
+                    ),
+                    openvino_luid: openvino_luid(a.adapter_luid),
+                    shared_system_bytes: seg.shared_system_memory_size,
+                    dedicated_video_bytes: seg.dedicated_video_memory_size,
+                    budget_bytes: v.budget,
+                    current_usage_bytes: v.current_usage,
+                });
             }
             let mut c = CloseAdapter {
                 h_adapter: a.h_adapter,

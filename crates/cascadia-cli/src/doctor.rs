@@ -522,6 +522,14 @@ fn check_gpu_budget(r: &mut Report, ov_gpu_totals: &[(String, u64)]) {
         return;
     }
     for b in &budgets {
+        if b.budget_bytes == 0 {
+            r.line(
+                Level::Info,
+                "WDDM GPU budget",
+                &format!("adapter {}: no per-process budget reported", b.luid),
+            );
+            continue;
+        }
         r.line(
             Level::Ok,
             "WDDM GPU budget",

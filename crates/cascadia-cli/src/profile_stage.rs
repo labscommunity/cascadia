@@ -388,16 +388,14 @@ mod openvino_impl {
             return ov_total;
         }
         let luid = shim::device_property(device, "DEVICE_LUID").ok();
-        let budget = crate::wddm::query_gpu_budgets().ok().and_then(|budgets| {
-            match crate::wddm::budget_for_device(&budgets, luid.as_deref()) {
-                Ok(adapter) => Some(adapter.budget_bytes),
-                Err(reason) => {
-                    warn!(device, ov_total_bytes = ov_total, %reason,
-                        "WDDM budget of the device is unknown; using the OpenVINO total");
-                    None
-                }
-            }
+        let budget = crate::wddm::query_gpu_budgets().and_then(|budgets| {
+            crate::wddm::budget_for_device(&budgets, luid.as_deref()).map(|a| a.budget_bytes)
         });
+        if let Err(reason) = &budget {
+            warn!(device, ov_total_bytes = ov_total, %reason,
+                "WDDM budget of the device is unknown; using the OpenVINO total");
+        }
+        let budget = budget.ok();
         let capped = crate::wddm::gpu_budget_cap(ov_total, budget);
         if capped < ov_total {
             warn!(
