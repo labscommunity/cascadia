@@ -310,7 +310,10 @@ pub struct AppState {
     /// non-alternating roles), render it again on the last user turn alone
     /// and serve that, logging the refusal — the single-turn prompt ov-genai
     /// served before the API rendered its template. Other engines, tool
-    /// requests and a refused single turn keep the 400.
+    /// requests and a refused single turn keep the 400. `/v1/responses`
+    /// first tries folding refused system turns into user turns (see
+    /// [`fold_refused_system_turns`]); the fallback serves only when no fold
+    /// helps.
     pub single_turn_on_template_reject: bool,
     /// The template the engine renders itself, when the API has none
     /// (`chat_env` is `None`): sycl-llama's GGUF `tokenizer.chat_template`.
@@ -3870,6 +3873,9 @@ fn text_messages<'a>(
     }
 }
 
+/// `single_turn_fallback` lets a tool-less request the template refuses fall
+/// back to its last user turn (see [`AppState::single_turn_on_template_reject`]);
+/// `/v1/responses` passes `false` to try its fold first.
 fn render_prompt(
     state: &AppState,
     messages: &[ChatMessage],
@@ -3877,6 +3883,7 @@ fn render_prompt(
     effort: EffortArgs<'_>,
     tools: Option<&[Tool]>,
     must_render: bool,
+    single_turn_fallback: bool,
 ) -> Result<(String, bool), PromptRenderError> {
     // ov-genai applies the model's own template, so the engine gets raw text.
     // Tools would be dropped on the floor here, so refuse rather than pretend.
@@ -3937,7 +3944,9 @@ fn render_prompt(
     };
     match render(messages) {
         Err(PromptRenderError::Rejected(why))
-            if state.single_turn_on_template_reject && !tools.is_some_and(|t| !t.is_empty()) =>
+            if single_turn_fallback
+                && state.single_turn_on_template_reject
+                && tools.is_none_or(|t| t.is_empty()) =>
         {
             // The turn render_prompt_legacy picks: the last user message, else
             // the last message.
@@ -4922,6 +4931,9 @@ async fn admit_chat(
             effort,
             req.tools.as_deref(),
             must_render,
+            // `/v1/responses` tries the fold first; the fallback comes after
+            // it, below.
+            !opts.fold_refused_system_turns,
         ),
     };
     let mut rendered = render(&req.messages, media.as_ref().map(|m| &m.messages[..]));
@@ -4951,6 +4963,26 @@ async fn admit_chat(
             }
             Ok(None) => {}
             Err(rejection) => rendered = Err(rejection),
+        }
+        // No fold made the template take the request: the single-turn
+        // fallback chat applies straight away (see `render_prompt`). Where
+        // the single turn is refused too, the refusal stands.
+        if media.is_none()
+            && state.single_turn_on_template_reject
+            && !state.engine_applies_template
+            && matches!(rendered, Err(PromptRenderError::Rejected(_)))
+        {
+            if let Ok(p) = render_prompt(
+                state,
+                &text_messages(state, &req.messages),
+                enable_thinking,
+                effort,
+                req.tools.as_deref(),
+                must_render,
+                true,
+            ) {
+                rendered = Ok(p);
+            }
         }
     }
     let messages: &[ChatMessage] = folded.as_deref().unwrap_or(&req.messages);

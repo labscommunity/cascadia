@@ -3563,6 +3563,80 @@ mod tests {
         );
     }
 
+    /// The prompt the engine got for `body` under `template` on ov-genai's
+    /// single-turn fallback (`single_turn_on_template_reject`).
+    async fn prompt_under_single_turn(template: &str, body: Value) -> (StatusCode, String, String) {
+        let cfg = Config {
+            single_turn_on_template_reject: true,
+            ..template_config(template)
+        };
+        let (app, tasks, _) = app_with(RecordingEngine::script(&["ok"]), cfg).await;
+        let (status, body) = post(app, body).await;
+        let prompt = tasks.lock().first().map(|t| t.prompt.clone());
+        (status, body, prompt.unwrap_or_default())
+    }
+
+    /// A tool-less `instructions` + mid-history `developer` request.
+    fn tool_less_developer_mid_history() -> Value {
+        json!({"model": "script-model", "instructions": "be brief", "input": [
+            {"role": "user", "content": "list files"},
+            {"role": "assistant", "content": "a.txt"},
+            {"role": "developer", "content": "now be terse"},
+            {"role": "user", "content": "and now?"},
+        ]})
+    }
+
+    /// On ov-genai (single-turn fallback on), a template with no system role
+    /// still gets the system turns folded: the fold is tried before the
+    /// fallback, which would drop the instructions and the developer turn.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_fold_comes_before_the_single_turn_fallback() {
+        let (status, body, prompt) =
+            prompt_under_single_turn(NO_SYSTEM_TEMPLATE, tool_less_developer_mid_history()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            prompt,
+            "<user>be brief\n\nlist files</user><assistant>a.txt</assistant>\
+             <user>now be terse\n\nand now?</user><assistant>"
+        );
+    }
+
+    /// Where no fold helps (the template refuses an assistant turn too), a
+    /// tool-less request still gets the single-turn fallback, as on chat.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_refusal_no_fold_helps_gets_the_single_turn_fallback() {
+        let template = concat!(
+            "{%- for m in messages -%}",
+            "{%- if m.role != 'user' -%}{{ raise_exception('Only user turns') }}{%- endif -%}",
+            "<{{ m.role }}>{{ m.content }}</{{ m.role }}>",
+            "{%- endfor -%}",
+            "{%- if add_generation_prompt -%}<assistant>{%- endif -%}",
+        );
+        let (status, body, prompt) =
+            prompt_under_single_turn(template, tool_less_developer_mid_history()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(prompt, "<user>and now?</user><assistant>");
+    }
+
+    /// With tools, the single-turn fallback never applies; the fold still
+    /// does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_tools_request_folds_under_the_single_turn_fallback() {
+        let mut body = tool_less_developer_mid_history();
+        body["tools"] = json!([{"type": "function", "name": "get_weather",
+            "parameters": {"type": "object"}}]);
+        let (status, body, prompt) = prompt_under_single_turn(NO_SYSTEM_TEMPLATE, body).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            prompt.starts_with("<user>be brief\n\nlist files</user>"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.ends_with("<user>now be terse\n\nand now?</user><assistant>"),
+            "{prompt}"
+        );
+    }
+
     /// A template that takes system turns anywhere sees them as sent.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_template_that_takes_late_system_turns_is_unchanged() {
