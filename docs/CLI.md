@@ -353,7 +353,10 @@ context window still ends an answer where the prompt plus the answer fill it
   line `: keep-alive` (not a `data:` event; OpenAI clients skip it), so a proxy
   with an idle timeout does not cut a long silent generation. It keeps going
   during a long one-shot step (the two engines above): the engine runs on its
-  own task, and the stream sends the comment from another worker.
+  own task, and the stream sends the comment from another worker. The comments
+  start only once the engine has accepted the request. A streamed request that
+  waits behind another request's one-shot step gets no response headers and no
+  comment until that step ends, so a proxy can still time it out.
 - `null` on `stream` and `logprobs` (and on `/v1/completions`' `stream` and
   `echo`) means unset, i.e. `false`, as for the fields above.
 - Responses now always carry `choices[].logprobs` (`null` unless logprobs were
