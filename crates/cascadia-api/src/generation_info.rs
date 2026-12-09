@@ -25,7 +25,7 @@ pub struct ModelGenerationInfo {
 /// Reads `generation_config.json` and `config.json` from `model_dir`, then
 /// from `model_dir/tokenizer/` for any value the root does not give, plus the
 /// static (NPU) context of a shard tree. Never fails: a missing or malformed
-/// file just leaves its fields `None`.
+/// file just leaves its fields `None` ([`model_file_warnings`] says which).
 pub fn read_model_generation_info(model_dir: &Path) -> ModelGenerationInfo {
     let dirs = [model_dir.to_path_buf(), model_dir.join("tokenizer")];
     let sampling = |key: &str| {
@@ -62,6 +62,54 @@ fn first<T>(
 
 fn read_json(path: &Path) -> Option<serde_json::Value> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
+/// Why the generation files of a model directory, or the sampling values in
+/// them, cannot be used, one line for each, naming the file. Such a file or
+/// value is skipped as if it were absent ([`read_model_generation_info`]), so
+/// the CLI logs these once at startup. A missing file, a missing key and a
+/// `null` value give none.
+pub fn model_file_warnings(model_dir: &Path) -> Vec<String> {
+    use std::io::ErrorKind;
+    let mut w = Vec::new();
+    for dir in [model_dir.to_path_buf(), model_dir.join("tokenizer")] {
+        for file in ["config.json", "generation_config.json"] {
+            let path = dir.join(file);
+            let bytes = match std::fs::read(&path) {
+                Ok(b) => b,
+                // `NotADirectory`: the model is a single file (a GGUF).
+                Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                    continue
+                }
+                Err(e) => {
+                    w.push(format!("cannot read {}: {e}; ignoring it", path.display()));
+                    continue;
+                }
+            };
+            let json: serde_json::Value = match serde_json::from_slice(&bytes) {
+                Ok(v) => v,
+                Err(e) => {
+                    w.push(format!(
+                        "{} is not valid JSON: {e}; ignoring it",
+                        path.display()
+                    ));
+                    continue;
+                }
+            };
+            if file != "generation_config.json" {
+                continue;
+            }
+            for key in ["temperature", "top_p"] {
+                if let Some(v) = json.get(key).filter(|v| !v.is_null() && !v.is_number()) {
+                    w.push(format!(
+                        "{}: {key} is {v}, not a number; ignoring it",
+                        path.display()
+                    ));
+                }
+            }
+        }
+    }
+    w
 }
 
 /// Smallest `static_context` over `stage_*/stage_config.json` with
@@ -266,6 +314,70 @@ mod tests {
             read_model_generation_info(d.path()),
             ModelGenerationInfo::default()
         );
+    }
+
+    /// A file that is there but cannot be used is named, with the reason.
+    #[test]
+    fn unusable_model_files_are_named_in_a_warning() {
+        for (file, body, reason) in [
+            (
+                "config.json",
+                r#"{"max_position_embeddings": 327"#,
+                "not valid JSON: EOF",
+            ),
+            (
+                "generation_config.json",
+                r#"{"temperature": 0.6,}"#,
+                "not valid JSON: trailing comma",
+            ),
+            (
+                "tokenizer/generation_config.json",
+                r#"{"temperature": "0.6"}"#,
+                r#"temperature is "0.6", not a number"#,
+            ),
+            (
+                "generation_config.json",
+                r#"{"temperature": 0.6, "top_p": [0.9]}"#,
+                "top_p is [0.9], not a number",
+            ),
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            write(d.path(), file, body);
+            let w = model_file_warnings(d.path());
+            assert_eq!(w.len(), 1, "{file}: {w:?}");
+            let path = file
+                .split('/')
+                .fold(d.path().to_path_buf(), |p, f| p.join(f));
+            assert!(w[0].contains(&path.display().to_string()), "{w:?}");
+            assert!(w[0].contains(reason), "{w:?}");
+        }
+        // Unreadable: a directory in the file's place.
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("config.json")).unwrap();
+        let w = model_file_warnings(d.path());
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(
+            w[0].contains("cannot read") && w[0].contains("config.json"),
+            "{w:?}"
+        );
+    }
+
+    #[test]
+    fn missing_model_files_and_null_values_give_no_warning() {
+        let none = Vec::<String>::new();
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(model_file_warnings(d.path()), none);
+        assert_eq!(model_file_warnings(&d.path().join("absent")), none);
+        // A model that is one file, as sycl-llama's GGUF.
+        write(d.path(), "m.gguf", "GGUF");
+        assert_eq!(model_file_warnings(&d.path().join("m.gguf")), none);
+        write(d.path(), "config.json", "{}");
+        write(
+            d.path(),
+            "generation_config.json",
+            r#"{"temperature": 0.7, "top_p": null}"#,
+        );
+        assert_eq!(model_file_warnings(d.path()), none);
     }
 
     #[test]

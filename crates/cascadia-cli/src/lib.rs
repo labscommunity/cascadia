@@ -3370,6 +3370,10 @@ async fn cmd_worker(args: WorkerArgs) -> Result<()> {
              (override: --default-max-tokens, --default-temperature, --default-top-p); \
              explicit limits are capped at context_window when known"
         );
+        // Here only, not where build_builder reads the same files.
+        for w in cascadia_api::model_file_warnings(std::path::Path::new(&args.model)) {
+            warn!(model = %args.model, "{w}");
+        }
         for w in file_sampling_warnings(&args, &model_info) {
             warn!(model = %args.model, "{w}");
         }

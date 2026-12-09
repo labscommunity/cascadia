@@ -308,8 +308,10 @@ context window still ends an answer where the prompt plus the answer fill it
   else the model's `generation_config.json` (root, then `tokenizer/`;
   `do_sample` is not applied), else `1`. A file value outside the OpenAI range
   (temperature 0–2, top_p above 0 and at most 1) is ignored, so the default is
-  `1`, with a startup warning naming it. Before this change an unset
-  temperature was `0` (greedy) and an unset top_p `1`.
+  `1`, with a startup warning naming it. A value that is not a number, and a
+  `generation_config.json` or `config.json` that cannot be read or parsed, are
+  ignored as if absent, also with a startup warning naming the file. Before
+  this change an unset temperature was `0` (greedy) and an unset top_p `1`.
 - ov-runtime, dist-spec, `gemma4` and `qwen35` decode greedily whatever the
   temperature (until those engines implement sampling), so only their limit changes.
   sycl-llama's model is a GGUF file, which has no `generation_config.json`
