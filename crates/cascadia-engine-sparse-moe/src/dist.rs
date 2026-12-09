@@ -2299,6 +2299,13 @@ pub const MASK_ACK: u32 = 0x4D41_534B; // "MASK"
 /// Acknowledgement status from a middle stage: its downstream did not
 /// acknowledge the mask (timed out, closed, or replied without an ack).
 pub const MASK_UNCONFIRMED: u32 = 0x4E4F_4D4B; // "NOMK"
+/// Acknowledgement status: the link below the sender failed, or the sender
+/// is dropping its upstream link (it lost a neighbour, or failed a frame).
+/// Sent as `TokenAck(-1, tag, MASK_LINK_DOWN)`, with tag 0 when it answers
+/// no frame, right before a stage on this build closes its upstream, so the
+/// stage above reads a failed link, never a stage that closed the link at
+/// a probe it could not read (only an older build does that).
+pub const MASK_LINK_DOWN: u32 = 0x4C4E_4B44; // "LNKD"
 /// How long a link that could not mask stays refused before the next json
 /// request probes it again.
 pub const MASK_REPROBE: std::time::Duration = std::time::Duration::from_secs(600);
@@ -3328,6 +3335,10 @@ pub async fn drain_idle_link(c: &mut ActivationClient, owed: &OwedLateReply) -> 
             return false;
         }
         match read_idle_reply(c).await {
+            Ok((MASK_LINK_DOWN, _)) => {
+                tracing::warn!("the stage below dropped the idle link");
+                return false;
+            }
             Ok((status, tokens)) => {
                 tracing::debug!(status, ?tokens, "late reply read on an idle link");
                 owed.note(status, &tokens);
@@ -3447,6 +3458,40 @@ impl MaskRecvLink {
     }
 }
 
+/// Whether a link has nothing to read (no bytes, no EOF): a close read after
+/// a frame sent on it then answers that frame. Waits up to 1 ms for the
+/// runtime to see what is already on the socket.
+async fn link_idle(down: &Mutex<ActivationClient>) -> bool {
+    let c = down.lock().await;
+    tokio::time::timeout(std::time::Duration::from_millis(1), c.wait_readable())
+        .await
+        .is_err()
+}
+
+/// [`link_idle`] without the wait: only what the runtime has already seen
+/// on the socket (a middle's check, inside rank 0's probe wait).
+async fn link_idle_now(down: &Mutex<ActivationClient>) -> bool {
+    let c = down.lock().await;
+    let mut readable = std::pin::pin!(c.wait_readable());
+    std::future::poll_fn(|cx| {
+        std::task::Poll::Ready(std::future::Future::poll(readable.as_mut(), cx).is_pending())
+    })
+    .await
+}
+
+/// A worker dropping its upstream link (under the caller's lock): first a
+/// best-effort `TokenAck(-1, 0, MASK_LINK_DOWN)`, so a stage above waiting on
+/// a probe reads a failed link rather than a close at the probe (see
+/// [`MASK_LINK_DOWN`]); then the drop. The listener stays.
+pub async fn drop_upstream_link_down(srv: &mut ActivationServer) {
+    if srv.is_connected() {
+        let bytes = token_ack_bytes(-1, LATE_ACK_TAG, MASK_LINK_DOWN);
+        let _ =
+            tokio::time::timeout(std::time::Duration::from_millis(200), srv.send_raw(&bytes)).await;
+    }
+    srv.disconnect().await;
+}
+
 /// Rank 0: ask every stage whether it applies masks, with a masked
 /// single-row `Forward` that carries no mask words. Every stage on this
 /// build acknowledges it without touching any state; a stage on an older
@@ -3467,12 +3512,7 @@ pub async fn probe_mask_support(
     // A link with bytes or an EOF on it before the probe goes is dead or out
     // of step already: a close the wait then reads says nothing about how
     // the stages answer the probe.
-    let idle = {
-        let c = down.lock().await;
-        tokio::time::timeout(std::time::Duration::from_millis(1), c.wait_readable())
-            .await
-            .is_err()
-    };
+    let idle = link_idle(down).await;
     send_forward_step(
         down,
         FrameKind::Forward,
@@ -3507,7 +3547,10 @@ pub async fn probe_mask_support(
 /// passes the probe on unchanged and relays the answer within `budget`
 /// (its share of rank 0's probe wait, [`mid_mask_budget`]). No layer runs
 /// and no state changes: the caller hands it the frame as read, before any
-/// KV, position or repeat cache is touched.
+/// KV, position or repeat cache is touched. The middle reads its link below
+/// as rank 0 does: silence, an unacknowledged answer, or a close of a link
+/// that was idle before the probe go up as [`MASK_UNCONFIRMED`] (an older
+/// stage); any other failure of the link below as [`MASK_LINK_DOWN`].
 #[allow(clippy::too_many_arguments)]
 pub async fn answer_mask_probe(
     up: &Mutex<ActivationServer>,
@@ -3526,7 +3569,8 @@ pub async fn answer_mask_probe(
             .await
             .map_err(|e| format!("send_token_ack (probe): {e}"));
     };
-    send_forward_step(
+    let idle = link_idle_now(down).await;
+    if let Err(e) = send_forward_step(
         down,
         FrameKind::Forward,
         past_seq_len,
@@ -3539,8 +3583,32 @@ pub async fn answer_mask_probe(
         None,
     )
     .await
-    .map_err(|e| format!("relay mask probe: {e}"))?;
-    relay_masked_token_reply(up, down, budget, tag, mid_late, None).await
+    {
+        // The link below is down: say so (the caller then drops its links).
+        let _ = send_token_ack_upstream(up, -1, tag, MASK_LINK_DOWN).await;
+        return Err(format!("relay mask probe: {e}"));
+    }
+    let (token, status) = match wait_token_ack(down, budget, tag, Some(mid_late)).await {
+        AckWait::Acked(token, status) => (token, status),
+        AckWait::NoAck(reason) => {
+            tracing::warn!(%reason, "mask-support probe not acknowledged downstream");
+            (-1, MASK_UNCONFIRMED)
+        }
+        AckWait::Closed(reason) if idle => {
+            tracing::warn!(%reason, "the stage below closed the link at the mask-support probe");
+            (-1, MASK_UNCONFIRMED)
+        }
+        AckWait::LinkFailed(reason) | AckWait::Closed(reason) => {
+            tracing::warn!(%reason, "the link below failed a mask-support probe");
+            (-1, MASK_LINK_DOWN)
+        }
+    };
+    send_owed_late_ack(up, mid_late)
+        .await
+        .map_err(|e| format!("relay late ack: {e}"))?;
+    send_token_ack_upstream(up, token, tag, status)
+        .await
+        .map_err(|e| format!("relay probe answer: {e}"))
 }
 
 /// How a masked step's reply wait ended.
@@ -3615,6 +3683,12 @@ async fn wait_token_ack(
                     let (token, got, status) = recv_token_ack_body_client(down)
                         .await
                         .map_err(|e| (true, AckWait::LinkFailed(format!("recv_token_ack: {e}"))))?;
+                    if status == MASK_LINK_DOWN {
+                        return Err((
+                            false,
+                            AckWait::LinkFailed("a later stage's link failed".to_string()),
+                        ));
+                    }
                     if got != tag {
                         note_stale_ack(latch, status, &[token]);
                         continue;
@@ -5200,6 +5274,86 @@ mod mask_probe_tests {
             "not sent: {got:?}"
         );
         assert!(!latch.is_set(), "the probe never sets the latch itself");
+    }
+
+    /// A stage on this build that drops its upstream says so first
+    /// (`MASK_LINK_DOWN`): a probe waiting on that link reads a failed link,
+    /// not a close at the probe, and an idle link carrying it is dead even
+    /// while a late answer is owed.
+    #[tokio::test]
+    async fn a_link_down_answer_before_a_close_is_a_link_failure() {
+        let latch = MaskLatch::default();
+        let (srv, cli) = pair().await;
+        let tail = tokio::spawn(async move {
+            recv_kind_server(&srv).await.unwrap();
+            let _ = recv_forward_step_body_server(&srv).await.unwrap();
+            drop_upstream_link_down(&mut *srv.lock().await).await;
+        });
+        let got = probe_mask_support(&cli, 4, MASK_PROBE_TIMEOUT, 3, &latch).await;
+        tail.await.unwrap();
+        assert!(matches!(got, Err(ProbeFailure::Link(_))), "{got:?}");
+
+        let (srv, cli) = pair().await;
+        let owed = OwedLateReply::default();
+        owed.owe_until(std::time::Instant::now() + Duration::from_secs(60));
+        send_token_ack_upstream(&srv, -1, LATE_ACK_TAG, MASK_LINK_DOWN)
+            .await
+            .unwrap();
+        readable(&cli).await;
+        assert!(!drain_idle_link(&mut *cli.lock().await, &owed).await);
+    }
+
+    /// A middle whose link below is already dead answers a probe with
+    /// `MASK_LINK_DOWN` (rank 0: a failed link); one whose stage below closes
+    /// an idle link at the probe answers `MASK_UNCONFIRMED` (an older stage).
+    #[tokio::test]
+    async fn a_middle_tells_a_dead_link_below_from_a_close_at_the_probe() {
+        for dead_first in [true, false] {
+            let (up_srv, up_cli) = pair().await;
+            let (down_srv, down_cli) = pair().await;
+            if dead_first {
+                down_srv.lock().await.disconnect().await;
+                readable(&down_cli).await;
+            }
+            let below = tokio::spawn(async move {
+                if !dead_first {
+                    recv_kind_server(&down_srv).await.unwrap();
+                    assert!(recv_forward_body_server(&down_srv).await.is_err());
+                    down_srv.lock().await.disconnect().await;
+                }
+                down_srv
+            });
+            let mut cols = MaskCols::new(1, 0);
+            cols.set(0, 7, &[]);
+            let cfg = SamplingConfig::default();
+            let r = answer_mask_probe(
+                &up_srv,
+                Some(&down_cli),
+                &cols,
+                0,
+                &cfg,
+                &[0.0; 4],
+                false,
+                MASK_PROBE_TIMEOUT,
+                &MaskLatch::default(),
+            )
+            .await;
+            // A failed send is also an error for the worker, which then drops
+            // its links; the answer went up either way.
+            assert!(r.is_ok() || dead_first, "{r:?}");
+            let _down_srv = below.await.unwrap();
+            assert_eq!(
+                recv_kind_client_raw(&up_cli).await.unwrap(),
+                Some(FrameKind::TokenAck)
+            );
+            let (_, tag, status) = recv_token_ack_body_client(&up_cli).await.unwrap();
+            let want = if dead_first {
+                MASK_LINK_DOWN
+            } else {
+                MASK_UNCONFIRMED
+            };
+            assert_eq!((tag, status), (7, want), "dead first: {dead_first}");
+        }
     }
 
     /// The latch a close at the probe set outlives a new connection while it

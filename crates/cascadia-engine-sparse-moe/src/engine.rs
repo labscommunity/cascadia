@@ -1457,6 +1457,10 @@ async fn refuse_while_latched(
     if owed.is_owed() {
         let alive = crate::dist::drain_idle_link(&mut *down.lock().await, owed).await;
         if !alive {
+            // The late answer owed on the dead link never comes: the next
+            // request re-dials it before its probe.
+            owed.settle();
+            masks.latch.forget_link();
             return Err(PROBE_LINK_FAILED.to_string());
         }
         if owed.take_acked() && masks.latch.is_set() {
@@ -1786,7 +1790,8 @@ async fn relink_worker(
     wait: Duration,
 ) -> cascadia_transport::TransportResult<bool> {
     let mut srv = up.lock().await;
-    srv.disconnect().await;
+    // Never a silent close: the rank above may be waiting on a probe.
+    crate::dist::drop_upstream_link_down(&mut srv).await;
     if let Some(d) = down {
         d.lock().await.close().await;
     }
@@ -1803,8 +1808,9 @@ async fn relink_worker(
             )),
         };
         if let Err(e) = dialed {
-            // Half a chain serves nothing: drop the new upstream so it re-dials later.
-            srv.disconnect().await;
+            // Half a chain serves nothing: drop the new upstream so it re-dials
+            // later, telling it the link below is down (it may be probing).
+            crate::dist::drop_upstream_link_down(&mut srv).await;
             return Err(e);
         }
     }
@@ -7629,7 +7635,8 @@ impl<R: StagedRunner> PipelineEngine<R> {
             Err(crate::dist::ProbeFailure::Link(reason)) => {
                 warn!(%reason, "the downstream link failed the mask-support probe");
                 // On the stream path the next step re-dials before anything
-                // else goes down it; the one-task path has no re-dial.
+                // else goes down it; the one-task path re-dials it at the
+                // next task's start (`relink_idle_downstream`).
                 self.peer_disconnected = true;
                 self.redial_next = None;
                 Err(format!("{PROBE_LINK_FAILED} ({reason})"))
@@ -8880,8 +8887,11 @@ impl<R: StagedRunner> PipelineEngine<R> {
         // a fresh matcher (this path declines resumed turns).
         if compiled.is_some() {
             if self.owed_late.is_owed() && !self.read_idle_replies() {
-                // A dead link, not an older stage: say so. (This path has no
-                // re-dial; the next request finds the link dead too.)
+                // A dead link, not an older stage: say so. The late answer
+                // owed on it never comes; the next request re-dials it below
+                // (a json one before its probe).
+                self.forget_old_connection();
+                self.peer_disconnected = true;
                 return Some(vec![(
                     id.clone(),
                     Chunk::error(id, PROBE_LINK_FAILED.to_string()),
@@ -8891,6 +8901,15 @@ impl<R: StagedRunner> PipelineEngine<R> {
                 return Some(vec![(id.clone(), Chunk::error(id, msg))]);
             }
             if !self.mask_evidence {
+                // A link the last probe found dead is re-dialed first (as
+                // below for every task), or json-only traffic would probe
+                // the dead link forever.
+                if self.peer_disconnected {
+                    if let Ok(true) = self.block_on(relink_idle_downstream(&downstream)) {
+                        self.mask_send.clear();
+                        self.peer_disconnected = false;
+                    }
+                }
                 if let Err(msg) = self.probe_link(&downstream) {
                     return Some(vec![(id.clone(), Chunk::error(id, msg))]);
                 }
@@ -11134,6 +11153,17 @@ mod tests {
             .await
             .is_err());
         assert!(!up.lock().await.is_connected());
+        // Rank 0 is told the link below is down before the close, so a probe
+        // it sent is never read as answered by a close.
+        let kind = rank0.lock().await.recv_raw(4).await.unwrap();
+        assert_eq!(
+            u32::from_be_bytes([kind[0], kind[1], kind[2], kind[3]]),
+            FrameKind::TokenAck as u32
+        );
+        let (token, tag, status) = crate::dist::recv_token_ack_body_client(&rank0)
+            .await
+            .unwrap();
+        assert_eq!((token, tag, status), (-1, 0, crate::dist::MASK_LINK_DOWN));
         assert!(matches!(
             rank0.lock().await.recv_raw(4).await,
             Err(cascadia_transport::TransportError::SocketClosed)

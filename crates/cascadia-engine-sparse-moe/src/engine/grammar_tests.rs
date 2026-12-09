@@ -938,6 +938,11 @@ fn fixture_tail_full(
     std::thread::spawn(move || {
         handle.block_on(async move {
             let die = |l: &TailLog| l.died.store(true, std::sync::atomic::Ordering::SeqCst);
+            // A tail started on a listener alone takes its first upstream.
+            let idle = !srv.lock().await.is_connected();
+            if idle && srv.lock().await.accept().await.is_err() {
+                return;
+            }
             loop {
                 let Ok(Some(kind)) = recv_kind_server(&srv).await else {
                     return;
@@ -2777,4 +2782,83 @@ fn the_sparse_moe_head_reads_a_link_closed_at_the_probe_as_an_older_stage() {
     assert_eq!(plain_round(&rt, &down, &masks), i64::from(b'a'));
     let r = refuse_dequeued_json(rt.handle(), Some(&down), &mut masks, &owed);
     assert_eq!(r.unwrap_err(), UPGRADE_EVERY_STAGE, "still latched");
+}
+
+/// Head → new middle → new tail, with the tail down: the middle drops its
+/// links on the probe it can't relay, and again after each re-accept while
+/// its re-dial of the tail fails. Every json request meanwhile gets the
+/// link message, never the upgrade message, and nothing is latched; once
+/// the tail is back a json request is served.
+#[test]
+fn a_new_middle_above_a_down_tail_fails_json_as_a_link_not_an_upgrade() {
+    for streams in [0, 2] {
+        let rt = runtime();
+        let mut l = links(&rt, 1);
+        let (mid_up, head_down) = l.remove(0);
+        // The tail's port: bound, then dropped, so it refuses until the tail
+        // comes back on it.
+        let tail_port = rt.block_on(async {
+            let mut s = ActivationServer::new("127.0.0.1", 0);
+            s.start().await.unwrap();
+            s.port()
+        });
+        let mut mid = PipelineEngine::new(
+            JsonStub::new(),
+            None,
+            StageTransport {
+                upstream: Some(mid_up),
+                downstream: Some(Arc::new(TokioMutex::new(ActivationClient::new(
+                    "127.0.0.1",
+                    tail_port,
+                )))),
+            },
+            rt.handle().clone(),
+            1,
+            3,
+            None,
+        );
+        if streams > 0 {
+            assert_eq!(mid.enable_streams(streams), streams);
+        }
+        std::thread::spawn(move || while mid.step().is_ok() {});
+        let mut head = head_engine_with(
+            &rt,
+            JsonStub::new(),
+            head_down,
+            3,
+            streams,
+            ANSWERED_PROBE,
+            Duration::from_secs(3600),
+        );
+        for i in 0..3 {
+            let (j, _) = timed(&mut head, json_task(&format!("j{i}"), 8));
+            let e = final_chunk(&j).error.clone().expect("error chunk");
+            assert!(!e.contains(UPGRADE_EVERY_STAGE), "{streams}/{i}: {e}");
+            assert!(!head.stage_masks.latch.is_set(), "{streams}/{i}: latched");
+        }
+        // The tail comes back on its port.
+        let tail = rt.block_on(async {
+            let mut s = ActivationServer::new("127.0.0.1", tail_port);
+            s.start().await.unwrap();
+            Arc::new(TokioMutex::new(s))
+        });
+        let log = fixture_tail(&rt, tail, false);
+        let t0 = Instant::now();
+        loop {
+            assert!(
+                t0.elapsed() < Duration::from_secs(20),
+                "{streams}: never served"
+            );
+            let (j, _) = timed(&mut head, json_task("jb", 8));
+            match final_chunk(&j).error.clone() {
+                None => break,
+                Some(e) => {
+                    assert!(!e.contains(UPGRADE_EVERY_STAGE), "{streams}: {e}");
+                    assert!(!head.stage_masks.latch.is_set(), "{streams}: latched");
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+        assert!(log.probes() >= 1, "{streams}");
+    }
 }
