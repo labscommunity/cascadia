@@ -2138,11 +2138,8 @@ impl OvDistSpecEngine {
         let feed_ids = &prompt_ids[warm_len..];
         let last_row = target_prefill(&mut self.target, feed_ids)?;
         draft_prefill(&mut self.draft, feed_ids)?;
-        let (first, first_end) = pick_first_token(
-            &last_row,
-            grammar.as_mut(),
-            &self.eos_token_ids,
-        )?;
+        let (first, first_end) =
+            pick_first_token(&last_row, grammar.as_mut(), &self.eos_token_ids)?;
 
         let (d_logits, d_shape) = self.draft.feed(&[first])?;
         let dv = d_shape[2];

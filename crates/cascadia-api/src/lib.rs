@@ -1218,6 +1218,10 @@ impl ChatCompletionRequest {
     fn effective_reasoning_effort(&self) -> &'static str {
         map_reasoning_effort(self.reasoning_effort.as_deref())
     }
+
+    pub fn effective_max_tokens(&self) -> u32 {
+        self.max_completion_tokens.unwrap_or(self.max_tokens)
+    }
 }
 
 /// The mapping table of [`ChatCompletionRequest::effective_reasoning_effort`].
@@ -1225,10 +1229,6 @@ fn map_reasoning_effort(word: Option<&str>) -> &'static str {
     match word {
         Some("xhigh") | Some("max") => "max",
         _ => "high",
-    }
-
-    pub fn effective_max_tokens(&self) -> u32 {
-        self.max_completion_tokens.unwrap_or(self.max_tokens)
     }
 }
 

@@ -229,7 +229,7 @@ const MROPE_ROWS: usize = 4;
 // HELLO/HELLO_NAK: [len u32][json], FORWARD: one WireTensor f32
 // [1,n,HIDDEN], TOKEN: [token i32 BE][downstream infer µs u32 BE]. ACKs are
 // header-only (HELLO_ACK's `pos` carries the chain's capabilities, see
-// `combine_hello_caps`). FORWARD_MASKED: FORWARD's tensor, then the grammar
+// `combine_caps`). FORWARD_MASKED: FORWARD's tensor, then the grammar
 // mask tensor (`encode_wire_mask`); its reply is TOKEN_MASKED, TOKEN's body
 // under its own kind. A mask equal to the last one the head sent goes as the
 // marker `[REPEAT]` (I32 `[1,1,1]`): middles relay it untouched, the tail
@@ -280,44 +280,23 @@ const PROTO_VERSION: u32 = 1;
 const CAPTURE_V2_CAP: u32 = 1;
 #[cfg(not(feature = "kv_coord"))]
 const CAPTURE_V2_CAP: u32 = 0;
-/// The capture level's bits in HELLO_ACK's `pos` (0 or [`CAPTURE_V2_CAP`]).
-const CAPTURE_LEVEL_BITS: u32 = 3;
 /// HELLO_ACK `pos` bit: every rank from this one down applies grammar masks
-/// ([`FRAME_FORWARD_MASKED`]). Older builds fold `pos` with `min()` against
-/// their capture level (0 or 1), so the bit never survives an older rank and
-/// an older head never reads it.
-const GRAMMAR_MASK_CAP: u32 = 4;
+/// ([`FRAME_FORWARD_MASKED`]). Combined like the other capability bits (see
+/// [`combine_caps`]): an older rank never sets it, so the AND drops it, and
+/// an older head never reads it. Bit 3: bit 2 was the System 2 builds' bit,
+/// which they set on every HELLO_ACK.
+const GRAMMAR_MASK_CAP: u32 = 8;
 /// A structured-output step: FORWARD's tensor followed by the grammar mask of
 /// the row the tail picks from. Sent only to a chain whose HELLO_ACK carried
 /// [`GRAMMAR_MASK_CAP`]; an older rank would treat the kind as a broken link.
-const FRAME_FORWARD_MASKED: u32 = 13;
+/// 17: the decision frames hold 13 to 16.
+const FRAME_FORWARD_MASKED: u32 = 17;
 /// The reply to [`FRAME_FORWARD_MASKED`]: TOKEN's body, from a chain that
 /// applied the mask. Token -1 = the tail found no allowed token in its row
 /// (or a malformed mask). Only this kind accepts a masked step.
-const FRAME_TOKEN_MASKED: u32 = 14;
+const FRAME_TOKEN_MASKED: u32 = 18;
 /// Why a structured-output task can't run on this pipeline.
 const UPGRADE_EVERY_STAGE: &str = cascadia_grammar::STAGE_UPGRADE_MESSAGE;
-
-/// A rank's own HELLO_ACK capabilities: its capture level, plus
-/// [`GRAMMAR_MASK_CAP`] when the head's HELLO asked for masks (an older head
-/// never asks, so it never sees the bit).
-fn own_hello_caps(capture_level: u32, payload_asks_mask: bool) -> u32 {
-    let mask = if payload_asks_mask {
-        GRAMMAR_MASK_CAP
-    } else {
-        0
-    };
-    (capture_level & CAPTURE_LEVEL_BITS) | mask
-}
-
-/// Folds a rank's own capabilities with the HELLO_ACK `pos` from below: the
-/// capture level is the lower of the two (what older ranks compute with
-/// `min()`), the mask bit needs both. Never `min()` or `>=` on the whole
-/// field: the bit would decide the capture level.
-fn combine_hello_caps(own: u32, down: u32) -> u32 {
-    let level = (own & CAPTURE_LEVEL_BITS).min(down & CAPTURE_LEVEL_BITS);
-    level | (own & down & GRAMMAR_MASK_CAP)
-}
 
 /// Whether a HELLO payload asks for grammar masks. Absent (an older head) or
 /// any other value reads as no; never a reason to refuse the handshake.
@@ -676,9 +655,8 @@ pub struct Qwen36Builder {
     emb_recipe: Option<StageRecipe>,
     stage_recipes: Vec<StageRecipe>,
     tokenizer: Option<Tokenizer>,
+    /// Every EOS id the config lists (see [`read_eos`]).
     eos: Vec<u32>,
-    /// Every EOS id the config lists (see [`read_eos_ids`]).
-    eos_ids: Vec<u32>,
     last_logits_only: bool,
     /// Activation width from the manifest (set by `load`).
     hidden: usize,
@@ -780,7 +758,6 @@ impl Qwen36Builder {
             stage_recipes: Vec::new(),
             tokenizer: None,
             eos: Vec::new(),
-            eos_ids: Vec::new(),
             last_logits_only: false,
             hidden: LEGACY_HIDDEN,
             kv_cache_precision: None,
@@ -821,26 +798,6 @@ fn read_eos(dir: &Path) -> Vec<u32> {
     }
 }
 
-/// Every id `generation_config.json`'s `eos_token_id` lists (one number or an
-/// array). Structured-output tasks stop on any of them; plain tasks keep
-/// [`read_eos`]'s first id.
-fn read_eos_ids(dir: &Path) -> Vec<u32> {
-    let Some(v) = std::fs::read_to_string(dir.join("generation_config.json"))
-        .ok()
-        .and_then(|gc| serde_json::from_str::<serde_json::Value>(&gc).ok())
-    else {
-        return Vec::new();
-    };
-    match &v["eos_token_id"] {
-        serde_json::Value::Number(n) => n.as_u64().map(|x| x as u32).into_iter().collect(),
-        serde_json::Value::Array(a) => a
-            .iter()
-            .filter_map(|x| x.as_u64().map(|x| x as u32))
-            .collect(),
-        _ => Vec::new(),
-    }
-}
-
 // -------- structured output (grammar-masked decode) --------
 
 /// The decode pick from the last position's logits row: the argmax, or for a
@@ -861,35 +818,19 @@ fn pick_decode_token(logits: &[f32], mask: Option<&mut GrammarMask>) -> EngineRe
     mask.pick_greedy(logits).map(|t| t as u32)
 }
 
-/// Whether the decode pick ends the task as EOS: a plain task stops on the
-/// first configured id only (unchanged), a structured-output task on any id
-/// the config lists (the ids its grammar ends with).
-fn is_stop_token(next: u32, first_eos: Option<u32>, eos_ids: &[u32], grammar_task: bool) -> bool {
-    if grammar_task {
-        eos_ids.contains(&next)
-    } else {
-        Some(next) == first_eos
-    }
-}
-
-/// Whether the decode pick `next` ends the task as EOS ([`is_stop_token`]).
-/// For a structured-output task the grammar is checked first: a token it
-/// disallows (an EOS before the JSON is complete) is an error, never a stop.
-fn decode_stop(
-    next: u32,
-    grammar: Option<&mut GrammarMask>,
-    first_eos: Option<u32>,
-    eos_ids: &[u32],
-) -> EngineResult<bool> {
+/// Whether the decode pick `next` ends the task as EOS: any id the config
+/// lists (`eos`), for every task. For a structured-output task the grammar
+/// is checked first: a token it disallows (an EOS before the JSON is
+/// complete) is an error, never a stop.
+fn decode_stop(next: u32, grammar: Option<&mut GrammarMask>, eos: &[u32]) -> EngineResult<bool> {
     if let Some(mask) = grammar {
         if !mask.allowed(next) {
             return Err(EngineError::Backend(format!(
                 "grammar: token {next} is not allowed here"
             )));
         }
-        return Ok(is_stop_token(next, first_eos, eos_ids, true));
     }
-    Ok(is_stop_token(next, first_eos, eos_ids, false))
+    Ok(eos.contains(&next))
 }
 
 /// Checked before each decode pick: `Stop` once the grammar finished (also on
@@ -1033,7 +974,6 @@ impl Builder for Qwen36Builder {
             }
             self.max_ctx = read_max_ctx(&dir);
             self.eos = read_eos(&dir);
-            self.eos_ids = read_eos_ids(&dir);
         }
 
         // Every rank: pipeline ranks other than 0 have no tokenizer, yet validate readouts too.
@@ -1152,7 +1092,7 @@ impl Builder for Qwen36Builder {
         );
         // Structured output is built on the rank that receives tasks.
         let grammar_factory = if self.tokenizer.is_some() {
-            structured::LazyGrammarFactory::new("qwen35", self.eos_ids.clone())
+            structured::LazyGrammarFactory::new("qwen35", self.eos.clone())
         } else {
             structured::LazyGrammarFactory::unavailable("this rank has no tokenizer")
         };
@@ -1161,7 +1101,6 @@ impl Builder for Qwen36Builder {
             stages,
             tokenizer: self.tokenizer,
             eos: self.eos,
-            eos_ids: self.eos_ids,
             grammar_factory,
             max_tokens_default: self.max_tokens_default,
             last_logits_only: self.last_logits_only,
@@ -2056,9 +1995,8 @@ pub struct Qwen36Engine {
     stages: Vec<OvStage>,
     /// Rank 0 only in pipeline mode.
     tokenizer: Option<Tokenizer>,
+    /// Every EOS id the config lists: what every task stops on.
     eos: Vec<u32>,
-    /// Every EOS id the config lists: what structured-output tasks stop on.
-    eos_ids: Vec<u32>,
     /// Builds structured-output grammars for this tokenizer; `Err` holds why
     /// it couldn't be built (structured-output tasks are then refused).
     grammar_factory: structured::LazyGrammarFactory,
@@ -2290,9 +2228,10 @@ struct ActiveTask {
     decision: Option<cascadia_types::DecisionReadout>,
     /// Hidden rows the decision head reads, gathered per prefill span (head-owning process).
     collector: Option<crate::decision::Collector>,
-    /// Single box: the task as admitted, kept so a native infer failure can re-queue it
-    /// once ([`Qwen36Engine::fail_local`]). `None` on pipeline rank 0, which never retries.
-    retry_source: Option<GenerationTask>,
+    /// Single box: the task as admitted, with its compiled grammar, kept so a native infer
+    /// failure can re-queue it once ([`Qwen36Engine::fail_local`]). `None` on pipeline rank 0,
+    /// which never retries.
+    retry_source: Option<PendingTask>,
     /// This admission is that retry, so its failure fails the task.
     retried: bool,
     /// The tokens a retried chat's failed attempt generated, which the retry prefills as
@@ -2466,7 +2405,7 @@ async fn skip_stale_body<G: RawRecv>(g: &mut G, kind: u32) -> Result<usize, Tran
         FRAME_RESET_ACK | FRAME_DECIDE_ACK => Ok(0),
         #[cfg(feature = "kv_coord")]
         FRAME_RESTORE_ACK => Ok(0),
-        FRAME_TOKEN => Ok(g.recv_raw(8).await?.len()),
+        FRAME_TOKEN | FRAME_TOKEN_MASKED => Ok(g.recv_raw(8).await?.len()),
         FRAME_DECISION => Ok(recv_decision_body(g, "stale decision body").await?.len()),
         other => Err(TransportError::Io(std::io::Error::other(format!(
             "unknown reply kind {other} while skipping late replies"
@@ -3262,7 +3201,8 @@ impl Qwen36Engine {
         let mut t = self.active.take().expect("checked above");
         self.want_final_hidden = false;
         self.last_final_hidden = None;
-        let mut task = t.retry_source.take().expect("checked above");
+        let mut retry = t.retry_source.take().expect("checked above");
+        let task = &mut retry.task;
         // A decision pass emits nothing before its final chunk and refuses a resume prefix
         // (`decision_resume_conflict`), so it re-runs as it came. A chat resumes over every token
         // it generated, any resume seed it came with included (`gen_ids` starts with it).
@@ -3294,7 +3234,7 @@ impl Qwen36Engine {
         // The retry's admission may restore a prefix-cache snapshot this attempt took before its
         // fault. That is deliberate: a snapshot is taken only after the infers that produced it
         // returned, so it is as sound as any other entry, which every later task may restore too.
-        self.pending.insert(0, task);
+        self.pending.insert(0, retry);
         self.retried_in_step = true;
         self.step_local()
     }
@@ -3364,7 +3304,10 @@ impl Qwen36Engine {
                 "qwen36 pipeline handshake refused: {reason}"
             )));
         }
-        let caps = combine_caps(own_caps(self.serves_decisions()) | GRAMMAR_MASK_CAP, down_cap);
+        let caps = combine_caps(
+            own_caps(self.serves_decisions()) | GRAMMAR_MASK_CAP,
+            down_cap,
+        );
         self.chain_caps = caps;
         self.chain_capture_v2 = caps & CAP_CAPTURE_V2 & CAPTURE_V2_CAP;
         self.chain_grammar_mask = caps & GRAMMAR_MASK_CAP != 0;
@@ -4242,7 +4185,7 @@ impl Qwen36Engine {
             // The chain picked `next` one step ago under the mask of the matcher's current
             // position: a token that mask disallows never stops the task.
             let t = self.active.as_mut().unwrap();
-            match decode_stop(next, t.grammar.as_mut(), self.eos, &self.eos_ids) {
+            match decode_stop(next, t.grammar.as_mut(), &self.eos) {
                 Ok(true) => return self.finalize(FinishReason::Stop),
                 Ok(false) => {}
                 Err(e) => {
@@ -4970,6 +4913,8 @@ impl Qwen36Engine {
                 cascadia_types::append_resume_ids(&mut prompt_ids_i64, resume.as_deref());
                 prompt_ids = prompt_ids_i64.into_iter().map(|t| t as u32).collect();
             }
+            // A retry re-admits the task with the same compiled grammar.
+            let retry_grammar = grammar.clone();
             // Structured output: the matcher starts after the resume seed (if
             // any), before any model work, so a seed the grammar rejects costs
             // nothing and fails this task only.
@@ -5179,7 +5124,10 @@ impl Qwen36Engine {
                     .as_ref()
                     .map(|d| crate::decision::Collector::new(d.head.hidden_need(), self.hidden)),
                 decision: task.decision.clone(),
-                retry_source: Some(task),
+                retry_source: Some(PendingTask {
+                    task,
+                    grammar: retry_grammar,
+                }),
                 retried,
                 retry_resumed,
                 grammar,
@@ -5308,7 +5256,7 @@ impl Qwen36Engine {
                     return self.finalize_error(format!("structured output failed: {e}"));
                 }
             };
-            match decode_stop(next, t.grammar.as_mut(), self.eos, &self.eos_ids) {
+            match decode_stop(next, t.grammar.as_mut(), &self.eos) {
                 Ok(true) => return self.finalize(FinishReason::Stop),
                 Ok(false) => {}
                 Err(e) => {
@@ -6182,7 +6130,6 @@ mod tests {
             stages: Vec::new(),
             tokenizer: None,
             eos: Vec::new(),
-            eos_ids: Vec::new(),
             grammar_factory: structured::LazyGrammarFactory::unavailable("no tokenizer"),
             max_tokens_default: 256,
             last_logits_only: false,
@@ -6745,6 +6692,7 @@ mod tests {
                 require_warm: false,
                 needs_snapshot: false,
             }),
+            grammar: None,
         }
     }
 
@@ -7467,7 +7415,7 @@ mod tests {
 
         e.epoch = 1;
         let err = e
-            .send_forward_recv_token(one_row(&e), 1, 0)
+            .send_forward_recv_token(one_row(&e), 1, 0, None)
             .expect_err("TOKEN past the bound");
         let err = err.to_string();
         assert!(
@@ -7498,7 +7446,7 @@ mod tests {
         e.reset_exchange()
             .expect("the late DECIDE_ACK of task 3 must not fail task 4's RESET");
         let (tok, _) = e
-            .send_forward_recv_token(one_row(&e), 1, 0)
+            .send_forward_recv_token(one_row(&e), 1, 0, None)
             .expect("task 4 reads its own TOKEN");
         assert_eq!(tok, 42, "task 4 got a stale token");
         assert!(e.engine_failed.is_none() && e.failure().reason().is_none());
@@ -7532,7 +7480,7 @@ mod tests {
         });
 
         e.epoch = 1;
-        assert!(e.send_forward_recv_token(one_row(&e), 1, 0).is_err());
+        assert!(e.send_forward_recv_token(one_row(&e), 1, 0, None).is_err());
         // The desync fails the engine, and rank 0 marks the failure handle with the
         // desync reason so the server exits for its supervisor.
         let reason = e.engine_failed.clone().expect("a desync fails the engine");
@@ -7549,7 +7497,10 @@ mod tests {
         assert!(err.contains("desynced") && err.contains("restart"), "{err}");
 
         // The next admission is refused before any frame goes out, as an engine failure.
-        e.pending.push(GenerationTask::new("t9", "hello"));
+        e.pending.push(PendingTask {
+            task: GenerationTask::new("t9", "hello"),
+            grammar: None,
+        });
         let out = e.step_pipe_first();
         let msg = out[0].1.error.clone().expect("an error chunk");
         assert!(msg.contains("desynced") && msg.contains("restart"), "{msg}");
@@ -7647,7 +7598,7 @@ mod tests {
             fake_ack(&mut server, FRAME_RESET_ACK, 2).await;
         });
         e.epoch = 1;
-        assert!(e.send_forward_recv_token(one_row(&e), 1, 0).is_err());
+        assert!(e.send_forward_recv_token(one_row(&e), 1, 0, None).is_err());
         e.epoch = 2;
         let err = e
             .reset_exchange()
@@ -8387,7 +8338,10 @@ mod tests {
             seen
         });
         for id in ["t1", "t2"] {
-            e.pending.push(chat(id));
+            e.pending.push(PendingTask {
+                task: chat(id),
+                grammar: None,
+            });
             assert!(e.step_pipe_first().is_empty(), "prefill done, no error");
             e.cancel(&id.to_string());
         }
@@ -9757,7 +9711,10 @@ mod tests {
         head.stages = vec![OvStage::Mock(s0)];
 
         let t0 = Instant::now();
-        head.pending.push(chat("t1"));
+        head.pending.push(PendingTask {
+            task: chat("t1"),
+            grammar: None,
+        });
         let out = head.step_pipe_first();
         let took = t0.elapsed();
         let msg = out
@@ -9781,7 +9738,10 @@ mod tests {
 
         // The task after it fails at once too: the link is gone.
         let t0 = Instant::now();
-        head.pending.push(chat("t2"));
+        head.pending.push(PendingTask {
+            task: chat("t2"),
+            grammar: None,
+        });
         let out = head.step_pipe_first();
         assert!(out.first().and_then(|(_, c)| c.error.as_ref()).is_some());
         assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
@@ -9843,7 +9803,10 @@ mod tests {
         head.stages = vec![OvStage::Mock(s0)];
 
         let t0 = Instant::now();
-        head.pending.push(chat("t1"));
+        head.pending.push(PendingTask {
+            task: chat("t1"),
+            grammar: None,
+        });
         let mut fin = None;
         for _ in 0..50 {
             if let Some((_, c)) = head.step_pipe_first().into_iter().find(|(_, c)| c.is_final) {
@@ -10205,7 +10168,10 @@ mod tests {
             assert_eq!((k, ep), (FRAME_RESET, 1));
             fake_ack(s, FRAME_RESET_ACK, 1).await;
         });
-        e.pending.push(chat("p1"));
+        e.pending.push(PendingTask {
+            task: chat("p1"),
+            grammar: None,
+        });
         let out = e.step().unwrap();
         rt.block_on(fake).unwrap();
         assert_eq!(out.len(), 1, "{out:?}");
@@ -10478,8 +10444,7 @@ mod tests {
     fn a_second_eos_id_ends_a_grammar_task() {
         let mut e = bare_engine(1, "{}");
         // The config lists two EOS ids; the matcher allows the second one.
-        e.eos = Some(5);
-        e.eos_ids = vec![5, TEST_EOS];
+        e.eos = vec![5, TEST_EOS];
         let logits = row(300, &[(BAD as u32, 10.0), (TEST_EOS, 5.0)]);
         e.active = Some(grammar_task(INTEGER, "12", 16, logits));
         let out = e.step_local();
@@ -10488,30 +10453,26 @@ mod tests {
         assert!(out[0].1.error.is_none());
     }
 
+    /// Every task stops on any EOS id the config lists (main's multi-EOS
+    /// stop); a structured-output task only where its grammar allows it.
     #[test]
-    fn plain_tasks_stop_only_on_the_first_eos_id() {
+    fn plain_tasks_stop_on_every_eos_id() {
         let ids = [5, TEST_EOS];
-        assert!(is_stop_token(5, Some(5), &ids, false));
-        assert!(!is_stop_token(TEST_EOS, Some(5), &ids, false));
-        assert!(!is_stop_token(7, None, &ids, false));
-        assert!(is_stop_token(5, Some(5), &ids, true));
-        assert!(is_stop_token(TEST_EOS, Some(5), &ids, true));
+        assert!(decode_stop(5, None, &ids).unwrap());
+        assert!(decode_stop(TEST_EOS, None, &ids).unwrap());
+        assert!(!decode_stop(7, None, &ids).unwrap());
+        assert!(!decode_stop(7, None, &[]).unwrap());
     }
 
     #[test]
-    fn read_eos_ids_keeps_every_listed_id() {
+    fn read_eos_keeps_every_listed_id() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(read_eos_ids(dir.path()).is_empty());
+        assert!(read_eos(dir.path()).is_empty());
         let gc = dir.path().join("generation_config.json");
         std::fs::write(&gc, r#"{"eos_token_id":[248046,248044]}"#).unwrap();
-        assert_eq!(read_eos_ids(dir.path()), vec![248046, 248044]);
-        assert_eq!(
-            read_eos(dir.path()),
-            Some(248046),
-            "plain tasks keep the first id"
-        );
+        assert_eq!(read_eos(dir.path()), vec![248046, 248044]);
         std::fs::write(&gc, r#"{"eos_token_id":7}"#).unwrap();
-        assert_eq!(read_eos_ids(dir.path()), vec![7]);
+        assert_eq!(read_eos(dir.path()), vec![7]);
     }
 
     #[test]
@@ -10566,34 +10527,39 @@ mod tests {
         assert!(!err.contains("structured output failed"), "{err}");
     }
 
-    /// One rank of a test chain: an old build (from before masked frames) or
-    /// this build, with its capture level (0 without `kv_coord`, 1 with it).
+    /// One rank of a test chain: a build from before masked frames (`Old`)
+    /// or this build (`New`), with its capture level (0 without `kv_coord`, 1
+    /// with it).
     #[derive(Clone, Copy, Debug)]
     enum TestRank {
         Old(u32),
         New(u32),
     }
 
-    /// The HELLO_ACK `pos` that `chain[0]` sends upstream. Old ranks fold
-    /// with `min()` (their code: `cap.min(down_cap)`); new ranks combine.
+    /// The HELLO_ACK `pos` that `chain[0]` sends upstream. Every rank folds
+    /// with `combine_caps`; only a new one, asked by the head, adds the mask
+    /// bit.
     fn ack_from(chain: &[TestRank], payload_asks_mask: bool) -> u32 {
         let below = (chain.len() > 1).then(|| ack_from(&chain[1..], payload_asks_mask));
-        match chain[0] {
-            TestRank::Old(level) => below.map_or(level, |down| level.min(down)),
+        let own = match chain[0] {
+            TestRank::Old(level) => level | CAP_DECISION,
             TestRank::New(level) => {
-                let own = own_hello_caps(level, payload_asks_mask);
-                below.map_or(own, |down| combine_hello_caps(own, down))
+                level
+                    | CAP_DECISION
+                    | if payload_asks_mask {
+                        GRAMMAR_MASK_CAP
+                    } else {
+                        0
+                    }
             }
-        }
+        };
+        below.map_or(own, |down| combine_caps(own, down))
     }
 
     /// Every 2- and 3-stage mix of old and new builds, with and without
     /// `kv_coord` on each side: the mask bit survives only when every rank is
-    /// new, and the capture level is the chain floor. One exception, which
-    /// `min()` in older ranks can't avoid: an older `kv_coord` rank above a
-    /// newer rank without `kv_coord` reads that rank's mask bit as capture
-    /// level 1. Such a chain already breaks on its first CAPTURE frame (a
-    /// build without `kv_coord` has no CAPTURE kind at all).
+    /// new, the capture level is the chain floor, and a System 2 peer's bit 2
+    /// never reads as the mask bit.
     #[test]
     fn hello_caps_combine_keeps_the_capture_floor_and_needs_every_rank_new() {
         let ranks = [
@@ -10615,39 +10581,14 @@ mod tests {
             TestRank::Old(l) | TestRank::New(l) => l,
         };
         for chain in chains {
-            let mut floor = chain.iter().map(|&r| level(r)).min().unwrap();
+            let floor = chain.iter().map(|&r| level(r)).min().unwrap();
             let all_new = chain.iter().all(|r| matches!(r, TestRank::New(_)));
-            // Only a new head asks for the bit, so only then can it be misread.
-            let old_kv_above_new_plain = matches!(chain[0], TestRank::New(_))
-                && chain.iter().enumerate().any(|(i, r)| {
-                    matches!(r, TestRank::Old(1))
-                        && chain[i + 1..].iter().any(|r| matches!(r, TestRank::New(0)))
-                });
-            if old_kv_above_new_plain {
-                assert!(!all_new);
-                floor = chain[..1]
-                    .iter()
-                    .chain(chain.iter().filter(|r| matches!(r, TestRank::Old(_))))
-                    .map(|&r| level(r))
-                    .min()
-                    .unwrap();
-            }
-            let (head, rest) = (chain[0], &chain[1..]);
-            match head {
-                TestRank::Old(own) => {
-                    // An old head never asks, and its own fold reads the floor.
-                    let down = ack_from(rest, false);
-                    assert_eq!(down.min(own), floor, "{chain:?}");
-                    assert_eq!(down & GRAMMAR_MASK_CAP, 0, "{chain:?}");
-                }
-                TestRank::New(own) => {
-                    let down = ack_from(rest, true);
-                    let caps = combine_hello_caps(own_hello_caps(own, true), down);
-                    assert_eq!(caps & CAPTURE_LEVEL_BITS, floor, "{chain:?}");
-                    assert_eq!(caps & GRAMMAR_MASK_CAP != 0, all_new, "{chain:?}");
-                }
-            }
+            let asks = matches!(chain[0], TestRank::New(_));
+            let caps = ack_from(&chain, asks);
+            assert_eq!(caps & CAP_CAPTURE_V2, floor, "{chain:?}");
+            assert_eq!(caps & GRAMMAR_MASK_CAP != 0, all_new, "{chain:?}");
         }
+        assert_eq!(GRAMMAR_MASK_CAP & (CAP_CAPTURE_V2 | CAP_DECISION | 4), 0);
     }
 
     #[test]
@@ -10729,7 +10670,7 @@ mod tests {
         assert_eq!(masked_argmax(&nan, w, &words), Some(b'"' as u32));
 
         let mut e = bare_engine(1, "{}");
-        e.eos_ids = vec![TEST_EOS];
+        e.eos = vec![TEST_EOS];
         e.active = Some(grammar_task(OK_ENUM, "", 16, r));
         let out = e.step_local();
         assert!(
@@ -10744,14 +10685,13 @@ mod tests {
     fn a_disallowed_eos_is_an_error_not_a_stop() {
         let ids = [5, TEST_EOS];
         let mut open = start_grammar(&compiled(OK_ENUM), &seed("\"o")).unwrap();
-        assert!(decode_stop(TEST_EOS, Some(&mut open), Some(5), &ids).is_err());
-        assert!(!decode_stop(b'k' as u32, Some(&mut open), Some(5), &ids).unwrap());
+        assert!(decode_stop(TEST_EOS, Some(&mut open), &ids).is_err());
+        assert!(!decode_stop(b'k' as u32, Some(&mut open), &ids).unwrap());
         // A disallowed non-EOS token (from a misbehaving tail) is an error too.
-        assert!(decode_stop(BAD as u32, Some(&mut open), Some(5), &ids).is_err());
+        assert!(decode_stop(BAD as u32, Some(&mut open), &ids).is_err());
         let mut done = start_grammar(&compiled(OK_ENUM), &seed("\"ok\"")).unwrap();
-        assert!(decode_stop(TEST_EOS, Some(&mut done), Some(5), &ids).unwrap());
-        assert!(decode_stop(5, None, Some(5), &ids).unwrap());
-        assert!(!decode_stop(TEST_EOS, None, Some(5), &ids).unwrap());
+        assert!(decode_stop(TEST_EOS, Some(&mut done), &ids).unwrap());
+        assert!(decode_stop(5, None, &ids).unwrap());
     }
 
     const PIPE_HIDDEN: usize = 300;
@@ -10781,19 +10721,11 @@ mod tests {
     fn pipe_head(total: u32, rt: &tokio::runtime::Runtime) -> Qwen36Engine {
         let mut e = pipe_rank(0, total, rt);
         e.tokenizer = Some(tiny_tokenizer());
-        e.eos_ids = vec![TEST_EOS];
+        e.eos = vec![TEST_EOS];
         e.grammar_factory =
             structured::LazyGrammarFactory::ready(Ok(GrammarFactory::single_byte_for_tests()));
         e.fake_embed = Some(bad_peak_rows);
         e
-    }
-
-    fn pipe_rt() -> tokio::runtime::Runtime {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap()
     }
 
     /// Loopback links between consecutive entries of `ranks`.
