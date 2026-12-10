@@ -9915,6 +9915,8 @@ mod tests {
         /// Rank 0's index keys, rank 0's slice-cache keys and rank 1's, in
         /// LRU order, after the last turn.
         index_keys: Vec<u64>,
+        /// The tenant of each `index_keys` entry, same order.
+        index_tenants: Vec<String>,
         rank_keys: [Vec<u64>; 2],
     }
 
@@ -9937,7 +9939,7 @@ mod tests {
         cap: usize,
         opts: HashOpts,
         first: &str,
-        follow_up: fn(&str, &[i64]) -> String,
+        follow_up: impl Fn(&str, &[i64]) -> String + Send + 'static,
         tenants: &[&str],
     ) -> TurnRun {
         let tenants: Vec<String> = tenants.iter().map(|t| t.to_string()).collect();
@@ -9993,7 +9995,7 @@ mod tests {
         });
 
         let first = first.to_string();
-        let (outputs, errors, batches, index_keys) = tokio::task::spawn_blocking(move || {
+        let (outputs, errors, batches, index) = tokio::task::spawn_blocking(move || {
             let mut outputs: Vec<Vec<i64>> = Vec::new();
             let mut errors = Vec::new();
             let mut batches = Vec::new();
@@ -10033,8 +10035,12 @@ mod tests {
                 errors.push(error);
                 batches.push(batches0.lock().unwrap().clone());
             }
-            let index_keys = e0.prefix_index.iter().map(|(_, k)| *k).collect::<Vec<_>>();
-            (outputs, errors, batches, index_keys)
+            let index: Vec<(String, u64)> = e0
+                .prefix_index
+                .iter()
+                .map(|((t, _), k)| (t.clone(), *k))
+                .collect();
+            (outputs, errors, batches, index)
         })
         .await
         .unwrap();
@@ -10049,11 +10055,13 @@ mod tests {
                 .map(|(k, _)| *k)
                 .collect::<Vec<_>>()
         };
+        let (index_tenants, index_keys) = index.into_iter().unzip();
         TurnRun {
             outputs,
             errors,
             batches,
             index_keys,
+            index_tenants,
             rank_keys: [keys(&cache0), keys(&cache1)],
         }
     }
@@ -10075,7 +10083,7 @@ mod tests {
         cap: usize,
         opts: HashOpts,
         first: &str,
-        follow_up: fn(&str, &[i64]) -> String,
+        follow_up: impl Fn(&str, &[i64]) -> String + Send + 'static,
         tenants: &[&str],
     ) -> TurnRun {
         let turns = tenants.len();
@@ -10119,12 +10127,18 @@ mod tests {
             batches.push(batches0.lock().unwrap().clone());
         }
         let index_keys = e0.prefix_index.iter().map(|(_, k)| *k).collect::<Vec<_>>();
+        let index_tenants = e0
+            .prefix_index
+            .iter()
+            .map(|((t, _), _)| t.clone())
+            .collect();
         let rank0 = cache0.lock().unwrap().iter().map(|(k, _)| *k).collect();
         TurnRun {
             errors: vec![None; turns],
             outputs,
             batches,
             index_keys,
+            index_tenants,
             rank_keys: [rank0, Vec::new()],
         }
     }
@@ -10354,6 +10368,19 @@ mod tests {
             run.rank_keys[1], run.index_keys,
             "rank 1 slice cache vs index"
         );
+        let off = run_turns_as(
+            0,
+            QWEN_LIKE,
+            "w1 w2 w3 w4 w5",
+            rewritten_history,
+            &["a", "b", "a"],
+        )
+        .await;
+        assert!(off.errors.iter().all(Option::is_none));
+        assert_eq!(
+            run.outputs, off.outputs,
+            "cache on must not change the tokens"
+        );
     }
 
     /// [`prefix_cache_is_not_shared_across_tenants`] on one machine.
@@ -10379,5 +10406,88 @@ mod tests {
         );
         assert_eq!(run.index_keys.len(), 6);
         assert_eq!(run.rank_keys[0], run.index_keys, "slice cache vs index");
+        let off = run_turns_single_as(
+            0,
+            QWEN_LIKE,
+            "w1 w2 w3 w4 w5",
+            rewritten_history,
+            &["a", "b", "a"],
+        )
+        .await;
+        assert_eq!(
+            run.outputs, off.outputs,
+            "cache on must not change the tokens"
+        );
+    }
+
+    /// Turn 2 repeats turn 1's prompt word for word; every later turn is the
+    /// rewritten follow-up of the turn before.
+    fn repeat_once_then_rewritten() -> impl Fn(&str, &[i64]) -> String + Send + 'static {
+        let repeated = std::sync::atomic::AtomicBool::new(false);
+        move |prev_prompt, prev_answer| {
+            if repeated.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                rewritten_history(prev_prompt, prev_answer)
+            } else {
+                prev_prompt.to_string()
+            }
+        }
+    }
+
+    /// Tenants a and b send the same prompt P1, then a and b each send a
+    /// follow-up that starts with P1. b's identical P1 (and identical answer)
+    /// get keys of b's own instead of refreshing a's entries: P1a=0, P1A1a=1,
+    /// P1b=2, P1A1b=3; a's follow-up P3 then saves P3=4, P3A3=5 and b's P4
+    /// saves P4=6, P4A4=7. Each follow-up resumes from its own tenant's P1 (5
+    /// tokens): a's 8-token P3 prefills 3, b's 11-token P4 (P3 plus another
+    /// rewrite) prefills 6. The index equals both ranks' slice caches and the
+    /// tokens equal a cache-off run.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn prefix_cache_same_prompt_under_two_tenants_keeps_two_states() {
+        let tenants = ["a", "b", "a", "b"];
+        let first = "w1 w2 w3 w4 w5";
+        let run = run_turns_as(8, QWEN_LIKE, first, repeat_once_then_rewritten(), &tenants).await;
+        let off = run_turns_as(0, QWEN_LIKE, first, repeat_once_then_rewritten(), &tenants).await;
+        assert!(run.errors.iter().chain(&off.errors).all(Option::is_none));
+        assert_eq!(run.batches[0], vec![(0, 5)]);
+        assert_eq!(run.batches[1], vec![(0, 5)], "b has nothing cached yet");
+        assert_eq!(run.batches[2], vec![(5, 3)], "a reuses its own P1");
+        assert_eq!(run.batches[3], vec![(5, 6)], "b reuses its own P1");
+        assert_eq!(run.index_keys, vec![0, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(run.index_tenants, ["a", "a", "b", "b", "a", "a", "b", "b"]);
+        assert_eq!(
+            run.rank_keys[0], run.index_keys,
+            "rank 0 slice cache vs index"
+        );
+        assert_eq!(
+            run.rank_keys[1], run.index_keys,
+            "rank 1 slice cache vs index"
+        );
+        assert_eq!(
+            run.outputs, off.outputs,
+            "cache on must not change the tokens"
+        );
+    }
+
+    /// [`prefix_cache_same_prompt_under_two_tenants_keeps_two_states`] on one
+    /// machine.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn single_stage_prefix_cache_same_prompt_under_two_tenants_keeps_two_states() {
+        let tenants = ["a", "b", "a", "b"];
+        let first = "w1 w2 w3 w4 w5";
+        let run =
+            run_turns_single_as(8, QWEN_LIKE, first, repeat_once_then_rewritten(), &tenants).await;
+        let off =
+            run_turns_single_as(0, QWEN_LIKE, first, repeat_once_then_rewritten(), &tenants).await;
+        assert_eq!(run.batches[0], vec![(0, 5)]);
+        assert_eq!(run.batches[1], vec![(0, 5)], "b has nothing cached yet");
+        assert_eq!(run.batches[2], vec![(5, 3)], "a reuses its own P1");
+        assert_eq!(run.batches[3], vec![(5, 6)], "b reuses its own P1");
+        assert_eq!(run.index_keys, vec![0, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(run.index_tenants, ["a", "a", "b", "b", "a", "a", "b", "b"]);
+        assert_eq!(run.rank_keys[0], run.index_keys, "slice cache vs index");
+        assert_eq!(
+            run.outputs, off.outputs,
+            "cache on must not change the tokens"
+        );
     }
 }
