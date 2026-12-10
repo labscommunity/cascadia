@@ -4331,14 +4331,74 @@ impl OvRuntimeEngine {
     }
 
     fn step_middle(&mut self) -> EngineResult<()> {
-        if self.packed.is_some() {
-            return self.step_relay_packed();
+        let res = if self.packed.is_some() {
+            self.step_relay_packed()
+        } else {
+            // See `step_last`: nothing is owed until the group is consumed.
+            match self.recv_hidden_from_upstream() {
+                Ok((hidden, shape, pos_opt)) => {
+                    let step = self.relay_middle_body(hidden, shape, pos_opt);
+                    let answered = self.answer_upstream(step);
+                    self.escalate_if_downstream_is_gone(answered)
+                }
+                Err(e) => Err(e),
+            }
+        };
+        self.close_injected_links_if_downstream_is_gone(res)
+    }
+
+    /// Issue #76: on injected streams a connection-fatal step parks the relay
+    /// with its links still open (over TCP/UDS the process exit closes them).
+    /// When the downstream is the dead link, nothing reads the upstream any
+    /// more, so the previous stage would wait its whole token budget on every
+    /// request. Close each injected link this stage holds, so that both
+    /// neighbours see EOF at once. Called after the NACK for the request in
+    /// flight went out.
+    ///
+    /// A fatal step whose downstream is still good (only the upstream died)
+    /// closes nothing: a static stage may keep that downstream on re-attach.
+    /// No-op on TCP/UDS links. Returns `res` unchanged.
+    fn close_injected_links_if_downstream_is_gone(
+        &self,
+        res: EngineResult<()>,
+    ) -> EngineResult<()> {
+        if !matches!(&res, Err(e) if e.is_connection_fatal()) {
+            return res;
         }
-        // See `step_last`: nothing is owed until the group is consumed.
-        let (hidden, shape, pos_opt) = self.recv_hidden_from_upstream()?;
-        let step = self.relay_middle_body(hidden, shape, pos_opt);
-        let answered = self.answer_upstream(step);
-        self.escalate_if_downstream_is_gone(answered)
+        let Some(down) = self.downstream.clone() else {
+            return res;
+        };
+        let mut closed = 0;
+        let downstream_gone = self.block_on(async {
+            let mut d = down.lock().await;
+            let gone = !d.is_connected();
+            if gone && d.is_injected() && d.holds_stream() {
+                d.close().await;
+                closed += 1;
+            }
+            gone
+        });
+        if !downstream_gone {
+            return res;
+        }
+        if let Some(up) = self.upstream.clone() {
+            self.block_on(async {
+                let mut u = up.lock().await;
+                if u.is_injected() && u.holds_stream() {
+                    u.close().await;
+                    closed += 1;
+                }
+            });
+        }
+        // A repeated step finds nothing left to close and stays quiet.
+        if closed > 0 {
+            warn!(
+                closed,
+                "relay lost its downstream; closed its injected links so peers see EOF \
+                 (re-attach all of them)"
+            );
+        }
+        res
     }
 
     /// A middle rank whose downstream has stopped answering must eventually
@@ -9384,6 +9444,121 @@ mod tests {
             .send(&encode_wire_lead(1, None))
             .await
             .is_err());
+    }
+
+    /// A middle stage (static ring) on two fresh injected links, plus the far
+    /// ends: (engine, upstream far end, downstream far end).
+    #[cfg(not(feature = "openvino"))]
+    fn middle_with_far_ends() -> (
+        OvRuntimeEngine,
+        tokio::io::DuplexStream,
+        tokio::io::DuplexStream,
+    ) {
+        let mut e = stub_engine(false, false, true);
+        let (up_near, up_far) = tokio::io::duplex(1 << 16);
+        let (down_near, down_far) = tokio::io::duplex(1 << 16);
+        e.upstream = Some(Arc::new(tokio::sync::Mutex::new(
+            ActivationServer::from_stream(Box::new(up_near)),
+        )));
+        e.downstream = Some(Arc::new(tokio::sync::Mutex::new(
+            ActivationClient::from_stream(Box::new(down_near)),
+        )));
+        (e, up_far, down_far)
+    }
+
+    /// Whether the far end of a link reads EOF (false: still open and silent).
+    #[cfg(not(feature = "openvino"))]
+    async fn reads_eof(far: &mut tokio::io::DuplexStream) -> bool {
+        use tokio::io::AsyncReadExt;
+        let mut buf = [0u8; 1];
+        match tokio::time::timeout(Duration::from_millis(200), far.read(&mut buf)).await {
+            Ok(n) => {
+                assert_eq!(n.unwrap(), 0, "no frame expected");
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    #[cfg(not(feature = "openvino"))]
+    fn broken_pipe() -> EngineError {
+        EngineError::Io(std::io::ErrorKind::BrokenPipe.into())
+    }
+
+    /// A middle stage whose injected downstream died parks with nothing
+    /// reading its upstream, so the previous stage must see EOF at once.
+    #[cfg(not(feature = "openvino"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dead_injected_downstream_closes_the_upstream_too() {
+        let (e, mut up_far, down_far) = middle_with_far_ends();
+        drop(down_far);
+        let down = e.downstream.clone().unwrap();
+        assert!(down.lock().await.recv().await.is_err());
+        assert!(!down.lock().await.is_connected());
+
+        let res = e.close_injected_links_if_downstream_is_gone(Err(broken_pipe()));
+        assert!(
+            matches!(&res, Err(EngineError::Io(io)) if io.kind() == std::io::ErrorKind::BrokenPipe),
+            "the step error is returned unchanged, got {res:?}"
+        );
+        assert!(reads_eof(&mut up_far).await, "the previous stage sees EOF");
+        assert!(!down.lock().await.holds_stream());
+    }
+
+    /// The same through `step_middle`. The stub runtime fails before the
+    /// downstream hop, so the fatal error comes from an upstream whose peer
+    /// closed only its write half and can still see this stage's EOF.
+    #[cfg(not(feature = "openvino"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn step_middle_closes_the_upstream_when_the_downstream_is_dead() {
+        use tokio::io::AsyncWriteExt;
+        let (mut e, mut up_far, _down_far) = middle_with_far_ends();
+        let down = e.downstream.clone().unwrap();
+        down.lock().await.close().await;
+        up_far.shutdown().await.unwrap();
+
+        let err = e.step_middle().unwrap_err();
+        assert!(err.is_connection_fatal(), "got {err:?}");
+        assert!(reads_eof(&mut up_far).await, "the previous stage sees EOF");
+    }
+
+    /// A dead upstream must not cost a healthy downstream (a static stage may
+    /// keep it on re-attach), and a batch abort closes nothing.
+    #[cfg(not(feature = "openvino"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn injected_links_stay_open_unless_the_downstream_is_gone() {
+        let (mut e, up_far, mut down_far) = middle_with_far_ends();
+        drop(up_far);
+        let err = e.step_middle().unwrap_err();
+        assert!(err.is_connection_fatal(), "got {err:?}");
+        assert!(!reads_eof(&mut down_far).await, "the downstream is kept");
+        assert!(e.downstream.clone().unwrap().lock().await.is_connected());
+
+        let (e, mut up_far, mut down_far) = middle_with_far_ends();
+        let aborted = Err(EngineError::BatchAborted("downstream NACK".into()));
+        assert!(matches!(
+            e.close_injected_links_if_downstream_is_gone(aborted),
+            Err(EngineError::BatchAborted(_))
+        ));
+        assert!(!reads_eof(&mut up_far).await);
+        assert!(!reads_eof(&mut down_far).await);
+    }
+
+    /// TCP links are left to the process exit, as before.
+    #[cfg(not(feature = "openvino"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dead_downstream_leaves_tcp_links_open() {
+        let (mut e, _up_far, _down_far) = middle_with_far_ends();
+        let (_up_peer, up) = loopback().await;
+        let up = Arc::new(tokio::sync::Mutex::new(up));
+        e.upstream = Some(Arc::clone(&up));
+        let (mut down, _down_peer) = loopback().await;
+        down.close().await;
+        e.downstream = Some(Arc::new(tokio::sync::Mutex::new(down)));
+
+        let res = e.close_injected_links_if_downstream_is_gone(Err(broken_pipe()));
+        assert!(res.is_err());
+        assert!(up.lock().await.is_connected());
     }
 
     /// Issue #76 R4 item 3 (late control acks): RESTORE/ABORT/CAPTURE acks
