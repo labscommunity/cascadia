@@ -4621,6 +4621,37 @@ mod tests {
         println!("R8_BENCH skipped: not x86_64");
     }
 
+    /// The R8 single-token GEMV (existing row-major layout, 8-row
+    /// interleave built in registers) gives, for every token, exactly the
+    /// bits the R8 GEMM gives that token's row in a multi-token batch
+    /// (rounded and not; out_dim not a multiple of 8 included), for the
+    /// host-independent scalar model and (x86_64) every AVX2 / AVX-VNNI
+    /// kernel the host has; the multi-matrix (fused expert) driver equals
+    /// one-matrix GEMVs.
+    #[test]
+    fn int4_r8_gemv_matches_r8_gemm_rows_bitwise() {
+        int4_r8::check_gemv();
+    }
+
+    /// Decode timing of the R8 GEMV against shipped decode (`int4_gemv_raw`
+    /// for shells; `swiglu_mmap_token_fused`'s two `Int4Act::rows` regions
+    /// for the routed experts), cycling through >= 96 MiB of distinct
+    /// matrices per shape, at 1 and 4 pinned threads. Prints `R8G_BENCH`
+    /// per shape and thread count and `R8G_TOTAL` per thread count,
+    /// weighted by calls per decoded token. Shapes from
+    /// `$CASCADIA_QWEN4_EXPORT`'s manifest when set, else built-in 35B.
+    ///
+    /// `cargo test --release -p cascadia-engine-sparse-moe --lib
+    /// bench_int4_r8_gemv -- --ignored --nocapture`
+    #[test]
+    #[ignore = "benchmark; run with --ignored --nocapture"]
+    fn bench_int4_r8_gemv() {
+        #[cfg(target_arch = "x86_64")]
+        int4_r8::bench_gemv();
+        #[cfg(not(target_arch = "x86_64"))]
+        println!("R8G_BENCH skipped: not x86_64");
+    }
+
     /// Test-only prototype of a `q4_0_8x8` / `_R8`-style batched `u4 x s8`
     /// GEMM: 8 output rows interleaved per 4-byte k-chunk so that one
     /// `vpdpbusd` with a token's 4 activation bytes broadcast yields 8 int32
@@ -5371,6 +5402,658 @@ mod tests {
             if shipped_q8 {
                 assert!(sh_err < 1e-3, "shipped vs f64 reference: rel {sh_err:e}");
                 assert!(vs_rel < 1e-3, "r8 vs shipped: rel {vs_rel:e}");
+            }
+        }
+
+        // ---- single-token GEMV with the R8 arithmetic ------------------
+
+        /// Output rows per rayon task of the R8 GEMV, as shipped decode on
+        /// the `u4 x s8` path (`Int4Act::gemv_chunk`, `FUSED_ROW_CHUNK`).
+        const GEMV_CHUNK: usize = 32;
+
+        /// The GEMV kernel contract: 8 consecutive rows of the EXISTING
+        /// row-major layout (`p8`: `8 * in_dim / 2` bytes, `s8`: `8 * ng * 2`
+        /// bytes) against token 0 of `t`; `out[j]` gets row `j`.
+        type GemvKernel<'a> = &'a (dyn Fn(&[u8], &[u8], &R8Tile, &mut [f32; R]) + Sync);
+
+        /// Scalar model of the GEMV kernels, reading the row-major layout:
+        /// per row, per group, `d = sum(u * q) - 8 * sum(q)` (exact) with the
+        /// low nibble of byte `4c + i` against `qx[4c + i]` and the high one
+        /// against `qx[16 + 4c + i]`, then `acc = fma(cvt(d), sw * sx, acc)`,
+        /// the R8 GEMM's ops in the GEMM's order, so bit-identical to it.
+        pub(super) fn gemv_kernel_scalar(p8: &[u8], s8: &[u8], t: &R8Tile, out: &mut [f32; R]) {
+            let ng = t.ng;
+            let (ps, ss) = (ng * INT4_GROUP_SIZE / 2, ng * 2);
+            for (j, o) in out.iter_mut().enumerate() {
+                let mut acc = 0.0f32;
+                for g in 0..ng {
+                    let mut d = 0i32;
+                    for b in 0..16 {
+                        let byte = p8[j * ps + g * 16 + b];
+                        d += (byte & 0x0F) as i32 * t.qx[g * INT4_GROUP_SIZE + b] as i32;
+                        d += (byte >> 4) as i32 * t.qx[g * INT4_GROUP_SIZE + 16 + b] as i32;
+                    }
+                    d -= t.nb8[g];
+                    let sw =
+                        bf16::from_le_bytes([s8[j * ss + g * 2], s8[j * ss + g * 2 + 1]]).to_f32();
+                    let sv = sw * t.sx[g];
+                    acc = (d as f32).mul_add(sv, acc);
+                }
+                *o = acc;
+            }
+        }
+
+        /// The R8 GEMV kernel on 8 row-major rows: per group, the 8 rows'
+        /// 16 packed bytes are transposed in registers into 4 chunk vectors
+        /// (lane j = row j's bytes `4c..4c + 4`) and split into nibbles; per
+        /// 8 groups, the 8 rows' bf16 scales are decoded (`bf16x8_to_f32_avx2`,
+        /// `half`-exact) and transposed to `[group][row]`. Then the GEMM's
+        /// integer sum and float ops, in the same order.
+        macro_rules! r8_gemv_kernel {
+            ($name:ident, $feat:literal, $step:ident, $finish:ident) => {
+                #[cfg(target_arch = "x86_64")]
+                #[target_feature(enable = $feat)]
+                unsafe fn $name(p8: &[u8], s8: &[u8], t: &R8Tile, out: &mut [f32; R]) {
+                    use core::arch::x86_64::*;
+                    let ng = t.ng;
+                    let (ps, ss) = (ng * INT4_GROUP_SIZE / 2, ng * 2);
+                    let pp = p8.as_ptr();
+                    let sp = s8.as_ptr();
+                    let qxp = t.qx.as_ptr();
+                    let mask = _mm256_set1_epi8(0x0F);
+                    let mut acc = _mm256_setzero_ps();
+                    let mut sw_t = [[0.0f32; R]; 8];
+                    let mut g = 0usize;
+                    while g < ng {
+                        let gb = (ng - g).min(8);
+                        if gb == 8 {
+                            let mut r = [_mm256_setzero_ps(); 8];
+                            for (j, rj) in r.iter_mut().enumerate() {
+                                *rj = bf16x8_to_f32_avx2(sp.add(j * ss + g * 2));
+                            }
+                            let t0 = _mm256_unpacklo_ps(r[0], r[1]);
+                            let t1 = _mm256_unpackhi_ps(r[0], r[1]);
+                            let t2 = _mm256_unpacklo_ps(r[2], r[3]);
+                            let t3 = _mm256_unpackhi_ps(r[2], r[3]);
+                            let t4 = _mm256_unpacklo_ps(r[4], r[5]);
+                            let t5 = _mm256_unpackhi_ps(r[4], r[5]);
+                            let t6 = _mm256_unpacklo_ps(r[6], r[7]);
+                            let t7 = _mm256_unpackhi_ps(r[6], r[7]);
+                            let u0 = _mm256_shuffle_ps::<0x44>(t0, t2);
+                            let u1 = _mm256_shuffle_ps::<0xEE>(t0, t2);
+                            let u2 = _mm256_shuffle_ps::<0x44>(t1, t3);
+                            let u3 = _mm256_shuffle_ps::<0xEE>(t1, t3);
+                            let u4 = _mm256_shuffle_ps::<0x44>(t4, t6);
+                            let u5 = _mm256_shuffle_ps::<0xEE>(t4, t6);
+                            let u6 = _mm256_shuffle_ps::<0x44>(t5, t7);
+                            let u7 = _mm256_shuffle_ps::<0xEE>(t5, t7);
+                            let o = [
+                                _mm256_permute2f128_ps::<0x20>(u0, u4),
+                                _mm256_permute2f128_ps::<0x20>(u1, u5),
+                                _mm256_permute2f128_ps::<0x20>(u2, u6),
+                                _mm256_permute2f128_ps::<0x20>(u3, u7),
+                                _mm256_permute2f128_ps::<0x31>(u0, u4),
+                                _mm256_permute2f128_ps::<0x31>(u1, u5),
+                                _mm256_permute2f128_ps::<0x31>(u2, u6),
+                                _mm256_permute2f128_ps::<0x31>(u3, u7),
+                            ];
+                            for (i, v) in o.iter().enumerate() {
+                                _mm256_storeu_ps(sw_t[i].as_mut_ptr(), *v);
+                            }
+                        } else {
+                            for (i, row) in sw_t.iter_mut().enumerate().take(gb) {
+                                for (j, w) in row.iter_mut().enumerate() {
+                                    let so = j * ss + (g + i) * 2;
+                                    *w = half::bf16::from_le_bytes([*sp.add(so), *sp.add(so + 1)])
+                                        .to_f32();
+                                }
+                            }
+                        }
+                        for (i, swi) in sw_t.iter().enumerate().take(gb) {
+                            let gg = g + i;
+                            // a_j: row j in the low half, row j + 4 in the high half.
+                            let mut a = [_mm256_setzero_si256(); 4];
+                            for (j, aj) in a.iter_mut().enumerate() {
+                                let lo =
+                                    _mm_loadu_si128(pp.add(j * ps + gg * 16) as *const __m128i);
+                                let hi = _mm_loadu_si128(
+                                    pp.add((j + 4) * ps + gg * 16) as *const __m128i
+                                );
+                                *aj = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(lo), hi);
+                            }
+                            let [a0, a1, a2, a3] = a;
+                            let t0 = _mm256_unpacklo_epi32(a0, a1);
+                            let t1 = _mm256_unpackhi_epi32(a0, a1);
+                            let t2 = _mm256_unpacklo_epi32(a2, a3);
+                            let t3 = _mm256_unpackhi_epi32(a2, a3);
+                            // Chunk c, lane j (j < 4: low half, j >= 4: high
+                            // half) = row j's packed bytes `4c..4c + 4`.
+                            let ch = [
+                                _mm256_unpacklo_epi64(t0, t2),
+                                _mm256_unpackhi_epi64(t0, t2),
+                                _mm256_unpacklo_epi64(t1, t3),
+                                _mm256_unpackhi_epi64(t1, t3),
+                            ];
+                            let qg = qxp.add(gg * INT4_GROUP_SIZE);
+                            let mut isum = _mm256_setzero_si256();
+                            for (c, &v) in ch.iter().enumerate() {
+                                let lo = _mm256_and_si256(v, mask);
+                                let hi = _mm256_and_si256(_mm256_srli_epi16::<4>(v), mask);
+                                let qlo = (qg.add(4 * c) as *const i32).read_unaligned();
+                                let qhi = (qg.add(16 + 4 * c) as *const i32).read_unaligned();
+                                isum = $step(isum, lo, _mm256_set1_epi32(qlo));
+                                isum = $step(isum, hi, _mm256_set1_epi32(qhi));
+                            }
+                            let d = _mm256_sub_epi32($finish(isum), _mm256_set1_epi32(t.nb8[gg]));
+                            let sv = _mm256_mul_ps(
+                                _mm256_loadu_ps(swi.as_ptr()),
+                                _mm256_set1_ps(t.sx[gg]),
+                            );
+                            acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(d), sv, acc);
+                        }
+                        g += gb;
+                    }
+                    _mm256_storeu_ps(out.as_mut_ptr(), acc);
+                }
+            };
+        }
+
+        r8_gemv_kernel!(
+            r8_gemv_avxvnni_k,
+            "avx2,fma,avxvnni",
+            step_vnni,
+            finish_vnni
+        );
+        r8_gemv_kernel!(r8_gemv_avx2_k, "avx2,fma", step_avx2, finish_avx2);
+
+        /// Runtime-ISA dispatch of the R8 GEMV kernel, bounds checked.
+        #[cfg(target_arch = "x86_64")]
+        pub(super) fn gemv_kernel_simd(
+            isa: Int4Isa,
+            p8: &[u8],
+            s8: &[u8],
+            t: &R8Tile,
+            out: &mut [f32; R],
+        ) {
+            let ng = t.ng;
+            let in_dim = ng * INT4_GROUP_SIZE;
+            assert!(
+                p8.len() >= R * in_dim / 2
+                    && s8.len() >= R * ng * 2
+                    && t.qx.len() >= in_dim
+                    && t.sx.len() >= ng
+                    && t.nb8.len() >= ng,
+                "r8 gemv kernel: bad shapes (ng={ng})"
+            );
+            match isa {
+                // SAFETY: AVX2+FMA+AVX-VNNI verified by the caller's ISA; bounds asserted above.
+                Int4Isa::AvxVnni => unsafe { r8_gemv_avxvnni_k(p8, s8, t, out) },
+                // SAFETY: AVX2+FMA verified by the caller's ISA; bounds asserted above.
+                Int4Isa::Avx2 => unsafe { r8_gemv_avx2_k(p8, s8, t, out) },
+                other => unreachable!("r8 gemv kernel: {other:?} has no R8 kernel"),
+            }
+        }
+
+        /// The R8 GEMV driver over one or several matrices of the same shape
+        /// in ONE rayon region of `GEMV_CHUNK`-row tasks (`y` is
+        /// `[matrix][out_dim]`), as `int4_gemv_raw` (one matrix) and
+        /// `swiglu_mmap_token_fused` (several) schedule decode rows. `acts`
+        /// holds one activation for every matrix, or one per matrix. A block
+        /// of fewer than 8 rows (end of a matrix) is copied into a
+        /// zero-padded 8-row buffer first.
+        #[allow(clippy::too_many_arguments)]
+        pub(super) fn r8_gemv_multi(
+            mats: &[(&[u8], &[u8])],
+            acts: &[&R8Tile],
+            out_dim: usize,
+            in_dim: usize,
+            y: &mut [f32],
+            round_bf16: bool,
+            kernel: GemvKernel<'_>,
+        ) {
+            let ng = in_dim / INT4_GROUP_SIZE;
+            let (ps, ss) = (in_dim / 2, ng * 2);
+            assert!(acts.len() == 1 || acts.len() == mats.len());
+            assert!(mats.len() == 1 || out_dim.is_multiple_of(GEMV_CHUNK));
+            assert_eq!(y.len(), mats.len() * out_dim);
+            for (p, s) in mats {
+                assert_eq!(p.len(), out_dim * ps);
+                assert_eq!(s.len(), out_dim * ss);
+            }
+            y.par_chunks_mut(GEMV_CHUNK)
+                .enumerate()
+                .for_each(|(ci, out)| {
+                    let base = ci * GEMV_CHUNK;
+                    let (m, r0) = (base / out_dim, base % out_dim);
+                    let (p, s) = mats[m];
+                    let act = acts[if acts.len() == 1 { 0 } else { m }];
+                    let mut o = [0.0f32; R];
+                    for b0 in (0..out.len()).step_by(R) {
+                        let nr = (out.len() - b0).min(R);
+                        let r = r0 + b0;
+                        if nr == R {
+                            kernel(
+                                &p[r * ps..(r + R) * ps],
+                                &s[r * ss..(r + R) * ss],
+                                act,
+                                &mut o,
+                            );
+                        } else {
+                            let mut pp = vec![0u8; R * ps];
+                            let mut sp = vec![0u8; R * ss];
+                            pp[..nr * ps].copy_from_slice(&p[r * ps..(r + nr) * ps]);
+                            sp[..nr * ss].copy_from_slice(&s[r * ss..(r + nr) * ss]);
+                            kernel(&pp, &sp, act, &mut o);
+                        }
+                        for j in 0..nr {
+                            out[b0 + j] = if round_bf16 { to_bf16(o[j]) } else { o[j] };
+                        }
+                    }
+                });
+        }
+
+        /// One-token R8 GEMV: q8 quantization as shipped decode
+        /// (`q8_quantize_row`, the bytes `Q8Tile::quantize(x, in_dim, 1)`
+        /// gives), then [`r8_gemv_multi`] on one matrix.
+        #[allow(clippy::too_many_arguments)]
+        pub(super) fn r8_gemv(
+            packed: &[u8],
+            scales: &[u8],
+            out_dim: usize,
+            in_dim: usize,
+            x: &[f32],
+            y: &mut [f32],
+            round_bf16: bool,
+            kernel: GemvKernel<'_>,
+        ) {
+            let t = quantize_tile(x, in_dim, 1);
+            r8_gemv_multi(
+                &[(packed, scales)],
+                &[&t],
+                out_dim,
+                in_dim,
+                y,
+                round_bf16,
+                kernel,
+            );
+        }
+
+        pub(super) fn check_gemv() {
+            const NAME: &str = "int4_r8_gemv_matches_r8_gemm_rows_bitwise";
+            #[cfg(target_arch = "x86_64")]
+            let isas = host_r8_isas();
+            #[cfg(not(target_arch = "x86_64"))]
+            let isas: Vec<Int4Isa> = Vec::new();
+            let gemm_scalar: BlockKernel<'_> =
+                &|u, sw, t, k0, out| kernel_scalar(u, sw, t, k0, out, None);
+            let gemv_scalar: GemvKernel<'_> = &gemv_kernel_scalar;
+            let mut rng = Lcg(0x7238_6765_6d76_3031);
+            let mut checked = 0usize;
+            #[allow(unused_mut)] // only the x86_64 SIMD checks count it
+            let mut simd_checked = 0usize;
+            for (out_dim, in_dim) in [
+                (1usize, 32usize),
+                (5, 64),
+                (8, 96),
+                (13, 256),
+                (40, 64),
+                (77, 512),
+                (80, 160),
+            ] {
+                let ng = in_dim / INT4_GROUP_SIZE;
+                for adversarial in [false, true] {
+                    let (packed, scales) = if adversarial {
+                        (rng.bytes(out_dim * in_dim / 2), rng.scales(out_dim * ng))
+                    } else {
+                        let w: Vec<u16> = (0..out_dim * in_dim)
+                            .map(|_| bf16::from_f32(rng.unit() * 0.05).to_bits())
+                            .collect();
+                        quantize_bf16_to_int4(&w, out_dim, in_dim)
+                    };
+                    let w = repack(&packed, &scales, out_dim, in_dim);
+                    for rows in [1usize, 3, 9, 17] {
+                        let xs = if adversarial {
+                            rng.activations(rows * in_dim)
+                        } else {
+                            (0..rows * in_dim).map(|_| rng.unit()).collect()
+                        };
+                        for round in [false, true] {
+                            let ctx = format!(
+                                "out={out_dim} in={in_dim} rows={rows} adversarial={adversarial} round={round}"
+                            );
+                            // The batch: the GEMM's SIMD kernels equal this
+                            // scalar-kernel GEMM bitwise (checked by `check`).
+                            let mut y_gemm = vec![f32::NAN; rows * out_dim];
+                            r8_gemm(&w, in_dim, &xs, rows, &mut y_gemm, round, gemm_scalar);
+                            for k in 0..rows {
+                                let x = &xs[k * in_dim..(k + 1) * in_dim];
+                                let want = &y_gemm[k * out_dim..(k + 1) * out_dim];
+                                let mut y = vec![f32::NAN; out_dim];
+                                r8_gemv(
+                                    &packed,
+                                    &scales,
+                                    out_dim,
+                                    in_dim,
+                                    x,
+                                    &mut y,
+                                    round,
+                                    gemv_scalar,
+                                );
+                                assert_eq!(
+                                    bits_of(&y),
+                                    bits_of(want),
+                                    "scalar gemv vs gemm row {k}: {ctx}"
+                                );
+                                checked += 1;
+                                #[cfg(target_arch = "x86_64")]
+                                for &isa in &isas {
+                                    let mut y = vec![f32::NAN; out_dim];
+                                    r8_gemv(
+                                        &packed,
+                                        &scales,
+                                        out_dim,
+                                        in_dim,
+                                        x,
+                                        &mut y,
+                                        round,
+                                        &|p, s, t, o| gemv_kernel_simd(isa, p, s, t, o),
+                                    );
+                                    assert_eq!(
+                                        bits_of(&y),
+                                        bits_of(want),
+                                        "simd gemv vs gemm row {k}: isa={isa:?} {ctx}"
+                                    );
+                                    simd_checked += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // The multi-matrix driver (fused expert regions): each matrix's
+            // rows equal its own one-matrix GEMV, shared and per-matrix acts.
+            let (out_dim, in_dim) = (64usize, 96usize);
+            let mats: Vec<(Vec<u8>, Vec<u8>)> = (0..3)
+                .map(|_| {
+                    (
+                        rng.bytes(out_dim * in_dim / 2),
+                        rng.scales(out_dim * in_dim / INT4_GROUP_SIZE),
+                    )
+                })
+                .collect();
+            let refs: Vec<(&[u8], &[u8])> = mats
+                .iter()
+                .map(|(p, s)| (p.as_slice(), s.as_slice()))
+                .collect();
+            let xs: Vec<Vec<f32>> = (0..3).map(|_| rng.activations(in_dim)).collect();
+            let ts: Vec<R8Tile> = xs.iter().map(|x| quantize_tile(x, in_dim, 1)).collect();
+            for shared in [true, false] {
+                let acts: Vec<&R8Tile> = if shared {
+                    vec![&ts[0]]
+                } else {
+                    ts.iter().collect()
+                };
+                let mut y = vec![f32::NAN; 3 * out_dim];
+                r8_gemv_multi(&refs, &acts, out_dim, in_dim, &mut y, true, gemv_scalar);
+                for (m, (p, s)) in refs.iter().enumerate() {
+                    let x = &xs[if shared { 0 } else { m }];
+                    let mut want = vec![f32::NAN; out_dim];
+                    r8_gemv(p, s, out_dim, in_dim, x, &mut want, true, gemv_scalar);
+                    assert_eq!(
+                        bits_of(&y[m * out_dim..(m + 1) * out_dim]),
+                        bits_of(&want),
+                        "multi vs single: m={m} shared={shared}"
+                    );
+                    checked += 1;
+                }
+            }
+            eprintln!(
+                "{NAME}: {checked} scalar-model gemv rows/matrices and {simd_checked} simd gemv outputs bitwise = r8 gemm rows, isas={isas:?}"
+            );
+        }
+
+        /// Decode timing of the R8 GEMV against shipped decode (see
+        /// `bench_int4_r8_gemv`).
+        #[cfg(target_arch = "x86_64")]
+        pub(super) fn bench_gemv() {
+            use crate::qwen4::moe::tests::{bench_pin_mask, bench_pool};
+            use std::hint::black_box;
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            use std::sync::Arc;
+            use std::time::Instant;
+
+            const REPS: usize = 7;
+            /// Minimum weight bytes cycled through per shape (well above L3).
+            const WORKING_SET: usize = 96 << 20;
+            let isas = host_r8_isas();
+            let Some(&r8_isa) = isas
+                .iter()
+                .find(|i| matches!(i, Int4Isa::AvxVnni))
+                .or(isas.first())
+            else {
+                println!("R8G_BENCH skipped: no AVX2+FMA on this host");
+                return;
+            };
+            let d = dims();
+            let gdn = d.layers - d.qsa;
+            println!(
+                "R8G_BENCH config src={} hidden={} layers={} gdn={gdn} qsa={} top_k={} shipped_isa={:?} r8_isa={r8_isa:?} shipped_q8_path_active={} reps={REPS} working_set_min_mib={}",
+                d.src,
+                d.h,
+                d.layers,
+                d.qsa,
+                d.top_k,
+                detect_int4_isa(),
+                q8_path_active(),
+                WORKING_SET >> 20
+            );
+
+            // (shape, out, in, matrices per call, one shared activation,
+            // calls per decoded token). Shells: `int4_gemv_raw`; experts:
+            // `swiglu_mmap_token_fused`'s two regions (w1 + w3 of every
+            // routed expert on one activation, then w2 per expert on its own).
+            let named = [
+                ("gdn_in_proj_qkv", d.qkv, d.h, gdn),
+                ("gdn_in_proj_z", d.v_dim, d.h, gdn),
+                ("gdn_out_proj", d.h, d.v_dim, gdn),
+                ("qsa_q_proj", d.q_out, d.h, d.qsa),
+                ("qsa_k_proj", d.kv_out, d.h, d.qsa),
+                ("qsa_v_proj", d.kv_out, d.h, d.qsa),
+                ("qsa_idx_qk_proj", d.idx_out, d.h, d.qsa),
+                ("qsa_o_proj", d.h, d.o_in, d.qsa),
+                ("shared_wg", d.sh, d.h, d.layers),
+                ("shared_wu", d.sh, d.h, d.layers),
+                ("shared_wd", d.h, d.sh, d.layers),
+            ];
+            let mut cases: Vec<(String, usize, usize, usize, bool, usize)> = Vec::new();
+            for (name, out_dim, in_dim, count) in named {
+                if out_dim == 0 || in_dim == 0 || !in_dim.is_multiple_of(INT4_GROUP_SIZE) {
+                    println!(
+                        "R8G_BENCH skip shape={name} out={out_dim} in={in_dim} reason=not_int4"
+                    );
+                    continue;
+                }
+                match cases.iter_mut().find(|c| (c.1, c.2) == (out_dim, in_dim)) {
+                    Some(c) => {
+                        c.0.push('+');
+                        c.0.push_str(name);
+                        c.5 += count;
+                    }
+                    None => cases.push((name.to_string(), out_dim, in_dim, 1, true, count)),
+                }
+            }
+            cases.push((
+                "expert_w1+w3_fused".into(),
+                d.inter,
+                d.h,
+                2 * d.top_k,
+                true,
+                d.layers,
+            ));
+            cases.push((
+                "expert_w2_fused".into(),
+                d.h,
+                d.inter,
+                d.top_k,
+                false,
+                d.layers,
+            ));
+            for c in &cases {
+                println!(
+                    "R8G_BENCH case shape={} out={} in={} mats_per_call={} shared_act={} calls_per_token={}",
+                    c.0, c.1, c.2, c.3, c.4, c.5
+                );
+            }
+
+            let (fast, why) = bench_pin_mask();
+            let mut pools = Vec::new();
+            for threads in [1usize, 4] {
+                let mask = if threads == 1 {
+                    fast.map(|m| m & m.wrapping_neg())
+                } else {
+                    fast
+                };
+                let pinned = Arc::new(AtomicUsize::new(0));
+                let pool = bench_pool(threads, mask, &pinned);
+                println!(
+                    "R8G_BENCH threads={threads} pin={} mask={} fast_mask={} reason={why} pinned_workers={}/{threads}",
+                    if mask.is_some() { "applied" } else { "none" },
+                    mask.map_or("none".to_string(), |m| format!("{m:#x}")),
+                    fast.map_or("none".to_string(), |m| format!("{m:#x}")),
+                    pinned.load(Ordering::Relaxed),
+                );
+                pools.push((threads, pool));
+            }
+            let kernel: GemvKernel<'_> = &|p, s, t, o| gemv_kernel_simd(r8_isa, p, s, t, o);
+
+            let mut rng = Lcg(0x7238_6765_6d76_6265);
+            let mut totals = vec![(0.0f64, 0.0f64); pools.len()];
+            for (shape, out_dim, in_dim, per_call, shared, per_token) in &cases {
+                let (out_dim, in_dim, per_call, shared) = (*out_dim, *in_dim, *per_call, *shared);
+                let ng = in_dim / INT4_GROUP_SIZE;
+                let mat_bytes = out_dim * in_dim / 2 + out_dim * ng * 2;
+                let sets = WORKING_SET.div_ceil(mat_bytes * per_call).max(2);
+                // `sets` call inputs, each `per_call` matrices and their
+                // activations; random nibbles, scales ~U(-0.01, 0.01).
+                let mats: Vec<Vec<(Vec<u8>, Vec<u8>)>> = (0..sets)
+                    .map(|_| {
+                        (0..per_call)
+                            .map(|_| {
+                                let p = rng.bytes(out_dim * in_dim / 2);
+                                let s: Vec<u8> = (0..out_dim * ng)
+                                    .flat_map(|_| bf16::from_f32(rng.unit() * 0.01).to_le_bytes())
+                                    .collect();
+                                (p, s)
+                            })
+                            .collect()
+                    })
+                    .collect();
+                let n_act = if shared { 1 } else { per_call };
+                let xs: Vec<Vec<Vec<f32>>> = (0..sets)
+                    .map(|_| {
+                        (0..n_act)
+                            .map(|_| (0..in_dim).map(|_| rng.unit()).collect())
+                            .collect()
+                    })
+                    .collect();
+                println!(
+                    "R8G_BENCH data shape={shape} sets={sets} working_set_mib={:.0}",
+                    (sets * per_call * mat_bytes) as f64 / (1u64 << 20) as f64
+                );
+
+                // Closeness on set 0, matrix 0, one-matrix GEMV, unrounded.
+                let (p0, s0) = (&mats[0][0].0, &mats[0][0].1);
+                let x0 = &xs[0][0];
+                let mut y_sh = vec![f32::NAN; out_dim];
+                int4_gemv_raw(p0, s0, out_dim, in_dim, x0, &mut y_sh, false);
+                let mut y_r8 = vec![f32::NAN; out_dim];
+                r8_gemv(p0, s0, out_dim, in_dim, x0, &mut y_r8, false, kernel);
+                let (max_abs, max_rel) = diff_vs(&y_r8, &y_sh, out_dim);
+                let reff = exact_ref(p0, s0, out_dim, in_dim, x0, &[0]);
+                let shipped_err = err_vs(&y_sh, &reff, out_dim, &[0]).1;
+                let r8_err = err_vs(&y_r8, &reff, out_dim, &[0]).1;
+
+                // One decode call on set `i`: shipped and R8, the same
+                // scheduling, activation quantization included.
+                let shipped_call = |i: usize| {
+                    let set = &mats[i];
+                    let mut y = vec![0.0f32; per_call * out_dim];
+                    if per_call == 1 {
+                        int4_gemv_raw(
+                            &set[0].0, &set[0].1, out_dim, in_dim, &xs[i][0], &mut y, true,
+                        );
+                    } else {
+                        // `swiglu_mmap_token_fused`'s region, step for step.
+                        let (ps, ss) = (in_dim / 2, ng * 2);
+                        let acts: Vec<Int4Act<'_>> =
+                            xs[i].iter().map(|x| Int4Act::prepare(x, in_dim)).collect();
+                        y.par_chunks_mut(GEMV_CHUNK)
+                            .enumerate()
+                            .for_each(|(ci, out)| {
+                                let base = ci * GEMV_CHUNK;
+                                let (m, r0) = (base / out_dim, base % out_dim);
+                                let (p, s) = (&set[m].0, &set[m].1);
+                                let r1 = r0 + out.len();
+                                let a = &acts[if acts.len() == 1 { 0 } else { m }];
+                                a.rows(&p[r0 * ps..r1 * ps], &s[r0 * ss..r1 * ss], true, out);
+                            });
+                    }
+                    black_box(&y);
+                };
+                let r8_call = |i: usize| {
+                    let set = &mats[i];
+                    let mut y = vec![0.0f32; per_call * out_dim];
+                    let ts: Vec<R8Tile> =
+                        xs[i].iter().map(|x| quantize_tile(x, in_dim, 1)).collect();
+                    let acts: Vec<&R8Tile> = ts.iter().collect();
+                    let refs: Vec<(&[u8], &[u8])> = set
+                        .iter()
+                        .map(|(p, s)| (p.as_slice(), s.as_slice()))
+                        .collect();
+                    r8_gemv_multi(&refs, &acts, out_dim, in_dim, &mut y, true, kernel);
+                    black_box(&y);
+                };
+                for (pi, (threads, pool)) in pools.iter().enumerate() {
+                    let mut med = [0.0f64; 2];
+                    pool.install(|| {
+                        for (si, f) in [&shipped_call as &dyn Fn(usize), &r8_call]
+                            .into_iter()
+                            .enumerate()
+                        {
+                            for i in 0..sets {
+                                f(i);
+                            }
+                            let mut v: Vec<f64> = (0..REPS)
+                                .map(|_| {
+                                    let t = Instant::now();
+                                    for i in 0..sets {
+                                        f(i);
+                                    }
+                                    t.elapsed().as_secs_f64() * 1e6 / sets as f64
+                                })
+                                .collect();
+                            v.sort_by(f64::total_cmp);
+                            med[si] = v[REPS / 2];
+                        }
+                    });
+                    totals[pi].0 += med[0] * *per_token as f64;
+                    totals[pi].1 += med[1] * *per_token as f64;
+                    println!(
+                        "R8G_BENCH shape={shape} out={out_dim} in={in_dim} mats_per_call={per_call} threads={threads} shipped_us={:.1} r8_us={:.1} speedup={:.3} max_abs={max_abs:.3e} max_rel={max_rel:.3e} shipped_err={shipped_err:.3e} r8_err={r8_err:.3e} calls_per_token={per_token}",
+                        med[0],
+                        med[1],
+                        med[0] / med[1]
+                    );
+                }
+            }
+            for (pi, (threads, _)) in pools.iter().enumerate() {
+                let (s, r) = totals[pi];
+                println!(
+                    "R8G_TOTAL threads={threads} shipped_ms_per_token={:.3} r8_ms_per_token={:.3} speedup={:.3} (sum over shapes of median per-call us x calls_per_token; int4 shell + routed expert GEMVs only)",
+                    s / 1e3,
+                    r / 1e3,
+                    s / r
+                );
             }
         }
 
