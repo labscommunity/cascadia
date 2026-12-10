@@ -215,11 +215,20 @@ pub trait StagedRunner: Send + 'static {
     }
 
     /// Distributed KV-prefix cache hooks (pipeline prefix reuse). Default:
-    /// unsupported — only the glm5 runner implements them, so dsv4 / OV runners
-    /// are unaffected. `restore_prefix` restores this rank's cached KV slice for
-    /// `key` and returns the restored length (== new pos), or `None` on a miss.
-    /// `cache_prefix` snapshots the current KV slice under `key`.
+    /// unsupported — the glm5 and qwen4 runners implement them, so dsv4 / OV
+    /// runners are unaffected. `restore_prefix` restores this rank's cached KV
+    /// slice for `key` and returns the restored length (== new pos), or `None`
+    /// on a miss. `cache_prefix` snapshots the current KV slice under `key`.
     fn prefix_cache_enabled(&self) -> bool {
+        false
+    }
+    /// Whether rank 0 also saves a snapshot at the end of the prompt, besides
+    /// the one at the end of the answer. Only a runner whose chat template
+    /// rewrites the previous answer in the next request's history needs it
+    /// (qwen4's thinking template: the prompt+answer snapshot never matches a
+    /// follow-up). Where prompt+answer already matches (glm5) it would only
+    /// spend a cache slot per request and a snapshot before the first token.
+    fn save_prompt_end_prefix(&self) -> bool {
         false
     }
     fn restore_prefix(&mut self, _key: u64) -> Option<usize> {

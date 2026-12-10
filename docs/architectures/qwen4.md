@@ -94,6 +94,12 @@ serving via Cascadia's `sparse-moe` engine (`--engine sparse-moe`).
   prompt starts with the earlier prompt but not with the earlier answer. GDN
   state cannot be rolled back to an arbitrary token, so only saved points can
   be restored. A reused state must be a strict prefix of the new prompt.
+  So `n = 1` never reuses anything (the prompt-end state is saved, then the
+  answer-end state evicts it), and `n` slots keep only about `n / 2`
+  conversations reusable. Use `n >= 2`, and `n = 2 x` the number of
+  conversations whose follow-ups should stay fast. If a cache save or a
+  restore fails on the wire, rank 0 forgets every saved state (each rank may
+  hold different ones), so the next turns prefill in full.
 - `CASCADIA_QWEN4_PROFILE=1`: per-token decode profiler (measurement only; off
   by default, and off for `0`/`false`/`no`/`off`). Each rank prints one
   `QWEN4_PROF` line on stderr every 64 decoded tokens and at the next request's
