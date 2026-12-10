@@ -18,6 +18,7 @@ use rayon::prelude::*;
 use crate::dsv4::math::{dot_bf16w, to_bf16};
 
 use super::math::{gemma_rmsnorm, sigmoid, RopeCache};
+use super::prof;
 use super::qlinear::QLinear;
 
 pub struct QsaWeights {
@@ -366,6 +367,7 @@ impl QsaLayer {
         let d = self.w.head_dim;
         let q_stride = hq * d;
         let kv_stride = hkv * d;
+        let mut t = prof::start();
 
         let mut qg = vec![0.0f32; hq * 2 * d];
         self.w.q_proj.forward_vec(x, &mut qg, true);
@@ -385,6 +387,7 @@ impl QsaLayer {
         if comp_g > max_groups {
             let mut iqk = vec![0.0f32; (self.w.idx_hq + 1) * self.w.idx_d];
             self.w.idx_qk_proj.forward_vec(x, &mut iqk, true);
+            prof::lap(prof::QSA_PROJ, &mut t);
             self.sdpa_step(
                 &qg,
                 &k_raw,
@@ -400,11 +403,14 @@ impl QsaLayer {
             self.w
                 .idx_qk_proj
                 .forward_row_slice_vec(idx_q_rows, self.w.idx_d, x, &mut ik, true);
+            prof::lap(prof::QSA_PROJ, &mut t);
             self.sdpa_step(&qg, &k_raw, &v, None, &ik, pos, rope, &mut attn_gated);
         }
+        prof::lap(prof::QSA_SDPA, &mut t);
 
         let mut out = vec![0.0f32; self.w.hidden_size];
         self.w.o_proj.forward_vec(&attn_gated, &mut out, true);
+        prof::lap(prof::QSA_OUT, &mut t);
         out
     }
 
@@ -431,6 +437,7 @@ impl QsaLayer {
         let qg_dim = hq * 2 * d;
         let q_stride = hq * d;
         let kv_stride = hkv * d;
+        let mut t = prof::start();
 
         let mut qg_all = vec![0.0f32; rows * qg_dim];
         self.w.q_proj.forward_batch(xs, rows, &mut qg_all, true);
@@ -474,6 +481,7 @@ impl QsaLayer {
                 true,
             );
         }
+        prof::lap(prof::QSA_PROJ, &mut t);
 
         let mut attn_gated_all = vec![0.0f32; rows * q_stride];
         for r in 0..rows {
@@ -500,11 +508,13 @@ impl QsaLayer {
                 );
             }
         }
+        prof::lap(prof::QSA_SDPA, &mut t);
 
         let mut out_all = vec![0.0f32; rows * h_dim];
         self.w
             .o_proj
             .forward_batch(&attn_gated_all, rows, &mut out_all, true);
+        prof::lap(prof::QSA_OUT, &mut t);
         out_all
     }
 }
