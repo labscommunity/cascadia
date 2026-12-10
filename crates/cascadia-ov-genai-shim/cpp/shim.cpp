@@ -302,13 +302,21 @@ uint32_t prompt_token_count(ov::genai::Tokenizer& tok, const std::string& text) 
 // changes the output and here it changed nothing. So when the caller asked for
 // templating it is rendered here; otherwise the untouched string overload keeps
 // its exact behaviour.
-std::optional<ov::genai::TokenizedInputs> cb_request_inputs(
+std::string render_single_turn_template(
     ov::genai::Tokenizer& tok, const std::string& prompt, bool apply_chat_template) {
     if (apply_chat_template && !tok.get_chat_template().empty()) {
         ov::genai::ChatHistory history(std::vector<ov::AnyMap>{
             {{"role", std::string("user")}, {"content", prompt}}});
+        return tok.apply_chat_template(history, /*add_generation_prompt=*/true);
+    }
+    return prompt;
+}
+
+std::optional<ov::genai::TokenizedInputs> cb_request_inputs(
+    ov::genai::Tokenizer& tok, const std::string& prompt, bool apply_chat_template) {
+    if (apply_chat_template && !tok.get_chat_template().empty()) {
         const std::string rendered =
-            tok.apply_chat_template(history, /*add_generation_prompt=*/true);
+            render_single_turn_template(tok, prompt, /*apply_chat_template=*/true);
         // The rendered template already carries BOS. Encoding it again with
         // special tokens would prepend a second one — a silently degraded
         // prompt, invisible in the output unless compared side by side.
@@ -682,20 +690,82 @@ void cascadia_free_string(char* s) { std::free(s); }
 
 // ---- Continuous batching (issue #20) ---------------------------------------
 
+// Detect structural reasoning/tool tags registered as special tokens that
+// Tokenizer::decode()'s default skip_special_tokens=true would strip (e.g.
+// Qwen4 registers <think>, </think>, <tool_call>, </tool_call> as special).
+// Returns only those tags that encode to a single token and decode to empty
+// under skip_special_tokens=true, leaving all other models untouched.
+std::unordered_map<int64_t, std::string> detect_stripped_structural_tokens(
+    ov::genai::Tokenizer& tok) {
+    std::unordered_map<int64_t, std::string> out;
+    static const char* const kTags[] = {
+        "<think>", "</think>", "<tool_call>", "</tool_call>",
+    };
+    for (const char* tag : kTags) {
+        const std::string tag_str(tag);
+        const auto enc = tok.encode(tag_str, ov::AnyMap{{"add_special_tokens", false}});
+        const auto& ids = enc.input_ids;
+        if (ids.get_size() != 1) continue;
+        const int64_t id = ids.data<int64_t>()[0];
+        const std::vector<int64_t> single{id};
+        if (tok.decode(single).empty() &&
+            tok.decode(single, ov::AnyMap{{"skip_special_tokens", false}}) == tag_str) {
+            out.emplace(id, tag_str);
+        }
+    }
+    return out;
+}
+
+// Decode `ids` with skip_special_tokens=true (suppressing EOS/BOS/PAD and all
+// other model control tokens), while splicing back any structural tags from
+// `preserved` (e.g. Qwen4's </think>, <tool_call>, </tool_call>).
+std::string decode_preserving_structural_tokens(
+    ov::genai::Tokenizer& tok, const std::vector<int64_t>& ids,
+    const std::unordered_map<int64_t, std::string>& preserved) {
+    if (preserved.empty() || ids.empty()) {
+        return tok.decode(ids);
+    }
+    std::string out;
+    std::vector<int64_t> run;
+    run.reserve(ids.size());
+    for (int64_t id : ids) {
+        auto it = preserved.find(id);
+        if (it != preserved.end()) {
+            if (!run.empty()) {
+                out.append(tok.decode(run));
+                run.clear();
+            }
+            out.append(it->second);
+        } else {
+            run.push_back(id);
+        }
+    }
+    if (!run.empty()) {
+        out.append(tok.decode(run));
+    }
+    return out;
+}
+
 struct cascadia_cb_pipeline_t {
     std::unique_ptr<ov::genai::ContinuousBatchingPipeline> pipe;
     std::unique_ptr<ov::genai::Tokenizer> tok;
+    // VLM-layout export (openvino_language_model.xml without openvino_model.xml).
+    // ContinuousBatchingPipeline treats these as ModelInputType::EMBEDDINGS, where
+    // add_request(id, ov::Tensor input_ids, cfg) bypasses InputsEmbedder and crashes
+    // (openvinotoolkit/openvino.genai#5239). Route through the string overload instead.
+    bool is_vlm_layout = false;
+    // Structural reasoning/tool tags stripped by default skip_special_tokens=true.
+    std::unordered_map<int64_t, std::string> preserved_special_tokens;
 };
 
 struct cascadia_cb_handle_t {
     ov::genai::GenerationHandle handle;
-    // Accumulated token ids. The whole sequence is re-decoded on every read
-    // (decoding only the delta ids would split multi-byte codepoints whose
-    // tokens land in different reads) and the FULL decode is returned; the
-    // caller owns the emitted-prefix bookkeeping. Tracking it here as a byte
-    // count that was never checked against the decode meant a re-decode that
-    // shrank desynced the stream permanently and silently.
+    // Accumulated token ids. The whole sequence is re-decoded when new tokens
+    // arrive (decoding only delta ids would split multi-byte codepoints across
+    // reads) and the FULL decode is returned; the caller owns emitted-prefix
+    // bookkeeping.
     std::vector<int64_t> acc_ids;
+    std::string last_decoded;
     // Latched from GenerationOutput. The terminal read can return no new
     // output at all (the last tokens were consumed by an earlier read, and an
     // evicted request produces none), so the reason has to be remembered when
@@ -725,10 +795,14 @@ int32_t cascadia_cb_pipeline_create(
             sched.enable_prefix_caching = enable_prefix_caching != 0;
 
         ov::AnyMap props = collect_properties(properties_kv, properties_count);
+        const std::filesystem::path dir(model_path);
         auto p = std::make_unique<cascadia_cb_pipeline_t>();
+        p->is_vlm_layout = std::filesystem::exists(dir / "openvino_language_model.xml") &&
+                           !std::filesystem::exists(dir / "openvino_model.xml");
         p->pipe = std::make_unique<ov::genai::ContinuousBatchingPipeline>(
-            std::filesystem::path(model_path), sched, std::string(device), props);
+            dir, sched, std::string(device), props);
         p->tok = std::make_unique<ov::genai::Tokenizer>(p->pipe->get_tokenizer());
+        p->preserved_special_tokens = detect_stripped_structural_tokens(*p->tok);
         *out_handle = p.release();
         return 0;
     } catch (const std::exception& e) {
@@ -753,8 +827,16 @@ int32_t cascadia_cb_add_request(
         auto h = std::make_unique<cascadia_cb_handle_t>();
         // The request's config plus the model's stop tokens (see merge_genconfig).
         const auto eff_cfg = merge_genconfig(handle->pipe->get_config(), cfg);
-        if (auto enc = cb_request_inputs(
-                *handle->tok, std::string(prompt), eff_cfg.apply_chat_template)) {
+        if (handle->is_vlm_layout) {
+            const std::string req_prompt = render_single_turn_template(
+                *handle->tok, std::string(prompt), eff_cfg.apply_chat_template);
+            // Clear apply_chat_template so OV GenAI never double-templates the
+            // already-rendered string if a future release honours the flag here.
+            auto req_cfg = eff_cfg;
+            req_cfg.apply_chat_template = false;
+            h->handle = handle->pipe->add_request(request_id, req_prompt, req_cfg);
+        } else if (auto enc = cb_request_inputs(
+                       *handle->tok, std::string(prompt), eff_cfg.apply_chat_template)) {
             h->handle = handle->pipe->add_request(request_id, enc->input_ids, eff_cfg);
         } else {
             h->handle =
@@ -833,7 +915,6 @@ int32_t cascadia_cb_handle_read(
             return 1;
         }
 #endif
-        const bool running = status == ov::genai::GenerationStatus::RUNNING;
         // IGNORED is kept distinct from a normal finish: it means the request
         // ran out of KV cache and could not be continued, which the caller must
         // report as a failure rather than as a completed answer. STOP (early
@@ -858,7 +939,14 @@ int32_t cascadia_cb_handle_read(
         // Return the whole decode, not a delta. The caller diffs it against
         // what it has already emitted, which lets it notice a non-monotonic
         // re-decode instead of silently slicing at a stale offset.
-        std::string full = pipeline->tok->decode(handle->acc_ids);
+        // Only re-decode when new tokens arrived; preserve structural tags
+        // (e.g. Qwen4's </think>, <tool_call>, </tool_call>) while keeping
+        // skip_special_tokens=true for all other special/control tokens.
+        if (handle->acc_ids.size() != before) {
+            handle->last_decoded = decode_preserving_structural_tokens(
+                *pipeline->tok, handle->acc_ids, pipeline->preserved_special_tokens);
+        }
+        const std::string& full = handle->last_decoded;
         if (full.size() > MAX_GENERATED_TEXT_BYTES) {
             set_last_error("cb decoded text exceeds MAX_GENERATED_TEXT_BYTES");
             return 1;
@@ -918,7 +1006,12 @@ int32_t cascadia_cb_count_tokens(
         return 1;
     }
     try {
-        *out_count = prompt_token_count(*handle->tok, std::string(text));
+        if (handle->is_vlm_layout) {
+            const auto& shape = handle->tok->encode(std::string(text)).input_ids.get_shape();
+            *out_count = shape.empty() ? 0 : static_cast<uint32_t>(shape.back());
+        } else {
+            *out_count = prompt_token_count(*handle->tok, std::string(text));
+        }
         return 0;
     } catch (const std::exception& e) {
         set_last_error(e);
@@ -938,9 +1031,16 @@ int32_t cascadia_cb_count_request_tokens(
     }
     try {
         const std::string prompt(text);
-        auto enc = cb_request_inputs(*handle->tok, prompt, apply_chat_template != 0);
-        // nullopt: add_request takes the string overload, which encodes like this.
-        const auto& ids = enc ? enc->input_ids : handle->tok->encode(prompt).input_ids;
+        ov::Tensor ids;
+        if (handle->is_vlm_layout) {
+            const std::string rendered = render_single_turn_template(
+                *handle->tok, prompt, apply_chat_template != 0);
+            ids = handle->tok->encode(rendered).input_ids;
+        } else {
+            auto enc = cb_request_inputs(*handle->tok, prompt, apply_chat_template != 0);
+            // nullopt: add_request takes the string overload, which encodes like this.
+            ids = enc ? enc->input_ids : handle->tok->encode(prompt).input_ids;
+        }
         const auto& shape = ids.get_shape();
         *out_count = shape.empty() ? 0 : static_cast<uint32_t>(shape.back());
         return 0;
