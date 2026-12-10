@@ -4722,6 +4722,54 @@ mod tests {
         wait_until("wait returns", || waiter.is_finished());
     }
 
+    /// Engine whose first step moves the link generation, as a re-attach
+    /// does, and then fails on a dead link. Later steps signal `stepped`.
+    struct LinkMovedInStepEngine {
+        link: Arc<std::sync::OnceLock<Arc<Link>>>,
+        failed: bool,
+        stepped: std::sync::mpsc::SyncSender<()>,
+    }
+
+    impl Engine for LinkMovedInStepEngine {
+        fn warmup(&mut self) {}
+        fn submit(&mut self, _task: GenerationTask) -> Result<(), EngineError> {
+            Ok(())
+        }
+        fn step(&mut self) -> Result<Vec<(TaskId, Chunk)>, EngineError> {
+            if self.failed {
+                let _ = self.stepped.try_send(());
+                return Ok(vec![]);
+            }
+            self.failed = true;
+            let link = self.link.get().expect("link set before the loop runs");
+            link.state.lock().generation += 1;
+            link.cv.notify_all();
+            Err(EngineError::Backend("socket closed during recv".into()))
+        }
+    }
+
+    #[test]
+    fn relay_does_not_park_when_the_link_changes_during_a_fatal_step() {
+        // The wake comes before the relay waits. Only a generation read
+        // before the step shows the relay that the link has changed.
+        let link = Arc::new(std::sync::OnceLock::new());
+        let (stepped_tx, stepped) = std::sync::mpsc::sync_channel(1);
+        let engine = LinkMovedInStepEngine {
+            link: link.clone(),
+            failed: false,
+            stepped: stepped_tx,
+        };
+        let runner = Runner::for_test(Box::new(engine), true);
+        assert!(link.set(runner.link.clone()).is_ok());
+        let driver = runner.clone();
+        let loop_handle = std::thread::spawn(move || driver.run_relay_loop());
+        stepped
+            .recv_timeout(STEP_WAIT)
+            .expect("the relay steps again after the link changed");
+        runner.close();
+        assert_eq!(loop_handle.join().unwrap(), RelayExit::SlotEmpty);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn reattach_rejected_in_tcp_mode_and_for_bad_shape() {
         let h = link_runner(false);
