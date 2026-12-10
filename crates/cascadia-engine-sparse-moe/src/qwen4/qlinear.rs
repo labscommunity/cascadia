@@ -4583,4 +4583,1086 @@ mod tests {
             }
         }
     }
+
+    // ---- interleaved 8-row int4 GEMM prototype (R8) ---------------------
+
+    /// The R8 prototype (`int4_r8`, test-only): (a) its per-(row, token,
+    /// group) int32 sums, from the repacked layout, equal an independent
+    /// scalar integer dot product taken from the original packed rows, for
+    /// the host-independent scalar model and (x86_64) every AVX2 / AVX-VNNI
+    /// kernel the host has; (b) the SIMD kernels' outputs equal the scalar
+    /// model's bit for bit, rounded and not; (c) the outputs' distance from
+    /// the shipped `int4_gemm_raw` (when its `u4 x s8` path is active) and
+    /// both kernels' distance from an f64 reference built from the same
+    /// integer group sums and scales. Shapes include out_dim not a multiple
+    /// of 8 (the last 8-row block is zero-padded: zero nibbles and zero
+    /// scales, computed and dropped) and odd token counts.
+    #[test]
+    fn int4_r8_prototype_matches_exact_sums_and_is_close() {
+        int4_r8::check();
+    }
+
+    /// Times the R8 prototype against the shipped `int4_gemm_raw` at the
+    /// model's prefill shapes, at 1 thread (pinned to the first fast core)
+    /// and 4 threads (pinned to the fast cores) when pinning applies. Prints
+    /// `R8_REPACK`, `R8_BENCH` (one per shape and thread count) and
+    /// `R8_TOTAL` (shapes weighted by their calls in a 547-token prompt)
+    /// lines. Shapes come from `$CASCADIA_QWEN4_EXPORT`'s manifest when set,
+    /// else the built-in Qwen4-35B-A3B dimensions.
+    ///
+    /// `CASCADIA_QWEN4_EXPORT=<export dir> cargo test --release -p
+    /// cascadia-engine-sparse-moe --lib bench_int4_r8_prototype -- --ignored --nocapture`
+    #[test]
+    #[ignore = "benchmark; run with --ignored --nocapture"]
+    fn bench_int4_r8_prototype() {
+        #[cfg(target_arch = "x86_64")]
+        int4_r8::bench();
+        #[cfg(not(target_arch = "x86_64"))]
+        println!("R8_BENCH skipped: not x86_64");
+    }
+
+    /// Test-only prototype of a `q4_0_8x8` / `_R8`-style batched `u4 x s8`
+    /// GEMM: 8 output rows interleaved per 4-byte k-chunk so that one
+    /// `vpdpbusd` with a token's 4 activation bytes broadcast yields 8 int32
+    /// lanes = 8 rows. Nothing outside this module uses it.
+    ///
+    /// Layouts:
+    /// - Repacked weights ([`repack`]): per 8-row block `rb`, per group `g`,
+    ///   128 bytes = 4 chunks `c` of 32 bytes; chunk `c` holds, for row `j`
+    ///   of the block at bytes `4j..4j + 4`, that row's packed bytes
+    ///   `g * 16 + 4c..+4` (low nibble = even column, high = odd). Same byte
+    ///   count as the row-major layout; scales are 8 bf16 per (block, group).
+    /// - Per row chunk (32 rows, as shipped), each block is unpacked once per
+    ///   call ([`unpack_block`]) to 8 vectors of 32 bytes per group: vector
+    ///   `v < 4` is chunk `v`'s low nibbles, `v >= 4` chunk `v - 4`'s high
+    ///   nibbles. Vector `v` pairs with the token's q8 bytes `g * 32 + 4v..+4`
+    ///   (`q8_quantize_row` packs 16 even columns then 16 odd columns), so
+    ///   the 8 dot steps give each row's exact `sum(u * q)` over the group.
+    ///
+    /// Per group per token (lane j = row j of the block), in this order:
+    /// `d = finish(sum_v step(w_v, bcast(q_v))) - 8 * sum_q` (int32, exact:
+    /// it is `sum((u - 8) * q)`, so the nibble-offset bias is removed in
+    /// integers, not floats), `sv = sw[j] * sx` (one f32 multiply),
+    /// `acc[j] = fma(cvt_f32(d), sv, acc[j])`. The output is `acc[j]` (no
+    /// horizontal sum, no separate bias accumulator), bf16-rounded per value
+    /// with `to_bf16` when asked, as shipped. The shipped kernel instead does
+    /// per group `acc8 = fma(cvt(sum(u * q) lanes), sw * sx, acc8)` over 8
+    /// partial lanes and `bias = fma(sw, 8 * sum_q * sx, bias)`, then
+    /// `hsum(acc8) - bias`.
+    ///
+    /// Shipping this would need the repacked layout for the decode GEMV
+    /// path too (`int4_gemv_raw` / `Int4Act::rows` read the row-major packed
+    /// layout), or both layouts resident.
+    mod int4_r8 {
+        use super::*;
+
+        /// Output rows per interleaved block (8 int32 lanes of one YMM).
+        const R: usize = 8;
+        /// Tokens per kernel pass: `SUB_B` int32 sums + `SUB_B` f32
+        /// accumulators + weight + broadcast + scales stay within the 16 YMM
+        /// registers of AVX2 (8 would need ~19 and spill). Each 8-token tile
+        /// of the shipped driver runs as passes of up to 4 tokens.
+        const SUB_B: usize = 4;
+        /// Output rows per parallel chunk, as shipped (4 blocks).
+        const ROW_CHUNK: usize = 32;
+        /// Repacked bytes per (block, group): 8 rows x 16 bytes.
+        const PACKED_BG: usize = R * INT4_GROUP_SIZE / 2;
+        /// Unpacked bytes per (block, group): 8 vectors x 32 bytes.
+        const UNPACKED_BG: usize = R * INT4_GROUP_SIZE;
+
+        /// Interleaved int4 weights (see the module doc).
+        pub(super) struct R8Weights {
+            packed: Vec<u8>,
+            scales: Vec<u8>,
+            out_dim: usize,
+            ng: usize,
+        }
+
+        /// Row-major packed int4 (`quantize_bf16_to_int4`'s layout) to the
+        /// 8-row interleaved layout; a partial last block is zero-padded.
+        pub(super) fn repack(
+            packed: &[u8],
+            scales: &[u8],
+            out_dim: usize,
+            in_dim: usize,
+        ) -> R8Weights {
+            assert!(in_dim > 0 && in_dim.is_multiple_of(INT4_GROUP_SIZE));
+            let ng = in_dim / INT4_GROUP_SIZE;
+            let (ps, ss) = (in_dim / 2, ng * 2);
+            assert_eq!(packed.len(), out_dim * ps);
+            assert_eq!(scales.len(), out_dim * ss);
+            let blocks = out_dim.div_ceil(R);
+            let mut p = vec![0u8; blocks * ng * PACKED_BG];
+            let mut s = vec![0u8; blocks * ng * R * 2];
+            for rb in 0..blocks {
+                for j in 0..R {
+                    let row = rb * R + j;
+                    if row >= out_dim {
+                        continue;
+                    }
+                    for g in 0..ng {
+                        let dst = (rb * ng + g) * PACKED_BG;
+                        for c in 0..4 {
+                            let src = row * ps + g * 16 + 4 * c;
+                            p[dst + c * 32 + j * 4..dst + c * 32 + j * 4 + 4]
+                                .copy_from_slice(&packed[src..src + 4]);
+                        }
+                        let sd = (rb * ng + g) * R * 2 + j * 2;
+                        s[sd..sd + 2]
+                            .copy_from_slice(&scales[row * ss + g * 2..row * ss + g * 2 + 2]);
+                    }
+                }
+            }
+            R8Weights {
+                packed: p,
+                scales: s,
+                out_dim,
+                ng,
+            }
+        }
+
+        /// Block `rb`'s nibbles unpacked to `u` (`ng * UNPACKED_BG` bytes)
+        /// and its scales decoded to `sw` (`ng * 8` f32, `half`'s exact
+        /// bf16 decode, as shipped).
+        fn unpack_block(w: &R8Weights, rb: usize, u: &mut [u8], sw: &mut [f32]) {
+            let ng = w.ng;
+            let src = &w.packed[rb * ng * PACKED_BG..(rb + 1) * ng * PACKED_BG];
+            let u = &mut u[..ng * UNPACKED_BG];
+            for (sg, ug) in src
+                .chunks_exact(PACKED_BG)
+                .zip(u.chunks_exact_mut(UNPACKED_BG))
+            {
+                let (lo, hi) = ug.split_at_mut(UNPACKED_BG / 2);
+                for ((l, h), &b) in lo.iter_mut().zip(hi.iter_mut()).zip(sg) {
+                    *l = b & 0x0F;
+                    *h = b >> 4;
+                }
+            }
+            let ssrc = &w.scales[rb * ng * R * 2..(rb + 1) * ng * R * 2];
+            for (d, b) in sw[..ng * R].iter_mut().zip(ssrc.chunks_exact(2)) {
+                *d = bf16::from_le_bytes([b[0], b[1]]).to_f32();
+            }
+        }
+
+        /// One token tile's q8 activations, token-major: `qx` (`b * in_dim`,
+        /// `q8_quantize_row`'s bytes), `sx` and `nb8 = 8 * sum(q)` per
+        /// (token, group).
+        pub(super) struct R8Tile {
+            qx: Vec<i8>,
+            sx: Vec<f32>,
+            nb8: Vec<i32>,
+            ng: usize,
+        }
+
+        fn quantize_tile(x: &[f32], in_dim: usize, b: usize) -> R8Tile {
+            let ng = in_dim / INT4_GROUP_SIZE;
+            let mut qx = vec![0i8; b * in_dim];
+            let mut sx = vec![0.0f32; b * ng];
+            let mut bk = vec![0.0f32; ng];
+            let mut nb8 = vec![0i32; b * ng];
+            for k in 0..b {
+                let qk = &mut qx[k * in_dim..(k + 1) * in_dim];
+                q8_quantize_row(
+                    &x[k * in_dim..(k + 1) * in_dim],
+                    qk,
+                    &mut sx[k * ng..(k + 1) * ng],
+                    &mut bk,
+                );
+                for (g, grp) in qk.chunks_exact(INT4_GROUP_SIZE).enumerate() {
+                    nb8[k * ng + g] = 8 * grp.iter().map(|&q| q as i32).sum::<i32>();
+                }
+            }
+            R8Tile { qx, sx, nb8, ng }
+        }
+
+        /// The kernel contract: block `u` / `sw` (as [`unpack_block`] fills
+        /// them), tokens `k0..k0 + out.len()` of the tile; `out[k][j]` gets
+        /// row `j`, token `k0 + k`.
+        type BlockKernel<'a> = &'a (dyn Fn(&[u8], &[f32], &R8Tile, usize, &mut [[f32; R]]) + Sync);
+
+        /// Scalar model of the SIMD kernels: the same integers and the same
+        /// IEEE f32 ops per lane in the same order, so bit-identical to them.
+        /// Writes `d` per (token, group, row) to `probe` (`[k][g][j]`) when given.
+        fn kernel_scalar(
+            u: &[u8],
+            sw: &[f32],
+            t: &R8Tile,
+            k0: usize,
+            out: &mut [[f32; R]],
+            mut probe: Option<&mut [i32]>,
+        ) {
+            let ng = t.ng;
+            let in_dim = ng * INT4_GROUP_SIZE;
+            for (k, o) in out.iter_mut().enumerate() {
+                let tk = k0 + k;
+                let mut acc = [0.0f32; R];
+                for g in 0..ng {
+                    let sx = t.sx[tk * ng + g];
+                    for j in 0..R {
+                        let mut d = 0i32;
+                        for v in 0..8 {
+                            for i in 0..4 {
+                                let ub = u[g * UNPACKED_BG + v * 32 + j * 4 + i] as i32;
+                                let qb = t.qx[tk * in_dim + g * INT4_GROUP_SIZE + 4 * v + i] as i32;
+                                d += ub * qb;
+                            }
+                        }
+                        d -= t.nb8[tk * ng + g];
+                        if let Some(p) = probe.as_deref_mut() {
+                            p[(k * ng + g) * R + j] = d;
+                        }
+                        let sv = sw[g * R + j] * sx;
+                        acc[j] = (d as f32).mul_add(sv, acc[j]);
+                    }
+                }
+                *o = acc;
+            }
+        }
+
+        /// The prototype GEMM: `int4_gemm_raw`'s `u4 x s8` driver structure
+        /// (8-token tiles quantized up front in parallel, rayon over 32-row
+        /// chunks, scratch `[token][row in chunk]`, `to_bf16` per value, the
+        /// same copy-out), with each chunk's blocks unpacked once per call and
+        /// `kernel` per (tile, block, pass of up to `SUB_B` tokens).
+        #[allow(clippy::too_many_arguments)]
+        pub(super) fn r8_gemm(
+            w: &R8Weights,
+            in_dim: usize,
+            xs: &[f32],
+            rows: usize,
+            ys: &mut [f32],
+            round_bf16: bool,
+            kernel: BlockKernel<'_>,
+        ) {
+            let out_dim = w.out_dim;
+            let ng = w.ng;
+            assert_eq!(ng * INT4_GROUP_SIZE, in_dim);
+            assert_eq!(xs.len(), rows * in_dim);
+            assert_eq!(ys.len(), rows * out_dim);
+            if out_dim == 0 || rows == 0 {
+                return;
+            }
+            let tiles = token_tiles(rows, MAX_TILE_AVX512);
+            let q8s: Vec<R8Tile> = tiles
+                .par_iter()
+                .map(|&(t0, b)| quantize_tile(&xs[t0 * in_dim..(t0 + b) * in_dim], in_dim, b))
+                .collect();
+            let ub = ng * UNPACKED_BG;
+            let sb = ng * R;
+            let mut scratch = vec![0.0f32; out_dim * rows];
+            scratch
+                .par_chunks_mut(ROW_CHUNK * rows)
+                .enumerate()
+                .for_each_init(
+                    || (Vec::<u8>::new(), Vec::<f32>::new()),
+                    |(u_buf, sw_buf), (ci, dst)| {
+                        let rb0 = ci * ROW_CHUNK / R;
+                        let n_here = dst.len() / rows;
+                        let nblk = n_here.div_ceil(R);
+                        u_buf.resize(nblk * ub, 0);
+                        sw_buf.resize(nblk * sb, 0.0);
+                        for bi in 0..nblk {
+                            unpack_block(
+                                w,
+                                rb0 + bi,
+                                &mut u_buf[bi * ub..(bi + 1) * ub],
+                                &mut sw_buf[bi * sb..(bi + 1) * sb],
+                            );
+                        }
+                        let mut out = [[0.0f32; R]; SUB_B];
+                        for (ti, &(t0, b)) in tiles.iter().enumerate() {
+                            for bi in 0..nblk {
+                                let rows_here = (n_here - bi * R).min(R);
+                                let mut k0 = 0;
+                                while k0 < b {
+                                    let nb = (b - k0).min(SUB_B);
+                                    kernel(
+                                        &u_buf[bi * ub..(bi + 1) * ub],
+                                        &sw_buf[bi * sb..(bi + 1) * sb],
+                                        &q8s[ti],
+                                        k0,
+                                        &mut out[..nb],
+                                    );
+                                    for (k, o) in out[..nb].iter().enumerate() {
+                                        let base = (t0 + k0 + k) * n_here + bi * R;
+                                        for j in 0..rows_here {
+                                            dst[base + j] =
+                                                if round_bf16 { to_bf16(o[j]) } else { o[j] };
+                                        }
+                                    }
+                                    k0 += nb;
+                                }
+                            }
+                        }
+                    },
+                );
+            let n_chunks = out_dim.div_ceil(ROW_CHUNK);
+            ys.par_chunks_mut(out_dim)
+                .enumerate()
+                .for_each(|(t, y_row)| {
+                    for ci in 0..n_chunks {
+                        let r0 = ci * ROW_CHUNK;
+                        let n_here = ROW_CHUNK.min(out_dim - r0);
+                        let src = &scratch[r0 * rows + t * n_here..r0 * rows + (t + 1) * n_here];
+                        y_row[r0..r0 + n_here].copy_from_slice(src);
+                    }
+                });
+        }
+
+        /// AVX-VNNI step: 4 `u8 x i8` products per lane added to `acc` (exact).
+        #[cfg(target_arch = "x86_64")]
+        #[target_feature(enable = "avx2,avxvnni")]
+        #[inline]
+        unsafe fn step_vnni(
+            acc: core::arch::x86_64::__m256i,
+            w: core::arch::x86_64::__m256i,
+            q: core::arch::x86_64::__m256i,
+        ) -> core::arch::x86_64::__m256i {
+            core::arch::x86_64::_mm256_dpbusd_avx_epi32(acc, w, q)
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        #[target_feature(enable = "avx2")]
+        #[inline]
+        unsafe fn finish_vnni(acc: core::arch::x86_64::__m256i) -> core::arch::x86_64::__m256i {
+            acc
+        }
+
+        /// AVX2 step: `maddubs` pairs (`|u0 q0 + u1 q1| <= 2 * 15 * 127`)
+        /// summed in i16: 8 steps reach at most `8 * 3810 = 30480`, so
+        /// neither the saturating `maddubs` nor the wrapping `add_epi16`
+        /// ever changes a value.
+        #[cfg(target_arch = "x86_64")]
+        #[target_feature(enable = "avx2")]
+        #[inline]
+        unsafe fn step_avx2(
+            acc: core::arch::x86_64::__m256i,
+            w: core::arch::x86_64::__m256i,
+            q: core::arch::x86_64::__m256i,
+        ) -> core::arch::x86_64::__m256i {
+            use core::arch::x86_64::*;
+            _mm256_add_epi16(acc, _mm256_maddubs_epi16(w, q))
+        }
+
+        /// AVX2 finish: each row's two i16 lanes summed into its i32 lane.
+        #[cfg(target_arch = "x86_64")]
+        #[target_feature(enable = "avx2")]
+        #[inline]
+        unsafe fn finish_avx2(acc: core::arch::x86_64::__m256i) -> core::arch::x86_64::__m256i {
+            use core::arch::x86_64::*;
+            _mm256_madd_epi16(acc, _mm256_set1_epi16(1))
+        }
+
+        /// The R8 block kernel for `B` tokens (see the module doc for the op
+        /// order); `PROBE` also stores each `d` vector to `probe`
+        /// (`[k][g][j]`).
+        macro_rules! r8_kernel {
+            ($name:ident, $feat:literal, $step:ident, $finish:ident) => {
+                #[cfg(target_arch = "x86_64")]
+                #[target_feature(enable = $feat)]
+                unsafe fn $name<const B: usize, const PROBE: bool>(
+                    u: &[u8],
+                    sw: &[f32],
+                    t: &R8Tile,
+                    k0: usize,
+                    out: &mut [[f32; R]],
+                    probe: *mut i32,
+                ) {
+                    use core::arch::x86_64::*;
+                    let ng = t.ng;
+                    let in_dim = ng * INT4_GROUP_SIZE;
+                    let up = u.as_ptr();
+                    let swp = sw.as_ptr();
+                    let qxp = t.qx.as_ptr().add(k0 * in_dim);
+                    let sxp = t.sx.as_ptr().add(k0 * ng);
+                    let nbp = t.nb8.as_ptr().add(k0 * ng);
+                    let mut acc = [_mm256_setzero_ps(); B];
+                    for g in 0..ng {
+                        let mut isum = [_mm256_setzero_si256(); B];
+                        let wg = up.add(g * UNPACKED_BG);
+                        let qg = qxp.add(g * INT4_GROUP_SIZE);
+                        for v in 0..8 {
+                            let wv = _mm256_loadu_si256(wg.add(v * 32) as *const __m256i);
+                            for k in 0..B {
+                                let q4 =
+                                    (qg.add(k * in_dim + 4 * v) as *const i32).read_unaligned();
+                                isum[k] = $step(isum[k], wv, _mm256_set1_epi32(q4));
+                            }
+                        }
+                        let sw8 = _mm256_loadu_ps(swp.add(g * R));
+                        for k in 0..B {
+                            let d = _mm256_sub_epi32(
+                                $finish(isum[k]),
+                                _mm256_set1_epi32(*nbp.add(k * ng + g)),
+                            );
+                            if PROBE {
+                                _mm256_storeu_si256(probe.add((k * ng + g) * R) as *mut __m256i, d);
+                            }
+                            let sv = _mm256_mul_ps(sw8, _mm256_set1_ps(*sxp.add(k * ng + g)));
+                            acc[k] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(d), sv, acc[k]);
+                        }
+                    }
+                    for k in 0..B {
+                        _mm256_storeu_ps(out[k].as_mut_ptr(), acc[k]);
+                    }
+                }
+            };
+        }
+
+        r8_kernel!(
+            r8_kernel_avxvnni_k,
+            "avx2,fma,avxvnni",
+            step_vnni,
+            finish_vnni
+        );
+        r8_kernel!(r8_kernel_avx2_k, "avx2,fma", step_avx2, finish_avx2);
+
+        /// The ISAs with an R8 kernel this host has (AVX2+FMA, AVX-VNNI).
+        #[cfg(target_arch = "x86_64")]
+        pub(super) fn host_r8_isas() -> Vec<Int4Isa> {
+            host_q8_isas()
+                .into_iter()
+                .filter(|i| matches!(i, Int4Isa::Avx2 | Int4Isa::AvxVnni))
+                .collect()
+        }
+
+        /// Runtime-ISA dispatch of the R8 block kernel, bounds checked.
+        #[cfg(target_arch = "x86_64")]
+        fn kernel_simd(
+            isa: Int4Isa,
+            u: &[u8],
+            sw: &[f32],
+            t: &R8Tile,
+            k0: usize,
+            out: &mut [[f32; R]],
+            probe: Option<&mut [i32]>,
+        ) {
+            let nb = out.len();
+            let ng = t.ng;
+            let in_dim = ng * INT4_GROUP_SIZE;
+            assert!(
+                (1..=SUB_B).contains(&nb)
+                    && u.len() >= ng * UNPACKED_BG
+                    && sw.len() >= ng * R
+                    && t.qx.len() >= (k0 + nb) * in_dim
+                    && t.sx.len() >= (k0 + nb) * ng
+                    && t.nb8.len() >= (k0 + nb) * ng
+                    && probe.as_ref().is_none_or(|p| p.len() >= nb * ng * R),
+                "r8 kernel: bad shapes (nb={nb}, k0={k0}, ng={ng})"
+            );
+            let pp = probe.map_or(std::ptr::null_mut(), |p| p.as_mut_ptr());
+            macro_rules! by_b {
+                ($k:ident, $p:literal) => {
+                    match nb {
+                        1 => $k::<1, $p>(u, sw, t, k0, out, pp),
+                        2 => $k::<2, $p>(u, sw, t, k0, out, pp),
+                        3 => $k::<3, $p>(u, sw, t, k0, out, pp),
+                        4 => $k::<4, $p>(u, sw, t, k0, out, pp),
+                        _ => unreachable!(),
+                    }
+                };
+            }
+            let probing = !pp.is_null();
+            match (isa, probing) {
+                // SAFETY: AVX2+FMA+AVX-VNNI verified by the caller's ISA; bounds asserted above.
+                (Int4Isa::AvxVnni, false) => unsafe { by_b!(r8_kernel_avxvnni_k, false) },
+                // SAFETY: as above.
+                (Int4Isa::AvxVnni, true) => unsafe { by_b!(r8_kernel_avxvnni_k, true) },
+                // SAFETY: AVX2+FMA verified by the caller's ISA; bounds asserted above.
+                (Int4Isa::Avx2, false) => unsafe { by_b!(r8_kernel_avx2_k, false) },
+                // SAFETY: as above.
+                (Int4Isa::Avx2, true) => unsafe { by_b!(r8_kernel_avx2_k, true) },
+                (other, _) => unreachable!("r8 kernel: {other:?} has no R8 kernel"),
+            }
+        }
+
+        /// `sum((u - 8) * q)` of row `p_row`'s group `g` against one token's
+        /// q8 row, read column by column from the row-major packed bytes:
+        /// independent of the repacked layout and of the kernels.
+        fn exact_group_sum(p_row: &[u8], qx_row: &[i8], g: usize) -> i32 {
+            let mut s = 0i32;
+            for col in 0..INT4_GROUP_SIZE {
+                let byte = p_row[g * 16 + col / 2];
+                let nib = if col % 2 == 0 { byte & 0x0F } else { byte >> 4 } as i32;
+                let qpos = if col % 2 == 0 { col / 2 } else { 16 + col / 2 };
+                s += (nib - 8) * qx_row[g * INT4_GROUP_SIZE + qpos] as i32;
+            }
+            s
+        }
+
+        /// f64 reference for tokens `toks` (`[i][r]`): each token quantized
+        /// by `q8_quantize_row` (as both kernels quantize it), then
+        /// `sum_g sw * sx * d` in f64 with `d` = [`exact_group_sum`].
+        pub(super) fn exact_ref(
+            packed: &[u8],
+            scales: &[u8],
+            out_dim: usize,
+            in_dim: usize,
+            xs: &[f32],
+            toks: &[usize],
+        ) -> Vec<f64> {
+            let ng = in_dim / INT4_GROUP_SIZE;
+            let (ps, ss) = (in_dim / 2, ng * 2);
+            let q: Vec<(Vec<i8>, Vec<f32>)> = toks
+                .par_iter()
+                .map(|&t| {
+                    let mut qx = vec![0i8; in_dim];
+                    let mut sx = vec![0.0f32; ng];
+                    let mut bk = vec![0.0f32; ng];
+                    q8_quantize_row(&xs[t * in_dim..(t + 1) * in_dim], &mut qx, &mut sx, &mut bk);
+                    (qx, sx)
+                })
+                .collect();
+            let mut out = vec![0.0f64; toks.len() * out_dim];
+            out.par_chunks_mut(out_dim).enumerate().for_each(|(i, o)| {
+                let (qx, sx) = &q[i];
+                for (r, y) in o.iter_mut().enumerate() {
+                    let p_row = &packed[r * ps..(r + 1) * ps];
+                    let mut acc = 0.0f64;
+                    for g in 0..ng {
+                        let sw = bf16::from_le_bytes([
+                            scales[r * ss + g * 2],
+                            scales[r * ss + g * 2 + 1],
+                        ])
+                        .to_f32() as f64;
+                        acc += sw * sx[g] as f64 * exact_group_sum(p_row, qx, g) as f64;
+                    }
+                    *y = acc;
+                }
+            });
+            out
+        }
+
+        /// `(max abs, max rel)` of `y` (`[t][r]`, all tokens) against `want`
+        /// (`[i][r]` for tokens `toks`), rel = abs / the token's output
+        /// scale `max_r |want|`.
+        pub(super) fn err_vs(
+            y: &[f32],
+            want: &[f64],
+            out_dim: usize,
+            toks: &[usize],
+        ) -> (f64, f64) {
+            let (mut ma, mut mr) = (0.0f64, 0.0f64);
+            for (i, &t) in toks.iter().enumerate() {
+                let w = &want[i * out_dim..(i + 1) * out_dim];
+                let scale = w
+                    .iter()
+                    .fold(0.0f64, |m, v| m.max(v.abs()))
+                    .max(f64::MIN_POSITIVE);
+                for (r, &wv) in w.iter().enumerate() {
+                    let d = (y[t * out_dim + r] as f64 - wv).abs();
+                    ma = ma.max(d);
+                    mr = mr.max(d / scale);
+                }
+            }
+            (ma, mr)
+        }
+
+        /// `(max abs, max rel)` of `a` against `b` over all outputs, rel to
+        /// the token's output scale `max_r |b|` (`b` = the shipped output).
+        pub(super) fn diff_vs(a: &[f32], b: &[f32], out_dim: usize) -> (f64, f64) {
+            let (mut ma, mut mr) = (0.0f64, 0.0f64);
+            for (ra, rb) in a.chunks(out_dim).zip(b.chunks(out_dim)) {
+                let scale = rb
+                    .iter()
+                    .fold(0.0f64, |m, v| m.max(v.abs() as f64))
+                    .max(f64::MIN_POSITIVE);
+                for (&x, &y) in ra.iter().zip(rb) {
+                    let d = (x as f64 - y as f64).abs();
+                    ma = ma.max(d);
+                    mr = mr.max(d / scale);
+                }
+            }
+            (ma, mr)
+        }
+
+        pub(super) fn check() {
+            const NAME: &str = "int4_r8_prototype_matches_exact_sums_and_is_close";
+            #[cfg(target_arch = "x86_64")]
+            let isas = host_r8_isas();
+            #[cfg(not(target_arch = "x86_64"))]
+            let isas: Vec<Int4Isa> = Vec::new();
+            let shipped_q8 = q8_path_active();
+            let scalar: BlockKernel<'_> =
+                &|u, sw, t, k0, out| kernel_scalar(u, sw, t, k0, out, None);
+            let mut rng = Lcg(0x7238_5f70_726f_746f);
+            let (mut sums_checked, mut gemm_cases) = (0usize, 0usize);
+            #[allow(unused_mut)] // only the x86_64 SIMD checks count it
+            let mut simd_cases = 0usize;
+            // Max over realistic cases: r8 vs f64, shipped vs f64, r8 vs shipped.
+            let (mut r8_err, mut sh_err, mut vs_abs, mut vs_rel) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+            let mut adv_r8_err = 0.0f64;
+            for (out_dim, in_dim) in [
+                (1usize, 32usize),
+                (5, 64),
+                (8, 96),
+                (13, 256),
+                (40, 64),
+                (77, 512),
+            ] {
+                let ng = in_dim / INT4_GROUP_SIZE;
+                let ps = in_dim / 2;
+                for adversarial in [false, true] {
+                    let (packed, scales) = if adversarial {
+                        (rng.bytes(out_dim * ps), rng.scales(out_dim * ng))
+                    } else {
+                        let w: Vec<u16> = (0..out_dim * in_dim)
+                            .map(|_| bf16::from_f32(rng.unit() * 0.05).to_bits())
+                            .collect();
+                        quantize_bf16_to_int4(&w, out_dim, in_dim)
+                    };
+                    let w = repack(&packed, &scales, out_dim, in_dim);
+                    let blocks = out_dim.div_ceil(R);
+                    let mut u = vec![0u8; ng * UNPACKED_BG];
+                    let mut sw = vec![0.0f32; ng * R];
+                    for rows in [1usize, 2, 3, 5, 8, 9, 17, 33] {
+                        let ctx = format!(
+                            "out={out_dim} in={in_dim} rows={rows} adversarial={adversarial}"
+                        );
+                        let xs = if adversarial {
+                            rng.activations(rows * in_dim)
+                        } else {
+                            (0..rows * in_dim).map(|_| rng.unit()).collect()
+                        };
+                        // (a) int32 group sums, per block, tile and pass.
+                        for (t0, b) in token_tiles(rows, MAX_TILE_AVX512) {
+                            let tile =
+                                quantize_tile(&xs[t0 * in_dim..(t0 + b) * in_dim], in_dim, b);
+                            for rb in 0..blocks {
+                                unpack_block(&w, rb, &mut u, &mut sw);
+                                let mut k0 = 0;
+                                while k0 < b {
+                                    let nb = (b - k0).min(SUB_B);
+                                    let mut out_s = [[0.0f32; R]; SUB_B];
+                                    let mut probe_s = vec![0i32; nb * ng * R];
+                                    kernel_scalar(
+                                        &u,
+                                        &sw,
+                                        &tile,
+                                        k0,
+                                        &mut out_s[..nb],
+                                        Some(&mut probe_s),
+                                    );
+                                    for k in 0..nb {
+                                        let qrow =
+                                            &tile.qx[(k0 + k) * in_dim..(k0 + k + 1) * in_dim];
+                                        for g in 0..ng {
+                                            for j in 0..R.min(out_dim - rb * R) {
+                                                let r = rb * R + j;
+                                                let want = exact_group_sum(
+                                                    &packed[r * ps..(r + 1) * ps],
+                                                    qrow,
+                                                    g,
+                                                );
+                                                assert_eq!(
+                                                    probe_s[(k * ng + g) * R + j],
+                                                    want,
+                                                    "scalar d: {ctx} t={} r={r} g={g}",
+                                                    t0 + k0 + k
+                                                );
+                                                sums_checked += 1;
+                                            }
+                                        }
+                                    }
+                                    #[cfg(target_arch = "x86_64")]
+                                    for &isa in &isas {
+                                        let mut out_v = [[f32::NAN; R]; SUB_B];
+                                        let mut probe_v = vec![0i32; nb * ng * R];
+                                        kernel_simd(
+                                            isa,
+                                            &u,
+                                            &sw,
+                                            &tile,
+                                            k0,
+                                            &mut out_v[..nb],
+                                            Some(&mut probe_v),
+                                        );
+                                        assert_eq!(
+                                            probe_v, probe_s,
+                                            "simd d vs scalar: isa={isa:?} {ctx}"
+                                        );
+                                        let mut out_n = [[f32::NAN; R]; SUB_B];
+                                        kernel_simd(
+                                            isa,
+                                            &u,
+                                            &sw,
+                                            &tile,
+                                            k0,
+                                            &mut out_n[..nb],
+                                            None,
+                                        );
+                                        for k in 0..nb {
+                                            assert_eq!(
+                                                bits_of(&out_v[k]),
+                                                bits_of(&out_s[k]),
+                                                "simd (probe) vs scalar: isa={isa:?} {ctx}"
+                                            );
+                                            assert_eq!(
+                                                bits_of(&out_n[k]),
+                                                bits_of(&out_s[k]),
+                                                "simd vs scalar: isa={isa:?} {ctx}"
+                                            );
+                                        }
+                                        simd_cases += 1;
+                                    }
+                                    k0 += nb;
+                                }
+                            }
+                        }
+                        // (b, c) whole GEMM through the driver.
+                        let n = rows * out_dim;
+                        let toks: Vec<usize> = (0..rows).collect();
+                        let reff = exact_ref(&packed, &scales, out_dim, in_dim, &xs, &toks);
+                        for round in [false, true] {
+                            let mut y_s = vec![f32::NAN; n];
+                            r8_gemm(&w, in_dim, &xs, rows, &mut y_s, round, scalar);
+                            #[cfg(target_arch = "x86_64")]
+                            for &isa in &isas {
+                                let mut y_v = vec![f32::NAN; n];
+                                r8_gemm(
+                                    &w,
+                                    in_dim,
+                                    &xs,
+                                    rows,
+                                    &mut y_v,
+                                    round,
+                                    &|u, sw, t, k0, out| kernel_simd(isa, u, sw, t, k0, out, None),
+                                );
+                                assert_eq!(
+                                    bits_of(&y_v),
+                                    bits_of(&y_s),
+                                    "simd gemm vs scalar: isa={isa:?} round={round} {ctx}"
+                                );
+                            }
+                            if round {
+                                continue;
+                            }
+                            let (_, e) = err_vs(&y_s, &reff, out_dim, &toks);
+                            if adversarial {
+                                adv_r8_err = adv_r8_err.max(e);
+                            } else {
+                                r8_err = r8_err.max(e);
+                            }
+                            if shipped_q8 && !adversarial {
+                                let mut y_sh = vec![f32::NAN; n];
+                                int4_gemm_raw(
+                                    &packed, &scales, out_dim, in_dim, &xs, rows, &mut y_sh, false,
+                                );
+                                sh_err = sh_err.max(err_vs(&y_sh, &reff, out_dim, &toks).1);
+                                let (a, r) = diff_vs(&y_s, &y_sh, out_dim);
+                                vs_abs = vs_abs.max(a);
+                                vs_rel = vs_rel.max(r);
+                            }
+                            gemm_cases += 1;
+                        }
+                    }
+                }
+            }
+            eprintln!(
+                "{NAME}: {sums_checked} int32 group sums exact, {simd_cases} simd kernel passes and {gemm_cases} gemm cases bitwise = scalar model, isas={isas:?} shipped_q8_path_active={shipped_q8}"
+            );
+            eprintln!(
+                "{NAME}: realistic r8_err={r8_err:.3e} shipped_err={} r8_vs_shipped max_abs={} max_rel={} | adversarial r8_err={adv_r8_err:.3e} (rel to each token's max |output|; shipped compared only when its u4xs8 path is active)",
+                if shipped_q8 { format!("{sh_err:.3e}") } else { "skipped".into() },
+                if shipped_q8 { format!("{vs_abs:.3e}") } else { "skipped".into() },
+                if shipped_q8 { format!("{vs_rel:.3e}") } else { "skipped".into() },
+            );
+            assert!(r8_err < 1e-4, "r8 vs f64 reference: rel {r8_err:e}");
+            if shipped_q8 {
+                assert!(sh_err < 1e-3, "shipped vs f64 reference: rel {sh_err:e}");
+                assert!(vs_rel < 1e-3, "r8 vs shipped: rel {vs_rel:e}");
+            }
+        }
+
+        /// The model's dimensions the bench needs.
+        #[cfg(target_arch = "x86_64")]
+        struct Dims {
+            src: String,
+            h: usize,
+            qkv: usize,
+            v_dim: usize,
+            q_out: usize,
+            kv_out: usize,
+            o_in: usize,
+            idx_out: usize,
+            sh: usize,
+            inter: usize,
+            n_exp: usize,
+            top_k: usize,
+            layers: usize,
+            qsa: usize,
+        }
+
+        /// From `$CASCADIA_QWEN4_EXPORT`'s manifest (as the loader sizes
+        /// each projection), else the built-in Qwen4-35B-A3B dimensions.
+        #[cfg(target_arch = "x86_64")]
+        fn dims() -> Dims {
+            let builtin = |src: String| Dims {
+                src,
+                h: 2048,
+                qkv: 16 * 128 * 2 + 32 * 128,
+                v_dim: 32 * 128,
+                q_out: 16 * 2 * 256,
+                kv_out: 2 * 256,
+                o_in: 16 * 256,
+                idx_out: (4 + 1) * 128,
+                sh: 512,
+                inter: 512,
+                n_exp: 256,
+                top_k: 8,
+                layers: 40,
+                qsa: 10,
+            };
+            let Some(dir) = std::env::var_os("CASCADIA_QWEN4_EXPORT") else {
+                return builtin("builtin_35b(CASCADIA_QWEN4_EXPORT_unset)".into());
+            };
+            match crate::qwen4::loader::read_manifest(std::path::Path::new(&dir)) {
+                Ok(m) => Dims {
+                    src: "export_manifest".into(),
+                    h: m.hidden_size,
+                    qkv: m.linear_num_key_heads * m.linear_key_head_dim * 2
+                        + m.linear_num_value_heads * m.linear_value_head_dim,
+                    v_dim: m.linear_num_value_heads * m.linear_value_head_dim,
+                    q_out: m.num_attention_heads * 2 * m.head_dim,
+                    kv_out: m.num_key_value_heads * m.head_dim,
+                    o_in: m.num_attention_heads * m.head_dim,
+                    idx_out: (m.indexer_n_heads + 1) * m.indexer_head_dim,
+                    sh: m.shared_expert_intermediate_size,
+                    inter: m.moe_intermediate_size,
+                    n_exp: m.num_experts,
+                    top_k: m.num_experts_per_tok,
+                    layers: m.num_layers,
+                    qsa: (0..m.num_layers).filter(|&l| m.is_qsa(l)).count(),
+                },
+                Err(e) => builtin(format!("builtin_35b(manifest_unreadable:{e})")),
+            }
+        }
+
+        /// One bench case: `(shape, out, in, rows, distinct matrices,
+        /// calls per timed layer, calls in a 547-token prompt)`.
+        #[cfg(target_arch = "x86_64")]
+        type Case = (String, usize, usize, usize, usize, usize, usize);
+
+        #[cfg(target_arch = "x86_64")]
+        pub(super) fn bench() {
+            use crate::qwen4::moe::tests::{bench_pin_mask, bench_pool};
+            use std::hint::black_box;
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            use std::sync::Arc;
+            use std::time::Instant;
+
+            const PROMPT: usize = 547;
+            const REPS: usize = 5;
+            /// Tokens of the f64 reference (evenly spaced, first and last included).
+            const REF_TOKENS: usize = 32;
+            let isas = host_r8_isas();
+            let Some(&r8_isa) = isas
+                .iter()
+                .find(|i| matches!(i, Int4Isa::AvxVnni))
+                .or(isas.first())
+            else {
+                println!("R8_BENCH skipped: no AVX2+FMA on this host");
+                return;
+            };
+            let shipped_isa = detect_int4_isa();
+            let q8 = q8_path_active();
+            let d = dims();
+            let gdn = d.layers - d.qsa;
+            // Routed experts: expected active experts per layer for a
+            // 547-token prompt with uniform top-k routing, and the average
+            // tokens per active expert.
+            let p_miss = (1.0 - d.top_k as f64 / d.n_exp as f64).powi(PROMPT as i32);
+            let active = (d.n_exp as f64 * (1.0 - p_miss)).round() as usize;
+            let exp_rows = ((PROMPT * d.top_k) as f64 / active as f64).round() as usize;
+            println!(
+                "R8_BENCH config src={} hidden={} layers={} gdn={gdn} qsa={} experts={} top_k={} active_experts={active} expert_rows={exp_rows} prompt={PROMPT} shipped_isa={shipped_isa:?} r8_isa={r8_isa:?} shipped_q8_path_active={q8} reps={REPS} ref_tokens={REF_TOKENS} tile=8x{SUB_B}tok_x_{R}rows row_chunk={ROW_CHUNK}",
+                d.src, d.h, d.layers, d.qsa, d.n_exp, d.top_k
+            );
+
+            // Shell projections at 547 rows, merged by shape, with their
+            // per-prompt call counts.
+            let named = [
+                ("gdn_in_proj_qkv", d.qkv, d.h, gdn),
+                ("gdn_in_proj_z", d.v_dim, d.h, gdn),
+                ("gdn_out_proj", d.h, d.v_dim, gdn),
+                ("qsa_q_proj", d.q_out, d.h, d.qsa),
+                ("qsa_k_proj", d.kv_out, d.h, d.qsa),
+                ("qsa_v_proj", d.kv_out, d.h, d.qsa),
+                ("qsa_idx_qk_proj", d.idx_out, d.h, d.qsa),
+                ("qsa_o_proj", d.h, d.o_in, d.qsa),
+                ("shared_wg", d.sh, d.h, d.layers),
+                ("shared_wu", d.sh, d.h, d.layers),
+                ("shared_wd", d.h, d.sh, d.layers),
+            ];
+            let mut cases: Vec<Case> = Vec::new();
+            for (name, out_dim, in_dim, count) in named {
+                if out_dim == 0 || in_dim == 0 || !in_dim.is_multiple_of(INT4_GROUP_SIZE) {
+                    println!(
+                        "R8_BENCH skip shape={name} out={out_dim} in={in_dim} reason=not_int4"
+                    );
+                    continue;
+                }
+                match cases.iter_mut().find(|c| (c.1, c.2) == (out_dim, in_dim)) {
+                    Some(c) => {
+                        c.0.push('+');
+                        c.0.push_str(name);
+                        c.6 += count;
+                    }
+                    None => cases.push((name.to_string(), out_dim, in_dim, PROMPT, 2, 2, count)),
+                }
+            }
+            // Routed experts (w1 / w3: inter x hidden; w2: hidden x inter)
+            // at 9, the average and 33 tokens; only the average-row case
+            // counts toward the total.
+            for rows in [9usize, exp_rows, 33] {
+                let n = if rows == exp_rows {
+                    2 * active * d.layers
+                } else {
+                    0
+                };
+                cases.push(("expert_w1+w3".into(), d.inter, d.h, rows, 64, 128, n));
+                let n = if rows == exp_rows {
+                    active * d.layers
+                } else {
+                    0
+                };
+                cases.push(("expert_w2".into(), d.h, d.inter, rows, 64, 128, n));
+            }
+            for c in &cases {
+                println!(
+                    "R8_BENCH case shape={} out={} in={} rows={} prompt_calls={}",
+                    c.0, c.1, c.2, c.3, c.6
+                );
+            }
+
+            let (fast, why) = bench_pin_mask();
+            let mut pools = Vec::new();
+            for threads in [1usize, 4] {
+                let mask = if threads == 1 {
+                    fast.map(|m| m & m.wrapping_neg())
+                } else {
+                    fast
+                };
+                let pinned = Arc::new(AtomicUsize::new(0));
+                let pool = bench_pool(threads, mask, &pinned);
+                println!(
+                    "R8_BENCH threads={threads} pin={} mask={} fast_mask={} reason={why} pinned_workers={}/{threads}",
+                    if mask.is_some() { "applied" } else { "none" },
+                    mask.map_or("none".to_string(), |m| format!("{m:#x}")),
+                    fast.map_or("none".to_string(), |m| format!("{m:#x}")),
+                    pinned.load(Ordering::Relaxed),
+                );
+                pools.push((threads, pool));
+            }
+            let kernel: BlockKernel<'_> =
+                &|u, sw, t, k0, out| kernel_simd(r8_isa, u, sw, t, k0, out, None);
+
+            let mut rng = Lcg(0x7238_5f62_656e_6368);
+            // Per thread count: (shipped, r8) ms weighted by prompt calls.
+            let mut totals = vec![(0.0f64, 0.0f64); pools.len()];
+            for (shape, out_dim, in_dim, rows, mats_n, calls, prompt_calls) in &cases {
+                let (out_dim, in_dim, rows, mats_n, calls) =
+                    (*out_dim, *in_dim, *rows, *mats_n, *calls);
+                let n = rows * out_dim;
+                let mats: Vec<(Vec<u8>, Vec<u8>)> = (0..mats_n)
+                    .map(|_| {
+                        let w: Vec<u16> = (0..out_dim * in_dim)
+                            .map(|_| bf16::from_f32(rng.unit() * 0.05).to_bits())
+                            .collect();
+                        quantize_bf16_to_int4(&w, out_dim, in_dim)
+                    })
+                    .collect();
+                let t = Instant::now();
+                let r8w0 = repack(&mats[0].0, &mats[0].1, out_dim, in_dim);
+                let repack_ms = t.elapsed().as_secs_f64() * 1e3;
+                println!(
+                    "R8_REPACK shape={shape} out={out_dim} in={in_dim} ms={repack_ms:.2} (one matrix, single thread, scalar; excluded from r8_ms)"
+                );
+                let mut r8w = vec![r8w0];
+                r8w.extend(mats[1..].iter().map(|(p, s)| repack(p, s, out_dim, in_dim)));
+                let xs: Vec<Vec<f32>> = (0..mats_n)
+                    .map(|_| (0..rows * in_dim).map(|_| rng.unit()).collect())
+                    .collect();
+
+                // Closeness on matrix 0 (unrounded outputs), and the share of
+                // bf16-rounded outputs that differ; deterministic per element,
+                // so the same for every thread count.
+                let (p0, s0) = &mats[0];
+                let mut y_sh = vec![f32::NAN; n];
+                int4_gemm_raw(p0, s0, out_dim, in_dim, &xs[0], rows, &mut y_sh, false);
+                let mut y_r8 = vec![f32::NAN; n];
+                r8_gemm(&r8w[0], in_dim, &xs[0], rows, &mut y_r8, false, kernel);
+                let (max_abs, max_rel) = diff_vs(&y_r8, &y_sh, out_dim);
+                let toks: Vec<usize> = if rows <= REF_TOKENS {
+                    (0..rows).collect()
+                } else {
+                    (0..REF_TOKENS)
+                        .map(|i| i * (rows - 1) / (REF_TOKENS - 1))
+                        .collect()
+                };
+                let reff = exact_ref(p0, s0, out_dim, in_dim, &xs[0], &toks);
+                let shipped_err = err_vs(&y_sh, &reff, out_dim, &toks).1;
+                let r8_err = err_vs(&y_r8, &reff, out_dim, &toks).1;
+                let mut yb_sh = vec![f32::NAN; n];
+                int4_gemm_raw(p0, s0, out_dim, in_dim, &xs[0], rows, &mut yb_sh, true);
+                let mut yb_r8 = vec![f32::NAN; n];
+                r8_gemm(&r8w[0], in_dim, &xs[0], rows, &mut yb_r8, true, kernel);
+                let bf16_diff = yb_sh
+                    .iter()
+                    .zip(&yb_r8)
+                    .filter(|(a, b)| a.to_bits() != b.to_bits())
+                    .count() as f64
+                    / n as f64;
+
+                for (pi, (threads, pool)) in pools.iter().enumerate() {
+                    let mut med = [0.0f64; 2];
+                    pool.install(|| {
+                        for (si, is_r8) in [false, true].into_iter().enumerate() {
+                            let run = |i: usize| {
+                                let j = i % mats_n;
+                                let mut out = vec![0.0f32; n];
+                                if is_r8 {
+                                    r8_gemm(&r8w[j], in_dim, &xs[j], rows, &mut out, true, kernel);
+                                } else {
+                                    let (p, s) = &mats[j];
+                                    int4_gemm_raw(
+                                        p, s, out_dim, in_dim, &xs[j], rows, &mut out, true,
+                                    );
+                                }
+                                black_box(&out);
+                            };
+                            run(0);
+                            let mut v: Vec<f64> = (0..REPS)
+                                .map(|_| {
+                                    let t = Instant::now();
+                                    for i in 0..calls {
+                                        run(i);
+                                    }
+                                    t.elapsed().as_secs_f64() * 1e3 / calls as f64
+                                })
+                                .collect();
+                            v.sort_by(f64::total_cmp);
+                            med[si] = v[REPS / 2];
+                        }
+                    });
+                    totals[pi].0 += med[0] * *prompt_calls as f64;
+                    totals[pi].1 += med[1] * *prompt_calls as f64;
+                    println!(
+                        "R8_BENCH shape={shape} rows={rows} out={out_dim} in={in_dim} threads={threads} shipped_ms={:.3} r8_ms={:.3} speedup={:.3} max_abs={max_abs:.3e} max_rel={max_rel:.3e} shipped_err={shipped_err:.3e} r8_err={r8_err:.3e} bf16_diff_frac={bf16_diff:.4} prompt_calls={prompt_calls}",
+                        med[0],
+                        med[1],
+                        med[0] / med[1]
+                    );
+                }
+            }
+            for (pi, (threads, _)) in pools.iter().enumerate() {
+                let (s, r) = totals[pi];
+                println!(
+                    "R8_TOTAL threads={threads} shipped_ms={s:.1} r8_ms={r:.1} speedup={:.3} saved_ms={:.1} (sum over shapes of median per-call ms x prompt_calls; 547-token prompt; int4 shell + routed expert GEMMs only)",
+                    s / r,
+                    s - r
+                );
+            }
+        }
+    }
 }
