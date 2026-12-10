@@ -47,6 +47,8 @@ use tokenizers::Tokenizer;
 use tracing::{error, info, warn};
 
 use crate::pass_timing::{ms, PassTiming};
+use crate::qwen36_keepalive::{self as keepalive, KeepAlive};
+use crate::qwen36_profile::{self as profile, ProfileState};
 
 /// Hidden width of shard trees exported before `manifest.hidden_size`
 /// existed (the Qwen3.6-35B-A3B surgery, hidden 2048). Newer manifests
@@ -569,6 +571,11 @@ pub struct Qwen36Builder {
     /// Lower bound on a prefix-cache snapshot's bytes from config.json (decision trees only; see
     /// `prefix_cache::config_state_floor`).
     state_floor: Option<(usize, usize)>,
+    /// `--gpu-keepalive-ms`: period of the synthetic keep-alive infer while a pipeline rank
+    /// waits on the network (0 = off, then `CASCADIA_QWEN36_GPU_KEEPALIVE_MS` is the fallback).
+    gpu_keepalive_ms: u64,
+    /// The keep-alive worker, started by `load` on pipeline ranks (see `qwen36_keepalive`).
+    keepalive: Option<KeepAlive>,
 }
 
 impl Qwen36Builder {
@@ -591,6 +598,12 @@ impl Qwen36Builder {
     /// Prefix-cache byte budget (0 = off). Default [`crate::prefix_cache::DEFAULT_PREFIX_CACHE_BYTES`].
     pub fn with_prefix_cache_bytes(mut self, bytes: usize) -> Self {
         self.prefix_cache_bytes = bytes;
+        self
+    }
+    /// GPU keep-alive period in ms for pipeline ranks (0 = off / env fallback; see
+    /// `qwen36_keepalive`). Single-process (`--total 1`) never starts the worker.
+    pub fn with_gpu_keepalive_ms(mut self, ms: u64) -> Self {
+        self.gpu_keepalive_ms = ms;
         self
     }
     fn build_plugin_config(&self) -> PluginConfig {
@@ -641,6 +654,8 @@ impl Qwen36Builder {
             decision_assets: None,
             vocab: None,
             state_floor: None,
+            gpu_keepalive_ms: 0,
+            keepalive: None,
         }
     }
 
@@ -649,6 +664,85 @@ impl Qwen36Builder {
         self.total = total;
         self
     }
+
+    /// GPU keep-alive for a pipeline rank (`qwen36_keepalive`): compile the tiny synthetic IR
+    /// (fallback: the tree's text-embeddings IR with a `[1,1]` lookup) on this rank's device with
+    /// the same PluginConfig as the stages, run it once, and start the worker that re-runs it
+    /// every `period` while the rank waits on the network. `None` when the period is off, on
+    /// `--total 1` (no network waits), or when neither model compiles (warned, never fatal).
+    fn build_keepalive(&self, dir: &Path, plugin: &PluginConfig) -> Option<KeepAlive> {
+        let period = keepalive::resolve_period(self.gpu_keepalive_ms)?;
+        if self.total <= 1 {
+            info!("qwen35: GPU keep-alive requested, but --total 1 has no network waits; off");
+            return None;
+        }
+        let compile_ready = |xml: &Path, dtype: DType, shape: &[usize], data: Vec<u8>| {
+            let mut rt = Runtime::compile(xml.to_str().unwrap_or_default(), &self.device, plugin)
+                .map_err(|e| e.to_string())?;
+            let name = rt
+                .input_names()
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .next()
+                .ok_or_else(|| "model has no inputs".to_string())?;
+            rt.set_input(&name, dtype, shape, &data)
+                .map_err(|e| e.to_string())?;
+            // One real infer here so a model that compiles but cannot run fails at load, not on
+            // the worker thread mid-task.
+            rt.infer().map_err(|e| e.to_string())?;
+            Ok::<Runtime, String>(rt)
+        };
+        // The directory is removed after the infer in `compile_ready`. Windows can refuse that
+        // while the `.bin` is mapped.
+        let synthetic = keepalive_ir_dir()
+            .and_then(|tmp| Ok((keepalive::write_synthetic_ir(tmp.path())?, tmp)))
+            .map_err(|e| e.to_string())
+            .and_then(|(xml, _tmp)| {
+                compile_ready(
+                    &xml,
+                    DType::F32,
+                    &[1, keepalive::SYNTHETIC_WIDTH],
+                    le_bytes_f32(&vec![0.5f32; keepalive::SYNTHETIC_WIDTH]),
+                )
+            });
+        let (rt, model) = match synthetic {
+            Ok(rt) => (rt, "synthetic"),
+            Err(e) => {
+                warn!(error = %e, "qwen35 keep-alive: synthetic IR failed; trying the embeddings IR");
+                let emb = dir.join("openvino_text_embeddings_model.xml");
+                match compile_ready(&emb, DType::I64, &[1, 1], le_bytes_i64(&[0])) {
+                    Ok(rt) => (rt, "embeddings"),
+                    Err(e) => {
+                        warn!(error = %e, "qwen35 keep-alive: no model compiled; keep-alive OFF");
+                        return None;
+                    }
+                }
+            }
+        };
+        info!(
+            period_ms = period.as_millis() as u64,
+            model,
+            device = %self.device,
+            rank = self.rank,
+            "qwen35 GPU keep-alive on"
+        );
+        let mut rt = rt;
+        Some(KeepAlive::spawn(
+            period,
+            profile::profile_enabled(),
+            move || rt.infer().map_err(|e| e.to_string()),
+        ))
+    }
+}
+
+/// A new private directory for the synthetic keep-alive IR. The temp directory can be shared with
+/// other users, so on unix only the owner gets access. On Windows it is per user.
+fn keepalive_ir_dir() -> std::io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("cascadia-qwen36-keepalive-");
+    #[cfg(unix)]
+    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    builder.tempdir()
 }
 
 fn read_eos(dir: &Path) -> Vec<u32> {
@@ -861,6 +955,9 @@ impl Builder for Qwen36Builder {
         }
         self.stage_recipes = recipes;
 
+        // After the stages, so the keep-alive never competes with their compile; a failure here
+        // only turns the keep-alive off.
+        self.keepalive = self.build_keepalive(&dir, &plugin);
         self.manifest_json = Some(manifest_raw);
         self.last_logits_only = manifest.last_logits_only;
         self.final_hidden_output = manifest.final_hidden_output;
@@ -886,11 +983,20 @@ impl Builder for Qwen36Builder {
             );
             0
         };
+        // `--ov-config PERF_COUNT=YES` compiled the stages with per-op counters, which is what the
+        // profile's one-off per-stage OpenVINO dump reads (`Runtime::profiling()`).
+        let perf_count = self
+            .ov_properties
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("PERF_COUNT") && v.eq_ignore_ascii_case("YES"));
+        let profiling = profile::profile_enabled();
         info!(
             budget_gib = prefix_cache_bytes >> 30,
             im_start = ?self.im_start_id,
             max_ctx = ?self.max_ctx,
-            "qwen35 prefix cache"
+            profile = profiling,
+            perf_count,
+            "qwen35 prefix cache / profile"
         );
         let stages: Vec<OvStage> = self
             .stages
@@ -973,6 +1079,9 @@ impl Builder for Qwen36Builder {
             timing: PassTiming::default(),
             last_timing: None,
             pass_started: None,
+            prof: profiling.then(ProfileState::default),
+            perf_count,
+            keepalive: self.keepalive,
         }))
     }
 }
@@ -1030,6 +1139,9 @@ impl OvStage {
     }
     fn request_state(&self) -> cascadia_ov_genai_shim::Result<RequestState> {
         ov_stage_call!(self, request_state())
+    }
+    fn profiling(&self) -> cascadia_ov_genai_shim::Result<String> {
+        ov_stage_call!(self, profiling())
     }
     fn cancel(&mut self) -> cascadia_ov_genai_shim::Result<()> {
         ov_stage_call!(self, cancel())
@@ -1959,6 +2071,16 @@ pub struct Qwen36Engine {
     last_timing: Option<PassTiming>,
     /// Single box: when the pass being served was popped from `pending` (`PassTiming::total`).
     pass_started: Option<Instant>,
+    /// `CASCADIA_QWEN36_PROFILE=1` accumulators (`qwen36_profile`); `None` ⇒ no timing on the
+    /// hot path.
+    prof: Option<ProfileState>,
+    /// Stages compiled with `PERF_COUNT=YES` (`--ov-config PERF_COUNT=YES`), so the profile's
+    /// one-off dump after the 8th decode step can read `Runtime::profiling()`.
+    perf_count: bool,
+    /// GPU keep-alive worker (`--gpu-keepalive-ms`; pipeline ranks only, see
+    /// `qwen36_keepalive`). Fires between `ka_begin` and `ka_end`, i.e. only while this rank is
+    /// blocked on the network. `ka_end` waits for an infer in flight, with a bound.
+    keepalive: Option<KeepAlive>,
 }
 
 /// In-flight task state. `step()` advances one token per call so the
@@ -2230,6 +2352,7 @@ enum InFrame {
 impl Qwen36Engine {
     /// Embed a token span: [1, n] ids -> flattened [1, n, hidden] f32.
     fn embed_seq(&mut self, toks: &[u32]) -> EngineResult<Vec<f32>> {
+        let t_emb = self.prof.is_some().then(Instant::now);
         let emb = self
             .emb
             .as_mut()
@@ -2271,6 +2394,9 @@ impl Qwen36Engine {
                 self.hidden
             )));
         }
+        if let (Some(p), Some(t)) = (self.prof.as_mut(), t_emb) {
+            p.embed_last_us = t.elapsed().as_micros() as u64;
+        }
         Ok(f32_from_le(&bytes))
     }
 
@@ -2295,6 +2421,8 @@ impl Qwen36Engine {
         let width = self.hidden;
         let zeros_embeds = vec![0f32; n * width];
         let first_global = self.rank == 0;
+        let profiling = self.prof.is_some();
+        let mut stage_times: Vec<(u64, u64, u64)> = Vec::new();
         let mut hidden: Vec<f32> = embeds.to_vec();
         let n_stages = self.stages.len();
         let want_fh = self.want_final_hidden && self.final_hidden_output && self.owns_head();
@@ -2369,7 +2497,18 @@ impl Qwen36Engine {
                 final_hidden = Some(f32_from_le(&fh));
             }
             hidden = f32_from_le(&bytes);
-            self.timing.host_copy += t_out.elapsed();
+            let out_elapsed = t_out.elapsed();
+            self.timing.host_copy += out_elapsed;
+            if profiling {
+                stage_times.push((
+                    (t_inf - t_in).as_micros() as u64,
+                    (t_out - t_inf).as_micros() as u64,
+                    out_elapsed.as_micros() as u64,
+                ));
+            }
+        }
+        if let Some(p) = self.prof.as_mut() {
+            p.stage_last = stage_times;
         }
         self.last_final_hidden = final_hidden;
         Ok(hidden)
@@ -2698,6 +2837,8 @@ impl Qwen36Engine {
         } else {
             0.0
         };
+        let keepalive_infers = self.ka_take_infers();
+        self.prof_task_end(&t.task_id, keepalive_infers);
         // Which branch `reset_all` will take, sampled before the call clears
         // `state_restored`. With the prefix cache always on, every warm turn
         // pays `recreate_request()` per stage — `reset_s` is what that costs.
@@ -2714,6 +2855,7 @@ impl Qwen36Engine {
             tok_s,
             reset_s,
             recreate,
+            keepalive_infers,
             "qwen36 task done"
         );
         if !t.wire_ms.is_empty() {
@@ -2907,6 +3049,8 @@ impl Qwen36Engine {
             reason = %reason,
             "qwen36 task failed"
         );
+        let keepalive_infers = self.ka_take_infers();
+        self.prof_task_end(&t.task_id, keepalive_infers);
         self.scrub_pending = true;
         let chunk = Chunk::error(t.task_id.clone(), reason).with_warm_prefix(t.warm_prefix);
         vec![(t.task_id, chunk)]
@@ -3171,22 +3315,31 @@ impl Qwen36Engine {
         );
         let phase = ExchangePhase::new();
         let ph = &phase;
-        self.run_exchange(&h, "TOKEN", Late::Skip, ph, async move {
-            let mut g = downstream.lock().await;
-            g.send_raw(&frame_header(FRAME_FORWARD, epoch, t0 as u32))
-                .await?;
-            g.send_prefill_hidden(&tensor).await?;
-            let (kind, e, _) = recv_reply_header(&mut *g, ph, drain, FRAME_TOKEN, epoch).await?;
-            if kind != FRAME_TOKEN || e != epoch {
-                return Err(TransportError::SocketClosed);
-            }
-            let tb = g.recv_raw(8).await?;
-            Ok((
-                i32::from_be_bytes([tb[0], tb[1], tb[2], tb[3]]),
-                u32::from_be_bytes([tb[4], tb[5], tb[6], tb[7]]),
-            ))
-        })
-        .map_err(map_wire)
+        let t_rtt = self.prof.is_some().then(Instant::now);
+        // The whole exchange is a network wait for this rank (its stage has run): let the GPU
+        // keep-alive fire until the token is back.
+        self.ka_begin();
+        let r = self
+            .run_exchange(&h, "TOKEN", Late::Skip, ph, async move {
+                let mut g = downstream.lock().await;
+                g.send_raw(&frame_header(FRAME_FORWARD, epoch, t0 as u32))
+                    .await?;
+                g.send_prefill_hidden(&tensor).await?;
+                let (kind, e, _) =
+                    recv_reply_header(&mut *g, ph, drain, FRAME_TOKEN, epoch).await?;
+                if kind != FRAME_TOKEN || e != epoch {
+                    return Err(TransportError::SocketClosed);
+                }
+                let tb = g.recv_raw(8).await?;
+                Ok((
+                    i32::from_be_bytes([tb[0], tb[1], tb[2], tb[3]]),
+                    u32::from_be_bytes([tb[4], tb[5], tb[6], tb[7]]),
+                ))
+            })
+            .map_err(map_wire);
+        self.ka_end();
+        self.prof_record_rtt(t_rtt, r.as_ref().ok().map(|(_, us)| *us));
+        r
     }
 
     /// Rank 0 wrapper: token + the round-trip's wire share in ms (RTT
@@ -3344,6 +3497,8 @@ impl Qwen36Engine {
                 let Some(t) = self.active.take() else {
                     return Vec::new();
                 };
+                let keepalive_infers = self.ka_take_infers();
+                self.prof_task_end(&t.task_id, keepalive_infers);
                 let n = t.prompt_ids.len() as u32;
                 self.reset_all();
                 vec![decision_final_chunk(t.task_id, n, logits)]
@@ -3480,6 +3635,7 @@ impl Qwen36Engine {
     /// Rank 0 driver step: same task lifecycle as the single-box step,
     /// with the downstream stage + argmax behind the wire.
     fn step_pipe_first(&mut self) -> Vec<(TaskId, Chunk)> {
+        self.prof_drop_ka_samples();
         if self.active.is_none() {
             if self.pending.is_empty() {
                 return Vec::new();
@@ -3857,6 +4013,7 @@ impl Qwen36Engine {
                     if reanchored {
                         warn!(task = %task_id, "decode diverged from the emitted prefix; re-anchored (delta dropped)");
                     }
+                    self.prof_decode_step(&[("wire.net", wire_ms * 1000.0)]);
                     vec![(
                         task_id.clone(),
                         Chunk::token(task_id, next as i64, delta).with_token_ids(vec![next as i64]),
@@ -3881,6 +4038,11 @@ impl Qwen36Engine {
             .clone()
             .ok_or_else(|| EngineError::Backend("last rank has no upstream".into()))?;
         let h = self.handle()?;
+        self.prof_drop_ka_samples();
+        let t_wait = self.prof.is_some().then(Instant::now);
+        // Blocked on the upstream frame: the GPU keep-alive may fire until it lands (a wait
+        // longer than its idle valve — between tasks — silences it; see `qwen36_keepalive`).
+        self.ka_begin();
         let frame = run_async(&h, async move {
             let mut g = upstream.lock().await;
             let hb = g.recv_raw(12).await?;
@@ -3977,7 +4139,10 @@ impl Qwen36Engine {
                 _ => Err(TransportError::SocketClosed),
             }
         })
-        .map_err(map_wire)?;
+        .map_err(map_wire);
+        self.ka_end();
+        let frame = frame?;
+        let up_wait_us = t_wait.map(|t| t.elapsed().as_micros() as f64);
 
         let is_last = self.rank == self.total - 1;
         match frame {
@@ -4038,6 +4203,17 @@ impl Qwen36Engine {
                 // "everything downstream of you is at position 0". A
                 // failed downstream reset = no ack = task fails loud at
                 // rank 0 (reset protocol).
+                // A relay has no task boundary of its own: the span since the previous RESET is
+                // its "task" for the profile summary and the keep-alive count.
+                let keepalive_infers = self.ka_take_infers();
+                self.prof_task_end(&TaskId::from(format!("epoch-{epoch}")), keepalive_infers);
+                if keepalive_infers > 0 {
+                    info!(
+                        epoch,
+                        keepalive_infers,
+                        "qwen36 relay GPU keep-alive infers since the previous RESET"
+                    );
+                }
                 self.reset_all();
                 // A stage abandoned by this reset's recovery. No RESET_ACK: the stage
                 // exits (connection-fatal) and its closed socket fails the head's exchange now.
@@ -4266,19 +4442,19 @@ impl Qwen36Engine {
                 // infer; they report their own share, so rank 0's
                 // RTT-minus-infer stays the chain's true wire share.
                 let own_us = infer_started.elapsed().as_micros().min(u32::MAX as u128) as u32;
+                let mut sample_us = 0f64;
                 let (next, downstream_us) = if is_last {
+                    let t_sample = self.prof.is_some().then(Instant::now);
                     let logits = if self.last_logits_only {
                         out
                     } else {
                         let row = out.len() / n;
                         out[(n - 1) * row..].to_vec()
                     };
-                    let next = logits
-                        .iter()
-                        .enumerate()
-                        .max_by(|a, b| a.1.total_cmp(b.1))
-                        .map(|(i, _)| i as i32)
-                        .unwrap_or(0);
+                    let next = argmax(&logits) as i32;
+                    if let Some(t) = t_sample {
+                        sample_us = t.elapsed().as_micros() as f64;
+                    }
                     // Decision pass: gather this span's hidden rows and keep the logits row
                     // the head reads. Gated on a pending decision, so chat pays nothing.
                     if self.pending_decision.is_some() {
@@ -4309,7 +4485,13 @@ impl Qwen36Engine {
                     g.send_raw(&next.to_be_bytes()).await?;
                     g.send_raw(&infer_us.to_be_bytes()).await
                 })
-                .map_err(map_wire)
+                .map_err(map_wire)?;
+                // Decode frames only (T=1): a prefill chunk's timings would skew the per-token
+                // summary (its pass is overwritten by the next, never recorded).
+                if n == 1 {
+                    self.prof_relay_step(up_wait_us, sample_us);
+                }
+                Ok(())
             }
         }
     }
@@ -4738,13 +4920,11 @@ impl Qwen36Engine {
             if t.gen_ids.len() >= t.max_tokens {
                 return self.finalize(FinishReason::Length);
             }
-            let next = t
-                .logits
-                .iter()
-                .enumerate()
-                .max_by(|a, b| a.1.total_cmp(b.1))
-                .map(|(i, _)| i as u32)
-                .unwrap_or(0);
+            let t_sample = self.prof.is_some().then(Instant::now);
+            let next = argmax(&t.logits);
+            if let (Some(p), Some(ts)) = (self.prof.as_mut(), t_sample) {
+                p.acc.record("sample", ts.elapsed().as_micros() as f64);
+            }
             if self.eos.contains(&next) {
                 return self.finalize(FinishReason::Stop);
             }
@@ -4774,6 +4954,7 @@ impl Qwen36Engine {
                     if reanchored {
                         warn!(task = %task_id, "decode diverged from the emitted prefix; re-anchored (delta dropped)");
                     }
+                    self.prof_decode_step(&[]);
                     vec![(
                         task_id.clone(),
                         Chunk::token(task_id, next as i64, delta).with_token_ids(vec![next as i64]),
@@ -4783,6 +4964,133 @@ impl Qwen36Engine {
                     warn!(task = %task_id, error = %e, "decode failed");
                     self.fail_local(format!("decode failed: {e}"))
                 }
+            }
+        }
+    }
+}
+
+/// Index of the largest value (first on ties; 0 for an empty row).
+fn argmax(row: &[f32]) -> u32 {
+    row.iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .map(|(i, _)| i as u32)
+        .unwrap_or(0)
+}
+
+// -------- per-token profiling (`CASCADIA_QWEN36_PROFILE=1`, see `qwen36_profile`) --------
+//
+// Every hook is a no-op when `prof` is `None`; the callers only take an `Instant` when it is
+// `Some`, so the unprofiled hot path runs no clock reads.
+impl Qwen36Engine {
+    /// A downstream FORWARD→TOKEN exchange returned: keep its round trip (`down.rtt`) and the wire
+    /// share, RTT minus the peer-reported infer time (`down.wire`), for the step hook.
+    fn prof_record_rtt(&mut self, started: Option<Instant>, infer_us: Option<u32>) {
+        if let (Some(p), Some(t), Some(us)) = (self.prof.as_mut(), started, infer_us) {
+            let rtt_us = t.elapsed().as_micros() as f64;
+            p.down_last = Some((rtt_us, (rtt_us - us as f64).max(0.0)));
+        }
+    }
+
+    /// Drop the keep-alive samples that no decode step took, so that the next one does not record
+    /// them.
+    fn prof_drop_ka_samples(&self) {
+        if let (Some(_), Some(ka)) = (&self.prof, &self.keepalive) {
+            ka.take_samples();
+        }
+    }
+
+    /// One decode step finished on this rank: fold the pass's embed / per-stage / downstream
+    /// timings plus `extra` samples in, log the periodic summary, and fire the one-off
+    /// `PERF_COUNT` dump.
+    fn prof_decode_step(&mut self, extra: &[(&str, f64)]) {
+        let rank = self.rank;
+        let perf_count = self.perf_count;
+        let Some(p) = self.prof.as_mut() else {
+            return;
+        };
+        if let Some(ka) = self.keepalive.as_ref() {
+            for s in ka.take_samples() {
+                p.acc.record("ka.infer", s);
+            }
+        }
+        let (summary_due, dump_due) = p.end_step(extra, perf_count);
+        if summary_due {
+            info!(rank, steps = p.task_steps, summary = %p.acc.summary(), "qwen36 profile (p50/p95 per decode step)");
+        }
+        if dump_due {
+            self.dump_stage_profiles();
+        }
+    }
+
+    /// Relay-rank step hook for one decode frame: the wait for the upstream frame (`up.wait`)
+    /// and, on the last rank, the argmax time (`sample`), plus the pass's stage timings.
+    fn prof_relay_step(&mut self, up_wait_us: Option<f64>, sample_us: f64) {
+        if self.prof.is_none() {
+            return;
+        }
+        let mut extra: Vec<(&str, f64)> = Vec::with_capacity(2);
+        if let Some(w) = up_wait_us {
+            extra.push(("up.wait", w));
+        }
+        if sample_us > 0.0 {
+            extra.push(("sample", sample_us));
+        }
+        self.prof_decode_step(&extra);
+    }
+
+    /// Final summary for the task (rank 0 / single-box) or for the span since the last RESET
+    /// (relays), then clear the accumulators and the keep-alive samples that no decode step took.
+    /// `keepalive_infers` is the span's keep-alive count (0 when off), reported alongside.
+    fn prof_task_end(&mut self, task_id: &TaskId, keepalive_infers: u64) {
+        self.prof_drop_ka_samples();
+        let rank = self.rank;
+        if let Some(p) = self.prof.as_mut() {
+            if !p.acc.is_empty() {
+                info!(task = %task_id, rank, steps = p.task_steps, keepalive_infers, summary = %p.acc.summary(), "qwen36 profile (task)");
+            }
+            p.reset();
+        }
+    }
+
+    /// A blocking network wait is about to start: let the GPU keep-alive fire until `ka_end`.
+    fn ka_begin(&self) {
+        if let Some(k) = &self.keepalive {
+            k.begin_wait();
+        }
+    }
+
+    /// The wait returned; this rank's next stage infer follows, so the keep-alive stops first
+    /// (bounded: see `KeepAlive::end_wait`).
+    fn ka_end(&self) {
+        if let Some(k) = &self.keepalive {
+            k.end_wait();
+        }
+    }
+
+    /// Keep-alive infers since the last call (0 when off).
+    fn ka_take_infers(&self) -> u64 {
+        self.keepalive.as_ref().map_or(0, KeepAlive::take_infers)
+    }
+
+    /// Per-stage OpenVINO per-op profile of the LAST inference (`PERF_COUNT=YES`): total real
+    /// vs cpu time, executed node count, and the top node types by real time — the same
+    /// aggregation as `runtime.rs`'s `dump_decode_profile`, one block per local stage.
+    fn dump_stage_profiles(&mut self) {
+        let rank = self.rank;
+        for (j, st) in self.stages.iter().enumerate() {
+            match st.profiling() {
+                Ok(tsv) => {
+                    for line in profile::summarize_ov_profile(&tsv, profile::OV_PROFILE_TOP_TYPES) {
+                        info!(rank, stage = j, "qwen36 ov profile: {line}");
+                    }
+                }
+                Err(e) => warn!(
+                    rank,
+                    stage = j,
+                    error = %e,
+                    "qwen36 ov profile unavailable (stages need --ov-config PERF_COUNT=YES)"
+                ),
             }
         }
     }
@@ -4913,6 +5221,8 @@ impl Engine for Qwen36Engine {
             self.active = None;
             self.want_final_hidden = false;
             self.last_final_hidden = None;
+            let keepalive_infers = self.ka_take_infers();
+            self.prof_task_end(task_id, keepalive_infers);
             // A prefix-cache hit restores over the live requests without its own reset, so the
             // only certified restore sequence is reset → prime → set_state: reset here rather
             // than leaving the cancelled task's state in place.
@@ -5404,6 +5714,7 @@ impl cascadia_engine::KvCoordination for Qwen36Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
     thread_local! {
         /// The `what` of the bounded call whose helper thread "cannot be started" on this test's
@@ -5661,6 +5972,9 @@ mod tests {
             timing: PassTiming::default(),
             last_timing: None,
             pass_started: None,
+            prof: None,
+            perf_count: false,
+            keepalive: None,
         }
     }
 
@@ -7235,6 +7549,8 @@ mod tests {
         abandoned: bool,
         /// The infer (counted from 0) that never returns.
         hang_infer_at: Option<usize>,
+        /// The duration of each infer.
+        infer_takes: Duration,
         /// Counts drops of this stage (a recompile must never drop the old
         /// one: its native destructor could wait forever on the stuck request).
         drops: Arc<std::sync::atomic::AtomicUsize>,
@@ -7281,6 +7597,7 @@ mod tests {
                 cancelled: false,
                 abandoned: false,
                 hang_infer_at: None,
+                infer_takes: Duration::ZERO,
                 drops: Default::default(),
                 folded: 0,
                 ran: false,
@@ -7330,6 +7647,9 @@ mod tests {
             } else {
                 RequestState::Busy
             })
+        }
+        pub(super) fn profiling(&self) -> cascadia_ov_genai_shim::Result<String> {
+            Ok(String::new())
         }
         pub(super) fn cancel(&mut self) -> cascadia_ov_genai_shim::Result<()> {
             self.events.lock().unwrap().push("cancel");
@@ -7394,6 +7714,7 @@ mod tests {
             if self.hang_infer_at == Some(self.infers - 1) {
                 hang_forever();
             }
+            std::thread::sleep(self.infer_takes);
             let at = Some(self.infers - 1);
             if self.fail_infer_at == at || self.fail_infer_again == at {
                 self.busy = self.busy_after_fail;
@@ -9748,5 +10069,350 @@ mod tests {
         assert_eq!(text(&got), "€", "{got:?}");
         assert_eq!(got.len(), want.len());
         assert_eq!(got.last().unwrap().prompt_tokens, Some(3));
+    }
+
+    // ---- Keep-alive and profiler hooks ----
+
+    /// Give `e` a profiler and a 1 ms keep-alive. Returns the number of synthetic infers so far.
+    /// Each one is also a `keepalive` event of stage 0.
+    fn hook(e: &mut Qwen36Engine) -> Arc<AtomicU64> {
+        let OvStage::Mock(stage) = &e.stages[0] else {
+            unreachable!()
+        };
+        let events = Arc::clone(&stage.events);
+        let fired = Arc::new(AtomicU64::new(0));
+        let f = Arc::clone(&fired);
+        e.prof = Some(ProfileState::default());
+        e.keepalive = Some(KeepAlive::spawn(
+            Duration::from_millis(1),
+            true,
+            move || {
+                events.lock().unwrap().push("keepalive");
+                f.fetch_add(1, SeqCst);
+                Ok(())
+            },
+        ));
+        fired
+    }
+
+    /// Return after one more synthetic infer. Only a keep-alive that does not fire reaches the
+    /// deadline.
+    async fn until_fired(fired: &AtomicU64) {
+        let seen = fired.load(SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while fired.load(SeqCst) == seen {
+            assert!(Instant::now() < deadline, "the keep-alive does not fire");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    /// A hooked rank 0 over one mock stage, and its scripted rank 1.
+    fn hooked_head(
+        rt: &tokio::runtime::Runtime,
+    ) -> (Qwen36Engine, ActivationServer, Arc<AtomicU64>) {
+        let (mut e, server) = pipe_rank0(rt);
+        e.hidden = MOCK_HIDDEN;
+        e.tokenizer = Some(tiny_tokenizer());
+        let emb = MockStage::new(&["input_ids"], MOCK_HIDDEN, None);
+        let s0 = MockStage::new(&FIRST_STAGE_INPUTS, MOCK_HIDDEN, None);
+        e.emb = Some(OvStage::Mock(emb));
+        e.stages = vec![OvStage::Mock(s0)];
+        let fired = hook(&mut e);
+        (e, server, fired)
+    }
+
+    /// A task at the start of a prompt of three chunks. The last chunk has one token.
+    fn three_chunk_task(max_tokens: usize) -> ActiveTask {
+        let mut t = finalizable_task(max_tokens, 0);
+        t.prompt_ids = vec![0; 2 * PREFILL_CHUNK + 1];
+        t.prefill_idx = 0;
+        t.step = 0;
+        t
+    }
+
+    /// Fake rank 1: answer `n` FORWARDs of epoch 0, each after one more synthetic infer.
+    async fn fake_slow_tokens(s: &mut ActivationServer, fired: &AtomicU64, n: usize) {
+        for _ in 0..n {
+            fake_expect(s, FRAME_FORWARD, 0).await;
+            until_fired(fired).await;
+            fake_token(s, 0, 1).await;
+        }
+    }
+
+    fn samples(e: &Qwen36Engine, key: &str) -> usize {
+        e.prof.as_ref().unwrap().acc.count(key)
+    }
+
+    /// The network wait of a prefill chunk adds nothing to the decode series.
+    #[test]
+    fn rank0_profiles_the_round_trips_of_decode_steps_only() {
+        const STEPS: usize = 4;
+        let _knob = crate::timeout_knob_lock();
+        cascadia_transport::set_activation_timeout_secs(30);
+        let rt = pipe_rt();
+        let (mut e, mut server, fired) = hooked_head(&rt);
+        let f = Arc::clone(&fired);
+        let fake = rt.spawn(async move { fake_slow_tokens(&mut server, &f, 3 + STEPS).await });
+        e.active = Some(three_chunk_task(STEPS));
+        assert!(e.step_pipe_first().is_empty(), "prefill done, no error");
+        let in_prefill = fired.load(SeqCst);
+        for _ in 0..STEPS {
+            assert!(e.step_pipe_first()[0].1.error.is_none());
+        }
+        for key in ["down.rtt", "down.wire", "wire.net", "s0.infer"] {
+            assert_eq!(samples(&e, key), STEPS, "{key}");
+        }
+        assert_eq!(
+            samples(&e, "ka.infer") as u64,
+            fired.load(SeqCst) - in_prefill,
+            "ka.infer holds the decode waits only"
+        );
+        cascadia_transport::set_activation_timeout_secs(0);
+        rt.block_on(fake).unwrap();
+    }
+
+    /// A connected loopback link: the upstream end of the lower rank, and the upper rank's client.
+    fn loopback(rt: &tokio::runtime::Runtime) -> (ActivationServer, ActivationClient) {
+        rt.block_on(async {
+            let mut server = ActivationServer::new("127.0.0.1", 0);
+            server.start().await.unwrap();
+            let mut client = ActivationClient::new("127.0.0.1", server.port());
+            let (c, a) = tokio::join!(client.connect(), server.accept());
+            c.unwrap();
+            a.unwrap();
+            (server, client)
+        })
+    }
+
+    /// A hooked rank 1 of `total` over one mock stage, and the client of its scripted rank 0.
+    fn hooked_relay(
+        rt: &tokio::runtime::Runtime,
+        total: u32,
+    ) -> (Qwen36Engine, ActivationClient, Arc<AtomicU64>) {
+        let (server, client) = loopback(rt);
+        let mut e = bare_engine(total, "{}");
+        e.hidden = MOCK_HIDDEN;
+        e.upstream = Some(Arc::new(tokio::sync::Mutex::new(server)));
+        e.runtime_handle = Some(rt.handle().clone());
+        let s = MockStage::new(&LAST_STAGE_INPUTS, MOCK_HIDDEN, Some(1));
+        e.stages = vec![OvStage::Mock(s)];
+        let fired = hook(&mut e);
+        (e, client, fired)
+    }
+
+    /// Fake rank 0: send a FORWARD of `n` tokens, epoch 0.
+    async fn fake_forward(c: &mut ActivationClient, n: usize) {
+        c.send_raw(&frame_header(FRAME_FORWARD, 0, 0))
+            .await
+            .unwrap();
+        let t = WireTensor::new(
+            WireDType::F32,
+            [1, n as u32, MOCK_HIDDEN as u32],
+            le_bytes_f32(&vec![0.0; n * MOCK_HIDDEN]),
+        );
+        c.send(&t).await.unwrap();
+    }
+
+    /// The same for a middle rank: both of its waits in a prefill frame stay out.
+    #[test]
+    fn a_middle_rank_profiles_the_waits_of_decode_frames_only() {
+        let _knob = crate::timeout_knob_lock();
+        cascadia_transport::set_activation_timeout_secs(30);
+        let rt = pipe_rt();
+        let (mut e, mut head, fired) = hooked_relay(&rt, 3);
+        let (mut last, down_client) = loopback(&rt);
+        e.downstream = Some(Arc::new(tokio::sync::Mutex::new(down_client)));
+        let f = Arc::clone(&fired);
+        let fake = rt.spawn(async move {
+            for n in [2, 1] {
+                until_fired(&f).await;
+                fake_forward(&mut head, n).await;
+                fake_slow_tokens(&mut last, &f, 1).await;
+                head.recv_raw(20).await.unwrap(); // the TOKEN
+            }
+        });
+        e.step_pipe_relay().expect("the prefill frame");
+        let in_prefill = fired.load(SeqCst);
+        e.step_pipe_relay().expect("the decode frame");
+        for key in ["down.rtt", "down.wire", "up.wait", "s0.infer"] {
+            assert_eq!(samples(&e, key), 1, "{key}");
+        }
+        assert_eq!(
+            samples(&e, "ka.infer") as u64,
+            fired.load(SeqCst) - in_prefill,
+            "ka.infer holds the decode waits only"
+        );
+        cascadia_transport::set_activation_timeout_secs(0);
+        rt.block_on(fake).unwrap();
+    }
+
+    /// The task ended: nothing of its span is left for the next one.
+    fn assert_span_ended(e: &Qwen36Engine) {
+        let p = e.prof.as_ref().unwrap();
+        assert!(p.acc.is_empty(), "{:?}", p.acc);
+        assert!(p.stage_last.is_empty() && p.down_last.is_none(), "{p:?}");
+        assert_eq!(p.task_steps, 0);
+        let ka = e.keepalive.as_ref().unwrap();
+        assert_eq!(ka.take_infers(), 0, "keep-alive infers");
+        assert_eq!(ka.take_samples().len(), 0, "keep-alive samples");
+    }
+
+    #[test]
+    fn a_pipeline_decision_ends_the_profile_span() {
+        let _knob = crate::timeout_knob_lock();
+        cascadia_transport::set_activation_timeout_secs(30);
+        let rt = pipe_rt();
+        let (mut e, mut server, fired) = hooked_head(&rt);
+        e.chain_caps = CAP_DECISION;
+        e.vocab = Some(MOCK_VOCAB);
+        let fake = rt.spawn(async move {
+            let s = &mut server;
+            fake_expect(s, FRAME_RESET, 1).await;
+            fake_ack(s, FRAME_RESET_ACK, 1).await;
+            fake_expect(s, FRAME_DECIDE, 1).await;
+            fake_ack(s, FRAME_DECIDE_ACK, 1).await;
+            fake_expect(s, FRAME_FORWARD, 1).await;
+            until_fired(&fired).await;
+            fake_token(s, 1, 1).await;
+            fake_expect(s, FRAME_DECIDE_RUN, 1).await;
+            fake_ack(s, FRAME_DECISION, 1).await;
+            s.send_raw(&crate::decision::encode_result(&Ok(vec![0.25, 0.75])))
+                .await
+                .unwrap();
+        });
+        e.pending.push(verbalizer_pass("d1"));
+        let out = e.step_pipe_first();
+        assert!(out[0].1.is_final && out[0].1.error.is_none(), "{out:?}");
+        assert_span_ended(&e);
+        cascadia_transport::set_activation_timeout_secs(0);
+        rt.block_on(fake).unwrap();
+    }
+
+    /// Other users must not write in the directory of the keep-alive IR, with any umask.
+    #[cfg(unix)]
+    #[test]
+    fn the_keepalive_ir_directory_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = keepalive_ir_dir().unwrap();
+        let mode = dir.path().metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700, "mode {mode:o}");
+    }
+
+    /// The temp directory is shared: a path that another user can predict must not be written to.
+    #[test]
+    fn the_keepalive_ir_does_not_go_to_a_predictable_path() {
+        let planted = std::env::temp_dir().join(format!(
+            "cascadia-qwen36-keepalive-{}-r1",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&planted).unwrap();
+        let file = planted.join("keepalive.xml");
+        std::fs::write(&file, "planted").unwrap();
+        let mut b = Qwen36Builder::new("/x", "CPU").with_gpu_keepalive_ms(1);
+        (b.rank, b.total) = (1, 2);
+        // A stub build compiles no model, so this gives `None`. The IR is written before that.
+        drop(b.build_keepalive(Path::new("/x"), &PluginConfig::new()));
+        let found = std::fs::read_to_string(&file);
+        let _ = std::fs::remove_dir_all(&planted);
+        assert_eq!(found.unwrap(), "planted");
+    }
+
+    /// The keep-alive does not fire now. The sleep only gives a faulty one time to fire: a slow
+    /// machine cannot make this fail.
+    fn assert_quiet(fired: &AtomicU64) {
+        let n = fired.load(SeqCst);
+        std::thread::sleep(Duration::from_millis(40));
+        assert_eq!(fired.load(SeqCst), n, "the keep-alive fires outside a wait");
+    }
+
+    #[test]
+    fn rank0_keeps_the_gpu_busy_only_in_the_token_exchange() {
+        let _knob = crate::timeout_knob_lock();
+        cascadia_transport::set_activation_timeout_secs(30);
+        let rt = pipe_rt();
+        let (mut e, mut server, fired) = hooked_head(&rt);
+        let f = Arc::clone(&fired);
+        let fake = rt.spawn(async move {
+            fake_slow_tokens(&mut server, &f, 1).await;
+            // The next exchange ends with a closed socket.
+            fake_expect(&mut server, FRAME_FORWARD, 0).await;
+            until_fired(&f).await;
+        });
+        assert_quiet(&fired);
+        assert!(e.send_forward_recv_token(one_row(&e), 1, 0).is_ok());
+        assert_quiet(&fired);
+        assert!(e.send_forward_recv_token(one_row(&e), 1, 1).is_err());
+        assert_quiet(&fired);
+        cascadia_transport::set_activation_timeout_secs(0);
+        rt.block_on(fake).unwrap();
+    }
+
+    #[test]
+    fn a_relay_keeps_the_gpu_busy_only_in_the_upstream_wait() {
+        let _knob = crate::timeout_knob_lock();
+        cascadia_transport::set_activation_timeout_secs(30);
+        let rt = pipe_rt();
+        let (mut e, mut head, fired) = hooked_relay(&rt, 2);
+        let OvStage::Mock(stage) = &mut e.stages[0] else {
+            unreachable!()
+        };
+        stage.infer_takes = Duration::from_millis(40);
+        let events = Arc::clone(&stage.events);
+        let f = Arc::clone(&fired);
+        let fake = rt.spawn(async move {
+            for n in [2, 1] {
+                until_fired(&f).await;
+                fake_forward(&mut head, n).await;
+                head.recv_raw(20).await.unwrap(); // the TOKEN
+            }
+            // The last wait ends with a closed socket.
+            until_fired(&f).await;
+        });
+        for _ in 0..2 {
+            e.step_pipe_relay().expect("a FORWARD frame");
+            assert_eq!(
+                events.lock().unwrap().last(),
+                Some(&"infer"),
+                "no synthetic infer in or after the stage infer"
+            );
+            assert_quiet(&fired);
+        }
+        assert!(e.step_pipe_relay().is_err());
+        assert_quiet(&fired);
+        cascadia_transport::set_activation_timeout_secs(0);
+        rt.block_on(fake).unwrap();
+    }
+
+    #[test]
+    fn each_rank0_task_end_clears_the_profile() {
+        const STEPS: usize = 3;
+        let _knob = crate::timeout_knob_lock();
+        cascadia_transport::set_activation_timeout_secs(30);
+        let rt = pipe_rt();
+        for end in ["finalize", "finalize_error", "cancel"] {
+            let (mut e, mut server, fired) = hooked_head(&rt);
+            let fake =
+                rt.spawn(async move { fake_slow_tokens(&mut server, &fired, 3 + STEPS).await });
+            let more = usize::from(end != "finalize");
+            e.active = Some(three_chunk_task(STEPS + more));
+            for _ in 0..1 + STEPS {
+                let out = e.step_pipe_first();
+                assert!(out.iter().all(|(_, c)| !c.is_final), "{end}: {out:?}");
+            }
+            for key in ["down.rtt", "wire.net", "s0.infer"] {
+                assert_eq!(samples(&e, key), STEPS, "{end}: {key}");
+            }
+            rt.block_on(fake).unwrap(); // and the fake's socket closes
+            if end == "cancel" {
+                e.cancel(&"t0".into());
+            } else {
+                let out = e.step_pipe_first();
+                assert!(out[0].1.is_final, "{end}: {out:?}");
+                assert_eq!(out[0].1.error.is_some(), end == "finalize_error", "{out:?}");
+            }
+            assert!(e.active.is_none());
+            assert_span_ended(&e);
+        }
+        cascadia_transport::set_activation_timeout_secs(0);
     }
 }

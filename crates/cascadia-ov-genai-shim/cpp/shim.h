@@ -59,11 +59,15 @@ int32_t cascadia_pipeline_create(
     size_t properties_count,
     cascadia_pipeline_t** out_handle);
 
+/// `disable_prefix_caching` non-zero (here and in the two functions below) gives
+/// the pipeline a `scheduler_config` with prefix caching off. Zero sends no
+/// `scheduler_config`, so GenAI uses its own default.
 int32_t cascadia_pipeline_create_with_draft(
     const char* model_path,
     const char* device,
     const char* draft_model_path,
     const char* draft_device,
+    int32_t disable_prefix_caching,
     const char* const* properties_kv,
     size_t properties_count,
     cascadia_pipeline_t** out_handle);
@@ -71,6 +75,7 @@ int32_t cascadia_pipeline_create_with_draft(
 int32_t cascadia_pipeline_create_with_prompt_lookup(
     const char* model_path,
     const char* device,
+    int32_t disable_prefix_caching,
     const char* const* properties_kv,
     size_t properties_count,
     cascadia_pipeline_t** out_handle);
@@ -85,6 +90,7 @@ int32_t cascadia_pipeline_create_vlm(
     const char* model_path,
     const char* device,
     int32_t enable_prompt_lookup,
+    int32_t disable_prefix_caching,
     const char* const* properties_kv,
     size_t properties_count,
     cascadia_pipeline_t** out_handle);

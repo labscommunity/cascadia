@@ -95,6 +95,7 @@ mod sys {
             device: *const c_char,
             draft_model_path: *const c_char,
             draft_device: *const c_char,
+            disable_prefix_caching: i32,
             properties_kv: *const *const c_char,
             properties_count: usize,
             out_handle: *mut *mut cascadia_pipeline_t,
@@ -103,6 +104,7 @@ mod sys {
         pub fn cascadia_pipeline_create_with_prompt_lookup(
             model_path: *const c_char,
             device: *const c_char,
+            disable_prefix_caching: i32,
             properties_kv: *const *const c_char,
             properties_count: usize,
             out_handle: *mut *mut cascadia_pipeline_t,
@@ -112,6 +114,7 @@ mod sys {
             model_path: *const c_char,
             device: *const c_char,
             enable_prompt_lookup: i32,
+            disable_prefix_caching: i32,
             properties_kv: *const *const c_char,
             properties_count: usize,
             out_handle: *mut *mut cascadia_pipeline_t,
@@ -500,14 +503,17 @@ unsafe impl Send for LlmPipeline {}
 
 impl LlmPipeline {
     pub fn new(model_path: &str, device: &str, plugin: &PluginConfig) -> Result<Self> {
-        Self::do_new(model_path, device, plugin, None, None, false)
+        Self::do_new(model_path, device, plugin, None, None, false, false)
     }
 
+    /// `disable_prefix_caching` (here, in `with_prompt_lookup` and in `vlm`) sends GenAI a
+    /// `scheduler_config` with prefix caching off. `false` keeps GenAI's own default.
     pub fn with_draft(
         model_path: &str,
         device: &str,
         draft_model_path: &str,
         draft_device: &str,
+        disable_prefix_caching: bool,
         plugin: &PluginConfig,
     ) -> Result<Self> {
         Self::do_new(
@@ -517,15 +523,25 @@ impl LlmPipeline {
             Some((draft_model_path, draft_device)),
             None,
             false,
+            disable_prefix_caching,
         )
     }
 
     pub fn with_prompt_lookup(
         model_path: &str,
         device: &str,
+        disable_prefix_caching: bool,
         plugin: &PluginConfig,
     ) -> Result<Self> {
-        Self::do_new(model_path, device, plugin, None, None, true)
+        Self::do_new(
+            model_path,
+            device,
+            plugin,
+            None,
+            None,
+            true,
+            disable_prefix_caching,
+        )
     }
 
     /// VLM-layout export (e.g. Qwen3.5/3.6: `openvino_language_model.xml`
@@ -536,9 +552,18 @@ impl LlmPipeline {
         model_path: &str,
         device: &str,
         prompt_lookup: bool,
+        disable_prefix_caching: bool,
         plugin: &PluginConfig,
     ) -> Result<Self> {
-        Self::do_new(model_path, device, plugin, None, Some(prompt_lookup), false)
+        Self::do_new(
+            model_path,
+            device,
+            plugin,
+            None,
+            Some(prompt_lookup),
+            false,
+            disable_prefix_caching,
+        )
     }
 
     #[cfg(not(feature = "openvino"))]
@@ -549,6 +574,7 @@ impl LlmPipeline {
         _draft: Option<(&str, &str)>,
         _vlm_prompt_lookup: Option<bool>,
         _prompt_lookup: bool,
+        _disable_prefix_caching: bool,
     ) -> Result<Self> {
         Err(Error::Stub)
     }
@@ -561,6 +587,7 @@ impl LlmPipeline {
         draft: Option<(&str, &str)>,
         vlm_prompt_lookup: Option<bool>,
         prompt_lookup: bool,
+        disable_prefix_caching: bool,
     ) -> Result<Self> {
         let model_c = cstr(model_path)?;
         let device_c = cstr(device)?;
@@ -580,6 +607,7 @@ impl LlmPipeline {
                     model_c.as_ptr(),
                     device_c.as_ptr(),
                     if pl { 1 } else { 0 },
+                    if disable_prefix_caching { 1 } else { 0 },
                     ptrs.as_ptr(),
                     plugin.entries.len(),
                     &mut handle,
@@ -592,6 +620,7 @@ impl LlmPipeline {
                     device_c.as_ptr(),
                     dpath_c.as_ptr(),
                     ddev_c.as_ptr(),
+                    if disable_prefix_caching { 1 } else { 0 },
                     ptrs.as_ptr(),
                     plugin.entries.len(),
                     &mut handle,
@@ -600,6 +629,7 @@ impl LlmPipeline {
                 sys::cascadia_pipeline_create_with_prompt_lookup(
                     model_c.as_ptr(),
                     device_c.as_ptr(),
+                    if disable_prefix_caching { 1 } else { 0 },
                     ptrs.as_ptr(),
                     plugin.entries.len(),
                     &mut handle,
@@ -2170,7 +2200,7 @@ mod tests {
         // (We can't actually construct LlmPipeline in stub mode since
         // do_new() returns Err, so this is instead an indirect check.)
         assert!(matches!(
-            LlmPipeline::with_prompt_lookup("/x", "CPU", &PluginConfig::new()),
+            LlmPipeline::with_prompt_lookup("/x", "CPU", true, &PluginConfig::new()),
             Err(Error::Stub)
         ));
     }

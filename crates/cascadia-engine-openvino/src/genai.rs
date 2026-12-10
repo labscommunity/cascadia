@@ -138,6 +138,19 @@ impl OvGenaiBuilder {
         self
     }
 
+    /// Whether a draft-model or prompt-lookup pipeline must get a `scheduler_config` with
+    /// prefix caching off. Not when a device is "NPU" (the exact name GenAI compares): GenAI
+    /// then uses its stateful pipeline, which does not accept the `scheduler_config` property.
+    /// Elsewhere only when the main or the draft model has recurrent layers: GenAI refuses prefix
+    /// caching with candidate tokens for those models only, so all others keep its default.
+    fn disable_prefix_caching(&self) -> bool {
+        self.device != "NPU"
+            && self.draft_device.as_deref() != Some("NPU")
+            && std::iter::once(&self.model_path)
+                .chain(&self.draft_model_path)
+                .any(|dir| model_may_be_recurrent(dir))
+    }
+
     fn build_plugin_config(&self) -> PluginConfig {
         let mut cfg = PluginConfig::new();
         if let Some(dir) = &self.cache_dir {
@@ -310,8 +323,14 @@ impl Builder for OvGenaiBuilder {
                 },
                 self.device
             )));
-            LlmPipeline::vlm(&self.model_path, &self.device, prompt_lookup, &plugin)
-                .map_err(map_ov_err)?
+            LlmPipeline::vlm(
+                &self.model_path,
+                &self.device,
+                prompt_lookup,
+                prompt_lookup && self.disable_prefix_caching(),
+                &plugin,
+            )
+            .map_err(map_ov_err)?
         } else if let Some(dpath) = &self.draft_model_path {
             progress.push(LoadProgress::message(format!(
                 "loading draft model {dpath}"
@@ -325,6 +344,7 @@ impl Builder for OvGenaiBuilder {
                 &self.device,
                 dpath,
                 self.draft_device.as_deref().unwrap_or(&self.device),
+                self.disable_prefix_caching(),
                 &plugin,
             )
             .map_err(map_ov_err)?
@@ -333,8 +353,13 @@ impl Builder for OvGenaiBuilder {
                 "compiling LLMPipeline + prompt_lookup (n={}) on {}",
                 self.prompt_lookup_ngram, self.device
             )));
-            LlmPipeline::with_prompt_lookup(&self.model_path, &self.device, &plugin)
-                .map_err(map_ov_err)?
+            LlmPipeline::with_prompt_lookup(
+                &self.model_path,
+                &self.device,
+                self.disable_prefix_caching(),
+                &plugin,
+            )
+            .map_err(map_ov_err)?
         } else {
             progress.push(LoadProgress::message(format!(
                 "compiling LLMPipeline on {}",
@@ -400,6 +425,54 @@ impl Builder for OvGenaiBuilder {
             max_tokens_default: 256,
         }))
     }
+}
+
+/// `has_recurrent_layers` of `dir`'s config.json. True when the file cannot be read or parsed:
+/// prefix caching on a recurrent model can stop the pipeline for good, so "off" is the safe side.
+fn model_may_be_recurrent(dir: &str) -> bool {
+    let cfg = std::fs::read_to_string(std::path::Path::new(dir).join("config.json"))
+        .map_err(|e| e.to_string())
+        .and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string()));
+    match cfg {
+        Ok(cfg) => has_recurrent_layers(&cfg),
+        Err(error) => {
+            info!(
+                model = dir,
+                error, "ov-genai: config.json is not readable; prefix caching is off"
+            );
+            true
+        }
+    }
+}
+
+/// Whether a config (top level or `text_config`) has linear-attention or other recurrent layers:
+/// a `layer_types` entry that is not an attention type (`full_attention`, `sliding_attention`, …),
+/// or, without `layer_types`, a key that only hybrid and SSM models have (Nemotron-H, Zamba2, …)
+/// or a `full_attention_interval` above 1. None of these keys: no such layers.
+fn has_recurrent_layers(cfg: &serde_json::Value) -> bool {
+    const HYBRID_KEYS: [&str; 3] = [
+        "hybrid_override_pattern",
+        "layers_block_type",
+        "hybrid_layer_ids",
+    ];
+    [cfg, &cfg["text_config"]]
+        .into_iter()
+        .any(|c| match c["layer_types"].as_array() {
+            Some(types) => types.iter().any(|t| {
+                !t.as_str()
+                    .is_some_and(|t| t.ends_with("attention") && t != "linear_attention")
+            }),
+            None => {
+                c["full_attention_interval"].as_u64().is_some_and(|n| n > 1)
+                    || c.as_object().is_some_and(|c| {
+                        c.keys().any(|k| {
+                            HYBRID_KEYS.contains(&k.as_str())
+                                || k.starts_with("mamba_")
+                                || k.starts_with("ssm_")
+                        })
+                    })
+            }
+        })
 }
 
 /// The prompt limit when the embedder sets none: on NPU the `MAX_PROMPT_LEN` GenAI is
@@ -2190,6 +2263,86 @@ mod tests {
         b.speculative_k = 101;
         let res = b.load(ShardSpec::single_stage("model", "CPU")).await;
         assert!(matches!(res, Err(EngineError::ModelNotFound(_))));
+    }
+
+    #[test]
+    fn no_scheduler_config_when_a_device_is_npu() {
+        let lookup = |dev: &str| OvGenaiBuilder::new("/m", dev).with_prompt_lookup(3);
+        let draft =
+            |dev: &str, ddev: &str| OvGenaiBuilder::new("/m", dev).with_draft("/d", ddev, 5);
+        assert!(!lookup("NPU").disable_prefix_caching());
+        assert!(!draft("NPU", "NPU").disable_prefix_caching());
+        assert!(!draft("NPU", "CPU").disable_prefix_caching());
+        assert!(!draft("GPU", "NPU").disable_prefix_caching());
+        assert!(lookup("GPU").disable_prefix_caching());
+        assert!(draft("GPU", "CPU").disable_prefix_caching());
+    }
+
+    #[test]
+    fn recurrent_layers_come_from_the_config() {
+        let check = |cfg: serde_json::Value| {
+            let nested = has_recurrent_layers(&serde_json::json!({ "text_config": cfg }));
+            assert_eq!(has_recurrent_layers(&cfg), nested, "{cfg}");
+            nested
+        };
+        let types = |t: &[&str]| check(serde_json::json!({ "layer_types": t }));
+        assert!(types(&["linear_attention", "full_attention"]));
+        assert!(types(&["full_attention", "conv"]));
+        assert!(types(&["mamba", "attention"]));
+        assert!(!types(&["full_attention", "sliding_attention"]));
+        assert!(!types(&["chunked_attention", "attention"]));
+        assert!(check(serde_json::json!({"full_attention_interval": 4})));
+        assert!(!check(serde_json::json!({"full_attention_interval": 1})));
+        // Hybrid configs without `layer_types`, for example Nemotron-H and Zamba2.
+        for cfg in [
+            serde_json::json!({"hybrid_override_pattern": "M-M-M*-"}),
+            serde_json::json!({"layers_block_type": ["mamba", "attention"]}),
+            serde_json::json!({"hybrid_layer_ids": [6, 12]}),
+            serde_json::json!({"mamba_d_conv": 4}),
+            serde_json::json!({"ssm_state_size": 128}),
+        ] {
+            assert!(check(cfg.clone()), "{cfg}");
+        }
+        // `layer_types` wins over all other keys. granite-4.0-micro has `mamba_*` keys and only
+        // attention layers.
+        assert!(!check(serde_json::json!({
+            "layer_types": ["full_attention"], "full_attention_interval": 4
+        })));
+        assert!(!check(serde_json::json!({
+            "layer_types": ["attention", "attention"], "mamba_d_conv": 4, "mamba_expand": 2
+        })));
+        assert!(!check(serde_json::json!({"num_hidden_layers": 32})));
+    }
+
+    #[test]
+    fn prefix_caching_is_off_only_for_recurrent_or_unknown_models() {
+        let model = |config: Option<&str>| {
+            let dir = tempfile::tempdir().unwrap();
+            if let Some(text) = config {
+                std::fs::write(dir.path().join("config.json"), text).unwrap();
+            }
+            dir
+        };
+        let plain = model(Some(r#"{"num_hidden_layers": 32}"#));
+        let linear = model(Some(r#"{"layer_types": ["linear_attention"]}"#));
+        let (missing, broken) = (model(None), model(Some("{")));
+        let lookup = |m: &tempfile::TempDir| {
+            OvGenaiBuilder::new(m.path().to_str().unwrap(), "GPU").with_prompt_lookup(3)
+        };
+        let draft = |m: &tempfile::TempDir, d: &tempfile::TempDir| {
+            OvGenaiBuilder::new(m.path().to_str().unwrap(), "GPU").with_draft(
+                d.path().to_str().unwrap(),
+                "CPU",
+                5,
+            )
+        };
+        assert!(!lookup(&plain).disable_prefix_caching());
+        assert!(!draft(&plain, &plain).disable_prefix_caching());
+        assert!(lookup(&linear).disable_prefix_caching());
+        assert!(draft(&linear, &plain).disable_prefix_caching());
+        assert!(draft(&plain, &linear).disable_prefix_caching());
+        assert!(lookup(&missing).disable_prefix_caching());
+        assert!(lookup(&broken).disable_prefix_caching());
     }
 
     #[tokio::test]

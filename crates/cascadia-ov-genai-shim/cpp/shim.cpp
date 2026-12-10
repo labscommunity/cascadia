@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <new>
 #include <optional>
@@ -34,6 +35,7 @@
 #include <openvino/genai/tokenizer.hpp>
 #include <openvino/genai/visual_language/pipeline.hpp>
 #include <openvino/genai/continuous_batching_pipeline.hpp>
+#include <openvino/genai/scheduler_config.hpp>
 #include <openvino/genai/chat_history.hpp>
 #include <openvino/genai/version.hpp>
 #include <openvino/core/version.hpp>
@@ -412,6 +414,21 @@ int32_t cascadia_debug_property_int64_kind(
 
 // ===================== LLMPipeline (genai) =====================
 
+// A `scheduler_config` property replaces GenAI's whole latency-oriented default
+// (max_num_batched_tokens = SIZE_MAX, enable_prefix_caching = true). A bare SchedulerConfig has
+// max_num_batched_tokens = 256, which cuts a long prefill into 256-token steps, so set the
+// unlimited value again. The draft pipeline copies this config.
+// Prefix caching is off because GenAI's draft-model and prompt-lookup pipelines assert
+// `!enable_prefix_caching` for a model with a linear-attention cache (Qwen3.5/3.6) when a request
+// has candidate tokens, and the pipeline then fails for good. 2026.5 relaxes the assertion for
+// greedy requests only.
+static ov::genai::SchedulerConfig speculative_scheduler_config() {
+    ov::genai::SchedulerConfig sched;
+    sched.max_num_batched_tokens = std::numeric_limits<size_t>::max();
+    sched.enable_prefix_caching = false;
+    return sched;
+}
+
 int32_t cascadia_pipeline_create(
     const char* model_path, const char* device,
     const char* const* properties_kv, size_t properties_count,
@@ -435,6 +452,7 @@ int32_t cascadia_pipeline_create(
 int32_t cascadia_pipeline_create_with_draft(
     const char* model_path, const char* device,
     const char* draft_model_path, const char* draft_device,
+    int32_t disable_prefix_caching,
     const char* const* properties_kv, size_t properties_count,
     cascadia_pipeline_t** out_handle) {
     if (!model_path || !device || !draft_model_path || !out_handle) {
@@ -448,6 +466,9 @@ int32_t cascadia_pipeline_create_with_draft(
         auto draft_kv = ov::genai::draft_model(
             std::filesystem::path(draft_model_path), draft_dev);
         props.emplace(draft_kv.first, draft_kv.second);
+        if (disable_prefix_caching) {
+            props[ov::genai::scheduler_config.name()] = speculative_scheduler_config();
+        }
         auto pipe = std::make_unique<ov::genai::LLMPipeline>(
             std::filesystem::path(model_path), std::string(device), props);
         *out_handle = new cascadia_pipeline_t{std::move(pipe)};
@@ -461,7 +482,7 @@ int32_t cascadia_pipeline_create_with_draft(
 }
 
 int32_t cascadia_pipeline_create_with_prompt_lookup(
-    const char* model_path, const char* device,
+    const char* model_path, const char* device, int32_t disable_prefix_caching,
     const char* const* properties_kv, size_t properties_count,
     cascadia_pipeline_t** out_handle) {
     if (!model_path || !device || !out_handle) {
@@ -470,6 +491,9 @@ int32_t cascadia_pipeline_create_with_prompt_lookup(
     try {
         auto props = collect_properties(properties_kv, properties_count);
         props[ov::genai::prompt_lookup.name()] = true;
+        if (disable_prefix_caching) {
+            props[ov::genai::scheduler_config.name()] = speculative_scheduler_config();
+        }
         auto pipe = std::make_unique<ov::genai::LLMPipeline>(
             std::filesystem::path(model_path), std::string(device), props);
         *out_handle = new cascadia_pipeline_t{std::move(pipe)};
@@ -484,6 +508,7 @@ int32_t cascadia_pipeline_create_with_prompt_lookup(
 
 int32_t cascadia_pipeline_create_vlm(
     const char* model_path, const char* device, int32_t enable_prompt_lookup,
+    int32_t disable_prefix_caching,
     const char* const* properties_kv, size_t properties_count,
     cascadia_pipeline_t** out_handle) {
     if (!model_path || !device || !out_handle) {
@@ -493,6 +518,10 @@ int32_t cascadia_pipeline_create_vlm(
         auto props = collect_properties(properties_kv, properties_count);
         if (enable_prompt_lookup) {
             props[ov::genai::prompt_lookup.name()] = true;
+            // Same GenAI assertion as the LLM path.
+            if (disable_prefix_caching) {
+                props[ov::genai::scheduler_config.name()] = speculative_scheduler_config();
+            }
         }
         auto vlm = std::make_unique<ov::genai::VLMPipeline>(
             std::filesystem::path(model_path), std::string(device), props);

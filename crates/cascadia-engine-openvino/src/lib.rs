@@ -21,6 +21,8 @@ mod packed_exec;
 mod pass_timing;
 pub mod prefix_cache;
 pub mod qwen36;
+pub mod qwen36_keepalive;
+pub mod qwen36_profile;
 pub mod rotary;
 pub mod runtime;
 mod warn_limit;
