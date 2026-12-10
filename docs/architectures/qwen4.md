@@ -86,6 +86,9 @@ serving via Cascadia's `sparse-moe` engine (`--engine sparse-moe`).
   evict the same one). Default `0`, which turns the prefix cache off; a value
   that is not a whole number is ignored (also `0`). The engine's
   `prefix_cache_depth` setting, when given, wins over the variable.
+  It works the same on one machine (`--total 1`) and across several: a reused
+  turn logs `kv-prefix cache HIT: prefilling suffix only` with the reused,
+  prompt and suffix token counts.
   Each request saves up to 2 states, so uses up to 2 of the `n` slots: one at
   the end of the prompt and one at the end of the answer. The prompt-end state
   is the one a chat follow-up reuses: the thinking chat template ends the
@@ -99,7 +102,8 @@ serving via Cascadia's `sparse-moe` engine (`--engine sparse-moe`).
   conversations reusable. Use `n >= 2`, and `n = 2 x` the number of
   conversations whose follow-ups should stay fast. If a cache save or a
   restore fails on the wire, rank 0 forgets every saved state (each rank may
-  hold different ones), so the next turns prefill in full.
+  hold different ones), so the next turns prefill in full. On one machine a
+  failed forward does the same.
 - `CASCADIA_QWEN4_PROFILE=1`: per-token decode profiler (measurement only; off
   by default, and off for `0`/`false`/`no`/`off`). Each rank prints one
   `QWEN4_PROF` line on stderr every 64 decoded tokens and at the next request's
