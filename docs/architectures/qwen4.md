@@ -97,6 +97,8 @@ serving via Cascadia's `sparse-moe` engine (`--engine sparse-moe`).
   prompt starts with the earlier prompt but not with the earlier answer. GDN
   state cannot be rolled back to an arbitrary token, so only saved points can
   be restored. A reused state must be a strict prefix of the new prompt.
+  Saved states are only reused by requests of the same tenant (the task's
+  `tenant`); the `n` slots are shared by all tenants.
   So `n = 1` never reuses anything (the prompt-end state is saved, then the
   answer-end state evicts it), and `n` slots keep only about `n / 2`
   conversations reusable. Use `n >= 2`, and `n = 2 x` the number of
