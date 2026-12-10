@@ -72,6 +72,10 @@ pub struct SparseMoEBuilderConfig {
     /// Context budget for the staged arches (glm5, dsv4, inkling). `None` or 0 → that arch's
     /// `CASCADIA_<ARCH>_MAX_SEQ`, else its default ([`crate::glm::stage::GLM5_DEFAULT_MAX_SEQ`] for glm5).
     pub max_seq: Option<usize>,
+    /// The server's known context window. The Kimi K2.6 and MiniMax-M2 paths
+    /// that make the whole answer in one step cut its limit to what the prompt
+    /// leaves of this window.
+    pub context_window: Option<u32>,
     /// KV-prefix-cache depth. `None` → `CASCADIA_GLM5_PREFIX_CACHE` (0 = off).
     pub prefix_cache_depth: Option<u32>,
     /// bf16 MLA latent / k_pe KV cache. `None` → `CASCADIA_GLM5_BF16_KV` (off).
@@ -196,6 +200,7 @@ impl SparseMoEBuilderConfig {
             // All `None` = "defer to env", so constructing a config changes
             // nothing for existing env-driven deployments.
             max_seq: None,
+            context_window: None,
             prefix_cache_depth: None,
             bf16_kv: None,
             f32_head: None,
@@ -229,6 +234,12 @@ impl SparseMoEBuilderConfig {
     pub fn with_rank(mut self, rank: u32, total: u32) -> Self {
         self.rank = rank;
         self.total = total;
+        self
+    }
+
+    /// The server's known context window (see [`Self::context_window`]).
+    pub fn with_context_window(mut self, window: Option<u32>) -> Self {
+        self.context_window = window;
         self
     }
 
@@ -388,6 +399,48 @@ fn staged_max_seq(configured: Option<usize>, var: &str, default: usize) -> usize
     configured
         .filter(|&n| n > 0)
         .unwrap_or_else(|| env_max_seq(var, default))
+}
+
+fn dsv4_max_seq(configured: Option<usize>) -> usize {
+    staged_max_seq(
+        configured,
+        "CASCADIA_DSV4_MAX_SEQ",
+        crate::dsv4::stage::DSV4_DEFAULT_MAX_SEQ,
+    )
+}
+
+fn inkling_max_seq(configured: Option<usize>) -> usize {
+    staged_max_seq(
+        configured,
+        "CASCADIA_INKLING_MAX_SEQ",
+        crate::inkling::stage::INKLING_DEFAULT_MAX_SEQ,
+    )
+}
+
+fn glm5_max_seq(configured: Option<usize>) -> usize {
+    staged_max_seq(
+        configured,
+        "CASCADIA_GLM5_MAX_SEQ",
+        crate::glm::stage::GLM5_DEFAULT_MAX_SEQ,
+    )
+}
+
+/// The context budget `load` gives the model in `model_dir`, known before the
+/// load: the same resolver each staged arch's load calls. `None` for the
+/// archs that read no `max_seq` (Kimi K2.6, MiniMax-M2) and for a
+/// single-rank qwen4_moe that sizes its budget from the free RAM at load.
+pub fn context_budget(
+    model_dir: &std::path::Path,
+    configured: Option<usize>,
+    total: u32,
+) -> Option<usize> {
+    match peek_arch(model_dir)?.as_str() {
+        "deepseek_v4" => Some(dsv4_max_seq(configured)),
+        "inkling" => Some(inkling_max_seq(configured)),
+        "glm5" => Some(glm5_max_seq(configured)),
+        "qwen4_moe" => crate::qwen4::stage::known_max_seq(model_dir, configured, total),
+        _ => None,
+    }
 }
 
 impl SparseMoEBuilder {
@@ -581,11 +634,7 @@ impl Builder for SparseMoEBuilder {
             let rank = self.config.rank.min(total - 1);
             // Context budget sizes the rope table + KV/compressed/indexer
             // caches (memory scales with it).
-            let max_seq = staged_max_seq(
-                self.config.max_seq,
-                "CASCADIA_DSV4_MAX_SEQ",
-                crate::dsv4::stage::DSV4_DEFAULT_MAX_SEQ,
-            );
+            let max_seq = dsv4_max_seq(self.config.max_seq);
             if max_seq > 131072 {
                 warn!(
                     max_seq,
@@ -659,11 +708,7 @@ impl Builder for SparseMoEBuilder {
             }
             let total = self.config.total.max(1);
             let rank = self.config.rank.min(total - 1);
-            let max_seq = staged_max_seq(
-                self.config.max_seq,
-                "CASCADIA_INKLING_MAX_SEQ",
-                crate::inkling::stage::INKLING_DEFAULT_MAX_SEQ,
-            );
+            let max_seq = inkling_max_seq(self.config.max_seq);
             // Expert-parallel driver: every layer local, experts remote.
             let remote = if self.ep_clients.is_empty() {
                 None
@@ -716,11 +761,7 @@ impl Builder for SparseMoEBuilder {
         if arch.as_deref() == Some("glm5") {
             let total = self.config.total.max(1);
             let rank = self.config.rank.min(total - 1);
-            let max_seq = staged_max_seq(
-                self.config.max_seq,
-                "CASCADIA_GLM5_MAX_SEQ",
-                crate::glm::stage::GLM5_DEFAULT_MAX_SEQ,
-            );
+            let max_seq = glm5_max_seq(self.config.max_seq);
             let runner = crate::glm::stage::GlmRunner::load_staged(
                 &self.config.model_dir,
                 max_seq,
@@ -1127,6 +1168,7 @@ impl Builder for SparseMoEBuilder {
                 rank,
                 total,
                 ov_kv_cache,
+                self.config.context_window,
             )));
         }
         let runner = self.runner.ok_or(EngineError::NotLoaded)?;
@@ -1238,6 +1280,7 @@ impl Builder for SparseMoEBuilder {
             last_rank_rng: 0,
             last_rank_rng_seeded: false,
             spec_decode_k,
+            context_window: self.config.context_window,
             kv_prefix_cache,
             #[cfg(feature = "kv_coord")]
             kv_offers: crate::kv_coordination::KvOfferStash::new(
@@ -1283,6 +1326,17 @@ fn finish_reason_for(n_tokens: usize, max_new: usize) -> FinishReason {
         FinishReason::Length
     } else {
         FinishReason::Stop
+    }
+}
+
+/// The answer limit for a path that makes the whole answer in one step:
+/// `max_new`, cut to what `prompt` tokens leave of the server's known context
+/// window. The API cannot cut such an answer. Unchanged with no known window,
+/// or when the prompt alone reaches it (that window is not the real limit).
+fn one_shot_max_new(max_new: usize, prompt: usize, window: Option<u32>) -> usize {
+    match window.map(|w| w as usize) {
+        Some(window) if prompt < window => max_new.min(window - prompt),
+        _ => max_new,
     }
 }
 
@@ -1802,6 +1856,9 @@ pub struct SparseMoEEngine {
     /// decode with draft K. Only honored when `total == 1` — checked at
     /// engine construction. None = plain greedy / sampled generate.
     spec_decode_k: Option<u32>,
+    /// The server's known context window, for the single-stage path and the
+    /// multi-stage speculative driver (see [`one_shot_max_new`]).
+    context_window: Option<u32>,
     /// Single-stage static-prompt KV-prefix cache. Empty + capacity=0
     /// when the user didn't pass `--kv-prefix-cache-size` (default).
     /// Holds at most `capacity` packed snapshots; on lookup we restore
@@ -2140,6 +2197,7 @@ impl SparseMoEEngine {
             chunk.finish_reason = Some(FinishReason::Length);
             return vec![(task.task_id, chunk)];
         }
+        let max_new = one_shot_max_new(max_new, prompt_ids.len(), self.context_window);
         // Choose generate path: spec-decode if configured (and the
         // sampling config is greedy — the spec-decode helper falls
         // back to plain generate on temp>0 anyway, but this keeps the
@@ -2266,6 +2324,7 @@ impl SparseMoEEngine {
         );
         let mut chunk = Chunk::final_marker(task.task_id.clone(), text);
         chunk.n_tokens = Some(n_tokens);
+        chunk.prompt_tokens = Some(prompt_ids.len() as u32);
         chunk.token_ids = generated;
         chunk.finish_reason = Some(finish_reason_for(n_tokens as usize, max_new));
         vec![(task.task_id.clone(), chunk)]
@@ -2486,6 +2545,9 @@ impl SparseMoEEngine {
                 draft_k = k,
                 "using n-gram speculative decode (pipeline-parallel)"
             );
+            // The whole answer lands on one chunk here, unlike the per-token
+            // driver below.
+            let max_new = one_shot_max_new(max_new, prompt_ids.len(), self.context_window);
             let result_tokens = match self.drive_generation_first_spec(
                 &prompt_ids,
                 max_new,
@@ -2542,6 +2604,7 @@ impl SparseMoEEngine {
             );
             let mut chunk = Chunk::final_marker(task.task_id.clone(), text);
             chunk.n_tokens = Some(n_tokens);
+            chunk.prompt_tokens = Some(prompt_ids.len() as u32);
             chunk.token_ids = result_tokens;
             chunk.finish_reason = Some(finish_reason_for(n_tokens as usize, max_new));
             return Some(vec![(task.task_id.clone(), chunk)]);
@@ -2734,6 +2797,13 @@ impl SparseMoEEngine {
         // Splicer poison bypass (id-less chunks read as resume-ineligible): token_id==0 with empty token_ids
         // reads as id-less; stamp the single id explicitly.
         token_chunk.token_ids = vec![next];
+        {
+            // First new token: the prompt count rides it too.
+            let a = self.active.as_ref().unwrap();
+            if a.generated.len() == a.resume_seed_len + 1 {
+                token_chunk.prompt_tokens = Some(a.prompt_ids.len() as u32);
+            }
+        }
         let (gen_new, max_new) = {
             let a = self.active.as_ref().unwrap();
             (a.generated.len() - a.resume_seed_len, a.max_new)
@@ -2912,6 +2982,8 @@ impl SparseMoEEngine {
             rank = self.rank, total = self.total, "task done (rank-0 driver, streamed)");
         let mut chunk = Chunk::final_marker(a.id.clone(), "");
         chunk.n_tokens = Some(0);
+        // Prompt as fed (resume ids included), as the first token reports it.
+        chunk.prompt_tokens = Some(a.prompt_ids.len() as u32);
         chunk.finish_reason = Some(finish_reason_for(n_new as usize, a.max_new));
         vec![(a.id, chunk)]
     }
@@ -4163,6 +4235,9 @@ pub struct OvMoeEngine {
     /// without `kv_coord`. f32-native (`ov_kv_cache`) — the OV-IR KV is
     /// host-held `f32`, so the snapshot is byte-identical to a cold prefill.
     kv_prefix_cache: crate::ov_kv_cache::OvMoeKvPrefixCache,
+    /// The server's known context window, for the single-stage path (see
+    /// [`one_shot_max_new`]).
+    context_window: Option<u32>,
     /// Worker ranks: `epoch → (prompt tokens, this rank's KV snapshot)`,
     /// stashed on a CAPTURE frame and restored on a matching RESTORE. Bounded
     /// by the prefix-cache capacity.
@@ -4202,6 +4277,7 @@ impl OvMoeEngine {
         rank: u32,
         total: u32,
         kv_prefix_cache: crate::ov_kv_cache::OvMoeKvPrefixCache,
+        context_window: Option<u32>,
     ) -> Self {
         // Build the holder mirror before `runner`/`kv_prefix_cache` move into the struct literal
         // (fingerprint()/capacity() are `&self`).
@@ -4226,6 +4302,7 @@ impl OvMoeEngine {
             last_rank_rng: 0,
             last_rank_rng_seeded: false,
             kv_prefix_cache,
+            context_window,
             #[cfg(feature = "kv_coord")]
             kv_capture: std::collections::HashMap::new(),
             #[cfg(feature = "kv_coord")]
@@ -4332,7 +4409,11 @@ impl OvMoeEngine {
                 )];
             }
         };
-        let max_new = task.max_tokens.max(1) as usize;
+        let max_new = one_shot_max_new(
+            task.max_tokens.max(1) as usize,
+            prompt_ids.len(),
+            self.context_window,
+        );
         let sampling_cfg = sampling_from_task(&task);
         // Warm-resume + capture via the prefix cache (Issue-34 Phase 2). Disabled cache ⇒
         // byte-identical to a plain `generate`. On a fresh prompt, `_cached` is the prompt's KV
@@ -4379,6 +4460,7 @@ impl OvMoeEngine {
         );
         let mut chunk = Chunk::final_marker(task.task_id.clone(), text);
         chunk.n_tokens = Some(n_tokens);
+        chunk.prompt_tokens = Some(prompt_ids.len() as u32);
         chunk.finish_reason = Some(finish_reason_for(n_tokens as usize, max_new));
         vec![(task.task_id.clone(), chunk)]
     }
@@ -4714,6 +4796,13 @@ impl OvMoeEngine {
         // Splicer poison bypass (id-less chunks read as resume-ineligible): token_id==0 with empty token_ids
         // reads as id-less; stamp the single id explicitly.
         token_chunk.token_ids = vec![next];
+        {
+            // First new token: the prompt count rides it too.
+            let a = self.active_ov.as_ref().unwrap();
+            if a.generated.len() == a.resume_seed_len + 1 {
+                token_chunk.prompt_tokens = Some(a.prompt_ids.len() as u32);
+            }
+        }
         let (gen_new, max_new, is_eos, pos) = {
             let a = self.active_ov.as_ref().unwrap();
             (
@@ -4874,6 +4963,8 @@ impl OvMoeEngine {
         );
         let mut chunk = Chunk::final_marker(a.id.clone(), "");
         chunk.n_tokens = Some(0);
+        // Prompt as fed (resume ids included), as the first token reports it.
+        chunk.prompt_tokens = Some(a.prompt_ids.len() as u32);
         chunk.finish_reason = Some(finish_reason_for(n_new as usize, a.max_new));
         vec![(a.id, chunk)]
     }
@@ -6372,6 +6463,11 @@ impl<R: StagedRunner> PipelineEngine<R> {
             let mut c = Chunk::token(st.id.clone(), st.next, delta);
             c.n_tokens = Some(1);
             c.token_ids = vec![st.next];
+            // The prompt count rides the first token too, so a consumer that
+            // stops early still has it; the final chunk repeats it.
+            if st.generated.len() == 1 {
+                c.prompt_tokens = Some(st.prompt_len as u32);
+            }
             out.push((st.id.clone(), c));
             let n = st.generated.len();
             let natural_stop = n >= st.max_new || eos.contains(&t);
@@ -6960,6 +7056,11 @@ impl<R: StagedRunner> PipelineEngine<R> {
             let mut c = Chunk::token(st.id.clone(), st.next, delta);
             c.n_tokens = Some(1);
             c.token_ids = vec![st.next];
+            // The prompt count rides the first token too, so a consumer that
+            // stops early still has it; the final chunk repeats it.
+            if st.generated.len() == 1 {
+                c.prompt_tokens = Some(st.prompt_len as u32);
+            }
             out.push((st.id.clone(), c));
             let n = st.generated.len();
             let natural_stop = n >= st.max_new || eos.contains(&t);
@@ -7294,6 +7395,10 @@ impl<R: StagedRunner> PipelineEngine<R> {
             let mut c = Chunk::token(task.task_id.clone(), generated[i] as i64, delta);
             c.n_tokens = Some(1);
             c.token_ids = vec![generated[i] as i64];
+            if i == 0 {
+                // First chunk carries the prompt count too.
+                c.prompt_tokens = Some(prompt_ids.len() as u32);
+            }
             out.push((task.task_id.clone(), c));
         }
         let mut chunk = Chunk::final_marker(task.task_id.clone(), String::new());
@@ -7669,6 +7774,13 @@ impl<R: StagedRunner> PipelineEngine<R> {
         // decode paths): token_id==0 with empty token_ids reads as id-less and
         // makes the stream resume-ineligible; token 0 is a legal sample.
         token_chunk.token_ids = vec![next];
+        {
+            // First token: the prompt count rides it too.
+            let a = self.active.as_ref().unwrap();
+            if a.generated.len() == 1 {
+                token_chunk.prompt_tokens = Some(a.n_prefill as u32);
+            }
+        }
 
         let (gen_len, max_new, is_eos, pos, max_seq) = {
             let a = self.active.as_ref().unwrap();
@@ -8891,6 +9003,49 @@ mod tests {
             "0 means unset"
         );
         assert_eq!(super::staged_max_seq(None, var, 4096), 4096);
+    }
+
+    #[test]
+    fn one_shot_answer_ends_where_prompt_and_answer_fill_the_window() {
+        // The default limit is the whole window: 3000 of 4096 leave 1096.
+        assert_eq!(one_shot_max_new(4096, 3000, Some(4096)), 1096);
+        assert_eq!(
+            finish_reason_for(1096, one_shot_max_new(4096, 3000, Some(4096))),
+            FinishReason::Length
+        );
+        assert_eq!(one_shot_max_new(100, 3000, Some(4096)), 100);
+        // A prompt that reaches the window, or no known window, cuts nothing.
+        assert_eq!(one_shot_max_new(4096, 4096, Some(4096)), 4096);
+        assert_eq!(one_shot_max_new(4096, 5000, Some(4096)), 4096);
+        assert_eq!(one_shot_max_new(4096, 3000, None), 4096);
+    }
+
+    #[test]
+    fn context_budget_is_what_each_arch_loads_with() {
+        let dir = tempfile::tempdir().unwrap();
+        let budget = |manifest: &str, configured, total| {
+            std::fs::write(dir.path().join("manifest.json"), manifest).unwrap();
+            super::context_budget(dir.path(), configured, total)
+        };
+        for arch in ["deepseek_v4", "inkling", "glm5"] {
+            let m = format!(r#"{{"arch":"{arch}"}}"#);
+            assert_eq!(budget(&m, Some(8192), 1), Some(8192), "{arch}");
+            assert_eq!(budget(&m, None, 1), Some(4096), "{arch}");
+        }
+        // Kimi K2.6 and MiniMax-M2 read no max_seq.
+        for m in [r#"{"arch":"kimi_k2.6"}"#, r#"{"arch":"minimax_m2"}"#] {
+            assert_eq!(budget(m, Some(8192), 1), None, "{m}");
+        }
+        // qwen4_moe: capped at the native window, fixed across ranks, and
+        // unknown when one rank sizes it from its RAM.
+        let m = crate::qwen4::loader::test_manifest_json(16, 8, 1_048_576).to_string();
+        assert_eq!(budget(&m, Some(262_144), 2), Some(262_144));
+        assert_eq!(budget(&m, Some(4_000_000), 1), Some(1_048_576));
+        assert_eq!(budget(&m, None, 2), Some(32_768));
+        assert_eq!(budget(&m, None, 1), None);
+        // No manifest at all.
+        std::fs::remove_file(dir.path().join("manifest.json")).unwrap();
+        assert_eq!(super::context_budget(dir.path(), Some(8192), 1), None);
     }
 
     /// A prompt over the runner's context budget is refused at submit, where the

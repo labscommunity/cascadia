@@ -3245,14 +3245,8 @@ impl OvRuntimeEngine {
         }
 
         if !is_final {
-            // Explicit count for the same reason: a token whose text lands in
-            // the next chunk (BPE splitting a glyph) would otherwise count 0.
-            return Ok(Some((
-                task_id.clone(),
-                Chunk::token(task_id, token as i64, delta)
-                    .with_n_tokens(1)
-                    .with_token_ids(vec![token as i64]),
-            )));
+            let chunk = packed_token_chunk(task_id.clone(), token, delta, t);
+            return Ok(Some((task_id, chunk)));
         }
         let n_tokens = t.generated.len() as u32;
         let prompt_tokens = t.prompt_ids.len() as u32;
@@ -3551,28 +3545,23 @@ impl OvRuntimeEngine {
         if resynced {
             warn!(task = %task_id, "detokenizer decode diverged; re-anchored");
         }
-        let chunk = if is_final {
-            Chunk {
-                task_id: task_id.clone(),
-                token_id: next_token as i64,
-                text: delta,
-                is_final: true,
-                logprobs: None,
-                n_tokens: None,
-                prompt_tokens: None,
-                completion_tokens: None,
-                error: None,
-                token_ids: Vec::new(),
-                decision_logits: None,
-                warm_prefix: None,
-                // ov-runtime doesn't yet distinguish length vs stop here; the
-                // API falls back to "stop" (unchanged behavior). #14 follow-up.
-                finish_reason: None,
-            }
-        } else {
-            Chunk::token(task_id.clone(), next_token as i64, delta)
-                .with_token_ids(vec![next_token as i64])
-        };
+        // The prompt as sent (the resume seed is appended to `prompt_ids`
+        // and counted in `generated`). Reported on the first new token and
+        // on the final chunk.
+        let prompt_tokens = active
+            .prompt_ids
+            .len()
+            .saturating_sub(active.resume_seed_len) as u32;
+        let first_new = active.generated.len() == active.resume_seed_len + 1;
+        let chunk = single_task_token_chunk(
+            task_id.clone(),
+            next_token,
+            delta,
+            is_final,
+            first_new,
+            prompt_tokens,
+            is_eos,
+        );
 
         if is_final {
             let elapsed = active.started.elapsed();
@@ -6155,10 +6144,143 @@ impl Builder for OvRuntimeBuilder {
     }
 }
 
+/// The non-final chunk the packed path streams for decoded token `token` of
+/// slot `t` (already pushed onto `generated`).
+fn packed_token_chunk(
+    task_id: TaskId,
+    token: i32,
+    delta: String,
+    t: &crate::packed_exec::PackedSlot,
+) -> Chunk {
+    // Explicit count for the same reason as on the final chunk: a token whose
+    // text lands in the next chunk (BPE splitting a glyph) would otherwise
+    // count 0.
+    let chunk = Chunk::token(task_id, token as i64, delta)
+        .with_n_tokens(1)
+        .with_token_ids(vec![token as i64]);
+    // The prompt count rides the first token too, so a consumer that
+    // stops early still has it; the final chunk repeats it.
+    if t.generated.len() == 1 {
+        chunk.with_prompt_tokens(t.prompt_ids.len() as u32)
+    } else {
+        chunk
+    }
+}
+
+/// The chunk the single-task path streams for one decoded token: final at
+/// the stop conditions, carrying the prompt count on the first new token and
+/// on the final one. `n_tokens` is this chunk's one token, set explicitly so
+/// a token whose text is held back (an incomplete UTF-8 glyph) or an empty
+/// final delta (EOS) still counts, as the packed path does.
+fn single_task_token_chunk(
+    task_id: TaskId,
+    token: i32,
+    delta: String,
+    is_final: bool,
+    first_new: bool,
+    prompt_tokens: u32,
+    is_eos: bool,
+) -> Chunk {
+    if is_final {
+        Chunk {
+            task_id,
+            token_id: token as i64,
+            text: delta,
+            is_final: true,
+            logprobs: None,
+            n_tokens: Some(1),
+            prompt_tokens: Some(prompt_tokens),
+            completion_tokens: None,
+            error: None,
+            token_ids: Vec::new(),
+            decision_logits: None,
+            warm_prefix: None,
+            // EOS ended it, else `max_tokens` did.
+            finish_reason: Some(if is_eos {
+                cascadia_types::FinishReason::Stop
+            } else {
+                cascadia_types::FinishReason::Length
+            }),
+        }
+    } else {
+        let chunk = Chunk::token(task_id, token as i64, delta)
+            .with_n_tokens(1)
+            .with_token_ids(vec![token as i64]);
+        if first_new {
+            chunk.with_prompt_tokens(prompt_tokens)
+        } else {
+            chunk
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use cascadia_types::PeerLayout;
+
+    /// Each decoded token counts once, also when its text is held back (an
+    /// incomplete UTF-8 glyph decodes to "") or the final delta is empty
+    /// (EOS), so usage and the API's context-window count match the tokens
+    /// generated.
+    #[test]
+    fn single_task_chunks_count_every_decoded_token() {
+        let chunks = [
+            single_task_token_chunk("t".into(), 1, String::new(), false, true, 7, false),
+            single_task_token_chunk("t".into(), 2, "é".into(), false, false, 7, false),
+            single_task_token_chunk("t".into(), 3, String::new(), true, false, 7, true),
+        ];
+        for c in &chunks {
+            assert_eq!(c.token_count(), 1, "{c:?}");
+        }
+        let mut total = 0;
+        chunks.iter().for_each(|c| c.accumulate_tokens(&mut total));
+        assert_eq!(total, 3);
+        assert_eq!(chunks[0].prompt_tokens, Some(7));
+        assert_eq!(chunks[1].prompt_tokens, None);
+        assert_eq!(chunks[2].prompt_tokens, Some(7));
+        assert!(chunks[2].is_final);
+    }
+
+    /// The prompt count rides a packed slot's first token, and only that one,
+    /// so an answer cut before its final chunk still has it.
+    #[test]
+    fn packed_first_token_carries_the_prompt_count() {
+        let mut t = crate::packed_exec::PackedSlot {
+            task: GenerationTask::new("t", "hello"),
+            prompt_ids: vec![1, 2, 3],
+            prompt_fed: 3,
+            generated: vec![5],
+            emitted: Vec::new(),
+            last_token: 5,
+            started: std::time::Instant::now(),
+            t_prefill: std::time::Duration::ZERO,
+        };
+        let c = packed_token_chunk("t".into(), 5, String::new(), &t);
+        assert_eq!(c.prompt_tokens, Some(3));
+        assert_eq!(c.token_ids, vec![5]);
+        assert_eq!(c.token_count(), 1);
+        assert!(!c.is_final);
+        t.generated.push(6);
+        let c = packed_token_chunk("t".into(), 6, "y".into(), &t);
+        assert_eq!(c.prompt_tokens, None);
+    }
+
+    /// The final chunk says why the answer ended: EOS is `stop`, reaching
+    /// `max_tokens` is `length` (it used to carry no reason, so the API
+    /// reported every capped answer as `stop`).
+    #[test]
+    fn single_task_final_chunk_reports_length_at_the_cap_and_stop_at_eos() {
+        let capped = single_task_token_chunk("t".into(), 5, "x".into(), true, false, 7, false);
+        let eos = single_task_token_chunk("t".into(), 2, String::new(), true, false, 7, true);
+        let mid = single_task_token_chunk("t".into(), 5, "x".into(), false, false, 7, false);
+        assert_eq!(
+            capped.finish_reason,
+            Some(cascadia_types::FinishReason::Length)
+        );
+        assert_eq!(eos.finish_reason, Some(cascadia_types::FinishReason::Stop));
+        assert_eq!(mid.finish_reason, None);
+    }
 
     #[tokio::test]
     async fn rejects_missing_pipeline_config() {

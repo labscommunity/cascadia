@@ -6,10 +6,14 @@
 //! Ollama dialect deferred — see Phase 5 follow-up.
 
 pub mod decisions;
+mod generation_info;
+#[cfg(test)]
+mod spec_schema;
+pub use generation_info::{model_file_warnings, read_model_generation_info, ModelGenerationInfo};
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Path, State};
@@ -163,6 +167,12 @@ pub struct AppState {
     /// `false`, a success flips it back `true` — so `/health` reflects the real
     /// state of the chain instead of always returning 200 while requests 503.
     pub ready: Arc<std::sync::atomic::AtomicBool>,
+    /// Values for the sampling fields a request leaves unset. See
+    /// [`GenerationDefaults`].
+    pub generation_defaults: GenerationDefaults,
+    /// Idle time after which a stream sends an SSE keep-alive comment. See
+    /// [`SSE_KEEPALIVE_INTERVAL`].
+    pub sse_keepalive: Duration,
     /// Decision models (`decision.json` next to the weights): serves `/v1/systemone`. `None` for a
     /// plain chat model, which answers decision routes with 501.
     pub decisions: Option<Arc<decisions::DecisionService>>,
@@ -287,6 +297,15 @@ impl DecisionDump {
     }
 }
 
+/// How long a stream may go without sending anything before it sends the SSE
+/// comment `: keep-alive`. One-shot engines produce no bytes until
+/// their whole answer is done; proxies with a 60 s idle timeout would cut
+/// such a stream. A comment, not a `data:` frame: OpenAI clients skip it.
+pub const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+
+/// The SSE keep-alive comment line (see [`SSE_KEEPALIVE_INTERVAL`]).
+const SSE_KEEPALIVE_COMMENT: &str = ": keep-alive\n\n";
+
 #[derive(Clone, Debug, Default)]
 pub struct ChatTemplateConfig {
     pub template: Option<String>,
@@ -317,6 +336,66 @@ pub struct Config {
     /// Stop writing the dump once a request's lines would take it past this many bytes; no later
     /// request is written either (`None`: unlimited).
     pub decision_dump_max_bytes: Option<u64>,
+    /// What a request that leaves `max_tokens`/`temperature`/`top_p` unset
+    /// gets. See [`GenerationDefaults`]; the CLI resolves it per model.
+    pub generation_defaults: GenerationDefaults,
+    /// See [`AppState::sse_keepalive`]; [`SSE_KEEPALIVE_INTERVAL`] by default.
+    pub sse_keepalive: Duration,
+}
+
+/// Output-token limit for a request that sets none, when the model's context
+/// window is unknown (the repo's default context: sycl-llama `--llama-ctx`,
+/// the sparse-moe staged max sequence).
+pub const DEFAULT_MAX_TOKENS: u32 = 4096;
+
+/// Server-wide values for the sampling fields a request leaves unset (or
+/// sends as `null`). No limit means "until the model stops", sent
+/// to the engines as one context window (`max_tokens`); `temperature`/`top_p`
+/// come from the model's `generation_config.json`, else the OpenAI default 1.
+/// The CLI resolves these per model (`--default-max-tokens`,
+/// `--default-temperature`); the defaults here are the no-model fallback.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GenerationDefaults {
+    pub max_tokens: u32,
+    pub temperature: f32,
+    /// `temperature` is only the OpenAI default 1: no flag or model file
+    /// gave one. Requests that set none are marked
+    /// ([`cascadia_types::SamplingParams::temperature_unset`]) so an engine
+    /// with its own default applies that.
+    pub temperature_unset: bool,
+    pub top_p: f32,
+    /// The model's context window when a real source gives it (the engine's
+    /// own limit or `config.json`), never the [`DEFAULT_MAX_TOKENS`] fallback
+    /// or `--default-max-tokens`. An explicit request limit above it is sent
+    /// as the window. When it is known the API also ends every generation
+    /// with `length` once the prompt plus the answer fill it, on engines that
+    /// do not stop there themselves (see [`WindowGuard`]).
+    pub context_window: Option<u32>,
+}
+
+impl Default for GenerationDefaults {
+    fn default() -> Self {
+        Self {
+            max_tokens: DEFAULT_MAX_TOKENS,
+            temperature: 1.0,
+            temperature_unset: true,
+            top_p: 1.0,
+            context_window: None,
+        }
+    }
+}
+
+impl GenerationDefaults {
+    /// The limit sent to the engine for a request that asked for
+    /// `requested`: the server default when unset, else the request's own
+    /// limit, at most the known context window.
+    pub fn max_tokens_for(&self, requested: Option<u32>) -> u32 {
+        match (requested, self.context_window) {
+            (None, _) => self.max_tokens,
+            (Some(n), Some(window)) => n.min(window),
+            (Some(n), None) => n,
+        }
+    }
 }
 
 impl Default for Config {
@@ -334,6 +413,8 @@ impl Default for Config {
             decisions: None,
             decision_dump: None,
             decision_dump_max_bytes: None,
+            generation_defaults: GenerationDefaults::default(),
+            sse_keepalive: SSE_KEEPALIVE_INTERVAL,
         }
     }
 }
@@ -725,6 +806,8 @@ fn make_router_inner(
         ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         decisions: cfg.decisions.clone(),
         decision_dump,
+        generation_defaults: cfg.generation_defaults,
+        sse_keepalive: cfg.sse_keepalive,
     };
     let state = AppState {
         effort_words: state
@@ -887,7 +970,7 @@ async fn list_models(State(state): State<AppState>) -> Json<ModelsResponse> {
 #[derive(Deserialize, Debug, Clone)]
 pub struct ChatMessage {
     pub role: String,
-    #[serde(default, deserialize_with = "de_null_content")]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub content: String,
     #[serde(default)]
     pub name: Option<String>,
@@ -920,9 +1003,34 @@ pub struct FunctionCall {
     pub arguments: String,
 }
 
-/// null/missing content -> "" (assistant tool-call turns send content: null).
-fn de_null_content<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
-    Ok(Option::<String>::deserialize(d)?.unwrap_or_default())
+/// `null` -> the type's default, for fields the spec marks nullable: message
+/// `content` (assistant tool-call turns send `null`), `stream`, `logprobs`,
+/// `echo`. Pair with `#[serde(default)]` so an absent field is the same.
+fn de_null_default<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
+}
+
+/// `seed`: a signed or an unsigned 64-bit integer (or `null`), as the
+/// engine's `u64`; negative values wrap (`-1` → `u64::MAX`), a stable
+/// mapping so the same seed always gives the same stream.
+fn de_seed<'de, D>(d: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum AnySeed {
+        Unsigned(u64),
+        Signed(i64),
+    }
+    Ok(Option::<AnySeed>::deserialize(d)?.map(|s| match s {
+        AnySeed::Unsigned(u) => u,
+        AnySeed::Signed(i) => i as u64,
+    }))
 }
 
 /// OpenAI `stop` is either a single string or an array of strings.
@@ -933,29 +1041,69 @@ pub enum StopSpec {
     Multiple(Vec<String>),
 }
 
+/// The most `stop` strings a request may send (OpenAI permits 4), and the
+/// most bytes they may hold together. [`StopMatcher`] steps every stop string
+/// for each output byte on an async worker, so an unbounded list would stall
+/// the server.
+const MAX_STOPS: usize = 64;
+const MAX_STOP_BYTES: usize = 8 * 1024;
+
+/// Refuses a `stop` over [`MAX_STOPS`] or [`MAX_STOP_BYTES`] (a 400).
+fn validate_stop(stop: Option<&StopSpec>) -> Result<(), String> {
+    let stops = match stop {
+        None => return Ok(()),
+        Some(StopSpec::Single(s)) => std::slice::from_ref(s),
+        Some(StopSpec::Multiple(v)) => v,
+    };
+    if stops.len() > MAX_STOPS {
+        return Err(format!(
+            "stop has {} strings; max allowed is {MAX_STOPS}",
+            stops.len()
+        ));
+    }
+    let bytes: usize = stops.iter().map(String::len).sum();
+    if bytes > MAX_STOP_BYTES {
+        return Err(format!(
+            "stop is {bytes} bytes in total; max allowed is {MAX_STOP_BYTES}"
+        ));
+    }
+    Ok(())
+}
+
 /// OpenAI `stream_options`. Only `include_usage` is honored today.
 #[derive(Deserialize, Debug, Default)]
 pub struct StreamOptions {
-    #[serde(default)]
+    /// `null` = unset = false.
+    #[serde(default, deserialize_with = "de_null_default")]
     pub include_usage: bool,
 }
 
 #[derive(Deserialize, Debug)]
 pub struct ChatCompletionRequest {
     pub model: String,
+    /// Legacy `function_call` / role `function` turns arrive already mapped
+    /// onto tool calls (see [`de_chat_messages`]).
+    #[serde(deserialize_with = "de_chat_messages")]
     pub messages: Vec<ChatMessage>,
-    #[serde(default = "default_max_tokens")]
-    pub max_tokens: u32,
-    /// OpenAI newer alias (`integer | null`); takes precedence over `max_tokens` when present.
+    /// Deprecated in the OpenAI spec in favour of `max_completion_tokens`;
+    /// still honoured when that field is absent. `null` = unset.
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
+    /// OpenAI's current output-token limit; wins over `max_tokens` when both
+    /// are sent. `null` = unset.
     #[serde(default)]
     pub max_completion_tokens: Option<u32>,
+    /// `null` = unset = the server default ([`GenerationDefaults`]).
     #[serde(default)]
-    pub temperature: f32,
+    pub temperature: Option<f32>,
     #[serde(default)]
     pub top_p: Option<f32>,
     #[serde(default)]
     pub top_k: Option<u32>,
-    #[serde(default)]
+    /// Any integer from `i64::MIN` to `u64::MAX` (the spec's `seed` is a
+    /// plain integer); a negative one reaches the engine as its
+    /// two's-complement `u64` (`-1` → `u64::MAX`). See [`de_seed`].
+    #[serde(default, deserialize_with = "de_seed")]
     pub seed: Option<u64>,
     #[serde(default)]
     pub stop: Option<StopSpec>,
@@ -964,13 +1112,14 @@ pub struct ChatCompletionRequest {
     #[serde(default)]
     pub presence_penalty: Option<f32>,
     /// OpenAI `logprobs` (bool). When true, per-token logprobs are returned
-    /// (engine-permitting).
-    #[serde(default)]
+    /// (engine-permitting). `null` = unset.
+    #[serde(default, deserialize_with = "de_null_default")]
     pub logprobs: bool,
     /// OpenAI `top_logprobs` (0..=20): how many alternatives per position.
     #[serde(default)]
     pub top_logprobs: Option<u32>,
-    #[serde(default)]
+    /// `null` = unset.
+    #[serde(default, deserialize_with = "de_null_default")]
     pub stream: bool,
     #[serde(default)]
     pub stream_options: Option<StreamOptions>,
@@ -1005,6 +1154,100 @@ pub struct ChatCompletionRequest {
     pub tools: Option<Vec<Tool>>,
     #[serde(default)]
     pub tool_choice: Option<serde_json::Value>,
+    /// Deprecated `functions` (bare function definitions): moved onto `tools`
+    /// by [`ChatCompletionRequest::apply_legacy_functions`].
+    #[serde(default)]
+    pub functions: Option<Vec<serde_json::Value>>,
+    /// Deprecated `function_call` (`"none"`, `"auto"` or `{"name": N}`):
+    /// moved onto `tool_choice` the same way.
+    #[serde(default)]
+    pub function_call: Option<serde_json::Value>,
+    /// The request used `functions`, so the answer takes the legacy shape:
+    /// `function_call` instead of `tool_calls`.
+    #[serde(skip)]
+    legacy_functions: bool,
+}
+
+/// A request message as sent: today's [`ChatMessage`] fields plus the
+/// deprecated assistant `function_call`. `ChatMessage` itself stays
+/// unchanged because callers outside this crate build it as a struct literal.
+/// The fields are spelled out (no `#[serde(flatten)]`) so a 422 names the
+/// field's full path, e.g. `messages[0].content`.
+#[derive(Deserialize)]
+struct WireChatMessage {
+    role: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    content: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    tool_calls: Option<Vec<ToolCall>>,
+    #[serde(default)]
+    tool_call_id: Option<String>,
+    #[serde(default)]
+    function_call: Option<FunctionCall>,
+}
+
+/// Prefix of the ids synthesised for legacy calls: no client sends it, so a
+/// synthesised id never collides with a client's own `call_0`.
+const LEGACY_CALL_ID_PREFIX: &str = "call_fn_";
+
+/// `messages`, with the deprecated function-calling turns mapped onto tool
+/// calls: an assistant `function_call` becomes one `tool_calls` entry with a
+/// synthesised id (`call_fn_0`, `call_fn_1`, … in message order), and the
+/// `function`-role reply right after it becomes a `tool` turn carrying that
+/// id. An assistant turn that also sends non-empty `tool_calls` keeps those
+/// (the reply then answers their first call); an empty `tool_calls` is the
+/// same as none. A `function` turn with no call before it still becomes a
+/// `tool` turn, with a fresh id of its own: templates that require an id get
+/// one, and it matches no call, which is what the history says.
+fn de_chat_messages<'de, D>(d: D) -> Result<Vec<ChatMessage>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let wire = Vec::<WireChatMessage>::deserialize(d)?;
+    let mut next_id = 0usize;
+    let mut fresh_id = || {
+        let id = format!("{LEGACY_CALL_ID_PREFIX}{next_id}");
+        next_id += 1;
+        id
+    };
+    // The id of the call made by the message just before, awaiting its reply.
+    let mut awaiting: Option<String> = None;
+    let mut messages = Vec::with_capacity(wire.len());
+    for w in wire {
+        let mut message = ChatMessage {
+            role: w.role,
+            content: w.content,
+            name: w.name,
+            tool_calls: w.tool_calls.filter(|c| !c.is_empty()),
+            tool_call_id: w.tool_call_id,
+        };
+        let call_id = awaiting.take();
+        if message.role == "function" {
+            message.role = "tool".into();
+            if message.tool_call_id.is_none() {
+                message.tool_call_id = Some(call_id.unwrap_or_else(&mut fresh_id));
+            }
+        } else if let Some(function) = w.function_call {
+            if message.role == "assistant" {
+                match &message.tool_calls {
+                    Some(calls) => awaiting = Some(calls[0].id.clone()),
+                    None => {
+                        let id = fresh_id();
+                        awaiting = Some(id.clone());
+                        message.tool_calls = Some(vec![ToolCall {
+                            id,
+                            r#type: "function".into(),
+                            function,
+                        }]);
+                    }
+                }
+            }
+        }
+        messages.push(message);
+    }
+    Ok(messages)
 }
 
 /// `chat_template_kwargs` as sent by vLLM/SGLang-shaped clients. Only
@@ -1017,11 +1260,82 @@ pub struct ChatTemplateKwargs {
 }
 
 impl ChatCompletionRequest {
-    /// Build the engine-facing `SamplingParams`, applying OpenAI defaults
-    /// (top_p=1.0, penalties=0.0) when a field is omitted.
-    fn sampling_params(&self) -> cascadia_types::SamplingParams {
+    /// Moves the deprecated `functions` / `function_call` onto `tools` /
+    /// `tool_choice`, before [`validate_tool_choice`](Self::validate_tool_choice).
+    /// Mixing a legacy field with its replacement is a 400, so the answer's
+    /// shape (legacy `function_call` or `tool_calls`) is never ambiguous.
+    fn apply_legacy_functions(&mut self) -> Result<(), String> {
+        if self.functions.is_some() && self.tools.is_some() {
+            return Err(
+                "`functions` and `tools` cannot be sent together; send only `tools` \
+                 (`functions` is deprecated)"
+                    .into(),
+            );
+        }
+        if self.function_call.is_some() && self.tool_choice.is_some() {
+            return Err(
+                "`function_call` and `tool_choice` cannot be sent together; send only \
+                 `tool_choice` (`function_call` is deprecated)"
+                    .into(),
+            );
+        }
+        if let Some(functions) = self.functions.take() {
+            self.tools = Some(
+                functions
+                    .into_iter()
+                    .map(|function| Tool {
+                        r#type: "function".into(),
+                        function,
+                    })
+                    .collect(),
+            );
+            self.legacy_functions = true;
+        }
+        let Some(call) = self.function_call.take() else {
+            return Ok(());
+        };
+        if matches!(call.as_str(), Some("none" | "auto")) {
+            self.tool_choice = Some(call);
+            return Ok(());
+        }
+        let name = call
+            .get("name")
+            .and_then(|n| n.as_str())
+            .filter(|n| !n.is_empty())
+            .ok_or_else(|| {
+                "function_call must be \"none\", \"auto\" or {\"name\":...}".to_string()
+            })?;
+        let declared = self
+            .tools
+            .iter()
+            .flatten()
+            .any(|t| t.function.get("name").and_then(|n| n.as_str()) == Some(name));
+        if !declared {
+            let list = if self.legacy_functions {
+                "functions"
+            } else {
+                "tools"
+            };
+            return Err(format!(
+                "function_call names function '{name}', which is not in {list}"
+            ));
+        }
+        self.tool_choice =
+            Some(serde_json::json!({"type": "function", "function": {"name": name}}));
+        Ok(())
+    }
+
+    /// The output-token limit the client asked for, if any:
+    /// `max_completion_tokens` wins over the deprecated `max_tokens` (as vLLM).
+    fn requested_max_tokens(&self) -> Option<u32> {
+        self.max_completion_tokens.or(self.max_tokens)
+    }
+
+    /// Build the engine-facing `SamplingParams`: an omitted `top_p` takes the
+    /// server default, omitted penalties the OpenAI default 0.0.
+    fn sampling_params(&self, defaults: &GenerationDefaults) -> cascadia_types::SamplingParams {
         cascadia_types::SamplingParams {
-            top_p: self.top_p.unwrap_or(1.0),
+            top_p: self.top_p.unwrap_or(defaults.top_p),
             top_k: self.top_k.unwrap_or(0),
             seed: self.seed,
             frequency_penalty: self.frequency_penalty.unwrap_or(0.0),
@@ -1034,6 +1348,7 @@ impl ChatCompletionRequest {
                     StopSpec::Multiple(v) => v.clone(),
                 })
                 .unwrap_or_default(),
+            temperature_unset: self.temperature.is_none() && defaults.temperature_unset,
         }
     }
 
@@ -1131,14 +1446,6 @@ impl ChatCompletionRequest {
             _ => "high",
         }
     }
-
-    pub fn effective_max_tokens(&self) -> u32 {
-        self.max_completion_tokens.unwrap_or(self.max_tokens)
-    }
-}
-
-fn default_max_tokens() -> u32 {
-    256
 }
 
 #[derive(Serialize)]
@@ -1148,11 +1455,27 @@ struct ChatChoiceMessage {
     content: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_calls: Option<Vec<ToolCall>>,
+    /// The legacy single call, answering a `functions` request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    function_call: Option<FunctionCall>,
+}
+
+impl ChatChoiceMessage {
+    /// The legacy shape: the first tool call as `function_call` (the legacy
+    /// field holds one call), no `tool_calls`.
+    fn into_legacy(mut self) -> Self {
+        self.function_call = self
+            .tool_calls
+            .take()
+            .and_then(|calls| calls.into_iter().next())
+            .map(|c| c.function);
+        self
+    }
 }
 
 /// OpenAI chat `logprobs` object: one entry per generated token under
-/// `content`. Present only when the request set `logprobs: true` AND the
-/// engine emitted per-token logprobs.
+/// `content`. An object only when the request set `logprobs: true` AND the
+/// engine emitted per-token logprobs; otherwise the choice carries `null`.
 #[derive(Serialize)]
 struct ChatLogprobs {
     content: Vec<cascadia_types::TokenLogprobs>,
@@ -1163,7 +1486,7 @@ struct ChatChoice {
     index: u32,
     message: ChatChoiceMessage,
     finish_reason: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Required (nullable) by the OpenAI schema: serialized as `null` when absent.
     logprobs: Option<ChatLogprobs>,
 }
 
@@ -1198,17 +1521,24 @@ pub enum PromptSpec {
 pub struct CompletionRequest {
     pub model: String,
     pub prompt: PromptSpec,
-    #[serde(default = "default_max_tokens")]
-    pub max_tokens: u32,
+    /// `null` = unset = the server default ([`GenerationDefaults`]).
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
+    /// Not in OpenAI's schema for this endpoint, but honoured as on chat: it
+    /// wins over `max_tokens` when both are sent. `null` = unset.
     #[serde(default)]
     pub max_completion_tokens: Option<u32>,
+    /// `null` = unset = the server default ([`GenerationDefaults`]).
     #[serde(default)]
-    pub temperature: f32,
+    pub temperature: Option<f32>,
     #[serde(default)]
     pub top_p: Option<f32>,
     #[serde(default)]
     pub top_k: Option<u32>,
-    #[serde(default)]
+    /// Any integer from `i64::MIN` to `u64::MAX` (the spec's `seed` is a
+    /// plain integer); a negative one reaches the engine as its
+    /// two's-complement `u64` (`-1` → `u64::MAX`). See [`de_seed`].
+    #[serde(default, deserialize_with = "de_seed")]
     pub seed: Option<u64>,
     #[serde(default)]
     pub stop: Option<StopSpec>,
@@ -1218,19 +1548,21 @@ pub struct CompletionRequest {
     pub presence_penalty: Option<f32>,
     #[serde(default)]
     pub logprobs: Option<u32>,
-    #[serde(default)]
+    /// `null` = unset.
+    #[serde(default, deserialize_with = "de_null_default")]
     pub stream: bool,
     #[serde(default)]
     pub stream_options: Option<StreamOptions>,
-    /// Prepend the prompt to the returned text (OpenAI `echo`).
-    #[serde(default)]
+    /// Prepend the prompt to the returned text (OpenAI `echo`). `null` = unset.
+    #[serde(default, deserialize_with = "de_null_default")]
     pub echo: bool,
 }
 
 impl CompletionRequest {
-    fn sampling_params(&self) -> cascadia_types::SamplingParams {
+    /// See [`ChatCompletionRequest::sampling_params`].
+    fn sampling_params(&self, defaults: &GenerationDefaults) -> cascadia_types::SamplingParams {
         cascadia_types::SamplingParams {
-            top_p: self.top_p.unwrap_or(1.0),
+            top_p: self.top_p.unwrap_or(defaults.top_p),
             top_k: self.top_k.unwrap_or(0),
             seed: self.seed,
             frequency_penalty: self.frequency_penalty.unwrap_or(0.0),
@@ -1243,6 +1575,7 @@ impl CompletionRequest {
                     StopSpec::Multiple(v) => v.clone(),
                 })
                 .unwrap_or_default(),
+            temperature_unset: self.temperature.is_none() && defaults.temperature_unset,
         }
     }
 
@@ -1263,9 +1596,9 @@ struct CompletionChoice {
     // text_offset}` vs chat's `{content: [...]}`). We reuse the chat-style
     // `ChatLogprobs` here for now; it's moot until an engine actually emits
     // per-token logprobs (none do yet — same deferral as #14), at which point
-    // converting to the legacy schema is the follow-up. The field is omitted
-    // entirely when empty, so a legacy client sees no malformed object today.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    // converting to the legacy schema is the follow-up. The field is `null`
+    // when empty (the OpenAI schema requires it, nullable), so a legacy client
+    // sees no malformed object today.
     logprobs: Option<ChatLogprobs>,
 }
 
@@ -2196,6 +2529,7 @@ fn build_choice(
                     role: "assistant",
                     content: None,
                     tool_calls: Some(calls),
+                    function_call: None,
                 },
                 "tool_calls",
             );
@@ -2206,6 +2540,7 @@ fn build_choice(
             role: "assistant",
             content: Some(buf),
             tool_calls: None,
+            function_call: None,
         },
         "stop",
     )
@@ -2793,10 +3128,14 @@ fn chat_tools(req: &ChatCompletionRequest) -> Option<serde_json::Value> {
 
 async fn chat_completions(
     State(state): State<AppState>,
-    Json(req): Json<ChatCompletionRequest>,
+    Json(mut req): Json<ChatCompletionRequest>,
 ) -> axum::response::Response {
     let task_id = format!("chatcmpl-{}", Uuid::new_v4().simple());
-    if let Err(e) = req.validate_tool_choice() {
+    if let Err(e) = req
+        .apply_legacy_functions()
+        .and_then(|()| req.validate_tool_choice())
+        .and_then(|()| validate_stop(req.stop.as_ref()))
+    {
         count_rejected("invalid_request");
         return (
             StatusCode::BAD_REQUEST,
@@ -2917,10 +3256,18 @@ async fn chat_completions(
         messages: chat_turns(&req),
         tools: chat_tools(&req),
         tool_choice: req.tool_choice.clone(),
-        max_tokens: req.effective_max_tokens(),
-        temperature: req.temperature,
+        // Unset limit = one context window, an explicit one
+        // at most the window when it is known; unset temperature/top_p
+        // = the model's generation_config.json, else 1 (an unset
+        // temperature with no source is marked in `sampling`).
+        max_tokens: state
+            .generation_defaults
+            .max_tokens_for(req.requested_max_tokens()),
+        temperature: req
+            .temperature
+            .unwrap_or(state.generation_defaults.temperature),
         logprobs: req.logprobs_count(),
-        sampling: req.sampling_params(),
+        sampling: req.sampling_params(&state.generation_defaults),
         enable_thinking,
         trust_remote_code: false,
         // H.1b: hardcoded, never read from the request. The tenant is a KV-namespace boundary; a
@@ -2979,6 +3326,7 @@ async fn chat_completions(
             include_usage,
             tool_choice,
             tools_present,
+            req.legacy_functions,
         )
         .await
         .into_response();
@@ -2988,7 +3336,7 @@ async fn chat_completions(
     // until the task completes; drop frees the slot.
     let _permit = permit;
     let _inflight = inflight;
-    let mut chunk_stream = match state.runner.generate_async(task.clone()).await {
+    let mut chunk_stream = match generate_in_window(&state, task.clone()).await {
         Ok(s) => s,
         Err(err) => return engine_error_response(err),
     };
@@ -3000,6 +3348,8 @@ async fn chat_completions(
     // `stop`. Engines that don't distinguish leave it None → "stop".
     let mut finish_reason: &'static str = "stop";
     let mut logprobs_content: Vec<cascadia_types::TokenLogprobs> = Vec::new();
+    let stops = req.sampling_params(&state.generation_defaults).stop;
+    let mut stop = StopMatcher::new(&stops);
     while let Some(chunk) = chunk_stream.next().await {
         // A failed task carries `error` on its final chunk. Without this
         // branch the empty text below would build a normal 200 with empty
@@ -3016,36 +3366,49 @@ async fn chat_completions(
         }
         // Count every chunk, but replace the running sum when the final
         // carries authoritative usage (including hidden thinking/tools).
-        match marker.as_mut() {
+        let text = match marker.as_mut() {
             Some(f) => {
-                buf.push_str(&f.feed(&chunk));
+                let mut t = f.feed(&chunk);
                 if chunk.is_final {
-                    buf.push_str(&f.finish());
+                    t.push_str(&f.finish());
                 }
+                t
             }
-            None => buf.push_str(&chunk.text),
-        }
+            None => chunk.text.clone(),
+        };
+        buf.push_str(&stop.push(&text));
         chunk.accumulate_tokens(&mut completion_tokens);
         if let Some(lp) = &chunk.logprobs {
             logprobs_content.push(lp.clone());
         }
+        // The latest count any chunk carries: token-streaming engines report
+        // it on their first chunk too, so it is known before an early stop.
+        if let Some(n) = chunk.prompt_tokens {
+            prompt_tokens = n;
+        }
         if chunk.is_final {
-            prompt_tokens = chunk.prompt_tokens.unwrap_or(0);
             if let Some(fr) = chunk.finish_reason {
                 finish_reason = fr.as_openai_str();
             }
         }
+        // Early stop: end at the match. Finishing the stream with `stop`
+        // cancels the engine task; usage counts the tokens received so far.
+        if stop.stopped() {
+            finish_reason = "stop";
+            chunk_stream.finish_early(cascadia_types::FinishReason::Stop);
+            break;
+        }
     }
+    drop(chunk_stream);
+    buf.push_str(&stop.finish());
     state
         .stats
         .tokens_total
         .fetch_add(completion_tokens as u64, Ordering::Relaxed);
 
-    // Honor `stop` sequences by trimming the assembled text at the earliest
-    // match. The engines don't early-stop on strings yet (an engine-side
-    // follow-up would also save compute), so this enforces the OpenAI output
-    // contract at the API boundary and forces finish_reason = "stop".
-    let stops = req.sampling_params().stop;
+    // Final guard on `stop`: the matcher above already ended the generation
+    // at the earliest match; trimming the assembled text again keeps the
+    // OpenAI output contract whatever reached `buf`.
     if !stops.is_empty() {
         if let Some(cut) = stops
             .iter()
@@ -3058,16 +3421,26 @@ async fn chat_completions(
         }
     }
 
-    let (message, choice_finish) = build_choice(
+    let (mut message, choice_finish) = build_choice(
         buf,
         &req.tool_choice,
         req.tools.as_ref().is_some_and(|t| !t.is_empty()),
         enable_thinking,
     );
-    // A parsed tool call overrides the streamed length/stop detection;
-    // otherwise keep `finish_reason` (e.g. "length" when max_tokens hit).
+    // A parsed tool call overrides `stop`. A generation cut at its limit
+    // keeps `length` and still carries the calls that came out whole, as
+    // OpenAI sends what was generated with `length`.
     if choice_finish == "tool_calls" {
-        finish_reason = "tool_calls";
+        if req.legacy_functions {
+            message = message.into_legacy();
+        }
+        if finish_reason != "length" {
+            finish_reason = if req.legacy_functions {
+                "function_call"
+            } else {
+                "tool_calls"
+            };
+        }
     }
     Json(ChatCompletionResponse {
         id: task_id,
@@ -3104,6 +3477,14 @@ async fn completions(
     State(state): State<AppState>,
     Json(req): Json<CompletionRequest>,
 ) -> axum::response::Response {
+    if let Err(e) = validate_stop(req.stop.as_ref()) {
+        count_rejected("invalid_request");
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response();
+    }
     // Multi-prompt batching needs cross-task batching infra the engines don't
     // have yet (one task per step). Reject the array form with a clean 400.
     let prompt = match &req.prompt {
@@ -3150,10 +3531,15 @@ async fn completions(
         messages: Vec::new(),
         tools: None,
         tool_choice: None,
-        max_tokens: req.max_completion_tokens.unwrap_or(req.max_tokens),
-        temperature: req.temperature,
+        // Same defaults and window clamp as chat.
+        max_tokens: state
+            .generation_defaults
+            .max_tokens_for(req.max_completion_tokens.or(req.max_tokens)),
+        temperature: req
+            .temperature
+            .unwrap_or(state.generation_defaults.temperature),
         logprobs: req.logprobs_count(),
-        sampling: req.sampling_params(),
+        sampling: req.sampling_params(&state.generation_defaults),
         enable_thinking: false,
         trust_remote_code: false,
         // H.1b: hardcoded server-side; see the note on the chat endpoint's task above.
@@ -3201,7 +3587,7 @@ async fn completions(
 
     let _permit = permit;
     let _inflight = inflight;
-    let mut chunk_stream = match state.runner.generate_async(task).await {
+    let mut chunk_stream = match generate_in_window(&state, task).await {
         Ok(s) => s,
         Err(err) => return engine_error_response(err),
     };
@@ -3211,6 +3597,8 @@ async fn completions(
     let mut prompt_tokens: u32 = 0;
     let mut finish_reason: &'static str = "stop";
     let mut logprobs_content: Vec<cascadia_types::TokenLogprobs> = Vec::new();
+    let stops = req.sampling_params(&state.generation_defaults).stop;
+    let mut stop = StopMatcher::new(&stops);
     while let Some(chunk) = chunk_stream.next().await {
         if let Some(reason) = &chunk.error {
             warn!(task = %task_id, reason = %reason, "engine failed task; returning 503");
@@ -3220,33 +3608,47 @@ async fn completions(
             )
                 .into_response();
         }
-        match marker.as_mut() {
+        let text = match marker.as_mut() {
             Some(f) => {
-                buf.push_str(&f.feed(&chunk));
+                let mut t = f.feed(&chunk);
                 if chunk.is_final {
-                    buf.push_str(&f.finish());
+                    t.push_str(&f.finish());
                 }
+                t
             }
-            None => buf.push_str(&chunk.text),
-        }
+            None => chunk.text.clone(),
+        };
+        buf.push_str(&stop.push(&text));
         chunk.accumulate_tokens(&mut completion_tokens);
         if let Some(lp) = &chunk.logprobs {
             logprobs_content.push(lp.clone());
         }
+        // The latest count any chunk carries: token-streaming engines report
+        // it on their first chunk too, so it is known before an early stop.
+        if let Some(n) = chunk.prompt_tokens {
+            prompt_tokens = n;
+        }
         if chunk.is_final {
-            prompt_tokens = chunk.prompt_tokens.unwrap_or(0);
             if let Some(fr) = chunk.finish_reason {
                 finish_reason = fr.as_openai_str();
             }
         }
+        // Early stop: end at the match. Finishing the stream with `stop`
+        // cancels the engine task; usage counts the tokens received so far.
+        if stop.stopped() {
+            finish_reason = "stop";
+            chunk_stream.finish_early(cascadia_types::FinishReason::Stop);
+            break;
+        }
     }
+    drop(chunk_stream);
+    buf.push_str(&stop.finish());
     state
         .stats
         .tokens_total
         .fetch_add(completion_tokens as u64, Ordering::Relaxed);
 
-    // Stop-sequence truncation (same as the chat path).
-    let stops = req.sampling_params().stop;
+    // Stop-sequence final guard (same as the chat path).
     if !stops.is_empty() {
         if let Some(cut) = stops
             .iter()
@@ -3305,120 +3707,43 @@ async fn stream_text_completion(
     include_usage: bool,
 ) -> axum::response::Response {
     let task_id = task.task_id.clone();
-    let chunk_stream = match state.runner.generate_async(task).await {
+    let stop = task.sampling.stop.clone();
+    let chunk_stream = match generate_in_window(&state, task).await {
         Ok(s) => s,
         Err(err) => {
             warn!(error = %err, "completions-stream: generate failed");
             return engine_error_response(err);
         }
     };
-    let stats = state.stats.clone();
-    let usage_completion = Arc::new(std::sync::atomic::AtomicU32::new(0));
-    let usage_prompt = Arc::new(std::sync::atomic::AtomicU32::new(0));
-    let usage_finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let final_finished = usage_finished.clone();
-    let final_completion = usage_completion.clone();
-    let final_prompt = usage_prompt.clone();
-    let usage_model = model.clone();
-    let usage_task_id = task_id.clone();
-    // First-frame flag for `echo` (prepend the prompt once).
-    let echo_pending = Arc::new(std::sync::Mutex::new(echo_prefix));
-    let permit_carrier = StreamWithPermit {
-        inner: chunk_stream,
-        _permit: permit,
-        _inflight: inflight,
+    let text_stream = TextStream {
+        chunks: Some(spawn_engine_forwarder(
+            task_id.clone(),
+            StreamWithPermit {
+                inner: chunk_stream,
+                _permit: permit,
+                _inflight: inflight,
+            },
+        )),
+        keepalive: KeepAlive::new(state.sse_keepalive),
+        kind: TextStreamKind::Completion { echo: echo_prefix },
+        // The raw-prompt endpoint streams the engine's text as is.
+        marker: None,
+        stop: StopMatcher::new(&stop),
+        stats: state.stats.clone(),
+        completion: std::sync::atomic::AtomicU32::new(0),
+        held_tokens: 0,
+        prompt_tokens: 0,
+        finished: false,
+        phase: ToolStreamPhase::Streaming,
+        task_id,
+        model,
+        include_usage,
     };
-    let body_stream = permit_carrier
-        .then(move |chunk| {
-            let model = model.clone();
-            let task_id = task_id.clone();
-            let stats = stats.clone();
-            let usage_completion = usage_completion.clone();
-            let usage_prompt = usage_prompt.clone();
-            let usage_finished = usage_finished.clone();
-            let echo_pending = echo_pending.clone();
-            async move {
-                // A progress marker (a long prompt still going down the
-                // pipeline, one window per engine step): nothing to send,
-                // nothing to count; the connection stays open.
-                if chunk.is_progress() {
-                    return Ok::<Bytes, std::convert::Infallible>(Bytes::new());
-                }
-                if chunk.error.is_none() {
-                    record_stream_tokens(&chunk, &stats, &usage_completion);
-                    if chunk.is_final {
-                        usage_prompt.store(chunk.prompt_tokens.unwrap_or(0), Ordering::Relaxed);
-                        usage_finished.store(chunk.finish_reason != Some(cascadia_types::FinishReason::Cancelled), Ordering::Relaxed);
-                    }
-                }
-                if let Some(reason) = &chunk.error {
-                    warn!(task = %task_id, reason = %reason, "engine failed task mid-stream; emitting SSE error");
-                    let payload = serde_json::json!({
-                        "id": task_id,
-                        "object": "error",
-                        "error": { "message": reason, "type": "engine_error" },
-                    });
-                    tokio::task::yield_now().await;
-                    return Ok::<Bytes, std::convert::Infallible>(Bytes::from(format!("data: {payload}\n\n")));
-                }
-                // Prepend the echo prefix to the first content frame, once.
-                let mut text = chunk.text.clone();
-                if let Some(prefix) = echo_pending.lock().unwrap().take() {
-                    text = format!("{prefix}{text}");
-                }
-                let payload = serde_json::json!({
-                    "id": task_id,
-                    "object": "text_completion",
-                    "created": now_unix(),
-                    "model": model,
-                    "n_tokens": chunk.token_count(),
-                    "completion_tokens": chunk.completion_tokens,
-                    "choices": [{
-                        "index": 0,
-                        "text": text,
-                        "finish_reason": if chunk.is_final {
-                            Some(chunk.finish_reason.map(|f| f.as_openai_str()).unwrap_or("stop"))
-                        } else {
-                            None
-                        },
-                    }],
-                });
-                let line = format!("data: {payload}\n\n");
-                tokio::task::yield_now().await;
-                Ok::<Bytes, std::convert::Infallible>(Bytes::from(line))
-            }
-        })
-        .chain(stream::once(async move {
-            let mut out = String::new();
-            if include_usage && final_finished.load(Ordering::Relaxed) {
-                let prompt = final_prompt.load(Ordering::Relaxed);
-                let completion = final_completion.load(Ordering::Relaxed);
-                let usage = serde_json::json!({
-                    "id": usage_task_id,
-                    "object": "text_completion",
-                    "created": now_unix(),
-                    "model": usage_model,
-                    "choices": [],
-                    "usage": {
-                        "prompt_tokens": prompt,
-                        "completion_tokens": completion,
-                        "total_tokens": prompt + completion,
-                    },
-                });
-                out.push_str(&format!("data: {usage}\n\n"));
-            }
-            out.push_str("data: [DONE]\n\n");
-            Ok::<Bytes, std::convert::Infallible>(Bytes::from(out))
-        }));
-
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "text/event-stream")
-        .header(header::CACHE_CONTROL, "no-cache")
-        .header("x-accel-buffering", "no")
-        .body(Body::from_stream(body_stream))
-        .unwrap()
-        .into_response()
+    sse_response(stream::unfold(text_stream, |mut s| async move {
+        let frame = s.next_frame().await?;
+        s.keepalive.sent();
+        Some((frame, s))
+    }))
 }
 
 // Streaming carries the usage handles (inflight/include_usage) and the tool
@@ -3433,20 +3758,33 @@ async fn stream_completion(
     include_usage: bool,
     tool_choice: Option<serde_json::Value>,
     tools_present: bool,
+    legacy_functions: bool,
 ) -> axum::response::Response {
     let task_id = task.task_id.clone();
     // Captured before `task` moves into `generate` below — arms the tool-call
     // scan the same way the non-streaming path does (see `tool_call_scan_text`).
     let enable_thinking = task.enable_thinking;
-    let _ = SystemTime::now();
+    let stop = StopMatcher::new(&task.sampling.stop);
 
-    let chunk_stream = match state.runner.generate_async(task).await {
+    let chunk_stream = match generate_in_window(&state, task).await {
         Ok(s) => s,
         Err(err) => {
             warn!(error = %err, "ov-stream: generate failed");
             return engine_error_response(err);
         }
     };
+    // Move the permit + in-flight guard into the engine stream, which its
+    // forwarder task owns: they are released when the forwarder ends (the
+    // stream finished, or the body dropped its receiver on a client
+    // disconnect or a stop match).
+    let chunks = Some(spawn_engine_forwarder(
+        task_id.clone(),
+        StreamWithPermit {
+            inner: chunk_stream,
+            _permit: permit,
+            _inflight: inflight,
+        },
+    ));
     // Tools present and not disabled: content streams as the splitter
     // releases it; whether the reply is a tool call is decided at the final
     // chunk, on the same text and parse as the non-streaming path.
@@ -3454,12 +3792,10 @@ async fn stream_completion(
         tools_present && tool_choice.as_ref().and_then(|v| v.as_str()) != Some("none");
     if tools_active {
         let tool_stream = ToolStream {
-            chunks: StreamWithPermit {
-                inner: chunk_stream,
-                _permit: permit,
-                _inflight: inflight,
-            },
+            chunks,
+            keepalive: KeepAlive::new(state.sse_keepalive),
             marker: state.marker_dialect.clone().map(MarkerFilter::new),
+            stop,
             splitter: ToolStreamSplitter::new(enable_thinking),
             stats: state.stats.clone(),
             completion: std::sync::atomic::AtomicU32::new(0),
@@ -3470,44 +3806,16 @@ async fn stream_completion(
             task_id,
             model,
             include_usage,
+            legacy_functions,
         };
-        let body = stream::unfold(tool_stream, |mut s| async move {
+        return sse_response(stream::unfold(tool_stream, |mut s| async move {
             let frame = s.next_frame().await?;
-            Some((Ok::<Bytes, std::convert::Infallible>(frame), s))
-        });
-        return Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "text/event-stream")
-            .header(header::CACHE_CONTROL, "no-cache")
-            .header("x-accel-buffering", "no")
-            .body(Body::from_stream(body))
-            .unwrap()
-            .into_response();
+            s.keepalive.sent();
+            Some((frame, s))
+        }));
     }
-    // Clone the counter handle for per-chunk token accounting in the
-    // formatter closure below.
-    let stats = state.stats.clone();
-    // Per-request token tallies for the OpenAI `stream_options.include_usage`
-    // final chunk (the global `stats.tokens_total` is cross-request). The
-    // `final_*` handles are read by the trailing usage frame after the body
-    // stream drains; the per-chunk closure gets the originals.
-    let usage_completion = Arc::new(std::sync::atomic::AtomicU32::new(0));
-    let usage_prompt = Arc::new(std::sync::atomic::AtomicU32::new(0));
-    let usage_finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let final_finished = usage_finished.clone();
-    let final_completion = usage_completion.clone();
-    let final_prompt = usage_prompt.clone();
-    let usage_model = model.clone();
-    let usage_task_id = task_id.clone();
-    // Move the permit + in-flight guard into the stream so they're released
-    // only when the body is dropped (client disconnect or final chunk).
-    let permit_carrier = StreamWithPermit {
-        inner: chunk_stream,
-        _permit: permit,
-        _inflight: inflight,
-    };
-    // Format each chunk as a raw SSE frame `data: <json>\n\n` and send
-    // it as a one-byte-shy-of-MTU frame via `Body::from_stream`.
+    // Each chunk becomes a raw SSE frame `data: <json>\n\n`, sent as its
+    // own body chunk via `Body::from_stream`.
     //
     // Why raw bytes instead of `axum::response::sse::Sse`:
     // `Sse::new(stream).keep_alive(KeepAlive::default())` wraps the
@@ -3519,150 +3827,57 @@ async fn stream_completion(
     // makes each chunk its own HTTP/1.1 chunked-encoding frame, which
     // Hyper writes immediately (combined with TCP_NODELAY set on the
     // accepted connection in cascadia-cli's serve loop, this lands the
-    // per-token chunk on the wire as a separate ~220 B packet).
-    let marker: Arc<std::sync::Mutex<Option<MarkerFilter>>> = Arc::new(std::sync::Mutex::new(
-        state.marker_dialect.clone().map(MarkerFilter::new),
-    ));
-    let body_stream = permit_carrier
-        .then(move |chunk| {
-            let model = model.clone();
-            let task_id = task_id.clone();
-            let stats = stats.clone();
-            let usage_completion = usage_completion.clone();
-            let usage_prompt = usage_prompt.clone();
-            let usage_finished = usage_finished.clone();
-            let marker = marker.clone();
-            async move {
-                // Publish real per-chunk counts live; authoritative-only
-                // engines reconcile their full model count at completion.
-                if chunk.is_progress() {
-                    return Ok::<Bytes, std::convert::Infallible>(Bytes::new());
-                }
-                if chunk.error.is_none() {
-                    record_stream_tokens(&chunk, &stats, &usage_completion);
-                    if chunk.is_final {
-                        usage_prompt
-                            .store(chunk.prompt_tokens.unwrap_or(0), Ordering::Relaxed);
-                        usage_finished.store(chunk.finish_reason != Some(cascadia_types::FinishReason::Cancelled), Ordering::Relaxed);
-                    }
-                }
-                // A failed task carries `error` on its final chunk. The 200
-                // headers are already on the wire by the time the body
-                // streams, so unlike the non-streaming path we cannot
-                // downgrade to a 5xx here. Surface the failure as an explicit
-                // SSE error event instead of a silent empty delta + [DONE].
-                if let Some(reason) = &chunk.error {
-                    warn!(task = %task_id, reason = %reason, "engine failed task mid-stream; emitting SSE error");
-                    let payload = serde_json::json!({
-                        "id": task_id,
-                        "object": "error",
-                        "error": { "message": reason, "type": "engine_error" },
-                    });
-                    tokio::task::yield_now().await;
-                    return Ok::<Bytes, std::convert::Infallible>(Bytes::from(format!("data: {payload}\n\n")));
-                }
-                // Custom (non-OpenAI) `n_tokens` field: how many model
-                // tokens this chunk carries. Spec-decode emits 1..=K+1
-                // tokens per chunk; downstream tok/s would be wrong if
-                // it counted chunks. Standard clients ignore unknown
-                // fields; our orchestrator reads it.
-                // Special-token framing (Inkling) → textual delimiters, same
-                // translation as the non-streaming path; withheld text (a
-                // tool call's name/JSON) surfaces on the closing marker.
-                let text = {
-                    let mut guard = marker.lock().unwrap();
-                    match guard.as_mut() {
-                        Some(f) => {
-                            let mut t = f.feed(&chunk);
-                            if chunk.is_final {
-                                t.push_str(&f.finish());
-                            }
-                            t
-                        }
-                        None => chunk.text.clone(),
-                    }
-                };
-                let payload = serde_json::json!({
-                    "id": task_id,
-                    "object": "chat.completion.chunk",
-                    "created": now_unix(),
-                    "model": model,
-                    "n_tokens": chunk.token_count(),
-                    "completion_tokens": chunk.completion_tokens,
-                    "choices": [{
-                        "index": 0,
-                        "delta": {
-                            "role": "assistant",
-                            "content": text,
-                        },
-                        "finish_reason": if chunk.is_final {
-                            Some(chunk.finish_reason.map(|f| f.as_openai_str()).unwrap_or("stop"))
-                        } else {
-                            None
-                        },
-                    }],
-                });
-                let line = format!("data: {payload}\n\n");
-                // Yield between chunks so the body-sink task can drain
-                // this frame to TCP. cascadia_runner::ChunkStream::poll_next
-                // calls engine.step() inside a parking_lot::Mutex, which
-                // blocks the tokio worker for ~80 ms per chunk without
-                // yielding. Without an explicit yield here, tokio's
-                // cooperative scheduling lets this task hog its worker
-                // for ~1 s at a time, and the per-chunk body writes
-                // accumulate in Hyper's buffer and flush as one ~3500 B
-                // burst — visible in the demo as 16 tokens at once
-                // every ~1 s. Yielding here lets the body sink run
-                // between chunks so each frame goes to TCP individually.
-                tokio::task::yield_now().await;
-                Ok::<Bytes, std::convert::Infallible>(Bytes::from(line))
-            }
-        })
-        .chain(stream::once(async move {
-            // OpenAI: when stream_options.include_usage is set, emit one final
-            // chunk with empty `choices` carrying `usage`, just before [DONE].
-            // Combined into a single HTTP frame with [DONE] (SSE events are
-            // delimited by \n\n regardless of HTTP chunk boundaries).
-            let mut out = String::new();
-            if include_usage && final_finished.load(Ordering::Relaxed) {
-                let prompt = final_prompt.load(Ordering::Relaxed);
-                let completion = final_completion.load(Ordering::Relaxed);
-                let usage = serde_json::json!({
-                    "id": usage_task_id,
-                    "object": "chat.completion.chunk",
-                    "created": now_unix(),
-                    "model": usage_model,
-                    "choices": [],
-                    "usage": {
-                        "prompt_tokens": prompt,
-                        "completion_tokens": completion,
-                        "total_tokens": prompt + completion,
-                    },
-                });
-                out.push_str(&format!("data: {usage}\n\n"));
-            }
-            out.push_str("data: [DONE]\n\n");
-            Ok::<Bytes, std::convert::Infallible>(Bytes::from(out))
-        }));
-
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "text/event-stream")
-        .header(header::CACHE_CONTROL, "no-cache")
-        .header("x-accel-buffering", "no")
-        .body(Body::from_stream(body_stream))
-        .unwrap()
-        .into_response()
+    // per-token chunk on the wire as a separate ~220 B packet). Our own
+    // keep-alive ([`KeepAlive`]) times out the engine `next()` instead.
+    //
+    // Each frame is followed by a `yield_now`: cascadia_runner's
+    // ChunkStream::poll_next calls engine.step() inside a
+    // parking_lot::Mutex, which blocks the tokio worker for ~80 ms per
+    // chunk without yielding. Without an explicit yield, tokio's
+    // cooperative scheduling lets this task hog its worker for ~1 s at a
+    // time, and the per-chunk body writes accumulate in Hyper's buffer and
+    // flush as one ~3500 B burst — visible in the demo as 16 tokens at once
+    // every ~1 s. Yielding lets the body sink run between chunks so each
+    // frame goes to TCP individually.
+    let text_stream = TextStream {
+        chunks,
+        keepalive: KeepAlive::new(state.sse_keepalive),
+        kind: TextStreamKind::Chat,
+        marker: state.marker_dialect.clone().map(MarkerFilter::new),
+        stop,
+        stats: state.stats.clone(),
+        completion: std::sync::atomic::AtomicU32::new(0),
+        held_tokens: 0,
+        prompt_tokens: 0,
+        finished: false,
+        phase: ToolStreamPhase::Streaming,
+        task_id,
+        model,
+        include_usage,
+    };
+    sse_response(stream::unfold(text_stream, |mut s| async move {
+        let frame = s.next_frame().await?;
+        s.keepalive.sent();
+        Some((frame, s))
+    }))
 }
 
 /// Wraps a [`cascadia_runner::ChunkStream`] so it carries its concurrency
 /// permit and the permit is released when the stream is dropped (which
 /// happens on client disconnect — axum drops the SSE response).
 struct StreamWithPermit {
-    inner: cascadia_runner::ChunkStream,
+    inner: WindowGuard<cascadia_runner::ChunkStream>,
     _permit: tokio::sync::OwnedSemaphorePermit,
     /// Decrements `requests_in_flight` when the stream body is dropped.
     _inflight: InFlightGuard,
+}
+
+impl StreamWithPermit {
+    /// Ends the engine stream with `reason` (see [`FinishEarly`]), then
+    /// releases the permit and the in-flight guard.
+    fn finish_early(mut self, reason: cascadia_types::FinishReason) {
+        self.inner.finish_early(reason);
+    }
 }
 
 impl Stream for StreamWithPermit {
@@ -3675,12 +3890,670 @@ impl Stream for StreamWithPermit {
     }
 }
 
+/// Ends a generation at the model's context window. Several engines do not
+/// stop there themselves, so a prompt of P tokens plus an answer of up to one
+/// window would run past it. When a token chunk makes the prompt plus the
+/// answer so far reach `window`, that chunk becomes the final one
+/// (`finish_reason: length`) and the engine stream is finished early with
+/// `length`, which cancels the task. The prompt count is the latest one any chunk carried
+/// (token-streaming engines report it on their first chunk), 0 when none
+/// did. Errors, progress markers and the engine's own final chunk pass
+/// through unchanged; with no known window, or a prompt that alone reaches
+/// it (the engine accepted it, so the window read is not its real limit),
+/// every chunk does.
+struct WindowGuard<S> {
+    /// `None` once the engine stream has been finished early.
+    inner: Option<S>,
+    window: Option<u32>,
+    prompt: Option<u32>,
+    /// Answer tokens so far, counted as [`Chunk::accumulate_tokens`] does.
+    completion: u32,
+}
+
+fn guard_window<S>(inner: S, window: Option<u32>) -> WindowGuard<S> {
+    WindowGuard {
+        inner: Some(inner),
+        window,
+        prompt: None,
+        completion: 0,
+    }
+}
+
+impl<S> Stream for WindowGuard<S>
+where
+    S: Stream<Item = cascadia_types::Chunk> + Unpin + FinishEarly,
+{
+    type Item = cascadia_types::Chunk;
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        use std::task::Poll;
+        let this = &mut *self;
+        let Some(inner) = this.inner.as_mut() else {
+            return Poll::Ready(None);
+        };
+        let Some(mut chunk) = std::task::ready!(std::pin::Pin::new(inner).poll_next(cx)) else {
+            return Poll::Ready(None);
+        };
+        let Some(window) = this.window else {
+            return Poll::Ready(Some(chunk));
+        };
+        if let Some(n) = chunk.prompt_tokens {
+            this.prompt = Some(n);
+        }
+        if chunk.error.is_some() || chunk.is_final || chunk.is_progress() {
+            return Poll::Ready(Some(chunk));
+        }
+        chunk.accumulate_tokens(&mut this.completion);
+        let prompt = this.prompt.unwrap_or(0);
+        // A prompt that alone reaches the window was taken and pre-filled by
+        // the engine, so the window read is not its real limit: the engine
+        // bounds this answer itself.
+        if prompt < window && prompt.saturating_add(this.completion) >= window {
+            chunk.is_final = true;
+            chunk.finish_reason = Some(cascadia_types::FinishReason::Length);
+            chunk.prompt_tokens = this.prompt;
+            // The consumers add this chunk's own count to theirs.
+            chunk.completion_tokens = None;
+            this.finish_early(cascadia_types::FinishReason::Length);
+        }
+        Poll::Ready(Some(chunk))
+    }
+}
+
+/// An engine stream the API can end itself once it has the whole answer: a
+/// context-window cut (`length`) or a stop match (`stop`). Unlike a plain
+/// drop, which is a client going away, this books the outcome like an
+/// engine final with `reason`; it still cancels the engine task and frees
+/// everything a drop frees.
+trait FinishEarly {
+    fn finish_early(self, reason: cascadia_types::FinishReason);
+}
+
+impl FinishEarly for cascadia_runner::ChunkStream {
+    fn finish_early(self, reason: cascadia_types::FinishReason) {
+        cascadia_runner::ChunkStream::finish_early(self, reason);
+    }
+}
+
+impl<S: FinishEarly> WindowGuard<S> {
+    /// Ends the engine stream with `reason` (see [`FinishEarly`]); nothing
+    /// once it has ended.
+    fn finish_early(&mut self, reason: cascadia_types::FinishReason) {
+        if let Some(inner) = self.inner.take() {
+            inner.finish_early(reason);
+        }
+    }
+}
+
+/// Starts `task` with its stream ended at the model's context window (see
+/// [`WindowGuard`]). Every generation path goes through here.
+async fn generate_in_window(
+    state: &AppState,
+    task: GenerationTask,
+) -> Result<WindowGuard<cascadia_runner::ChunkStream>, cascadia_engine::EngineError> {
+    let window = state.generation_defaults.context_window;
+    let stream = state.runner.generate_async(task).await?;
+    Ok(guard_window(stream, window))
+}
+
+/// Finds `stop` sequences in generated text as it arrives, so the
+/// API can end a generation at the match instead of trimming a whole window
+/// of output afterwards. Pushed text comes back once it can no longer be the
+/// start of a stop sequence: only a tail that is a prefix of some stop is
+/// held, so without a match nothing is delayed.
+///
+/// The cut is at the first stop to complete; of several completing on the
+/// same byte, the one that starts earliest. Stop strings are client input (up
+/// to [`MAX_STOP_BYTES`]), so the work is linear: each stop is a KMP automaton
+/// fed byte by byte (O(stops) per byte, amortized), and the held tail is an
+/// offset into a buffer compacted as it is released, never rescanned.
+#[derive(Debug, Default)]
+struct StopMatcher {
+    stops: Vec<StopAutomaton>,
+    /// `buf[start..]` is the text not yet released.
+    buf: String,
+    start: usize,
+    stopped: bool,
+}
+
+/// One stop string as a Knuth-Morris-Pratt automaton over its bytes.
+#[derive(Debug)]
+struct StopAutomaton {
+    pattern: Vec<u8>,
+    /// `fail[i]`: length of the longest proper prefix of `pattern[..=i]`
+    /// that is also its suffix.
+    fail: Vec<usize>,
+    /// Bytes of `pattern` matched by the end of the text seen so far.
+    matched: usize,
+}
+
+impl StopAutomaton {
+    fn new(stop: &str) -> Self {
+        let pattern = stop.as_bytes().to_vec();
+        let mut fail = vec![0; pattern.len()];
+        let mut k = 0;
+        for i in 1..pattern.len() {
+            while k > 0 && pattern[i] != pattern[k] {
+                k = fail[k - 1];
+            }
+            if pattern[i] == pattern[k] {
+                k += 1;
+            }
+            fail[i] = k;
+        }
+        Self {
+            pattern,
+            fail,
+            matched: 0,
+        }
+    }
+
+    /// Advances by one byte; true when the whole pattern has just matched.
+    fn step(&mut self, b: u8) -> bool {
+        while self.matched > 0 && self.pattern[self.matched] != b {
+            self.matched = self.fail[self.matched - 1];
+        }
+        if self.pattern[self.matched] == b {
+            self.matched += 1;
+        }
+        if self.matched == self.pattern.len() {
+            self.matched = self.fail[self.matched - 1];
+            return true;
+        }
+        false
+    }
+}
+
+impl StopMatcher {
+    /// Empty stop strings match nothing and are dropped.
+    fn new(stops: &[String]) -> Self {
+        Self {
+            stops: stops
+                .iter()
+                .filter(|s| !s.is_empty())
+                .map(|s| StopAutomaton::new(s))
+                .collect(),
+            ..Self::default()
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        !self.stops.is_empty()
+    }
+
+    /// A stop sequence matched: the text before it has been released and
+    /// every later push returns nothing.
+    fn stopped(&self) -> bool {
+        self.stopped
+    }
+
+    /// Adds `text`; returns what can be released now. On a match that is the
+    /// text up to the match, and [`stopped`](Self::stopped) turns true.
+    fn push(&mut self, text: &str) -> String {
+        if self.stopped {
+            return String::new();
+        }
+        if self.stops.is_empty() {
+            return text.to_owned();
+        }
+        let base = self.buf.len();
+        self.buf.push_str(text);
+        for (j, &b) in text.as_bytes().iter().enumerate() {
+            let end = base + j + 1;
+            let mut cut: Option<usize> = None;
+            for stop in &mut self.stops {
+                if stop.step(b) {
+                    let at = end - stop.pattern.len();
+                    cut = Some(cut.map_or(at, |c| c.min(at)));
+                }
+            }
+            if let Some(cut) = cut {
+                // `cut` starts a stop string, so it is a char boundary.
+                self.stopped = true;
+                let out = self.buf[self.start..cut].to_owned();
+                self.buf = String::new();
+                self.start = 0;
+                return out;
+            }
+        }
+        // Hold the longest partial match: the bytes that may begin a stop.
+        // They equal a stop's prefix, so they start on a char boundary.
+        let hold = self.stops.iter().map(|s| s.matched).max().unwrap_or(0);
+        let mut keep = self.buf.len() - hold;
+        while !self.buf.is_char_boundary(keep) {
+            keep -= 1;
+        }
+        let keep = keep.max(self.start);
+        let out = self.buf[self.start..keep].to_owned();
+        self.start = keep;
+        // Compact once the released prefix outgrows the held tail, so each
+        // byte is moved O(1) times overall.
+        if self.start > self.buf.len() - self.start {
+            self.buf.drain(..self.start);
+            self.start = 0;
+        }
+        out
+    }
+
+    /// Releases whatever is held (the generation ended without a match).
+    fn finish(&mut self) -> String {
+        let out = self.buf[self.start..].to_owned();
+        self.buf = String::new();
+        self.start = 0;
+        out
+    }
+}
+
+/// What a stream got while waiting on the engine. Matched as soon as it is
+/// returned, once per chunk, so the chunk stays inline: boxing it would add an
+/// allocation per token to keep a short-lived value small.
+#[allow(clippy::large_enum_variant)]
+enum StreamNext {
+    Chunk(Option<cascadia_types::Chunk>),
+    /// Nothing was sent for the keep-alive interval: send the comment.
+    Idle,
+}
+
+/// Idle timer of an SSE stream (see [`SSE_KEEPALIVE_INTERVAL`]). The timeout
+/// wraps the engine stream's `next()`, which is cancel-safe; axum's
+/// `KeepAlive` is not used for the batching reason noted in
+/// [`stream_completion`].
+struct KeepAlive {
+    interval: Duration,
+    last_sent: tokio::time::Instant,
+}
+
+impl KeepAlive {
+    fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            last_sent: tokio::time::Instant::now(),
+        }
+    }
+
+    /// Something was just sent.
+    fn sent(&mut self) {
+        self.last_sent = tokio::time::Instant::now();
+    }
+
+    /// The next engine chunk, or [`StreamNext::Idle`] once the interval
+    /// passes with nothing sent. `None` chunks (no stream) end the body.
+    async fn next(&mut self, chunks: Option<&mut EngineChunks>) -> StreamNext {
+        let Some(chunks) = chunks else {
+            return StreamNext::Chunk(None);
+        };
+        let deadline = self.last_sent + self.interval;
+        // Checked first: an engine that keeps returning chunks that send
+        // nothing (progress markers, held text) never lets the timeout fire.
+        if tokio::time::Instant::now() >= deadline {
+            self.sent();
+            return StreamNext::Idle;
+        }
+        match tokio::time::timeout_at(deadline, chunks.recv()).await {
+            Ok(chunk) => StreamNext::Chunk(chunk),
+            Err(_) => {
+                self.sent();
+                StreamNext::Idle
+            }
+        }
+    }
+}
+
+/// The receiving end of an engine stream run by [`spawn_engine_forwarder`].
+/// Dropping it ends the engine stream as a client cancel;
+/// [`EngineChunks::finish_early`] ends it with a reason instead.
+struct EngineChunks {
+    rx: tokio::sync::mpsc::Receiver<cascadia_types::Chunk>,
+    /// Set before `rx` drops when the body ended the answer itself; the
+    /// forwarder reads it once the channel closes.
+    early: Arc<std::sync::OnceLock<cascadia_types::FinishReason>>,
+}
+
+impl EngineChunks {
+    async fn recv(&mut self) -> Option<cascadia_types::Chunk> {
+        self.rx.recv().await
+    }
+
+    /// The body has the whole answer (a stop match): the forwarder ends the
+    /// engine stream with `reason` rather than as a client cancel.
+    fn finish_early(self, reason: cascadia_types::FinishReason) {
+        let _ = self.early.set(reason);
+    }
+}
+
+/// Chunks the forwarder may hold ahead of the SSE body. One keeps the
+/// engine paced by the body as before (it can be at most a chunk or two
+/// ahead), so a stop match or a disconnect still stops it within a step.
+const FORWARD_BUFFER: usize = 1;
+
+/// Drives `chunks` on its own task and forwards each chunk into a bounded
+/// channel. `ChunkStream::poll_next` runs `engine.step()` inline, so a long
+/// one-shot step blocks whichever task polls it; polled here, it blocks this
+/// task's worker, and the SSE body, reading the channel on another worker,
+/// still sends keep-alive comments.
+///
+/// Disconnect and cancel are unchanged: dropping the receiver (the body
+/// dropped on a client disconnect) ends the forwarder at its next poll,
+/// which drops the engine stream — that cancels the task and releases the
+/// permit and in-flight guard, as dropping the body did. A receiver ended
+/// with [`EngineChunks::finish_early`] (a stop match) finishes the engine
+/// stream with that reason instead, which cancels and releases the same
+/// way. A step already running cannot be interrupted either way.
+///
+/// A panic inside `step()` is caught here and forwarded as an error chunk,
+/// so the client sees an SSE error event rather than a clean `[DONE]` after
+/// partial text; the engine stream is dropped (cancel, permit, in-flight
+/// guard) as on every other exit.
+fn spawn_engine_forwarder(
+    task_id: cascadia_types::TaskId,
+    mut chunks: StreamWithPermit,
+) -> EngineChunks {
+    use futures::FutureExt;
+    let (tx, rx) = tokio::sync::mpsc::channel(FORWARD_BUFFER);
+    let early = Arc::new(std::sync::OnceLock::new());
+    let finished = early.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                () = tx.closed() => break,
+                chunk = std::panic::AssertUnwindSafe(chunks.next()).catch_unwind() => match chunk {
+                    Ok(Some(chunk)) => {
+                        if tx.send(chunk).await.is_err() {
+                            break;
+                        }
+                        // The woken body sits in this worker's LIFO slot; step
+                        // the engine again (which may block for a whole step)
+                        // only after it has run, or the chunk and any
+                        // keep-alive go out a step late.
+                        tokio::task::yield_now().await;
+                    }
+                    Ok(None) => break,
+                    Err(panic) => {
+                        let what = panic
+                            .downcast_ref::<&str>()
+                            .map(|s| (*s).to_owned())
+                            .or_else(|| panic.downcast_ref::<String>().cloned())
+                            .unwrap_or_else(|| "unknown panic".into());
+                        warn!(task = %task_id, panic = %what, "engine step panicked mid-stream");
+                        let _ = tx
+                            .send(cascadia_types::Chunk::error(
+                                task_id.clone(),
+                                format!("engine panicked: {what}"),
+                            ))
+                            .await;
+                        break;
+                    }
+                },
+            }
+        }
+        match finished.get() {
+            Some(&reason) => chunks.finish_early(reason),
+            None => drop(chunks),
+        }
+    });
+    EngineChunks { rx, early }
+}
+
+/// The OpenAI `include_usage` frame (successful completions only) + `[DONE]`.
+fn usage_tail(task_id: &str, model: &str, object: &str, usage: Option<(u32, u32)>) -> Bytes {
+    let mut out = String::new();
+    if let Some((prompt, completion)) = usage {
+        let usage = serde_json::json!({
+            "id": task_id,
+            "object": object,
+            "created": now_unix(),
+            "model": model,
+            "choices": [],
+            "usage": {
+                "prompt_tokens": prompt,
+                "completion_tokens": completion,
+                "total_tokens": prompt + completion,
+            },
+        });
+        out.push_str(&format!("data: {usage}\n\n"));
+    }
+    out.push_str("data: [DONE]\n\n");
+    Bytes::from(out)
+}
+
+/// SSE `data:` frame for an engine error. The 200 headers are already on the
+/// wire, so the failure travels as an explicit error event.
+fn error_frame(task_id: &str, reason: &str) -> Bytes {
+    let payload = serde_json::json!({
+        "id": task_id,
+        "object": "error",
+        "error": { "message": reason, "type": "engine_error" },
+    });
+    Bytes::from(format!("data: {payload}\n\n"))
+}
+
+/// Which wire shape a [`TextStream`] sends.
+enum TextStreamKind {
+    /// `chat.completion.chunk` deltas (`/v1/chat/completions` without tools).
+    Chat,
+    /// `text_completion` chunks (`/v1/completions`); `echo` is prepended to
+    /// the first frame, once.
+    Completion { echo: Option<String> },
+}
+
+/// Body state of a plain (no tools) chat stream or a `/v1/completions`
+/// stream: one frame per engine chunk, `stop` applied as the text arrives,
+/// keep-alive comments while idle. Owns the permit + in-flight guard through
+/// `chunks`; dropping `chunks` (client disconnect) or finishing it early (a
+/// stop match) releases both and cancels the engine task.
+struct TextStream {
+    chunks: Option<EngineChunks>,
+    keepalive: KeepAlive,
+    kind: TextStreamKind,
+    marker: Option<MarkerFilter>,
+    stop: StopMatcher,
+    stats: Arc<ApiStats>,
+    completion: std::sync::atomic::AtomicU32,
+    /// Model tokens whose text the stop matcher still holds.
+    held_tokens: u32,
+    prompt_tokens: u32,
+    /// Completed normally (not failed, not cancelled): gates the usage frame.
+    finished: bool,
+    phase: ToolStreamPhase,
+    task_id: String,
+    model: String,
+    include_usage: bool,
+}
+
+impl TextStream {
+    /// Next SSE frame; `None` once `[DONE]` has been sent.
+    async fn next_frame(&mut self) -> Option<Bytes> {
+        loop {
+            match self.phase {
+                ToolStreamPhase::Streaming => {}
+                ToolStreamPhase::Tail => {
+                    self.phase = ToolStreamPhase::Done;
+                    return Some(self.tail());
+                }
+                ToolStreamPhase::Done => return None,
+            }
+            let chunk = match self.keepalive.next(self.chunks.as_mut()).await {
+                StreamNext::Idle => {
+                    return Some(Bytes::from_static(SSE_KEEPALIVE_COMMENT.as_bytes()))
+                }
+                StreamNext::Chunk(Some(chunk)) => chunk,
+                // Ended without a final chunk (cancelled): no usage. Text
+                // the stop matcher held never matched, so it goes out first
+                // (as the tools stream settles what it holds).
+                StreamNext::Chunk(None) => {
+                    self.phase = ToolStreamPhase::Done;
+                    let rest = self.stop.finish();
+                    if rest.is_empty() {
+                        return Some(self.tail());
+                    }
+                    let n_tokens = std::mem::take(&mut self.held_tokens);
+                    let mut out = self.frame(rest, n_tokens, None, None).into_bytes();
+                    out.extend_from_slice(&self.tail());
+                    return Some(Bytes::from(out));
+                }
+            };
+            // A progress marker (a long prompt still going down the
+            // pipeline): nothing to send, nothing to count. Yield so a run of
+            // them cannot hold this worker.
+            if chunk.is_progress() {
+                tokio::task::yield_now().await;
+                continue;
+            }
+            if let Some(reason) = &chunk.error {
+                warn!(task = %self.task_id, reason = %reason, "engine failed task mid-stream; emitting SSE error");
+                // Terminal: only `[DONE]` follows (no held text, no usage).
+                self.chunks = None;
+                self.phase = ToolStreamPhase::Tail;
+                tokio::task::yield_now().await;
+                return Some(error_frame(&self.task_id, reason));
+            }
+            record_stream_tokens(&chunk, &self.stats, &self.completion);
+            // Latest count from any chunk, before the stop check.
+            if let Some(n) = chunk.prompt_tokens {
+                self.prompt_tokens = n;
+            }
+            if chunk.is_final {
+                self.finished =
+                    chunk.finish_reason != Some(cascadia_types::FinishReason::Cancelled);
+            }
+            // Special-token framing (Inkling) → textual delimiters, same
+            // translation as the non-streaming path.
+            let text = match self.marker.as_mut() {
+                Some(f) => {
+                    let mut t = f.feed(&chunk);
+                    if chunk.is_final {
+                        t.push_str(&f.finish());
+                    }
+                    t
+                }
+                None => chunk.text.clone(),
+            };
+            let mut released = self.stop.push(&text);
+            let n_tokens = std::mem::take(&mut self.held_tokens) + chunk.token_count();
+            let finish = if self.stop.stopped() {
+                // Cut at the match: end the choice here and finish the
+                // engine stream with `stop`, which cancels the task.
+                self.finished = true;
+                if let Some(chunks) = self.chunks.take() {
+                    chunks.finish_early(cascadia_types::FinishReason::Stop);
+                }
+                self.phase = ToolStreamPhase::Tail;
+                Some("stop")
+            } else if chunk.is_final {
+                released.push_str(&self.stop.finish());
+                self.phase = ToolStreamPhase::Tail;
+                Some(
+                    chunk
+                        .finish_reason
+                        .map(|f| f.as_openai_str())
+                        .unwrap_or("stop"),
+                )
+            } else {
+                None
+            };
+            if finish.is_none() && self.stop.is_active() && released.is_empty() {
+                // All of it may begin a stop sequence: hold it (and its
+                // token count) for the next frame.
+                self.held_tokens = n_tokens;
+                continue;
+            }
+            // A stop cut ends the stream here, so the engine's final count
+            // never arrives: report the tokens received so far, the number
+            // `usage` reports.
+            let completion_tokens = if self.stop.stopped() {
+                Some(self.completion.load(Ordering::Relaxed))
+            } else {
+                chunk.completion_tokens
+            };
+            let frame = self.frame(released, n_tokens, completion_tokens, finish);
+            // Yield between chunks so the body-sink task can drain this
+            // frame to TCP (see the note in `stream_completion`).
+            tokio::task::yield_now().await;
+            return Some(Bytes::from(frame));
+        }
+    }
+
+    fn frame(
+        &mut self,
+        mut text: String,
+        n_tokens: u32,
+        completion_tokens: Option<u32>,
+        finish_reason: Option<&str>,
+    ) -> String {
+        match &mut self.kind {
+            TextStreamKind::Chat => content_frame(
+                &self.task_id,
+                &self.model,
+                &text,
+                n_tokens,
+                completion_tokens,
+                finish_reason,
+            ),
+            TextStreamKind::Completion { echo } => {
+                if let Some(prefix) = echo.take() {
+                    text.insert_str(0, &prefix);
+                }
+                let payload = serde_json::json!({
+                    "id": self.task_id,
+                    "object": "text_completion",
+                    "created": now_unix(),
+                    "model": self.model,
+                    "n_tokens": n_tokens,
+                    "completion_tokens": completion_tokens,
+                    "choices": [{
+                        "index": 0,
+                        "text": text,
+                        "finish_reason": finish_reason,
+                    }],
+                });
+                format!("data: {payload}\n\n")
+            }
+        }
+    }
+
+    fn tail(&self) -> Bytes {
+        let object = match self.kind {
+            TextStreamKind::Chat => "chat.completion.chunk",
+            TextStreamKind::Completion { .. } => "text_completion",
+        };
+        let usage = (self.include_usage && self.finished)
+            .then(|| (self.prompt_tokens, self.completion.load(Ordering::Relaxed)));
+        usage_tail(&self.task_id, &self.model, object, usage)
+    }
+}
+
+/// The SSE response around a stream body. Raw `Body::from_stream`, not
+/// axum's `Sse`: see the batching note in [`stream_completion`].
+fn sse_response<S>(body: S) -> axum::response::Response
+where
+    S: Stream<Item = Bytes> + Send + 'static,
+{
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .header("x-accel-buffering", "no")
+        .body(Body::from_stream(
+            body.map(Ok::<Bytes, std::convert::Infallible>),
+        ))
+        .unwrap()
+        .into_response()
+}
+
 /// Body state of a tools-active chat stream. Owns the permit + in-flight
 /// guard through `chunks`, so dropping the body (client disconnect) releases
 /// both and cancels the engine task, exactly like the plain stream.
 struct ToolStream {
-    chunks: StreamWithPermit,
+    /// `None` once a stop match has dropped (and so cancelled) the task.
+    chunks: Option<EngineChunks>,
+    keepalive: KeepAlive,
     marker: Option<MarkerFilter>,
+    /// Applied before the splitter, as the non-streaming path trims before
+    /// parsing.
+    stop: StopMatcher,
     splitter: ToolStreamSplitter,
     stats: Arc<ApiStats>,
     completion: std::sync::atomic::AtomicU32,
@@ -3694,6 +4567,8 @@ struct ToolStream {
     task_id: String,
     model: String,
     include_usage: bool,
+    /// Answer a `functions` request: `delta.function_call`.
+    legacy_functions: bool,
 }
 
 enum ToolStreamPhase {
@@ -3715,14 +4590,22 @@ impl ToolStream {
                 }
                 ToolStreamPhase::Done => return None,
             }
-            let Some(chunk) = self.chunks.next().await else {
-                // Ended without a final chunk (cancelled): settle what is
-                // held instead of dropping it.
-                self.phase = ToolStreamPhase::Tail;
-                return Some(self.close_choice("", None, "stop"));
+            let chunk = match self.keepalive.next(self.chunks.as_mut()).await {
+                StreamNext::Idle => {
+                    return Some(Bytes::from_static(SSE_KEEPALIVE_COMMENT.as_bytes()))
+                }
+                StreamNext::Chunk(Some(chunk)) => chunk,
+                StreamNext::Chunk(None) => {
+                    // Ended without a final chunk (cancelled): settle what
+                    // is held instead of dropping it.
+                    self.phase = ToolStreamPhase::Tail;
+                    let rest = self.stop.finish();
+                    return Some(self.close_choice(&rest, None, "stop"));
+                }
             };
             // Progress chunks carry nothing to send or count.
             if chunk.is_progress() {
+                tokio::task::yield_now().await;
                 continue;
             }
             // The 200 headers are already on the wire: surface the failure
@@ -3730,16 +4613,15 @@ impl ToolStream {
             if let Some(reason) = &chunk.error {
                 warn!(task = %self.task_id, reason = %reason, "engine failed tool task mid-stream; SSE error");
                 self.phase = ToolStreamPhase::Tail;
-                let payload = serde_json::json!({
-                    "id": self.task_id,
-                    "object": "error",
-                    "error": { "message": reason, "type": "engine_error" },
-                });
                 tokio::task::yield_now().await;
-                return Some(Bytes::from(format!("data: {payload}\n\n")));
+                return Some(error_frame(&self.task_id, reason));
             }
             record_stream_tokens(&chunk, &self.stats, &self.completion);
             self.held_tokens += chunk.token_count();
+            // Latest count from any chunk, before the stop check.
+            if let Some(n) = chunk.prompt_tokens {
+                self.prompt_tokens = n;
+            }
             let translated = self.marker.as_mut().map(|f| {
                 let mut t = f.feed(&chunk);
                 if chunk.is_final {
@@ -3747,9 +4629,21 @@ impl ToolStream {
                 }
                 t
             });
-            let text = translated.as_deref().unwrap_or(&chunk.text);
-            let frame = if chunk.is_final {
-                self.prompt_tokens = chunk.prompt_tokens.unwrap_or(0);
+            let mut text = self.stop.push(translated.as_deref().unwrap_or(&chunk.text));
+            let frame = if self.stop.stopped() {
+                // Cut at the match: close the choice on what came before it
+                // and finish the engine stream with `stop`, which cancels
+                // the task.
+                self.finished = true;
+                if let Some(chunks) = self.chunks.take() {
+                    chunks.finish_early(cascadia_types::FinishReason::Stop);
+                }
+                self.phase = ToolStreamPhase::Tail;
+                // The tokens received so far, as `usage` reports them.
+                let completion = self.completion.load(Ordering::Relaxed);
+                Some(self.close_choice(&text, Some(completion), "stop"))
+            } else if chunk.is_final {
+                text.push_str(&self.stop.finish());
                 self.finished =
                     chunk.finish_reason != Some(cascadia_types::FinishReason::Cancelled);
                 self.phase = ToolStreamPhase::Tail;
@@ -3757,9 +4651,9 @@ impl ToolStream {
                     .finish_reason
                     .map(|f| f.as_openai_str())
                     .unwrap_or("stop");
-                Some(self.close_choice(text, chunk.completion_tokens, reason))
+                Some(self.close_choice(&text, chunk.completion_tokens, reason))
             } else {
-                let content = self.splitter.feed(text);
+                let content = self.splitter.feed(&text);
                 if content.is_empty() {
                     None
                 } else {
@@ -3785,7 +4679,10 @@ impl ToolStream {
 
     /// Close the choice: the rest as content with the engine's
     /// finish_reason, or the still-releasable content, one indexed
-    /// tool_calls delta, and a `tool_calls` finish.
+    /// tool_calls delta, and a `tool_calls` finish — for a `functions`
+    /// request, one `function_call` delta (the first call) and a
+    /// `function_call` finish instead. A `length` finish stays `length`,
+    /// after the calls that came out whole.
     fn close_choice(
         &mut self,
         text: &str,
@@ -3794,6 +4691,7 @@ impl ToolStream {
     ) -> Bytes {
         let n_tokens = std::mem::take(&mut self.held_tokens);
         let (task_id, model) = (&self.task_id, &self.model);
+        let legacy = self.legacy_functions;
         let out = match self.splitter.finish(text) {
             ToolStreamEnd::Content(content) => content_frame(
                 task_id,
@@ -3810,28 +4708,47 @@ impl ToolStream {
                 if !content.is_empty() {
                     out.push_str(&content_frame(task_id, model, content, 0, None, None));
                 }
-                let tool_calls: Vec<serde_json::Value> = calls
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, c)| {
-                        serde_json::json!({
-                            "index": i, "id": c.id, "type": c.r#type,
-                            "function": { "name": c.function.name, "arguments": c.function.arguments },
+                let (call_delta, call_finish) = if legacy {
+                    let first = calls.into_iter().next().map(|c| c.function);
+                    (
+                        serde_json::json!({ "role": "assistant", "function_call": first }),
+                        "function_call",
+                    )
+                } else {
+                    let tool_calls: Vec<serde_json::Value> = calls
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, c)| {
+                            serde_json::json!({
+                                "index": i, "id": c.id, "type": c.r#type,
+                                "function": { "name": c.function.name, "arguments": c.function.arguments },
+                            })
                         })
-                    })
-                    .collect();
+                        .collect();
+                    (
+                        serde_json::json!({ "role": "assistant", "tool_calls": tool_calls }),
+                        "tool_calls",
+                    )
+                };
                 let delta = serde_json::json!({
                     "id": task_id, "object": "chat.completion.chunk",
                     "created": now_unix(), "model": model,
                     "n_tokens": n_tokens, "completion_tokens": completion_tokens,
                     "choices": [{ "index": 0,
-                        "delta": { "role": "assistant", "tool_calls": tool_calls },
+                        "delta": call_delta,
                         "finish_reason": serde_json::Value::Null }],
                 });
+                // A generation cut at its limit keeps `length`, with the
+                // calls that came out whole above.
+                let finish_reason = if finish_reason == "length" {
+                    finish_reason
+                } else {
+                    call_finish
+                };
                 let finish = serde_json::json!({
                     "id": task_id, "object": "chat.completion.chunk",
                     "created": now_unix(), "model": model,
-                    "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }],
+                    "choices": [{ "index": 0, "delta": {}, "finish_reason": finish_reason }],
                 });
                 out.push_str(&format!("data: {delta}\n\ndata: {finish}\n\n"));
                 out
@@ -3842,22 +4759,9 @@ impl ToolStream {
 
     /// OpenAI `include_usage` frame (successful completions only) + `[DONE]`.
     fn tail(&self) -> Bytes {
-        let mut out = String::new();
-        if self.include_usage && self.finished {
-            let completion = self.completion.load(Ordering::Relaxed);
-            let usage = serde_json::json!({
-                "id": self.task_id, "object": "chat.completion.chunk",
-                "created": now_unix(), "model": self.model, "choices": [],
-                "usage": {
-                    "prompt_tokens": self.prompt_tokens,
-                    "completion_tokens": completion,
-                    "total_tokens": self.prompt_tokens + completion,
-                },
-            });
-            out.push_str(&format!("data: {usage}\n\n"));
-        }
-        out.push_str("data: [DONE]\n\n");
-        Bytes::from(out)
+        let usage = (self.include_usage && self.finished)
+            .then(|| (self.prompt_tokens, self.completion.load(Ordering::Relaxed)));
+        usage_tail(&self.task_id, &self.model, "chat.completion.chunk", usage)
     }
 }
 
@@ -6841,7 +7745,16 @@ mod tests {
     /// render tool definitions, and the API refuses rather than answering as
     /// though none were sent.
     async fn make_tool_app() -> Router {
-        let mut runner = Runner::new(Box::new(MockBuilder::new()));
+        make_template_app(
+            "{% if tools %}{{ tools | tojson }}{% endif %}\
+             {% for m in messages %}{{ m.role }}: {{ m.content }}\n{% endfor %}",
+        )
+        .await
+    }
+
+    /// A mock router whose model carries chat template `template`.
+    async fn make_template_app(template: &str) -> Router {
+        let runner = Runner::new(Box::new(MockBuilder::new()));
         runner
             .start(
                 PeerLayout::single_stage(),
@@ -6851,11 +7764,7 @@ mod tests {
             .unwrap();
         let cfg = Config {
             chat_template: ChatTemplateConfig {
-                template: Some(
-                    "{% if tools %}{{ tools | tojson }}{% endif %}\
-                     {% for m in messages %}{{ m.role }}: {{ m.content }}\n{% endfor %}"
-                        .into(),
-                ),
+                template: Some(template.into()),
                 bos_token: None,
                 eos_token: None,
             },
@@ -7267,6 +8176,195 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(v["choices"][0]["finish_reason"], "length");
+    }
+
+    /// Posts a 5-word chat prompt with the given limit fields and asserts the
+    /// mock stopped at `expected` tokens for `finish_reason`, with a body that
+    /// matches the spec.
+    async fn assert_chat_limit(limits: serde_json::Value, expected: u64, finish: &str) {
+        let mut payload = serde_json::json!({
+            "model": "mock-model",
+            "messages": [{"role": "user", "content": "alpha bravo charlie delta echo"}],
+        });
+        payload
+            .as_object_mut()
+            .unwrap()
+            .extend(limits.as_object().unwrap().clone());
+        let (status, v) = post_chat(make_app().await, payload).await;
+        assert_eq!(status, StatusCode::OK, "{limits}: {v}");
+        assert_eq!(v["usage"]["completion_tokens"], expected, "{limits}: {v}");
+        assert_eq!(v["choices"][0]["finish_reason"], finish, "{limits}: {v}");
+        crate::spec_schema::assert_spec("CreateChatCompletionResponse", &v);
+    }
+
+    #[tokio::test]
+    async fn max_completion_tokens_limits_chat_completion() {
+        assert_chat_limit(serde_json::json!({"max_completion_tokens": 2}), 2, "length").await;
+    }
+
+    #[tokio::test]
+    async fn max_tokens_still_limits_chat_completion() {
+        assert_chat_limit(serde_json::json!({"max_tokens": 2}), 2, "length").await;
+    }
+
+    #[tokio::test]
+    async fn max_completion_tokens_wins_over_max_tokens() {
+        // The current field beats the deprecated one.
+        assert_chat_limit(
+            serde_json::json!({"max_tokens": 4, "max_completion_tokens": 2}),
+            2,
+            "length",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn null_token_limits_mean_unset() {
+        // `null` is the same as omitting the field.
+        assert_chat_limit(
+            serde_json::json!({"max_tokens": 2, "max_completion_tokens": null}),
+            2,
+            "length",
+        )
+        .await;
+        assert_chat_limit(
+            serde_json::json!({"max_tokens": null, "max_completion_tokens": 2}),
+            2,
+            "length",
+        )
+        .await;
+        // Both unset: the 5-word echo finishes well under the fallback limit.
+        assert_chat_limit(
+            serde_json::json!({"max_tokens": null, "max_completion_tokens": null}),
+            5,
+            "stop",
+        )
+        .await;
+    }
+
+    #[test]
+    fn requested_max_tokens_prefers_max_completion_tokens() {
+        let limit = |extra| chat_request(extra).requested_max_tokens();
+        assert_eq!(limit(serde_json::json!({})), None);
+        assert_eq!(limit(serde_json::json!({"max_tokens": 4})), Some(4));
+        assert_eq!(
+            limit(serde_json::json!({"max_completion_tokens": 2})),
+            Some(2)
+        );
+        assert_eq!(
+            limit(serde_json::json!({"max_tokens": 4, "max_completion_tokens": 2})),
+            Some(2)
+        );
+    }
+
+    #[tokio::test]
+    async fn streaming_honours_max_completion_tokens() {
+        let response = make_app()
+            .await
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "model": "mock-model",
+                            "messages": [{"role": "user", "content": "alpha bravo charlie delta echo"}],
+                            "max_completion_tokens": 2,
+                            "stream": true,
+                            "stream_options": {"include_usage": true},
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 65536).await.unwrap();
+        let text = String::from_utf8_lossy(&body);
+        let events = sse_events(&text);
+        let content_frames = events
+            .iter()
+            .filter(|e| {
+                e["choices"][0]["delta"]["content"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty())
+            })
+            .count();
+        assert_eq!(content_frames, 2, "{text}");
+        let usage = events
+            .iter()
+            .find(|e| e["usage"].is_object())
+            .expect("usage frame");
+        assert_eq!(usage["usage"]["completion_tokens"], 2, "{text}");
+        let finish = events
+            .iter()
+            .find_map(|e| e["choices"][0]["finish_reason"].as_str())
+            .expect("finish_reason frame");
+        assert_eq!(finish, "length", "{text}");
+    }
+
+    // Response bodies must match the pinned OpenAI spec (see spec_schema.rs).
+
+    #[tokio::test]
+    async fn chat_completion_response_matches_openai_spec() {
+        let (status, v) = post_chat(
+            make_app().await,
+            serde_json::json!({
+                "model": "mock-model",
+                "messages": [{"role": "user", "content": "alpha bravo charlie"}],
+                "max_tokens": 2,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        crate::spec_schema::assert_spec("CreateChatCompletionResponse", &v);
+    }
+
+    #[tokio::test]
+    async fn completion_response_matches_openai_spec() {
+        let response = make_app()
+            .await
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "model": "mock-model",
+                            "prompt": "alpha bravo charlie",
+                            "max_tokens": 2,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 16384).await.unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        crate::spec_schema::assert_spec("CreateCompletionResponse", &v);
+    }
+
+    #[tokio::test]
+    async fn list_models_response_matches_openai_spec() {
+        let response = make_app()
+            .await
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/models")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        crate::spec_schema::assert_spec("ListModelsResponse", &v);
     }
 
     #[tokio::test]
@@ -7857,6 +8955,7 @@ mod tests {
             role: "assistant",
             content: Some("hi".into()),
             tool_calls: None,
+            function_call: None,
         };
         let v = serde_json::to_value(&msg).unwrap();
         assert_eq!(v["content"], "hi");
@@ -10591,25 +11690,3104 @@ level={{ effort_map[eff] }}";
             r#"{"model":"qwen","messages":[{"role":"user","content":"hi"}],"max_completion_tokens":1024}"#,
         )
         .expect("ChatCompletionRequest accepts max_completion_tokens");
-        assert_eq!(chat.effective_max_tokens(), 1024);
+        assert_eq!(chat.requested_max_tokens(), Some(1024));
 
         // 2. Both max_tokens and max_completion_tokens present (OpenAI precedence)
         let both: ChatCompletionRequest = serde_json::from_str(
             r#"{"model":"qwen","messages":[{"role":"user","content":"hi"}],"max_tokens":128,"max_completion_tokens":2048}"#,
         )
         .expect("ChatCompletionRequest accepts both max_tokens and max_completion_tokens");
-        assert_eq!(both.effective_max_tokens(), 2048);
+        assert_eq!(both.requested_max_tokens(), Some(2048));
 
         // 3. Explicit null max_completion_tokens falls back to max_tokens
         let null_val: ChatCompletionRequest = serde_json::from_str(
             r#"{"model":"qwen","messages":[{"role":"user","content":"hi"}],"max_tokens":300,"max_completion_tokens":null}"#,
         )
         .expect("ChatCompletionRequest accepts null max_completion_tokens");
-        assert_eq!(null_val.effective_max_tokens(), 300);
+        assert_eq!(null_val.requested_max_tokens(), Some(300));
 
         let comp: CompletionRequest =
             serde_json::from_str(r#"{"model":"qwen","prompt":"hi","max_completion_tokens":512}"#)
                 .expect("CompletionRequest accepts max_completion_tokens");
-        assert_eq!(comp.max_completion_tokens.unwrap_or(comp.max_tokens), 512);
+        assert_eq!(comp.max_completion_tokens, Some(512));
+    }
+
+    // --- Generation defaults ----------------------------------------------
+
+    /// A mock router whose server-wide generation defaults are `defaults`.
+    async fn make_app_with_defaults(defaults: GenerationDefaults) -> Router {
+        let runner = Runner::new(Box::new(MockBuilder::new()));
+        runner
+            .start(
+                PeerLayout::single_stage(),
+                ShardSpec::single_stage("mock-model", "CPU"),
+            )
+            .await
+            .unwrap();
+        let cfg = Config {
+            generation_defaults: defaults,
+            ..Config::default()
+        };
+        make_router_with_config(Arc::new(runner), "mock-model", cfg)
+    }
+
+    /// `n` distinct words: the mock echoes one per token, so a prompt of `n`
+    /// words finishes with `stop` after `n` tokens unless a limit cuts it.
+    fn words(n: usize) -> String {
+        (0..n)
+            .map(|i| format!("w{i}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    async fn post_chat_big(app: Router, payload: serde_json::Value) -> (StatusCode, Value) {
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        (status, v)
+    }
+
+    async fn post_completions_big(app: Router, payload: serde_json::Value) -> (StatusCode, Value) {
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        (status, v)
+    }
+
+    #[tokio::test]
+    async fn unset_chat_limit_runs_past_256_to_the_models_stop() {
+        // No limit = until the model stops (here: the 300-word echo
+        // ends), not the old silent 256-token cut.
+        let (status, v) = post_chat_big(
+            make_app().await,
+            serde_json::json!({
+                "model": "mock-model",
+                "messages": [{"role": "user", "content": words(300)}],
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["usage"]["completion_tokens"], 300, "{v}");
+        assert_eq!(v["choices"][0]["finish_reason"], "stop", "{v}");
+        crate::spec_schema::assert_spec("CreateChatCompletionResponse", &v);
+    }
+
+    #[tokio::test]
+    async fn default_max_tokens_256_restores_the_old_cap_on_chat() {
+        // `--default-max-tokens 256` reaches the API as this default.
+        let defaults = GenerationDefaults {
+            max_tokens: 256,
+            ..GenerationDefaults::default()
+        };
+        let (status, v) = post_chat_big(
+            make_app_with_defaults(defaults).await,
+            serde_json::json!({
+                "model": "mock-model",
+                "messages": [{"role": "user", "content": words(300)}],
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["usage"]["completion_tokens"], 256, "{v}");
+        assert_eq!(v["choices"][0]["finish_reason"], "length", "{v}");
+        crate::spec_schema::assert_spec("CreateChatCompletionResponse", &v);
+    }
+
+    #[tokio::test]
+    async fn unset_completions_limit_runs_past_256_to_the_models_stop() {
+        // /v1/completions follows the same rule as chat.
+        let (status, v) = post_completions_big(
+            make_app().await,
+            serde_json::json!({"model": "mock-model", "prompt": words(300)}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["usage"]["completion_tokens"], 300, "{v}");
+        assert_eq!(v["choices"][0]["finish_reason"], "stop", "{v}");
+        crate::spec_schema::assert_spec("CreateCompletionResponse", &v);
+    }
+
+    #[tokio::test]
+    async fn default_max_tokens_256_restores_the_old_cap_on_completions() {
+        let defaults = GenerationDefaults {
+            max_tokens: 256,
+            ..GenerationDefaults::default()
+        };
+        let (status, v) = post_completions_big(
+            make_app_with_defaults(defaults).await,
+            serde_json::json!({"model": "mock-model", "prompt": words(300)}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["usage"]["completion_tokens"], 256, "{v}");
+        assert_eq!(v["choices"][0]["finish_reason"], "length", "{v}");
+        crate::spec_schema::assert_spec("CreateCompletionResponse", &v);
+    }
+
+    #[tokio::test]
+    async fn completions_honours_max_completion_tokens() {
+        // /v1/completions has no `max_completion_tokens` in the spec, but it
+        // limits the answer there as on chat, and wins over `max_tokens`.
+        let (status, v) = post_completions_big(
+            make_app().await,
+            serde_json::json!({
+                "model": "mock-model",
+                "prompt": "alpha bravo charlie delta echo",
+                "max_tokens": 2,
+                "max_completion_tokens": 4,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["usage"]["completion_tokens"], 4, "{v}");
+        assert_eq!(v["choices"][0]["finish_reason"], "length", "{v}");
+        crate::spec_schema::assert_spec("CreateCompletionResponse", &v);
+    }
+
+    /// Records every task the API submits, then answers with one token.
+    struct CaptureEngine {
+        seen: Arc<parking_lot::Mutex<Vec<GenerationTask>>>,
+        pending: Option<cascadia_types::TaskId>,
+    }
+
+    impl cascadia_engine::Engine for CaptureEngine {
+        fn warmup(&mut self) {}
+        fn submit(&mut self, task: GenerationTask) -> cascadia_engine::EngineResult<()> {
+            self.pending = Some(task.task_id.clone());
+            self.seen.lock().push(task);
+            Ok(())
+        }
+        fn step(&mut self) -> cascadia_engine::EngineResult<Vec<(cascadia_types::TaskId, Chunk)>> {
+            let Some(id) = self.pending.take() else {
+                return Ok(Vec::new());
+            };
+            Ok(vec![
+                (id.clone(), Chunk::token(&id, 0, "ok")),
+                (id.clone(), Chunk::final_marker(&id, "")),
+            ])
+        }
+    }
+
+    struct CaptureBuilder {
+        seen: Arc<parking_lot::Mutex<Vec<GenerationTask>>>,
+    }
+
+    #[::async_trait::async_trait]
+    impl cascadia_engine::Builder for CaptureBuilder {
+        async fn connect(&mut self, _peers: PeerLayout) -> cascadia_engine::EngineResult<()> {
+            Ok(())
+        }
+        async fn load(
+            &mut self,
+            _shard: ShardSpec,
+        ) -> cascadia_engine::EngineResult<cascadia_engine::LoadStream> {
+            Ok(Box::pin(stream::empty()))
+        }
+        fn build(
+            self: Box<Self>,
+        ) -> cascadia_engine::EngineResult<Box<dyn cascadia_engine::Engine>> {
+            Ok(Box::new(CaptureEngine {
+                seen: self.seen,
+                pending: None,
+            }))
+        }
+    }
+
+    /// Non-default values, so a test can tell "the server default" from any
+    /// hard-coded fallback (1.0, 0.0, 256, 4096).
+    const TEST_DEFAULTS: GenerationDefaults = GenerationDefaults {
+        max_tokens: 777,
+        temperature: 0.7,
+        temperature_unset: false,
+        top_p: 0.9,
+        context_window: Some(777),
+    };
+
+    /// Sends one request (`/v1/chat/completions` when `chat`, else
+    /// `/v1/completions`) with `extra` merged in, through a capturing engine
+    /// whose server defaults are [`TEST_DEFAULTS`]; returns the task the
+    /// engine received.
+    async fn captured_task(chat: bool, extra: serde_json::Value) -> GenerationTask {
+        captured_task_with(TEST_DEFAULTS, chat, extra).await
+    }
+
+    /// [`captured_task`] with server defaults `defaults`.
+    async fn captured_task_with(
+        defaults: GenerationDefaults,
+        chat: bool,
+        extra: serde_json::Value,
+    ) -> GenerationTask {
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let runner = Runner::new(Box::new(CaptureBuilder { seen: seen.clone() }));
+        runner
+            .start(
+                PeerLayout::single_stage(),
+                ShardSpec::single_stage("mock-model", "CPU"),
+            )
+            .await
+            .unwrap();
+        let cfg = Config {
+            generation_defaults: defaults,
+            ..Config::default()
+        };
+        let app = make_router_with_config(Arc::new(runner), "mock-model", cfg);
+        let mut payload = if chat {
+            serde_json::json!({
+                "model": "mock-model",
+                "messages": [{"role": "user", "content": "hi"}],
+            })
+        } else {
+            serde_json::json!({"model": "mock-model", "prompt": "hi"})
+        };
+        payload
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let (status, v) = if chat {
+            post_chat_big(app, payload).await
+        } else {
+            post_completions_big(app, payload).await
+        };
+        assert_eq!(status, StatusCode::OK, "{extra}: {v}");
+        let schema = if chat {
+            "CreateChatCompletionResponse"
+        } else {
+            "CreateCompletionResponse"
+        };
+        crate::spec_schema::assert_spec(schema, &v);
+        let tasks = seen.lock();
+        assert_eq!(tasks.len(), 1, "{extra}");
+        tasks[0].clone()
+    }
+
+    async fn assert_unset_fields_take_server_defaults(chat: bool) {
+        let t = captured_task(chat, serde_json::json!({})).await;
+        assert_eq!(t.max_tokens, TEST_DEFAULTS.max_tokens);
+        assert_eq!(t.temperature, TEST_DEFAULTS.temperature);
+        assert_eq!(t.sampling.top_p, TEST_DEFAULTS.top_p);
+    }
+
+    async fn assert_explicit_fields_beat_server_defaults(chat: bool) {
+        // An explicit 0 is a value (greedy), not "unset".
+        let t = captured_task(
+            chat,
+            serde_json::json!({"temperature": 0, "top_p": 0.5, "max_tokens": 3}),
+        )
+        .await;
+        assert_eq!(t.temperature, 0.0);
+        assert_eq!(t.sampling.top_p, 0.5);
+        assert_eq!(t.max_tokens, 3);
+    }
+
+    async fn assert_null_fields_are_unset(chat: bool) {
+        // `null` is the same as omitting the field.
+        let t = captured_task(
+            chat,
+            serde_json::json!({"temperature": null, "top_p": null, "max_tokens": null}),
+        )
+        .await;
+        assert_eq!(t.max_tokens, TEST_DEFAULTS.max_tokens);
+        assert_eq!(t.temperature, TEST_DEFAULTS.temperature);
+        assert_eq!(t.sampling.top_p, TEST_DEFAULTS.top_p);
+    }
+
+    #[tokio::test]
+    async fn chat_unset_fields_take_server_defaults() {
+        assert_unset_fields_take_server_defaults(true).await;
+    }
+
+    #[tokio::test]
+    async fn chat_explicit_fields_beat_server_defaults() {
+        assert_explicit_fields_beat_server_defaults(true).await;
+    }
+
+    #[tokio::test]
+    async fn chat_null_fields_are_unset() {
+        assert_null_fields_are_unset(true).await;
+        let t = captured_task(true, serde_json::json!({"max_completion_tokens": null})).await;
+        assert_eq!(t.max_tokens, TEST_DEFAULTS.max_tokens);
+    }
+
+    #[tokio::test]
+    async fn completions_unset_fields_take_server_defaults() {
+        assert_unset_fields_take_server_defaults(false).await;
+    }
+
+    #[tokio::test]
+    async fn completions_explicit_fields_beat_server_defaults() {
+        assert_explicit_fields_beat_server_defaults(false).await;
+    }
+
+    #[tokio::test]
+    async fn completions_null_fields_are_unset() {
+        assert_null_fields_are_unset(false).await;
+    }
+
+    /// A temperature the request leaves unset, with no flag or model file to
+    /// fill it, is marked as such, so an engine with its own default
+    /// (llama-server) applies that instead of the bare OpenAI 1. An explicit
+    /// value, even 1, or a known server default is never marked.
+    #[tokio::test]
+    async fn an_unset_temperature_without_a_known_default_is_marked() {
+        for chat in [true, false] {
+            let none = GenerationDefaults::default();
+            let t = captured_task_with(none, chat, serde_json::json!({})).await;
+            assert_eq!(t.temperature, 1.0);
+            assert!(t.sampling.temperature_unset, "chat={chat}");
+            let t = captured_task_with(none, chat, serde_json::json!({"temperature": 1})).await;
+            assert!(!t.sampling.temperature_unset, "chat={chat}");
+            let t = captured_task(chat, serde_json::json!({})).await;
+            assert_eq!(t.temperature, TEST_DEFAULTS.temperature);
+            assert!(!t.sampling.temperature_unset, "chat={chat}");
+        }
+    }
+
+    #[test]
+    fn generation_defaults_default_is_one_window_fallback_and_spec_sampling() {
+        assert_eq!(
+            GenerationDefaults::default(),
+            GenerationDefaults {
+                max_tokens: 4096,
+                temperature: 1.0,
+                temperature_unset: true,
+                top_p: 1.0,
+                context_window: None,
+            }
+        );
+        assert_eq!(
+            Config::default().generation_defaults,
+            GenerationDefaults::default()
+        );
+    }
+
+    // --- Accepted client fields and real client bodies --------------------
+
+    /// POSTs a chat body; returns the status and the raw (JSON or SSE) body.
+    async fn post_chat_text(app: Router, payload: &Value) -> (StatusCode, String) {
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        (status, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    /// Sends `payload` to `/v1/chat/completions` and checks the answer has
+    /// `tokens` completion tokens ending in `finish`. A streamed answer must
+    /// carry that many content frames, the usage frame when the body asked
+    /// for one, and `[DONE]`; a plain one must match the OpenAI spec.
+    async fn assert_chat_body(app: Router, payload: Value, tokens: u64, finish: &str) {
+        let (status, text) = post_chat_text(app, &payload).await;
+        assert_eq!(status, StatusCode::OK, "{payload}: {text}");
+        if payload["stream"] == true {
+            let events = sse_events(&text);
+            let content_frames = events
+                .iter()
+                .filter(|e| {
+                    e["choices"][0]["delta"]["content"]
+                        .as_str()
+                        .is_some_and(|s| !s.is_empty())
+                })
+                .count() as u64;
+            assert_eq!(content_frames, tokens, "{text}");
+            let finish_seen = events
+                .iter()
+                .find_map(|e| e["choices"][0]["finish_reason"].as_str())
+                .expect("finish_reason frame");
+            assert_eq!(finish_seen, finish, "{text}");
+            if payload["stream_options"]["include_usage"] == true {
+                let usage = events
+                    .iter()
+                    .find(|e| e["usage"].is_object())
+                    .expect("usage frame");
+                assert_eq!(usage["usage"]["completion_tokens"], tokens, "{text}");
+            }
+            assert!(text.trim_end().ends_with("data: [DONE]"), "{text}");
+        } else {
+            let v: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(v["usage"]["completion_tokens"], tokens, "{v}");
+            assert_eq!(v["choices"][0]["finish_reason"], finish, "{v}");
+            crate::spec_schema::assert_spec("CreateChatCompletionResponse", &v);
+        }
+    }
+
+    /// The OpenAI fields that change nothing on a local server,
+    /// with representative values: they are accepted and ignored, never 422.
+    fn harmless_openai_fields() -> Value {
+        serde_json::json!({
+            "user": "user-1234",
+            "safety_identifier": "sid-1234",
+            "prompt_cache_key": "session-1",
+            "prompt_cache_options": {"mode": "auto"},
+            "prompt_cache_retention": "24h",
+            "metadata": {"run": "t4"},
+            "store": true,
+            "service_tier": "auto",
+            "verbosity": "low",
+            "moderation": "auto",
+            "prediction": {"type": "content", "content": "alpha bravo"},
+        })
+    }
+
+    fn five_word_chat(extra: Value) -> Value {
+        let mut payload = serde_json::json!({
+            "model": "mock-model",
+            "messages": [{"role": "user", "content": "alpha bravo charlie delta echo"}],
+        });
+        payload
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        payload
+    }
+
+    #[tokio::test]
+    async fn chat_accepts_and_ignores_harmless_openai_fields() {
+        // Guard: nothing parses these, and nothing may start rejecting them.
+        let fields = harmless_openai_fields();
+        assert_chat_body(make_app().await, five_word_chat(fields.clone()), 5, "stop").await;
+        let mut not_stored = fields.clone();
+        not_stored["store"] = false.into();
+        assert_chat_body(make_app().await, five_word_chat(not_stored), 5, "stop").await;
+        let mut streamed = fields;
+        streamed["stream"] = true.into();
+        streamed["stream_options"] =
+            serde_json::json!({"include_usage": true, "include_obfuscation": false});
+        assert_chat_body(make_app().await, five_word_chat(streamed), 5, "stop").await;
+    }
+
+    #[tokio::test]
+    async fn completions_accepts_and_ignores_user_and_metadata() {
+        let (status, v) = post_completions(
+            make_app().await,
+            serde_json::json!({
+                "model": "mock-model",
+                "prompt": "alpha bravo charlie",
+                "user": "user-1234",
+                "metadata": {"run": "t4"},
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["usage"]["completion_tokens"], 3, "{v}");
+        crate::spec_schema::assert_spec("CreateCompletionResponse", &v);
+    }
+
+    #[tokio::test]
+    async fn null_stream_and_logprobs_mean_unset_on_chat() {
+        // The spec marks both nullable; `null` = omitted = false.
+        assert_chat_body(
+            make_app().await,
+            five_word_chat(serde_json::json!({"stream": null, "logprobs": null})),
+            5,
+            "stop",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn null_stream_and_echo_mean_unset_on_completions() {
+        let (status, v) = post_completions(
+            make_app().await,
+            serde_json::json!({
+                "model": "mock-model",
+                "prompt": "alpha bravo charlie",
+                "stream": null,
+                "echo": null,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["usage"]["completion_tokens"], 3, "{v}");
+        assert_eq!(v["choices"][0]["text"], "alpha bravo charlie ", "{v}");
+        crate::spec_schema::assert_spec("CreateCompletionResponse", &v);
+    }
+
+    // Real client bodies (scenario "Clients"). Fields and values come from the
+    // client notes in the openai-compat clients survey; each test names its note.
+
+    #[tokio::test]
+    async fn langchain_and_n8n_streaming_chat_body_is_answered() {
+        // langchain-openai's ChatOpenAI always sends max_completion_tokens;
+        // n8n's Chat Model (on LangChain) sends temperature
+        // 0.7, top_p 1, stream + stream_options.include_usage via LangChain;
+        // LibreChat on LangChain injects a top-level `user`.
+        let body = serde_json::json!({
+            "model": "mock-model",
+            "messages": [
+                {"role": "system", "content": "You are a helpful assistant."},
+                {"role": "user", "content": "alpha bravo charlie delta echo"},
+            ],
+            "temperature": 0.7,
+            "top_p": 1,
+            "max_completion_tokens": 1024,
+            "stream": true,
+            "stream_options": {"include_usage": true},
+            "user": "user-42",
+        });
+        assert_chat_body(make_app().await, body, 5, "stop").await;
+    }
+
+    #[tokio::test]
+    async fn opencode_chat_body_is_answered() {
+        // What opencode sends for a generic custom provider:
+        // stream true, max_completion_tokens (generic provider default),
+        // stream_options.include_usage on, tools with `strict: true`,
+        // tool_choice with active tools, no `store`. The template renders the
+        // messages before the tools, so the mock's echo is plain text, and the
+        // limit (opencode sends the model's configured output limit) is below
+        // the prompt's length, so the count is exactly the limit.
+        let body = serde_json::json!({
+            "model": "mock-model",
+            "messages": [
+                {"role": "system", "content": "You are opencode."},
+                {"role": "user", "content": "alpha bravo charlie delta echo"},
+            ],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "read",
+                    "description": "Read a file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"filePath": {"type": "string"}},
+                        "required": ["filePath"],
+                        "additionalProperties": false,
+                    },
+                    "strict": true,
+                },
+            }],
+            "tool_choice": "auto",
+            "stream": true,
+            "temperature": 0,
+            "max_completion_tokens": 3,
+            "stream_options": {"include_usage": true},
+        });
+        let app = make_template_app(
+            "{% for m in messages %}{{ m.role }}: {{ m.content }}\n{% endfor %}\
+             {% if tools %}{{ tools | tojson }}{% endif %}",
+        )
+        .await;
+        assert_chat_body(app, body, 3, "length").await;
+    }
+
+    #[tokio::test]
+    async fn ai_sdk_openai_compatible_chat_body_is_answered() {
+        // What vercel/ai's @ai-sdk/openai-compatible sends: `user`,
+        // `max_tokens` (from maxOutputTokens), temperature, passthrough provider
+        // options (here `store: true`), and stream + stream_options.include_usage
+        // when the provider is created with `includeUsage: true`.
+        let body = serde_json::json!({
+            "model": "mock-model",
+            "user": "user-42",
+            "max_tokens": 2,
+            "temperature": 0.5,
+            "store": true,
+            "messages": [{"role": "user", "content": "alpha bravo charlie delta echo"}],
+            "stream": true,
+            "stream_options": {"include_usage": true},
+        });
+        assert_chat_body(make_app().await, body, 2, "length").await;
+    }
+
+    fn browser_use_body() -> Value {
+        // browser-use's request: non-streaming, temperature 0.2,
+        // frequency_penalty 0.3, max_completion_tokens 4096 by default.
+        serde_json::json!({
+            "model": "mock-model",
+            "messages": [
+                {"role": "system", "content": "You are a browser agent."},
+                {"role": "user", "content": "alpha bravo charlie delta echo"},
+            ],
+            "temperature": 0.2,
+            "frequency_penalty": 0.3,
+            "max_completion_tokens": 4096,
+        })
+    }
+
+    #[tokio::test]
+    async fn browser_use_chat_body_is_answered() {
+        assert_chat_body(make_app().await, browser_use_body(), 5, "stop").await;
+        // Its sampling values reach the engine.
+        let mut extra = browser_use_body();
+        extra.as_object_mut().unwrap().remove("messages");
+        let t = captured_task(true, extra).await;
+        assert_eq!(t.temperature, 0.2);
+        assert_eq!(t.sampling.frequency_penalty, 0.3);
+        // Its 4096 is above the 777-token window: sent as the window.
+        assert_eq!(t.max_tokens, 777);
+    }
+
+    #[tokio::test]
+    async fn explicit_limits_are_clamped_to_a_known_window() {
+        for chat in [true, false] {
+            let t = captured_task(chat, serde_json::json!({"max_tokens": 5000})).await;
+            assert_eq!(t.max_tokens, 777, "chat={chat}");
+            let t = captured_task(chat, serde_json::json!({"max_tokens": 776})).await;
+            assert_eq!(t.max_tokens, 776, "chat={chat}");
+        }
+        let t = captured_task(true, serde_json::json!({"max_completion_tokens": 9999})).await;
+        assert_eq!(t.max_tokens, 777);
+    }
+
+    #[tokio::test]
+    async fn default_max_tokens_does_not_cap_an_explicit_limit() {
+        // `--default-max-tokens 256` bounds requests that set no limit; it is
+        // not the window, so an explicit 1000 passes.
+        let defaults = GenerationDefaults {
+            max_tokens: 256,
+            context_window: Some(32768),
+            ..GenerationDefaults::default()
+        };
+        let (status, v) = post_chat_big(
+            make_app_with_defaults(defaults).await,
+            serde_json::json!({"model": "mock-model",
+                "messages": [{"role": "user", "content": words(300)}],
+                "max_tokens": 1000}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["usage"]["completion_tokens"], 300, "{v}");
+        // No window known: an explicit limit is sent as is.
+        let defaults = GenerationDefaults {
+            max_tokens: 256,
+            ..GenerationDefaults::default()
+        };
+        let (_, v) = post_completions_big(
+            make_app_with_defaults(defaults).await,
+            serde_json::json!({"model": "mock-model", "prompt": words(300), "max_tokens": 280}),
+        )
+        .await;
+        assert_eq!(v["usage"]["completion_tokens"], 280, "{v}");
+    }
+
+    // --- Deprecated `functions` / `function_call` / role `function` -------------
+
+    /// A chat request already through the legacy-field mapping, as the
+    /// handler sees it before `validate_tool_choice`.
+    fn legacy_request(extra: serde_json::Value) -> ChatCompletionRequest {
+        let mut req = chat_request(extra);
+        req.apply_legacy_functions().unwrap();
+        req
+    }
+
+    #[test]
+    fn legacy_functions_reach_the_template_as_tools() {
+        // (a) `functions` entries are function definitions; they reach the
+        // template as `tools` of type function.
+        let req = legacy_request(serde_json::json!({
+            "functions": [{"name": "get_weather",
+                "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}],
+            "messages": [{"role": "user", "content": "weather?"}],
+        }));
+        assert!(req.legacy_functions);
+        let env = build_chat_env(TOOL_TEMPLATE).unwrap();
+        let out = render_with_chat_env(
+            &env,
+            &req.messages,
+            "",
+            "",
+            true,
+            None,
+            req.tools.as_deref(),
+        )
+        .unwrap();
+        assert!(
+            out.contains("[TOOLS:get_weather]"),
+            "functions not forwarded: {out}"
+        );
+        let tools = chat_tools(&req).expect("tools forwarded to the engine");
+        assert_eq!(tools[0]["type"], "function");
+        assert_eq!(tools[0]["function"]["parameters"]["type"], "object");
+    }
+
+    #[test]
+    fn legacy_function_call_maps_to_tool_choice() {
+        // (b) "none" / "auto" / {"name"} → the matching tool_choice.
+        for (fc, want) in [
+            (serde_json::json!("none"), serde_json::json!("none")),
+            (serde_json::json!("auto"), serde_json::json!("auto")),
+            (
+                serde_json::json!({"name": "get_weather"}),
+                serde_json::json!({"type": "function", "function": {"name": "get_weather"}}),
+            ),
+        ] {
+            let req = legacy_request(serde_json::json!({
+                "functions": [{"name": "get_weather"}],
+                "function_call": fc,
+            }));
+            assert_eq!(req.tool_choice.as_ref(), Some(&want), "{fc}");
+            req.validate_tool_choice().unwrap();
+        }
+        // A request without the legacy fields is left alone.
+        let req = legacy_request(serde_json::json!({
+            "tools": [{"type": "function", "function": {"name": "get_weather"}}],
+        }));
+        assert!(!req.legacy_functions);
+        assert!(req.tool_choice.is_none());
+    }
+
+    #[tokio::test]
+    async fn legacy_function_errors_name_the_legacy_field() {
+        // (b) unknown name, (c) functions + tools, function_call + tool_choice,
+        // and a malformed function_call: all 400 before the engine, each
+        // naming the legacy field the client sent.
+        let functions = serde_json::json!([{"name": "get_weather"}]);
+        let tools = serde_json::json!([{"type": "function", "function": {"name": "get_weather"}}]);
+        for (extra, field) in [
+            (
+                serde_json::json!({"functions": functions, "function_call": {"name": "get_time"}}),
+                "function_call",
+            ),
+            (
+                serde_json::json!({"functions": functions, "tools": tools}),
+                "functions",
+            ),
+            (
+                serde_json::json!({"functions": functions, "function_call": "auto",
+                    "tool_choice": "auto"}),
+                "function_call",
+            ),
+            (
+                serde_json::json!({"functions": functions, "function_call": "sometimes"}),
+                "function_call",
+            ),
+        ] {
+            let mut payload = serde_json::json!({
+                "model": "mock-model",
+                "messages": [{"role": "user", "content": "weather in Paris?"}],
+            });
+            payload
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let (status, v) = post_chat(make_tool_app().await, payload).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{extra}: {v}");
+            let msg = v["error"].as_str().unwrap_or_default();
+            assert!(
+                msg.contains(field),
+                "{extra}: error must name `{field}`: {v}"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_function_history_becomes_tool_call_and_tool_turn() {
+        // (d) assistant `function_call` + the `function` reply → one tool call
+        // and a `tool` turn sharing a synthesised id.
+        let req = legacy_request(serde_json::json!({
+            "functions": [{"name": "get_weather"}],
+            "messages": [
+                {"role": "user", "content": "weather in Paris?"},
+                {"role": "assistant", "content": null,
+                 "function_call": {"name": "get_weather", "arguments": "{\"city\":\"Paris\"}"}},
+                {"role": "function", "name": "get_weather", "content": "{\"temp_c\":18}"},
+                {"role": "assistant", "content": null,
+                 "function_call": {"name": "get_weather", "arguments": "{\"city\":\"Rome\"}"}},
+                {"role": "function", "name": "get_weather", "content": "{\"temp_c\":25}"},
+            ],
+        }));
+        let m = &req.messages;
+        let call = &m[1]
+            .tool_calls
+            .as_ref()
+            .expect("function_call → tool_calls")[0];
+        assert_eq!(call.id, "call_fn_0");
+        assert_eq!(call.r#type, "function");
+        assert_eq!(call.function.name, "get_weather");
+        assert_eq!(call.function.arguments, "{\"city\":\"Paris\"}");
+        assert_eq!(m[2].role, "tool");
+        assert_eq!(m[2].tool_call_id.as_deref(), Some("call_fn_0"));
+        assert_eq!(m[2].name.as_deref(), Some("get_weather"));
+        assert_eq!(m[2].content, "{\"temp_c\":18}");
+        assert_eq!(m[3].tool_calls.as_ref().unwrap()[0].id, "call_fn_1");
+        assert_eq!(m[4].tool_call_id.as_deref(), Some("call_fn_1"));
+        let env = build_chat_env(TOOL_TEMPLATE).unwrap();
+        let out = render_with_chat_env(&env, m, "", "", true, None, req.tools.as_deref()).unwrap();
+        assert!(out.contains("<|assistant|>[CALLS:get_weather]"), "{out}");
+        assert!(
+            out.contains("<|tool|>{\"temp_c\":18}[TCID:call_fn_0]"),
+            "{out}"
+        );
+        // The structured turns (sycl-llama) carry the same mapping.
+        let turns = chat_turns(&req);
+        assert_eq!(turns[1].tool_calls.as_ref().unwrap()[0]["id"], "call_fn_0");
+        assert_eq!(turns[2].role, "tool");
+        assert_eq!(turns[2].tool_call_id.as_deref(), Some("call_fn_0"));
+    }
+
+    #[test]
+    fn orphan_function_turn_gets_its_own_id() {
+        // A `function` turn with no assistant `function_call` before it still
+        // becomes a `tool` turn, with a fresh id no call shares.
+        let req = legacy_request(serde_json::json!({
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "function", "name": "get_weather", "content": "18"},
+            ],
+        }));
+        assert_eq!(req.messages[1].role, "tool");
+        assert_eq!(req.messages[1].tool_call_id.as_deref(), Some("call_fn_0"));
+        // Modern messages are untouched.
+        let req = legacy_request(serde_json::json!({
+            "messages": [
+                {"role": "assistant", "content": null, "tool_calls": [{"id": "abc",
+                    "type": "function", "function": {"name": "f", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "abc", "content": "1"},
+            ],
+        }));
+        assert_eq!(req.messages[0].tool_calls.as_ref().unwrap()[0].id, "abc");
+        assert_eq!(req.messages[1].tool_call_id.as_deref(), Some("abc"));
+    }
+
+    #[tokio::test]
+    async fn legacy_functions_answer_in_the_legacy_shape() {
+        // (e) + (g): a `functions` request gets `message.function_call` and
+        // finish_reason `function_call`; the spec accepts it.
+        let (status, v) = post_chat(
+            make_tool_app().await,
+            serde_json::json!({"model": "mock-model",
+                "messages": [{"role": "user", "content": WEATHER_CALL}],
+                "functions": [{"name": "get_weather"}], "function_call": "auto"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let choice = &v["choices"][0];
+        assert_eq!(choice["finish_reason"], "function_call", "{v}");
+        assert_eq!(
+            choice["message"]["function_call"],
+            serde_json::json!({"name": "get_weather", "arguments": "{\"city\":\"Paris\"}"}),
+            "{v}"
+        );
+        assert!(choice["message"].get("tool_calls").is_none(), "{v}");
+        assert!(choice["message"]["content"].is_null(), "{v}");
+        crate::spec_schema::assert_spec("CreateChatCompletionResponse", &v);
+    }
+
+    #[tokio::test]
+    async fn legacy_shape_carries_only_the_first_call() {
+        let two = format!(
+            "{WEATHER_CALL}<tool_call>{{\"name\":\"get_time\",\"arguments\":{{}}}}</tool_call>"
+        );
+        let (status, v) = post_chat(
+            make_tool_app().await,
+            serde_json::json!({"model": "mock-model",
+                "messages": [{"role": "user", "content": two}],
+                "functions": [{"name": "get_weather"}, {"name": "get_time"}]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["choices"][0]["finish_reason"], "function_call", "{v}");
+        assert_eq!(
+            v["choices"][0]["message"]["function_call"]["name"], "get_weather",
+            "{v}"
+        );
+        crate::spec_schema::assert_spec("CreateChatCompletionResponse", &v);
+    }
+
+    #[tokio::test]
+    async fn tools_request_keeps_the_tool_calls_shape() {
+        // (e) the same request with `tools` is unchanged, and the modern
+        // tool-call response passes the spec too.
+        let (status, v) = post_chat(
+            make_tool_app().await,
+            serde_json::json!({"model": "mock-model",
+                "messages": [{"role": "user", "content": WEATHER_CALL}],
+                "tools": [{"type": "function", "function": {"name": "get_weather"}}],
+                "tool_choice": "auto"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let choice = &v["choices"][0];
+        assert_eq!(choice["finish_reason"], "tool_calls", "{v}");
+        assert_eq!(
+            choice["message"]["tool_calls"][0]["function"]["name"],
+            "get_weather"
+        );
+        assert!(choice["message"].get("function_call").is_none(), "{v}");
+        crate::spec_schema::assert_spec("CreateChatCompletionResponse", &v);
+    }
+
+    #[tokio::test]
+    async fn streaming_legacy_functions_emit_function_call_delta() {
+        // (f) streaming: `delta.function_call`, then finish_reason `function_call`.
+        let (status, body) = post_chat_text(
+            make_tool_app().await,
+            &serde_json::json!({"model": "mock-model",
+                "messages": [{"role": "user", "content": WEATHER_CALL}],
+                "functions": [{"name": "get_weather"}], "stream": true}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let events = sse_events(&body);
+        let deltas: Vec<&Value> = events
+            .iter()
+            .map(|e| &e["choices"][0]["delta"])
+            .filter(|d| d.get("function_call").is_some())
+            .collect();
+        assert_eq!(deltas.len(), 1, "one function_call delta: {body}");
+        assert_eq!(deltas[0]["role"], "assistant");
+        assert_eq!(
+            deltas[0]["function_call"],
+            serde_json::json!({"name": "get_weather", "arguments": "{\"city\":\"Paris\"}"})
+        );
+        let finishes: Vec<&Value> = events
+            .iter()
+            .map(|e| &e["choices"][0]["finish_reason"])
+            .filter(|f| !f.is_null())
+            .collect();
+        assert_eq!(finishes, [&serde_json::json!("function_call")], "{body}");
+        assert!(
+            !body.contains("tool_calls"),
+            "legacy stream mentions tool_calls: {body}"
+        );
+        assert!(!body.contains("<tool_call>"), "marker leaked: {body}");
+        for event in &events {
+            crate::spec_schema::assert_spec("CreateChatCompletionStreamResponse", event);
+        }
+    }
+
+    // --- Early stop on `stop` and SSE keep-alive --------------------------
+
+    /// POSTs `payload` to `uri`; returns the status and the raw body.
+    async fn post_text(app: Router, uri: &str, payload: &Value) -> (StatusCode, String) {
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        (status, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    /// `body` with each `"created":<digits>` set to 0 and each response id
+    /// set to `ID`, so two runs compare byte for byte.
+    fn normalize_sse(body: &str) -> String {
+        let mut out = String::new();
+        let mut rest = body;
+        while let Some(i) = rest.find("\"created\":") {
+            let (head, tail) = rest.split_at(i + "\"created\":".len());
+            out.push_str(head);
+            out.push('0');
+            rest = tail.trim_start_matches(|c: char| c.is_ascii_digit());
+        }
+        out.push_str(rest);
+        let mut norm = String::new();
+        let mut rest = out.as_str();
+        while let Some(i) = rest.find("\"id\":\"") {
+            let (head, tail) = rest.split_at(i + "\"id\":\"".len());
+            norm.push_str(head);
+            norm.push_str("ID");
+            rest = &tail[tail.find('"').unwrap()..];
+        }
+        norm.push_str(rest);
+        norm
+    }
+
+    /// The frames a stream without `stop` sends, recorded before the stop
+    /// matcher and keep-alive were added (a9ca3349): they must not change.
+    /// (Only the usage frame's prompt count moved, from 0 to 2, when the mock
+    /// engine began reporting its prompt's words.)
+    #[tokio::test]
+    async fn streams_without_stop_are_byte_identical_to_before() {
+        let chat = serde_json::json!({"model": "mock-model",
+            "messages": [{"role": "user", "content": "alpha bravo"}],
+            "max_tokens": 8, "stream": true,
+            "stream_options": {"include_usage": true}});
+        let (status, body) = post_text(make_app().await, "/v1/chat/completions", &chat).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(normalize_sse(&body), "data: {\"choices\":[{\"delta\":{\"content\":\"alpha \",\"role\":\"assistant\"},\"finish_reason\":null,\"index\":0}],\"completion_tokens\":null,\"created\":0,\"id\":\"ID\",\"model\":\"mock-model\",\"n_tokens\":1,\"object\":\"chat.completion.chunk\"}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"bravo \",\"role\":\"assistant\"},\"finish_reason\":null,\"index\":0}],\"completion_tokens\":null,\"created\":0,\"id\":\"ID\",\"model\":\"mock-model\",\"n_tokens\":1,\"object\":\"chat.completion.chunk\"}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"\",\"role\":\"assistant\"},\"finish_reason\":\"stop\",\"index\":0}],\"completion_tokens\":null,\"created\":0,\"id\":\"ID\",\"model\":\"mock-model\",\"n_tokens\":0,\"object\":\"chat.completion.chunk\"}\n\ndata: {\"choices\":[],\"created\":0,\"id\":\"ID\",\"model\":\"mock-model\",\"object\":\"chat.completion.chunk\",\"usage\":{\"completion_tokens\":2,\"prompt_tokens\":2,\"total_tokens\":4}}\n\ndata: [DONE]\n\n", "chat");
+        let text = serde_json::json!({"model": "mock-model", "prompt": "alpha bravo",
+            "max_tokens": 8, "stream": true, "echo": true,
+            "stream_options": {"include_usage": true}});
+        let (status, body) = post_text(make_app().await, "/v1/completions", &text).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(normalize_sse(&body), "data: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"text\":\"alpha bravoalpha \"}],\"completion_tokens\":null,\"created\":0,\"id\":\"ID\",\"model\":\"mock-model\",\"n_tokens\":1,\"object\":\"text_completion\"}\n\ndata: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"text\":\"bravo \"}],\"completion_tokens\":null,\"created\":0,\"id\":\"ID\",\"model\":\"mock-model\",\"n_tokens\":1,\"object\":\"text_completion\"}\n\ndata: {\"choices\":[{\"finish_reason\":\"stop\",\"index\":0,\"text\":\"\"}],\"completion_tokens\":null,\"created\":0,\"id\":\"ID\",\"model\":\"mock-model\",\"n_tokens\":0,\"object\":\"text_completion\"}\n\ndata: {\"choices\":[],\"created\":0,\"id\":\"ID\",\"model\":\"mock-model\",\"object\":\"text_completion\",\"usage\":{\"completion_tokens\":2,\"prompt_tokens\":2,\"total_tokens\":4}}\n\ndata: [DONE]\n\n", "completions");
+    }
+
+    /// Emits `parts` one per step (`gate` after the first holds the rest,
+    /// sending progress markers, until it is set), then a final chunk; records every task it was told
+    /// to cancel and how many parts it emitted.
+    struct ScriptEngine {
+        parts: Vec<String>,
+        /// Text of the final chunk (which always carries `prompt_tokens`).
+        final_text: String,
+        /// Report `prompt_tokens` on the first part too, as token-streaming
+        /// engines do.
+        prompt_first: bool,
+        /// Each step blocks this long first, like a one-shot engine's step.
+        step_delay: Duration,
+        /// How the task ends once the parts are out.
+        end: ScriptEnd,
+        gate: Option<Arc<std::sync::atomic::AtomicBool>>,
+        log: Arc<ScriptLog>,
+        pending: Option<(cascadia_types::TaskId, usize)>,
+    }
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    enum ScriptEnd {
+        /// A final chunk (`final_text`, `prompt_tokens` 5).
+        #[default]
+        Final,
+        /// An error chunk.
+        Error,
+        /// `step()` panics.
+        Panic,
+    }
+
+    #[derive(Default)]
+    struct ScriptLog {
+        cancelled: std::sync::Mutex<Vec<String>>,
+        emitted: std::sync::atomic::AtomicUsize,
+        /// The router's counters.
+        stats: Arc<ApiStats>,
+    }
+
+    impl cascadia_engine::Engine for ScriptEngine {
+        fn warmup(&mut self) {}
+        fn cancel(&mut self, task_id: &cascadia_types::TaskId) {
+            self.log.cancelled.lock().unwrap().push(task_id.to_string());
+            if self.pending.as_ref().is_some_and(|(id, _)| id == task_id) {
+                self.pending = None;
+            }
+        }
+        fn submit(&mut self, task: GenerationTask) -> cascadia_engine::EngineResult<()> {
+            self.pending = Some((task.task_id, 0));
+            Ok(())
+        }
+        fn step(&mut self) -> cascadia_engine::EngineResult<Vec<(cascadia_types::TaskId, Chunk)>> {
+            let Some((id, i)) = self.pending.take() else {
+                return Ok(Vec::new());
+            };
+            if !self.step_delay.is_zero() {
+                std::thread::sleep(self.step_delay);
+            }
+            if i > 0
+                && self
+                    .gate
+                    .as_ref()
+                    .is_some_and(|g| !g.load(Ordering::SeqCst))
+            {
+                // Busy but silent, like a long prefill: progress markers
+                // only (an empty step would trip the runner's stall guard).
+                std::thread::sleep(Duration::from_millis(2));
+                self.pending = Some((id.clone(), i));
+                return Ok(vec![(id.clone(), Chunk::progress(id))]);
+            }
+            if let Some(part) = self.parts.get(i) {
+                self.log.emitted.fetch_add(1, Ordering::SeqCst);
+                let mut chunk = Chunk::token(&id, i as i64, part.clone());
+                if i == 0 && self.prompt_first {
+                    chunk = chunk.with_prompt_tokens(5);
+                }
+                self.pending = Some((id.clone(), i + 1));
+                return Ok(vec![(id, chunk)]);
+            }
+            let last = match self.end {
+                ScriptEnd::Final => Chunk::final_marker(&id, self.final_text.clone())
+                    .with_finish_reason(cascadia_types::FinishReason::Length)
+                    .with_prompt_tokens(5),
+                ScriptEnd::Error => Chunk::error(&id, "script engine failure"),
+                ScriptEnd::Panic => panic!("script engine panic"),
+            };
+            Ok(vec![(id, last)])
+        }
+    }
+
+    struct ScriptBuilder(Option<ScriptEngine>);
+
+    #[::async_trait::async_trait]
+    impl cascadia_engine::Builder for ScriptBuilder {
+        async fn connect(&mut self, _peers: PeerLayout) -> cascadia_engine::EngineResult<()> {
+            Ok(())
+        }
+        async fn load(
+            &mut self,
+            _shard: ShardSpec,
+        ) -> cascadia_engine::EngineResult<cascadia_engine::LoadStream> {
+            Ok(Box::pin(stream::empty()))
+        }
+        fn build(
+            mut self: Box<Self>,
+        ) -> cascadia_engine::EngineResult<Box<dyn cascadia_engine::Engine>> {
+            Ok(Box::new(self.0.take().unwrap()))
+        }
+    }
+
+    /// Router over a [`ScriptEngine`] (tools-capable template), its log, and
+    /// the gate when `gated`; `keepalive` overrides the SSE idle interval.
+    async fn script_app(
+        parts: &[&str],
+        gated: bool,
+        keepalive: Duration,
+    ) -> (Router, Arc<ScriptLog>, Arc<std::sync::atomic::AtomicBool>) {
+        script_app_full(parts, "", true, gated, keepalive, Duration::ZERO).await
+    }
+
+    /// [`script_app`] with the final chunk's text and whether the first
+    /// part reports `prompt_tokens`.
+    async fn script_app_full(
+        parts: &[&str],
+        final_text: &str,
+        prompt_first: bool,
+        gated: bool,
+        keepalive: Duration,
+        step_delay: Duration,
+    ) -> (Router, Arc<ScriptLog>, Arc<std::sync::atomic::AtomicBool>) {
+        script_app_opts(
+            parts,
+            ScriptOpts {
+                final_text,
+                prompt_first,
+                gated,
+                keepalive,
+                step_delay,
+                ..ScriptOpts::default()
+            },
+        )
+        .await
+    }
+
+    struct ScriptOpts<'a> {
+        final_text: &'a str,
+        prompt_first: bool,
+        gated: bool,
+        keepalive: Duration,
+        step_delay: Duration,
+        end: ScriptEnd,
+        max_concurrent: usize,
+        /// The model's context window (`GenerationDefaults::context_window`).
+        window: Option<u32>,
+        /// The runner's model label on the generation metrics.
+        metrics_model: &'static str,
+    }
+
+    impl Default for ScriptOpts<'_> {
+        fn default() -> Self {
+            Self {
+                final_text: "",
+                prompt_first: true,
+                gated: false,
+                keepalive: SSE_KEEPALIVE_INTERVAL,
+                step_delay: Duration::ZERO,
+                end: ScriptEnd::Final,
+                max_concurrent: DEFAULT_MAX_CONCURRENT,
+                window: None,
+                metrics_model: "mock-model",
+            }
+        }
+    }
+
+    async fn script_app_opts(
+        parts: &[&str],
+        opts: ScriptOpts<'_>,
+    ) -> (Router, Arc<ScriptLog>, Arc<std::sync::atomic::AtomicBool>) {
+        let ScriptOpts {
+            final_text,
+            prompt_first,
+            gated,
+            keepalive,
+            step_delay,
+            end,
+            max_concurrent,
+            window,
+            metrics_model,
+        } = opts;
+        let log = Arc::new(ScriptLog::default());
+        let gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let runner = Runner::new(Box::new(ScriptBuilder(Some(ScriptEngine {
+            parts: parts.iter().map(|p| (*p).to_owned()).collect(),
+            final_text: final_text.to_owned(),
+            prompt_first,
+            step_delay,
+            end,
+            gate: gated.then(|| gate.clone()),
+            log: log.clone(),
+            pending: None,
+        }))));
+        runner
+            .start(
+                PeerLayout::single_stage(),
+                ShardSpec::single_stage(metrics_model, "CPU"),
+            )
+            .await
+            .unwrap();
+        let cfg = Config {
+            chat_template: ChatTemplateConfig {
+                template: Some("{% for m in messages %}{{ m.content }}{% endfor %}".into()),
+                bos_token: None,
+                eos_token: None,
+            },
+            sse_keepalive: keepalive,
+            max_concurrent_requests: max_concurrent,
+            generation_defaults: GenerationDefaults {
+                context_window: window,
+                ..GenerationDefaults::default()
+            },
+            ..Config::default()
+        };
+        (
+            make_router_with_stats(Arc::new(runner), "mock-model", cfg, log.stats.clone()),
+            log,
+            gate,
+        )
+    }
+
+    /// Twenty filler parts after `head`: an engine that ran to its end would
+    /// emit all of them.
+    fn script(head: &[&'static str]) -> Vec<&'static str> {
+        let mut parts = head.to_vec();
+        parts.extend(std::iter::repeat_n("filler ", 20));
+        parts
+    }
+
+    fn stop_matcher_run(stops: &[&str], pieces: &[&str]) -> (Vec<String>, bool, String) {
+        let stops: Vec<String> = stops.iter().map(|s| (*s).to_owned()).collect();
+        let mut m = StopMatcher::new(&stops);
+        let out = pieces.iter().map(|p| m.push(p)).collect();
+        let stopped = m.stopped();
+        (out, stopped, m.finish())
+    }
+
+    /// The stop matcher does work for every stop string on every output byte,
+    /// so a `stop` over either cap is a 400 before the engine sees the
+    /// request; a list at both caps is served.
+    #[tokio::test]
+    async fn a_stop_list_over_the_caps_is_a_400() {
+        let at_caps = vec!["~".repeat(MAX_STOP_BYTES / MAX_STOPS); MAX_STOPS];
+        let mut one_byte_over = at_caps.clone();
+        one_byte_over[0].push('~');
+        let cases = [
+            (serde_json::json!(at_caps), None),
+            (serde_json::json!("~".repeat(MAX_STOP_BYTES)), None),
+            (
+                serde_json::json!(vec!["~"; MAX_STOPS + 1]),
+                Some("65 strings"),
+            ),
+            (serde_json::json!(one_byte_over), Some("8193 bytes")),
+            (
+                serde_json::json!("~".repeat(MAX_STOP_BYTES + 1)),
+                Some("8193 bytes"),
+            ),
+        ];
+        for uri in ["/v1/chat/completions", "/v1/completions"] {
+            for stream in [true, false] {
+                for (stop, refused) in &cases {
+                    let (app, log, _) = script_app_opts(&["hello"], ScriptOpts::default()).await;
+                    let mut payload = serde_json::json!({"model": "mock-model",
+                        "stream": stream, "stop": stop});
+                    if uri == "/v1/completions" {
+                        payload["prompt"] = serde_json::json!("hi");
+                    } else {
+                        payload["messages"] =
+                            serde_json::json!([{"role": "user", "content": "hi"}]);
+                    }
+                    let (status, body) = post_text(app, uri, &payload).await;
+                    let emitted = log.emitted.load(Ordering::SeqCst);
+                    match refused {
+                        None => {
+                            assert_eq!(status, StatusCode::OK, "{uri} {stream}: {body}");
+                            assert!(body.contains("hello"), "{uri} {stream}: {body}");
+                        }
+                        Some(what) => {
+                            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri} {stream}: {body}");
+                            let v: Value = serde_json::from_str(&body).unwrap();
+                            let error = v["error"].as_str().unwrap();
+                            assert!(error.contains(what), "{uri} {stream}: {error}");
+                            assert_eq!(emitted, 0, "{uri} {stream}: the engine ran");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stop_matcher_cuts_at_a_match_split_across_pieces() {
+        let (out, stopped, rest) = stop_matcher_run(
+            &["\nObservation:"],
+            &["Thought: x\nObs", "ervation: y", "z"],
+        );
+        assert_eq!(out, ["Thought: x", "", ""]);
+        assert!(stopped);
+        assert_eq!(rest, "");
+    }
+
+    #[test]
+    fn stop_matcher_releases_text_that_cannot_start_a_stop() {
+        // No added latency: nothing is held unless it may begin a stop.
+        let (out, stopped, rest) = stop_matcher_run(&["STOP"], &["alpha ", "bravo S", "ix"]);
+        assert_eq!(out, ["alpha ", "bravo ", "Six"]);
+        assert!(!stopped);
+        assert_eq!(rest, "");
+        let (out, _, rest) = stop_matcher_run(&["STOP"], &["alpha ST"]);
+        assert_eq!(out, ["alpha "]);
+        assert_eq!(rest, "ST", "an unmatched prefix comes back at the end");
+        let (out, _, _) = stop_matcher_run(&[], &["a", "b"]);
+        assert_eq!(out, ["a", "b"], "no stop: everything passes through");
+        let (out, _, _) = stop_matcher_run(&[""], &["a"]);
+        assert_eq!(out, ["a"], "an empty stop matches nothing");
+    }
+
+    #[test]
+    fn stop_matcher_handles_a_stop_at_the_start_and_the_earliest_of_several() {
+        let (out, stopped, _) = stop_matcher_run(&["STOP"], &["STOP and more"]);
+        assert_eq!(out, [""]);
+        assert!(stopped);
+        let (out, _, _) = stop_matcher_run(&["zeta", "beta"], &["alpha beta gamma zeta"]);
+        assert_eq!(out, ["alpha "], "earliest match wins, not first listed");
+        let (out, _, _) = stop_matcher_run(&["ab", "b"], &["xa", "b"]);
+        assert_eq!(out, ["x", ""]);
+        let (out, stopped, _) = stop_matcher_run(&["STOP"], &["a", "b"]);
+        assert_eq!(out, ["a", "b"]);
+        assert!(!stopped);
+        let mut m = StopMatcher::new(&["x".into()]);
+        assert_eq!(m.push("ax"), "a");
+        assert_eq!(m.push("more"), "", "nothing after the match");
+    }
+
+    #[test]
+    fn stop_matcher_keeps_multibyte_chars_whole() {
+        let (out, stopped, rest) = stop_matcher_run(&["日本語"], &["xx日本", "語の"]);
+        assert_eq!(out, ["xx", ""]);
+        assert!(stopped);
+        assert_eq!(rest, "");
+        // The hold-back window starts mid-char here; it must not split one.
+        let (out, stopped, rest) = stop_matcher_run(&["é!!"], &["ééé", "é"]);
+        assert_eq!(out, ["éé", "é"]);
+        assert!(!stopped);
+        assert_eq!(rest, "é");
+    }
+
+    #[test]
+    fn stop_matcher_is_linear_in_a_huge_client_stop() {
+        // A ~200 KB stop is within the body limit. The matcher must not
+        // rescan the held tail per offset (quadratic in the stop's length).
+        let stop = format!("{}b", "a".repeat(200_000));
+        let mut m = StopMatcher::new(&[stop, "zz".into()]);
+        let chunk = "a".repeat(1000);
+        let started = std::time::Instant::now();
+        let mut released = 0;
+        for _ in 0..400 {
+            released += m.push(&chunk).len();
+        }
+        // Everything but the 200 000-byte partial match has gone out.
+        assert_eq!(released, 400_000 - 200_000);
+        assert!(!m.stopped());
+        assert_eq!(m.push("b"), "", "the held tail was the match itself");
+        assert!(m.stopped(), "the stop completes on the final byte");
+        // Generous bound: the quadratic version took hours here.
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
+        // The same stream with a near-miss byte releases the held tail.
+        let mut m = StopMatcher::new(&[format!("{}b", "a".repeat(200_000))]);
+        assert_eq!(m.push(&"a".repeat(250_000)).len(), 50_000);
+        assert_eq!(m.push("c").len(), 200_001);
+    }
+
+    #[test]
+    fn stop_matcher_handles_self_overlapping_stops() {
+        // KMP fallbacks: a failed partial match may still end in a shorter one.
+        let (out, stopped, _) = stop_matcher_run(&["aab"], &["aa", "aab"]);
+        assert_eq!(out, ["", "aa"], "\"aaaab\" matches at byte 2");
+        assert!(stopped);
+        let (out, stopped, _) = stop_matcher_run(&["abab"], &["xaba", "bab"]);
+        assert_eq!(out, ["x", ""]);
+        assert!(stopped);
+        let (out, _, rest) = stop_matcher_run(&["abac"], &["ababa"]);
+        assert_eq!(out, ["ab"]);
+        assert_eq!(rest, "aba");
+    }
+
+    async fn assert_cancelled(log: &ScriptLog) {
+        // The cancel is applied when the engine stream drops; a body read to
+        // its end has dropped it.
+        for _ in 0..100 {
+            if !log.cancelled.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            log.cancelled.lock().unwrap().len(),
+            1,
+            "engine saw no cancel"
+        );
+        assert!(
+            log.emitted.load(Ordering::SeqCst) < 10,
+            "engine kept generating: {} parts",
+            log.emitted.load(Ordering::SeqCst)
+        );
+    }
+
+    #[tokio::test]
+    async fn non_streaming_chat_stops_at_the_match_and_cancels_the_engine() {
+        let (app, log, _) = script_app(
+            &script(&["alpha ", "bravo\nObs", "ervation: x"]),
+            false,
+            SSE_KEEPALIVE_INTERVAL,
+        )
+        .await;
+        let (status, v) = post_chat(
+            app,
+            serde_json::json!({"model": "mock-model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stop": ["zzz", "\nObservation:"]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["choices"][0]["message"]["content"], "alpha bravo");
+        assert_eq!(v["choices"][0]["finish_reason"], "stop");
+        assert_eq!(v["usage"]["completion_tokens"], 3, "tokens received so far");
+        // Reported on the first chunk, so known before the cut.
+        assert_eq!(v["usage"]["prompt_tokens"], 5, "{v}");
+        assert_eq!(v["usage"]["total_tokens"], 8, "{v}");
+        crate::spec_schema::assert_spec("CreateChatCompletionResponse", &v);
+        assert_cancelled(&log).await;
+    }
+
+    #[tokio::test]
+    async fn non_streaming_completions_stop_at_the_match_and_cancel_the_engine() {
+        let (app, log, _) =
+            script_app(&script(&["STOP right away"]), false, SSE_KEEPALIVE_INTERVAL).await;
+        let (status, v) = post_completions(
+            app,
+            serde_json::json!({"model": "mock-model", "prompt": "hi", "stop": "STOP"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["choices"][0]["text"], "");
+        assert_eq!(v["choices"][0]["finish_reason"], "stop");
+        assert_eq!(v["usage"]["prompt_tokens"], 5, "{v}");
+        crate::spec_schema::assert_spec("CreateCompletionResponse", &v);
+        assert_cancelled(&log).await;
+    }
+
+    #[tokio::test]
+    async fn streaming_chat_cuts_at_the_match_and_cancels_the_engine() {
+        let (app, log, _) = script_app(
+            &script(&["héllo wör", "ld ST", "OP tail"]),
+            false,
+            SSE_KEEPALIVE_INTERVAL,
+        )
+        .await;
+        let (status, body) = post_text(
+            app,
+            "/v1/chat/completions",
+            &serde_json::json!({"model": "mock-model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stop": "STOP", "stream": true,
+                "stream_options": {"include_usage": true}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.ends_with("data: [DONE]\n\n"), "{body}");
+        let events = sse_events(&body);
+        for event in &events {
+            crate::spec_schema::assert_spec("CreateChatCompletionStreamResponse", event);
+        }
+        let contents: Vec<&str> = events
+            .iter()
+            .filter_map(|e| e["choices"][0]["delta"]["content"].as_str())
+            .collect();
+        // "héllo wör" goes out at once; "ST" is held until "OP" completes the stop.
+        assert_eq!(contents, ["héllo wör", "ld ", ""], "{body}");
+        let finishes: Vec<&Value> = events
+            .iter()
+            .map(|e| &e["choices"][0]["finish_reason"])
+            .filter(|f| !f.is_null())
+            .collect();
+        assert_eq!(finishes, [&serde_json::json!("stop")], "{body}");
+        let usage = &events.last().unwrap()["usage"];
+        assert_eq!(usage["completion_tokens"], 3, "{body}");
+        assert_eq!(usage["prompt_tokens"], 5, "{body}");
+        assert_cancelled(&log).await;
+    }
+
+    #[tokio::test]
+    async fn streaming_completions_cut_at_the_match_and_cancel_the_engine() {
+        let (app, log, _) = script_app(
+            &script(&["one ", "two END three"]),
+            false,
+            SSE_KEEPALIVE_INTERVAL,
+        )
+        .await;
+        let (status, body) = post_text(
+            app,
+            "/v1/completions",
+            &serde_json::json!({"model": "mock-model", "prompt": "P: ",
+                "echo": true, "stop": ["END"], "stream": true,
+                "stream_options": {"include_usage": true}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let events = sse_events(&body);
+        let texts: Vec<&str> = events
+            .iter()
+            .filter_map(|e| e["choices"][0]["text"].as_str())
+            .collect();
+        assert_eq!(texts, ["P: one ", "two "], "{body}");
+        let n = events.len();
+        assert_eq!(events[n - 2]["choices"][0]["finish_reason"], "stop");
+        assert_eq!(events[n - 1]["usage"]["prompt_tokens"], 5, "{body}");
+        assert_eq!(events[n - 1]["usage"]["completion_tokens"], 2, "{body}");
+        assert!(body.ends_with("data: [DONE]\n\n"), "{body}");
+        assert_cancelled(&log).await;
+    }
+
+    #[tokio::test]
+    async fn streaming_tool_requests_cut_at_the_match_too() {
+        let (app, log, _) = script_app(
+            &script(&["Sure, ", "checking STOP now"]),
+            false,
+            SSE_KEEPALIVE_INTERVAL,
+        )
+        .await;
+        let (status, body) = post_text(
+            app,
+            "/v1/chat/completions",
+            &serde_json::json!({"model": "mock-model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": [{"type": "function", "function": {"name": "get_weather"}}],
+                "stop": "STOP", "stream": true,
+                "stream_options": {"include_usage": true}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let events = sse_events(&body);
+        for event in &events {
+            crate::spec_schema::assert_spec("CreateChatCompletionStreamResponse", event);
+        }
+        assert_eq!(streamed_content(&events), "Sure, checking ", "{body}");
+        let n = events.len();
+        assert_eq!(events[n - 2]["choices"][0]["finish_reason"], "stop");
+        assert_eq!(events[n - 1]["usage"]["prompt_tokens"], 5, "{body}");
+        assert_eq!(events[n - 1]["usage"]["completion_tokens"], 2, "{body}");
+        assert_cancelled(&log).await;
+    }
+
+    /// The frame a stop cut ends with carries the completion count, the same
+    /// number `usage` reports: mid-stream and on the final chunk, for chat,
+    /// tools and /v1/completions.
+    #[tokio::test]
+    async fn a_stream_cut_at_a_stop_reports_its_completion_count() {
+        const CHAT: &str = "/v1/chat/completions";
+        const CUT: &[&str] = &["one ", "two STOP x"];
+        // Two tokens arrive in every case: "one " and the chunk with the stop.
+        let want = 2;
+        for (path, tools, parts, final_text) in [
+            (CHAT, false, CUT, ""),
+            (CHAT, true, CUT, ""),
+            ("/v1/completions", false, CUT, ""),
+            // A one-shot engine: the stop is on the final chunk.
+            (CHAT, false, &["one "][..], "two STOP x"),
+        ] {
+            let (app, _log, _) = script_app_full(
+                parts,
+                final_text,
+                true,
+                false,
+                SSE_KEEPALIVE_INTERVAL,
+                Duration::ZERO,
+            )
+            .await;
+            let mut body = serde_json::json!({"model": "mock-model",
+                "stop": "STOP", "stream": true,
+                "stream_options": {"include_usage": true}});
+            if path == "/v1/completions" {
+                body["prompt"] = serde_json::json!("hi");
+            } else {
+                body["messages"] = serde_json::json!([{"role": "user", "content": "hi"}]);
+            }
+            if tools {
+                body["tools"] =
+                    serde_json::json!([{"type": "function", "function": {"name": "f"}}]);
+            }
+            let (status, text) = post_text(app, path, &body).await;
+            assert_eq!(status, StatusCode::OK, "{path} tools={tools}: {text}");
+            let events = sse_events(&text);
+            let cut = events
+                .iter()
+                .find(|e| e["choices"][0]["finish_reason"] == "stop")
+                .unwrap_or_else(|| panic!("{path} tools={tools}: no stop frame: {text}"));
+            assert_eq!(
+                cut["completion_tokens"], want,
+                "{path} tools={tools} final_text={final_text:?}: {text}"
+            );
+            assert_eq!(
+                events.last().unwrap()["usage"]["completion_tokens"],
+                want,
+                "{path} tools={tools}: {text}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_inside_the_final_chunk_keeps_its_prompt_count() {
+        // A one-shot engine: everything, and the only prompt count, on the
+        // final chunk. The count must be read before the stop check.
+        for tools in [false, true] {
+            let (app, _log, _) = script_app_full(
+                &["Sure, "],
+                "done STOP tail",
+                false,
+                false,
+                SSE_KEEPALIVE_INTERVAL,
+                Duration::ZERO,
+            )
+            .await;
+            let mut body = serde_json::json!({"model": "mock-model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stop": "STOP", "stream": true,
+                "stream_options": {"include_usage": true}});
+            if tools {
+                body["tools"] =
+                    serde_json::json!([{"type": "function", "function": {"name": "f"}}]);
+            }
+            let (status, text) = post_text(app, "/v1/chat/completions", &body).await;
+            assert_eq!(status, StatusCode::OK);
+            let events = sse_events(&text);
+            assert_eq!(
+                streamed_content(&events),
+                "Sure, done ",
+                "tools={tools}: {text}"
+            );
+            let n = events.len();
+            assert_eq!(
+                events[n - 2]["choices"][0]["finish_reason"],
+                "stop",
+                "{text}"
+            );
+            assert_eq!(
+                events[n - 1]["usage"]["prompt_tokens"],
+                5,
+                "tools={tools}: {text}"
+            );
+        }
+        // Non-streaming, both endpoints.
+        let (app, _log, _) = script_app_full(
+            &["Sure, "],
+            "done STOP tail",
+            false,
+            false,
+            SSE_KEEPALIVE_INTERVAL,
+            Duration::ZERO,
+        )
+        .await;
+        let (_, v) = post_chat(
+            app,
+            serde_json::json!({"model": "mock-model",
+                "messages": [{"role": "user", "content": "hi"}], "stop": "STOP"}),
+        )
+        .await;
+        assert_eq!(v["choices"][0]["message"]["content"], "Sure, done ", "{v}");
+        assert_eq!(v["usage"]["prompt_tokens"], 5, "{v}");
+        let (app, _log, _) = script_app_full(
+            &["Sure, "],
+            "done STOP tail",
+            false,
+            false,
+            SSE_KEEPALIVE_INTERVAL,
+            Duration::ZERO,
+        )
+        .await;
+        let (_, v) = post_completions(
+            app,
+            serde_json::json!({"model": "mock-model", "prompt": "hi", "stop": "STOP"}),
+        )
+        .await;
+        assert_eq!(v["choices"][0]["text"], "Sure, done ", "{v}");
+        assert_eq!(v["usage"]["prompt_tokens"], 5, "{v}");
+    }
+
+    /// Reads `uri`'s stream from a gated engine until a keep-alive comment
+    /// arrives, then opens the gate and reads the rest.
+    async fn read_with_keepalive(uri: &str, payload: Value) -> String {
+        let (app, _log, gate) =
+            script_app(&["first ", "second "], true, Duration::from_millis(50)).await;
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mut body = resp.into_body().into_data_stream();
+        let mut text = String::new();
+        while !text.contains(": keep-alive") {
+            let frame = tokio::time::timeout(Duration::from_secs(10), body.next())
+                .await
+                .expect("a keep-alive comment while the engine is idle")
+                .unwrap_or_else(|| panic!("body ended before a keep-alive: {text}"))
+                .unwrap();
+            text.push_str(std::str::from_utf8(&frame).unwrap());
+        }
+        gate.store(true, Ordering::SeqCst);
+        while let Some(frame) = body.next().await {
+            text.push_str(std::str::from_utf8(&frame.unwrap()).unwrap());
+        }
+        text
+    }
+
+    fn assert_keepalive_body(body: &str, object: &str) {
+        assert!(body.ends_with("data: [DONE]\n\n"), "{body}");
+        // SSE events are separated by a blank line: each one is either the
+        // comment or a single `data:` line, never a mix.
+        let events: Vec<&str> = body.split("\n\n").filter(|e| !e.is_empty()).collect();
+        assert!(events.contains(&": keep-alive"), "{body}");
+        for event in events {
+            if event == ": keep-alive" || event == "data: [DONE]" {
+                continue;
+            }
+            let json = event
+                .strip_prefix("data: ")
+                .unwrap_or_else(|| panic!("{event:?}"));
+            assert!(!json.contains("keep-alive"), "{event}");
+            let v: Value = serde_json::from_str(json).unwrap();
+            assert_eq!(v["object"], object, "{event}");
+            if object == "chat.completion.chunk" {
+                crate::spec_schema::assert_spec("CreateChatCompletionStreamResponse", &v);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn idle_streams_send_keepalive_comments() {
+        let chat = serde_json::json!({"model": "mock-model",
+            "messages": [{"role": "user", "content": "hi"}], "stream": true});
+        let body = read_with_keepalive("/v1/chat/completions", chat.clone()).await;
+        assert_keepalive_body(&body, "chat.completion.chunk");
+        assert_eq!(
+            streamed_content(&sse_events(&body.replace(": keep-alive\n\n", ""))),
+            "first second "
+        );
+        let mut tools = chat;
+        tools["tools"] = serde_json::json!([{"type": "function", "function": {"name": "f"}}]);
+        let body = read_with_keepalive("/v1/chat/completions", tools).await;
+        assert_keepalive_body(&body, "chat.completion.chunk");
+        let text = serde_json::json!({"model": "mock-model", "prompt": "hi", "stream": true});
+        let body = read_with_keepalive("/v1/completions", text).await;
+        assert_keepalive_body(&body, "text_completion");
+    }
+
+    // --- Legacy functions: streaming and edge cases -------------------------
+
+    #[test]
+    fn unknown_function_call_names_the_list_the_request_used() {
+        let mut req = chat_request(serde_json::json!({
+            "functions": [{"name": "get_weather"}],
+            "function_call": {"name": "get_time"},
+        }));
+        let e = req.apply_legacy_functions().unwrap_err();
+        assert!(e.contains("not in functions"), "{e}");
+        let mut req = chat_request(serde_json::json!({
+            "tools": [{"type": "function", "function": {"name": "get_weather"}}],
+            "function_call": {"name": "get_time"},
+        }));
+        let e = req.apply_legacy_functions().unwrap_err();
+        assert!(e.contains("not in tools"), "{e}");
+        assert!(e.contains("function_call"), "{e}");
+    }
+
+    #[test]
+    fn synthesised_ids_cannot_collide_with_a_clients_call_n() {
+        // A client's own `call_0` next to a legacy call: the synthesised id
+        // uses a prefix no client sends.
+        let req = legacy_request(serde_json::json!({
+            "messages": [
+                {"role": "assistant", "content": null, "tool_calls": [{"id": "call_0",
+                    "type": "function", "function": {"name": "f", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "call_0", "content": "1"},
+                {"role": "assistant", "content": null,
+                 "function_call": {"name": "f", "arguments": "{}"}},
+                {"role": "function", "name": "f", "content": "2"},
+            ],
+        }));
+        let m = &req.messages;
+        let id = &m[2].tool_calls.as_ref().unwrap()[0].id;
+        assert_ne!(id, "call_0");
+        assert_eq!(m[3].tool_call_id.as_ref(), Some(id));
+    }
+
+    #[test]
+    fn empty_tool_calls_beside_function_call_maps_the_function_call() {
+        let req = legacy_request(serde_json::json!({
+            "messages": [
+                {"role": "assistant", "content": null, "tool_calls": [],
+                 "function_call": {"name": "f", "arguments": "{\"a\":1}"}},
+                {"role": "function", "name": "f", "content": "2"},
+            ],
+        }));
+        let calls = req.messages[0].tool_calls.as_ref().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].function.arguments, "{\"a\":1}");
+        assert_eq!(req.messages[1].tool_call_id.as_ref(), Some(&calls[0].id));
+    }
+
+    #[test]
+    fn function_reply_after_tool_calls_takes_the_first_call_id() {
+        // Both sent: `tool_calls` wins as the history, and the `function`
+        // reply answers its first call instead of an id nothing matches.
+        let req = legacy_request(serde_json::json!({
+            "messages": [
+                {"role": "assistant", "content": null,
+                 "tool_calls": [
+                    {"id": "abc", "type": "function", "function": {"name": "f", "arguments": "{}"}},
+                    {"id": "def", "type": "function", "function": {"name": "g", "arguments": "{}"}}],
+                 "function_call": {"name": "f", "arguments": "{}"}},
+                {"role": "function", "name": "f", "content": "2"},
+            ],
+        }));
+        assert_eq!(req.messages[0].tool_calls.as_ref().unwrap().len(), 2);
+        assert_eq!(req.messages[1].tool_call_id.as_deref(), Some("abc"));
+    }
+
+    #[tokio::test]
+    async fn bad_message_field_422_names_its_path() {
+        let (status, body) = post_chat_text(
+            make_app().await,
+            &serde_json::json!({"model": "mock-model",
+                "messages": [{"role": "user", "content": 5}]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert!(body.contains("messages[0].content"), "{body}");
+        let (status, body) = post_chat_text(
+            make_app().await,
+            &serde_json::json!({"model": "mock-model",
+                "messages": [{"role": "assistant", "content": null,
+                    "function_call": {"name": 1}}]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert!(body.contains("messages[0].function_call.name"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn negative_seed_is_accepted_and_reaches_the_engine() {
+        for chat in [true, false] {
+            let t = captured_task(chat, serde_json::json!({"seed": -1})).await;
+            assert_eq!(t.sampling.seed, Some(u64::MAX), "chat={chat}");
+            let t = captured_task(chat, serde_json::json!({"seed": 1234})).await;
+            assert_eq!(t.sampling.seed, Some(1234), "chat={chat}");
+            // Above i64::MAX, as main accepted (u64).
+            let t = captured_task(chat, serde_json::json!({"seed": u64::MAX})).await;
+            assert_eq!(t.sampling.seed, Some(u64::MAX), "chat={chat}");
+            let t = captured_task(chat, serde_json::json!({"seed": null})).await;
+            assert_eq!(t.sampling.seed, None, "chat={chat}");
+        }
+    }
+
+    // --- Keep-alive during a blocking engine step ------------------------
+
+    /// One `step()` that blocks well past the keep-alive interval: the comment
+    /// must still go out, from the body task, while the engine is stuck.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn keepalive_goes_out_during_a_blocking_engine_step() {
+        for (uri, payload) in [
+            (
+                "/v1/chat/completions",
+                serde_json::json!({"model": "mock-model", "stream": true,
+                    "messages": [{"role": "user", "content": "hi"}]}),
+            ),
+            (
+                "/v1/chat/completions",
+                serde_json::json!({"model": "mock-model", "stream": true,
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "tools": [{"type": "function", "function": {"name": "f"}}]}),
+            ),
+            (
+                "/v1/completions",
+                serde_json::json!({"model": "mock-model", "prompt": "hi", "stream": true}),
+            ),
+        ] {
+            let (app, _log, _) = script_app_full(
+                &["only "],
+                "",
+                true,
+                false,
+                Duration::from_millis(50),
+                Duration::from_millis(400),
+            )
+            .await;
+            let (status, body) = post_text(app, uri, &payload).await;
+            assert_eq!(status, StatusCode::OK);
+            let first_data = body.find("data: ").expect("a data frame");
+            let first_ping = body
+                .find(": keep-alive")
+                .unwrap_or_else(|| panic!("{uri}: no keep-alive while the step blocked: {body}"));
+            assert!(first_ping < first_data, "{uri}: {body}");
+            assert!(body.ends_with("data: [DONE]\n\n"), "{body}");
+        }
+    }
+
+    /// A client that disconnects while a step blocks still cancels the task
+    /// once the step returns, and frees its slot.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn disconnect_during_a_blocking_step_still_cancels() {
+        let (app, log, _) = script_app_full(
+            &script(&["a "]),
+            "",
+            true,
+            false,
+            Duration::from_millis(20),
+            Duration::from_millis(100),
+        )
+        .await;
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({"model": "mock-model", "stream": true,
+                            "messages": [{"role": "user", "content": "hi"}]})
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let mut body = resp.into_body().into_data_stream();
+        // A keep-alive first (the first step blocks), then disconnect.
+        let frame = tokio::time::timeout(Duration::from_secs(10), body.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(&frame[..], b": keep-alive\n\n");
+        drop(body);
+        assert_cancelled(&log).await;
+    }
+
+    /// A stream that ends without a final chunk (the task was cancelled)
+    /// still sends the text the stop matcher was holding: it never matched.
+    #[tokio::test]
+    async fn cancelled_stream_releases_a_held_stop_prefix() {
+        for tools in [false, true] {
+            let (app, _log, gate) =
+                script_app(&["first ST", "never sent"], true, SSE_KEEPALIVE_INTERVAL).await;
+            let mut payload = serde_json::json!({"model": "mock-model", "stream": true,
+                "messages": [{"role": "user", "content": "hi"}], "stop": "STOP"});
+            if tools {
+                payload["tools"] =
+                    serde_json::json!([{"type": "function", "function": {"name": "f"}}]);
+            }
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/chat/completions")
+                        .header("content-type", "application/json")
+                        .body(Body::from(payload.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let mut body = resp.into_body().into_data_stream();
+            let mut text = String::new();
+            while !text.contains("first ") {
+                let frame = tokio::time::timeout(Duration::from_secs(10), body.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                text.push_str(std::str::from_utf8(&frame).unwrap());
+            }
+            let id = sse_events(&text)[0]["id"].as_str().unwrap().to_owned();
+            let cancel = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(format!("/v1/cancel/{id}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(cancel.status(), StatusCode::OK);
+            while let Some(frame) = body.next().await {
+                text.push_str(std::str::from_utf8(&frame.unwrap()).unwrap());
+            }
+            drop(gate);
+            assert_eq!(
+                streamed_content(&sse_events(&text)),
+                "first ST",
+                "tools={tools}: {text}"
+            );
+            assert!(text.ends_with("data: [DONE]\n\n"), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn null_include_usage_means_false() {
+        let (status, body) = post_text(
+            make_app().await,
+            "/v1/chat/completions",
+            &serde_json::json!({"model": "mock-model", "stream": true,
+                "messages": [{"role": "user", "content": "alpha"}],
+                "stream_options": {"include_usage": null}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(!body.contains("\"usage\""), "{body}");
+        let (status, body) = post_text(
+            make_app().await,
+            "/v1/completions",
+            &serde_json::json!({"model": "mock-model", "prompt": "alpha", "stream": true,
+                "stream_options": {"include_usage": null}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    #[tokio::test]
+    async fn non_integer_seed_is_still_rejected() {
+        let (status, _) = post_chat(
+            make_app().await,
+            serde_json::json!({"model": "mock-model", "seed": 1.5,
+                "messages": [{"role": "user", "content": "hi"}]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    // --- Forwarder pacing, errors, panics, slot release ------------------
+
+    /// Sends `payload` to `uri` and returns each body frame with the time it
+    /// arrived, measured from the request. The body is read on a spawned
+    /// task, as hyper's connection task reads it in the server: a test body
+    /// polled from `block_on` would never sit in a worker's LIFO slot.
+    async fn timed_frames(
+        app: Router,
+        uri: &'static str,
+        payload: &Value,
+    ) -> Vec<(Duration, String)> {
+        let payload = payload.clone();
+        tokio::spawn(async move { timed_frames_inner(app, uri, &payload).await })
+            .await
+            .unwrap()
+    }
+
+    async fn timed_frames_inner(
+        app: Router,
+        uri: &str,
+        payload: &Value,
+    ) -> Vec<(Duration, String)> {
+        let t0 = tokio::time::Instant::now();
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let mut body = resp.into_body().into_data_stream();
+        let mut frames = Vec::new();
+        while let Some(frame) = body.next().await {
+            let text = String::from_utf8(frame.unwrap().to_vec()).unwrap();
+            if !text.is_empty() {
+                frames.push((t0.elapsed(), text));
+            }
+        }
+        frames
+    }
+
+    /// The forwarder must hand each chunk over before it steps the engine
+    /// again: with two 300 ms steps, the first chunk lands near 300 ms (not a
+    /// step late, near 600 ms), and a keep-alive goes out during the second.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn forwarded_chunks_are_not_a_step_late() {
+        let (app, _log, _) = script_app_opts(
+            &["one ", "two "],
+            ScriptOpts {
+                keepalive: Duration::from_millis(100),
+                step_delay: Duration::from_millis(300),
+                ..ScriptOpts::default()
+            },
+        )
+        .await;
+        let frames = timed_frames(
+            app,
+            "/v1/chat/completions",
+            &serde_json::json!({"model": "mock-model", "stream": true,
+                "messages": [{"role": "user", "content": "hi"}]}),
+        )
+        .await;
+        let at = |needle: &str| {
+            frames
+                .iter()
+                .find(|(_, f)| f.contains(needle))
+                .unwrap_or_else(|| panic!("no {needle:?} in {frames:?}"))
+                .0
+        };
+        let first = at("\"one \"");
+        let second = at("\"two \"");
+        assert!(
+            first < Duration::from_millis(500),
+            "first chunk at {first:?}: {frames:?}"
+        );
+        assert!(
+            frames
+                .iter()
+                .any(|(t, f)| f == ": keep-alive\n\n" && *t > first && *t < second),
+            "no keep-alive during the second step: {frames:?}"
+        );
+    }
+
+    /// After an SSE error event the stream ends: no held stop prefix (or
+    /// anything else) follows it.
+    #[tokio::test]
+    async fn nothing_follows_an_sse_error_event() {
+        let (app, _log, _) = script_app_opts(
+            &["first ST"],
+            ScriptOpts {
+                end: ScriptEnd::Error,
+                ..ScriptOpts::default()
+            },
+        )
+        .await;
+        let (status, body) = post_text(
+            app,
+            "/v1/chat/completions",
+            &serde_json::json!({"model": "mock-model", "stream": true, "stop": ["STOP"],
+                "messages": [{"role": "user", "content": "hi"}]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let events = sse_events(&body);
+        let err = events
+            .iter()
+            .position(|e| e["object"] == "error")
+            .unwrap_or_else(|| panic!("no error event: {body}"));
+        assert_eq!(err, events.len() - 1, "events after the error: {body}");
+        assert!(body.ends_with("data: [DONE]\n\n"), "{body}");
+    }
+
+    /// A panicking engine step reaches the client as an error event, never a
+    /// clean `[DONE]` after partial text, on every stream path.
+    #[tokio::test]
+    async fn engine_panic_mid_stream_is_an_error_event() {
+        for (uri, payload) in [
+            (
+                "/v1/chat/completions",
+                serde_json::json!({"model": "mock-model", "stream": true,
+                    "messages": [{"role": "user", "content": "hi"}]}),
+            ),
+            (
+                "/v1/chat/completions",
+                serde_json::json!({"model": "mock-model", "stream": true,
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "tools": [{"type": "function", "function": {"name": "f"}}]}),
+            ),
+            (
+                "/v1/completions",
+                serde_json::json!({"model": "mock-model", "prompt": "hi", "stream": true}),
+            ),
+        ] {
+            let (app, log, _) = script_app_opts(
+                &["partial "],
+                ScriptOpts {
+                    end: ScriptEnd::Panic,
+                    ..ScriptOpts::default()
+                },
+            )
+            .await;
+            let (status, body) = post_text(app, uri, &payload).await;
+            assert_eq!(status, StatusCode::OK);
+            let events = sse_events(&body);
+            assert_eq!(
+                events.last().map(|e| e["object"].clone()),
+                Some(serde_json::json!("error")),
+                "{uri}: {body}"
+            );
+            assert_released(&log).await;
+        }
+    }
+
+    /// The request's slot and in-flight count are given back.
+    async fn assert_released(log: &ScriptLog) {
+        for _ in 0..200 {
+            if log.stats.requests_in_flight.load(Ordering::Relaxed) == 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!(
+            "requests_in_flight stuck at {}",
+            log.stats.requests_in_flight.load(Ordering::Relaxed)
+        );
+    }
+
+    /// One slot: after each way a stream can end early (a stop match, a
+    /// client disconnect, an engine error), the next request gets the slot
+    /// (not a 503) and the in-flight gauge is back to 0.
+    #[tokio::test]
+    async fn the_slot_is_released_after_stop_disconnect_and_error() {
+        let chat = |stop: Option<&str>| {
+            let mut v = serde_json::json!({"model": "mock-model", "stream": true,
+                "messages": [{"role": "user", "content": "hi"}]});
+            if let Some(s) = stop {
+                v["stop"] = serde_json::json!(s);
+            }
+            v
+        };
+        for (case, end) in [
+            ("stop", ScriptEnd::Final),
+            ("disconnect", ScriptEnd::Final),
+            ("error", ScriptEnd::Error),
+        ] {
+            let (app, log, _) = script_app_opts(
+                &script(&["a STOP "]),
+                ScriptOpts {
+                    end,
+                    max_concurrent: 1,
+                    ..ScriptOpts::default()
+                },
+            )
+            .await;
+            match case {
+                "stop" => {
+                    let (_, body) =
+                        post_text(app.clone(), "/v1/chat/completions", &chat(Some("STOP"))).await;
+                    assert!(body.contains("\"stop\""), "{body}");
+                }
+                "disconnect" => {
+                    let resp = app
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .method("POST")
+                                .uri("/v1/chat/completions")
+                                .header("content-type", "application/json")
+                                .body(Body::from(chat(None).to_string()))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    let mut body = resp.into_body().into_data_stream();
+                    let _ = body.next().await;
+                    drop(body);
+                }
+                _ => {
+                    let (app, log2, _) = script_app_opts(
+                        &[],
+                        ScriptOpts {
+                            end: ScriptEnd::Error,
+                            max_concurrent: 1,
+                            ..ScriptOpts::default()
+                        },
+                    )
+                    .await;
+                    let (_, body) =
+                        post_text(app.clone(), "/v1/chat/completions", &chat(None)).await;
+                    assert!(body.contains("\"error\""), "{body}");
+                    assert_released(&log2).await;
+                    let (status, _) = post_text(app, "/v1/chat/completions", &chat(None)).await;
+                    assert_eq!(status, StatusCode::OK, "{case}: slot still held");
+                    continue;
+                }
+            }
+            assert_released(&log).await;
+            let (status, _) = post_text(app, "/v1/chat/completions", &chat(Some("STOP"))).await;
+            assert_eq!(status, StatusCode::OK, "{case}: slot still held");
+        }
+    }
+
+    // --- Ending a generation at the context window --------------------------
+
+    use cascadia_types::FinishReason;
+
+    /// A chunk stream that records being dropped (the API drops the engine
+    /// stream to cancel the task).
+    struct DropFlagStream {
+        inner: futures::stream::Iter<std::vec::IntoIter<Chunk>>,
+        dropped: Arc<std::sync::atomic::AtomicBool>,
+        polled: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Stream for DropFlagStream {
+        type Item = Chunk;
+        fn poll_next(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Chunk>> {
+            self.polled.fetch_add(1, Ordering::SeqCst);
+            std::pin::Pin::new(&mut self.inner).poll_next(cx)
+        }
+    }
+
+    impl FinishEarly for DropFlagStream {
+        fn finish_early(self, _reason: cascadia_types::FinishReason) {}
+    }
+
+    impl Drop for DropFlagStream {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Runs `chunks` through [`guard_window`]; returns what came out, whether
+    /// the engine stream was dropped before the guard was, and how often the
+    /// engine stream was polled.
+    async fn run_guard(chunks: Vec<Chunk>, window: Option<u32>) -> (Vec<Chunk>, bool, usize) {
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let polled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut guard = guard_window(
+            DropFlagStream {
+                inner: futures::stream::iter(chunks),
+                dropped: dropped.clone(),
+                polled: polled.clone(),
+            },
+            window,
+        );
+        let mut out = Vec::new();
+        while let Some(c) = guard.next().await {
+            out.push(c);
+        }
+        let dropped_early = dropped.load(Ordering::SeqCst);
+        drop(guard);
+        (out, dropped_early, polled.load(Ordering::SeqCst))
+    }
+
+    fn tokens(n: usize) -> Vec<Chunk> {
+        (0..n)
+            .map(|i| Chunk::token("t", i as i64, format!("w{i} ")))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn window_guard_passes_everything_through_without_a_window() {
+        let mut chunks = tokens(5);
+        chunks[0].prompt_tokens = Some(100);
+        chunks.push(Chunk::final_marker("t", "").with_finish_reason(FinishReason::Stop));
+        let (out, _, _) = run_guard(chunks.clone(), None).await;
+        assert_eq!(out, chunks);
+    }
+
+    #[tokio::test]
+    async fn window_guard_ends_at_the_window_and_drops_the_engine_stream() {
+        let mut chunks = tokens(10);
+        chunks[0].prompt_tokens = Some(3);
+        let (out, dropped, polled) = run_guard(chunks.clone(), Some(6)).await;
+        assert_eq!(out.len(), 3, "{out:?}");
+        assert_eq!(out[..2], chunks[..2], "chunks before the cut are untouched");
+        let last = &out[2];
+        assert!(last.is_final);
+        assert_eq!(last.finish_reason, Some(FinishReason::Length));
+        assert_eq!(last.prompt_tokens, Some(3));
+        assert_eq!(last.completion_tokens, None);
+        assert_eq!(last.text, "w2 ");
+        assert!(dropped, "engine stream not dropped at the cut");
+        assert_eq!(polled, 3, "engine stream polled past the cut");
+        let mut total = 0;
+        out.iter().for_each(|c| c.accumulate_tokens(&mut total));
+        assert_eq!(total, 3);
+    }
+
+    #[tokio::test]
+    async fn window_guard_counts_batched_tokens_and_takes_the_latest_prompt_count() {
+        let mut chunks = tokens(4);
+        chunks[0].prompt_tokens = Some(1);
+        chunks[1].prompt_tokens = Some(4);
+        chunks[1] = chunks[1].clone().with_n_tokens(3);
+        let (out, _, _) = run_guard(chunks, Some(8)).await;
+        // 4 prompt + 1 + 3 = 8: the second chunk is the last.
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert!(out[1].is_final);
+        assert_eq!(out[1].prompt_tokens, Some(4));
+    }
+
+    /// sycl-llama's chunks, as its engine builds them from llama-server's
+    /// per-token timings: the prompt count on the first token, each chunk the
+    /// tokens generated since the last one (a reasoning token lands on the
+    /// next content chunk). Shaped the old way (every count 0, no prompt) the
+    /// stream ran past the window uncut.
+    #[tokio::test]
+    async fn window_guard_ends_a_sycl_llama_stream_at_the_window() {
+        let llama = |counts: [u32; 3], prompt: Option<u32>| {
+            let mut chunks = vec![Chunk::progress("t".into())];
+            for (i, (text, n)) in ["Hel", "lo wor", "ld"].iter().zip(counts).enumerate() {
+                chunks.push(Chunk::token("t", i as i64, *text).with_n_tokens(n));
+            }
+            chunks[1].prompt_tokens = prompt;
+            chunks.push(
+                Chunk::final_marker("t", "")
+                    .with_finish_reason(FinishReason::Stop)
+                    .with_prompt_tokens(4)
+                    .with_completion_tokens(6),
+            );
+            chunks
+        };
+        // 4 prompt + 1 + 4 = 9 >= 8: "lo wor" is the last chunk.
+        let (out, dropped, _) = run_guard(llama([1, 4, 1], Some(4)), Some(8)).await;
+        assert_eq!(out.len(), 3, "{out:?}");
+        assert_eq!(out[2].text, "lo wor");
+        assert!(out[2].is_final);
+        assert_eq!(out[2].finish_reason, Some(FinishReason::Length));
+        assert_eq!(out[2].prompt_tokens, Some(4));
+        assert!(dropped);
+        let mut total = 0;
+        out.iter().for_each(|c| c.accumulate_tokens(&mut total));
+        assert_eq!(total, 5);
+        // The old shape is never cut: only the engine's own stop ends it.
+        let old = llama([0, 0, 0], None);
+        let (out, dropped, _) = run_guard(old.clone(), Some(8)).await;
+        assert_eq!(out, old);
+        assert!(!dropped);
+    }
+
+    /// sycl-llama sends the tool calls of an answer llama-server has ended on
+    /// the final chunk, with the tokens they took: past the window it still
+    /// goes out whole, with the child's finish reason and total.
+    #[tokio::test]
+    async fn window_guard_keeps_the_tool_calls_of_a_finished_sycl_llama_answer() {
+        for reason in [FinishReason::Stop, FinishReason::Length] {
+            let chunks = vec![
+                Chunk::token("t", 0, "Let me check.")
+                    .with_n_tokens(10)
+                    .with_prompt_tokens(300),
+                Chunk::final_marker("t", "<tool_call>a</tool_call><tool_call>b</tool_call>")
+                    .with_n_tokens(140)
+                    .with_finish_reason(reason)
+                    .with_prompt_tokens(300)
+                    .with_completion_tokens(150),
+            ];
+            let (out, dropped, _) = run_guard(chunks.clone(), Some(400)).await;
+            assert_eq!(out, chunks);
+            assert!(!dropped);
+        }
+    }
+
+    #[tokio::test]
+    async fn window_guard_without_a_prompt_count_ends_when_the_answer_fills_the_window() {
+        let (out, dropped, _) = run_guard(tokens(10), Some(4)).await;
+        assert_eq!(out.len(), 4, "{out:?}");
+        assert!(out[3].is_final);
+        assert_eq!(out[3].finish_reason, Some(FinishReason::Length));
+        assert_eq!(out[3].prompt_tokens, None);
+        assert!(dropped);
+    }
+
+    #[tokio::test]
+    async fn window_guard_does_not_cut_a_prompt_that_alone_reaches_the_window() {
+        // The engine took and pre-filled a prompt at or past the window we
+        // read, so that window is not its real limit: everything passes.
+        for prompt in [8, 12] {
+            let mut chunks = tokens(5);
+            chunks[0].prompt_tokens = Some(prompt);
+            chunks.push(Chunk::final_marker("t", "").with_finish_reason(FinishReason::Stop));
+            let (out, dropped, _) = run_guard(chunks.clone(), Some(8)).await;
+            assert_eq!(out, chunks, "prompt {prompt}");
+            assert!(!dropped, "prompt {prompt}");
+        }
+    }
+
+    #[tokio::test]
+    async fn window_guard_leaves_errors_progress_and_engine_finals_alone() {
+        // An engine's own final before the window wins as sent.
+        let mut chunks = vec![Chunk::progress("t".into())];
+        chunks.extend(tokens(2));
+        chunks[1].prompt_tokens = Some(2);
+        chunks.push(
+            Chunk::final_marker("t", "end")
+                .with_finish_reason(FinishReason::Stop)
+                .with_prompt_tokens(2)
+                .with_completion_tokens(3),
+        );
+        let (out, _, _) = run_guard(chunks.clone(), Some(100)).await;
+        assert_eq!(out, chunks);
+        // A final that lands on the window is the engine's, unchanged.
+        let (out, _, _) = run_guard(chunks.clone(), Some(5)).await;
+        assert_eq!(out, chunks);
+        // Progress markers never count; an error passes through.
+        let chunks = vec![
+            Chunk::progress("t".into()),
+            Chunk::progress("t".into()),
+            Chunk::token("t", 1, "a"),
+            Chunk::error("t", "boom"),
+        ];
+        let (out, _, _) = run_guard(chunks.clone(), Some(2)).await;
+        assert_eq!(out, chunks);
+    }
+
+    /// Twenty-two parts, the first reporting a 5-token prompt; a window of 8
+    /// ends the answer after three tokens.
+    async fn window_app(window: Option<u32>, prompt_first: bool) -> (Router, Arc<ScriptLog>) {
+        let (app, log, _) = script_app_opts(
+            &script(&["alpha ", "bravo "]),
+            ScriptOpts {
+                prompt_first,
+                window,
+                ..ScriptOpts::default()
+            },
+        )
+        .await;
+        (app, log)
+    }
+
+    fn assert_usage(usage: &Value, prompt: u32, completion: u32, ctx: &str) {
+        assert_eq!(usage["prompt_tokens"], prompt, "{ctx}");
+        assert_eq!(usage["completion_tokens"], completion, "{ctx}");
+        assert_eq!(usage["total_tokens"], prompt + completion, "{ctx}");
+    }
+
+    #[tokio::test]
+    async fn non_streaming_chat_ends_at_the_window_with_length() {
+        let (app, log) = window_app(Some(8), true).await;
+        let (status, v) = post_chat(
+            app,
+            serde_json::json!({"model": "mock-model",
+                "messages": [{"role": "user", "content": "hi"}]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["choices"][0]["message"]["content"], "alpha bravo filler ");
+        assert_eq!(v["choices"][0]["finish_reason"], "length", "{v}");
+        assert_usage(&v["usage"], 5, 3, &v.to_string());
+        crate::spec_schema::assert_spec("CreateChatCompletionResponse", &v);
+        assert_cancelled(&log).await;
+    }
+
+    #[tokio::test]
+    async fn non_streaming_completions_end_at_the_window_with_length() {
+        let (app, log) = window_app(Some(8), true).await;
+        let (status, v) = post_completions(
+            app,
+            serde_json::json!({"model": "mock-model", "prompt": "hi"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["choices"][0]["text"], "alpha bravo filler ");
+        assert_eq!(v["choices"][0]["finish_reason"], "length", "{v}");
+        assert_usage(&v["usage"], 5, 3, &v.to_string());
+        crate::spec_schema::assert_spec("CreateCompletionResponse", &v);
+        assert_cancelled(&log).await;
+    }
+
+    #[tokio::test]
+    async fn streaming_chat_ends_at_the_window_with_length() {
+        for tools in [false, true] {
+            let (app, log) = window_app(Some(8), true).await;
+            let mut body = serde_json::json!({"model": "mock-model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": true, "stream_options": {"include_usage": true}});
+            if tools {
+                body["tools"] =
+                    serde_json::json!([{"type": "function", "function": {"name": "f"}}]);
+            }
+            let (status, text) = post_text(app, "/v1/chat/completions", &body).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(text.ends_with("data: [DONE]\n\n"), "tools={tools}: {text}");
+            let events = sse_events(&text);
+            for event in &events {
+                crate::spec_schema::assert_spec("CreateChatCompletionStreamResponse", event);
+            }
+            assert_eq!(
+                streamed_content(&events),
+                "alpha bravo filler ",
+                "tools={tools}: {text}"
+            );
+            let finishes: Vec<&Value> = events
+                .iter()
+                .map(|e| &e["choices"][0]["finish_reason"])
+                .filter(|f| !f.is_null())
+                .collect();
+            assert_eq!(
+                finishes,
+                [&serde_json::json!("length")],
+                "tools={tools}: {text}"
+            );
+            assert_usage(&events.last().unwrap()["usage"], 5, 3, &text);
+            assert_cancelled(&log).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn streaming_completions_end_at_the_window_with_length() {
+        let (app, log) = window_app(Some(8), true).await;
+        let (status, text) = post_text(
+            app,
+            "/v1/completions",
+            &serde_json::json!({"model": "mock-model", "prompt": "hi", "stream": true,
+                "stream_options": {"include_usage": true}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(text.ends_with("data: [DONE]\n\n"), "{text}");
+        let events = sse_events(&text);
+        let texts: Vec<&str> = events
+            .iter()
+            .filter_map(|e| e["choices"][0]["text"].as_str())
+            .collect();
+        assert_eq!(texts, ["alpha ", "bravo ", "filler "], "{text}");
+        let n = events.len();
+        assert_eq!(events[n - 2]["choices"][0]["finish_reason"], "length");
+        assert_usage(&events[n - 1]["usage"], 5, 3, &text);
+        assert_cancelled(&log).await;
+    }
+
+    #[tokio::test]
+    async fn without_a_window_the_answer_runs_to_the_engines_end() {
+        let (app, log) = window_app(None, true).await;
+        let (status, v) = post_chat(
+            app,
+            serde_json::json!({"model": "mock-model",
+                "messages": [{"role": "user", "content": "hi"}]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_usage(&v["usage"], 5, 22, &v.to_string());
+        assert_eq!(log.emitted.load(Ordering::SeqCst), 22);
+    }
+
+    #[tokio::test]
+    async fn without_a_prompt_count_the_answer_ends_when_it_fills_the_window() {
+        let (app, log) = window_app(Some(4), false).await;
+        let (status, v) = post_chat(
+            app,
+            serde_json::json!({"model": "mock-model",
+                "messages": [{"role": "user", "content": "hi"}]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["choices"][0]["finish_reason"], "length", "{v}");
+        assert_usage(&v["usage"], 0, 4, &v.to_string());
+        assert_cancelled(&log).await;
+    }
+
+    #[tokio::test]
+    async fn an_engine_that_ends_before_the_window_is_untouched() {
+        let defaults = GenerationDefaults {
+            context_window: Some(1000),
+            ..GenerationDefaults::default()
+        };
+        let (status, v) = post_chat_big(
+            make_app_with_defaults(defaults).await,
+            serde_json::json!({"model": "mock-model",
+                "messages": [{"role": "user", "content": words(10)}]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["choices"][0]["finish_reason"], "stop", "{v}");
+        assert_usage(&v["usage"], 10, 10, &v.to_string());
+    }
+
+    #[tokio::test]
+    async fn the_mock_engine_ends_at_the_window_minus_its_prompt() {
+        // The mock reports its prompt's words as `prompt_tokens` on the first
+        // chunk: a 10-word prompt in a 15-token window gets 5 answer tokens.
+        let defaults = GenerationDefaults {
+            context_window: Some(15),
+            ..GenerationDefaults::default()
+        };
+        let app = make_app_with_defaults(defaults).await;
+        let (status, v) = post_chat_big(
+            app.clone(),
+            serde_json::json!({"model": "mock-model",
+                "messages": [{"role": "user", "content": words(10)}]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["choices"][0]["finish_reason"], "length", "{v}");
+        assert_usage(&v["usage"], 10, 5, &v.to_string());
+        let (status, v) = post_completions_big(
+            app,
+            serde_json::json!({"model": "mock-model", "prompt": words(10)}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["choices"][0]["finish_reason"], "length", "{v}");
+        assert_usage(&v["usage"], 10, 5, &v.to_string());
+    }
+
+    #[tokio::test]
+    async fn a_stop_in_the_chunk_that_fills_the_window_ends_with_stop() {
+        let parts = script(&["alpha ", "bravo ", "x STOP y"]);
+        for stream in [false, true] {
+            let (app, _log, _) = script_app_opts(
+                &parts,
+                ScriptOpts {
+                    window: Some(8),
+                    ..ScriptOpts::default()
+                },
+            )
+            .await;
+            let mut body = serde_json::json!({"model": "mock-model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stop": "STOP", "stream": stream});
+            if stream {
+                body["stream_options"] = serde_json::json!({"include_usage": true});
+            }
+            let (status, text) = post_text(app, "/v1/chat/completions", &body).await;
+            assert_eq!(status, StatusCode::OK, "{text}");
+            if stream {
+                let events = sse_events(&text);
+                assert_eq!(streamed_content(&events), "alpha bravo x ", "{text}");
+                let n = events.len();
+                assert_eq!(
+                    events[n - 2]["choices"][0]["finish_reason"],
+                    "stop",
+                    "{text}"
+                );
+                assert_usage(&events[n - 1]["usage"], 5, 3, &text);
+            } else {
+                let v: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(v["choices"][0]["message"]["content"], "alpha bravo x ");
+                assert_eq!(v["choices"][0]["finish_reason"], "stop", "{v}");
+                assert_usage(&v["usage"], 5, 3, &text);
+            }
+        }
+    }
+
+    // --- A length cut inside a tool call ------------------------------------
+
+    /// A complete call, then a second one the window (5 prompt + 2) cuts in
+    /// the middle.
+    const CUT_CALLS: [&str; 3] = [
+        r#"<tool_call>{"name":"get_weather","arguments":{"city":"Paris"}}</tool_call>"#,
+        r#"<tool_call>{"name":"get_time","#,
+        r#""arguments":{}}</tool_call>"#,
+    ];
+
+    #[tokio::test]
+    async fn a_length_cut_inside_a_second_tool_call_ends_with_length() {
+        for legacy in [false, true] {
+            for stream in [false, true] {
+                let ctx = format!("legacy={legacy} stream={stream}");
+                let (app, _log, _) = script_app_opts(
+                    &script(&CUT_CALLS),
+                    ScriptOpts {
+                        window: Some(7),
+                        ..ScriptOpts::default()
+                    },
+                )
+                .await;
+                let mut body = serde_json::json!({"model": "mock-model",
+                    "messages": [{"role": "user", "content": "hi"}], "stream": stream});
+                if legacy {
+                    body["functions"] =
+                        serde_json::json!([{"name": "get_weather"}, {"name": "get_time"}]);
+                } else {
+                    body["tools"] = serde_json::json!([
+                        {"type": "function", "function": {"name": "get_weather"}},
+                        {"type": "function", "function": {"name": "get_time"}}]);
+                }
+                let (status, text) = post_text(app, "/v1/chat/completions", &body).await;
+                assert_eq!(status, StatusCode::OK, "{ctx}: {text}");
+                let (finish, calls) = if stream {
+                    let events = sse_events(&text);
+                    for event in &events {
+                        crate::spec_schema::assert_spec(
+                            "CreateChatCompletionStreamResponse",
+                            event,
+                        );
+                    }
+                    let finishes: Vec<Value> = events
+                        .iter()
+                        .map(|e| e["choices"][0]["finish_reason"].clone())
+                        .filter(|f| !f.is_null())
+                        .collect();
+                    assert_eq!(finishes.len(), 1, "{ctx}: {text}");
+                    let key = if legacy {
+                        "function_call"
+                    } else {
+                        "tool_calls"
+                    };
+                    let deltas: Vec<Value> = events
+                        .iter()
+                        .filter_map(|e| e["choices"][0]["delta"].get(key).cloned())
+                        .collect();
+                    assert_eq!(deltas.len(), 1, "{ctx}: {text}");
+                    (finishes[0].clone(), deltas[0].clone())
+                } else {
+                    let v: Value = serde_json::from_str(&text).unwrap();
+                    crate::spec_schema::assert_spec("CreateChatCompletionResponse", &v);
+                    let message = &v["choices"][0]["message"];
+                    let key = if legacy {
+                        "function_call"
+                    } else {
+                        "tool_calls"
+                    };
+                    (
+                        v["choices"][0]["finish_reason"].clone(),
+                        message[key].clone(),
+                    )
+                };
+                assert_eq!(finish, "length", "{ctx}: {text}");
+                if legacy {
+                    assert_eq!(calls["name"], "get_weather", "{ctx}: {text}");
+                } else {
+                    let calls = calls.as_array().expect("tool_calls array");
+                    assert_eq!(calls.len(), 1, "{ctx}: {text}");
+                    assert_eq!(calls[0]["function"]["name"], "get_weather", "{ctx}");
+                }
+                assert!(
+                    !text.contains("<tool_call>"),
+                    "{ctx}: marker leaked: {text}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn complete_tool_calls_that_end_with_stop_still_report_tool_calls() {
+        let two = format!(
+            "{WEATHER_CALL}<tool_call>{{\"name\":\"get_time\",\"arguments\":{{}}}}</tool_call>"
+        );
+        for stream in [false, true] {
+            let (status, text) = post_text(
+                make_tool_app().await,
+                "/v1/chat/completions",
+                &serde_json::json!({"model": "mock-model",
+                    "messages": [{"role": "user", "content": two}], "stream": stream,
+                    "tools": [{"type": "function", "function": {"name": "get_weather"}},
+                              {"type": "function", "function": {"name": "get_time"}}]}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{text}");
+            if stream {
+                assert!(text.contains(r#""finish_reason":"tool_calls""#), "{text}");
+            } else {
+                let v: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(v["choices"][0]["finish_reason"], "tool_calls", "{v}");
+                assert_eq!(
+                    v["choices"][0]["message"]["tool_calls"]
+                        .as_array()
+                        .map(Vec::len),
+                    Some(2),
+                    "{v}"
+                );
+            }
+        }
+    }
+
+    // --- What an early end books in the runner's metrics --------------------
+
+    /// Duration samples booked for `model` with `outcome`, waited for: the
+    /// streamed paths book when their forwarder task ends.
+    async fn outcome_samples(model: &str, outcome: &str, want: u64) -> u64 {
+        let get = || {
+            cascadia_metrics::GENERATION_DURATION_SECONDS
+                .with_label_values(&[model, outcome])
+                .get_sample_count()
+        };
+        for _ in 0..100 {
+            if get() >= want {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        get()
+    }
+
+    /// A window cut and a stop match end the answer: they book `length` or
+    /// `stop`, never a client cancel, on every path.
+    #[tokio::test]
+    async fn an_early_end_books_its_reason_not_a_cancel() {
+        let chat = "/v1/chat/completions";
+        let cmpl = "/v1/completions";
+        // (metrics label, endpoint, stream, tools, window, booked outcome)
+        let cases = [
+            (
+                "api-early-window-chat",
+                chat,
+                false,
+                false,
+                Some(8),
+                "length",
+            ),
+            ("api-early-window-sse", chat, true, false, Some(8), "length"),
+            (
+                "api-early-window-tools",
+                chat,
+                true,
+                true,
+                Some(8),
+                "length",
+            ),
+            ("api-early-stop-chat", chat, false, false, None, "stop"),
+            ("api-early-stop-cmpl", cmpl, false, false, None, "stop"),
+            ("api-early-stop-sse", chat, true, false, None, "stop"),
+            ("api-early-stop-tools", chat, true, true, None, "stop"),
+            ("api-early-stop-cmpl-sse", cmpl, true, false, None, "stop"),
+        ];
+        for (model, uri, stream, tools, window, outcome) in cases {
+            let (app, log, _) = script_app_opts(
+                &script(&["alpha ", "bravo STOP ", "charlie "]),
+                ScriptOpts {
+                    window,
+                    metrics_model: model,
+                    ..ScriptOpts::default()
+                },
+            )
+            .await;
+            let mut body = if uri == cmpl {
+                serde_json::json!({"model": "mock-model", "prompt": "hi"})
+            } else {
+                serde_json::json!({"model": "mock-model",
+                    "messages": [{"role": "user", "content": "hi"}]})
+            };
+            body["stream"] = serde_json::json!(stream);
+            if window.is_none() {
+                body["stop"] = serde_json::json!("STOP");
+            }
+            if tools {
+                body["tools"] =
+                    serde_json::json!([{"type": "function", "function": {"name": "f"}}]);
+            }
+            let (status, text) = post_text(app, uri, &body).await;
+            assert_eq!(status, StatusCode::OK, "{model}: {text}");
+            assert_cancelled(&log).await;
+            assert_eq!(
+                outcome_samples(model, outcome, 1).await,
+                1,
+                "{model}: {text}"
+            );
+            assert_eq!(outcome_samples(model, "cancelled", 0).await, 0, "{model}");
+            assert_eq!(
+                cascadia_metrics::TASKS_CANCELLED_TOTAL
+                    .with_label_values(&[model])
+                    .get(),
+                0,
+                "{model}"
+            );
+        }
+    }
+
+    /// An engine step that panics books one failure, not a client cancel,
+    /// streaming or not.
+    #[tokio::test]
+    async fn an_engine_panic_books_a_failure() {
+        for (model, stream) in [("api-panic-stream", true), ("api-panic-non-stream", false)] {
+            let (app, log, _gate) = script_app_opts(
+                &["partial "],
+                ScriptOpts {
+                    end: ScriptEnd::Panic,
+                    metrics_model: model,
+                    ..ScriptOpts::default()
+                },
+            )
+            .await;
+            let payload = serde_json::json!({"model": "mock-model", "stream": stream,
+                "messages": [{"role": "user", "content": "hi"}]});
+            // On its own task, as a server runs it: without streaming the
+            // panic ends the request's task.
+            let request =
+                tokio::spawn(async move { post_text(app, "/v1/chat/completions", &payload).await });
+            match request.await {
+                Ok((status, body)) => {
+                    assert!(stream, "{model}: {body}");
+                    assert_eq!(status, StatusCode::OK, "{model}");
+                    assert!(body.contains("engine panicked"), "{model}: {body}");
+                }
+                Err(e) => assert!(!stream && e.is_panic(), "{model}: {e}"),
+            }
+            assert_released(&log).await;
+            assert_eq!(outcome_samples(model, "error", 1).await, 1, "{model}");
+            assert_eq!(outcome_samples(model, "cancelled", 0).await, 0, "{model}");
+            let failed = cascadia_metrics::TASKS_FAILED_TOTAL.with_label_values(&[model]);
+            assert_eq!(failed.get(), 1, "{model}");
+            let cancelled = cascadia_metrics::TASKS_CANCELLED_TOTAL.with_label_values(&[model]);
+            assert_eq!(cancelled.get(), 0, "{model}");
+        }
+    }
+
+    /// A client that goes away mid-stream is still a cancel.
+    #[tokio::test]
+    async fn a_client_disconnect_still_books_a_cancel() {
+        const MODEL: &str = "api-early-disconnect";
+        let (app, log, _gate) = script_app_opts(
+            &script(&["alpha "]),
+            ScriptOpts {
+                gated: true,
+                metrics_model: MODEL,
+                ..ScriptOpts::default()
+            },
+        )
+        .await;
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({"model": "mock-model", "stream": true,
+                            "messages": [{"role": "user", "content": "hi"}]})
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body().into_data_stream();
+        // The first part arrives; the rest waits behind the closed gate.
+        let first = body.next().await.unwrap().unwrap();
+        assert!(
+            String::from_utf8_lossy(&first).contains("alpha"),
+            "{first:?}"
+        );
+        drop(body);
+        assert_cancelled(&log).await;
+        assert_eq!(outcome_samples(MODEL, "cancelled", 1).await, 1);
+        assert_eq!(
+            cascadia_metrics::TASKS_CANCELLED_TOTAL
+                .with_label_values(&[MODEL])
+                .get(),
+            1
+        );
     }
 }

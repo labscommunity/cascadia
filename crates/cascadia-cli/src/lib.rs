@@ -462,6 +462,30 @@ pub struct WorkerArgs {
     /// failed engine in place.
     #[arg(long)]
     pub keep_serving_on_engine_failure: bool,
+    /// Output-token limit for a request that sets none (`max_tokens` and
+    /// `max_completion_tokens` absent or null). Default: one context window
+    /// (sycl-llama `--llama-ctx`; ov-genai on NPU `--npu-max-prompt-len` +
+    /// `--npu-min-response-len`; an ov-runtime NPU export's `static_context`;
+    /// staged sparse-moe `--max-seq` or the family's own default; else
+    /// `config.json`; else 4096). `256` restores the old cap.
+    #[arg(long, value_name = "N")]
+    pub default_max_tokens: Option<u32>,
+
+    /// Temperature for a request that sets none (0..=2). Default: the
+    /// model's `generation_config.json`, else 1.0. `0` restores the old
+    /// greedy default (and keeps sparse-moe speculative decoding on).
+    /// ov-runtime, ov-dist-spec, gemma4 and qwen35 decode greedily and read
+    /// no temperature or top_p. sycl-llama finds no `generation_config.json`
+    /// next to a GGUF file, so without this flag an unset temperature is left
+    /// to llama-server's own default.
+    #[arg(long, value_name = "T")]
+    pub default_temperature: Option<f32>,
+
+    /// top_p for a request that sets none (0 < P <= 1). Default: the model's
+    /// `generation_config.json`, else 1.0. With `--default-max-tokens 256
+    /// --default-temperature 0` it restores the old defaults: `1`.
+    #[arg(long, value_name = "P")]
+    pub default_top_p: Option<f32>,
 
     /// OV performance hint (PERFORMANCE_HINT). LATENCY suits single-user
     /// decode; THROUGHPUT enables NUM_STREAMS auto-tuning. See OpenVINO
@@ -884,6 +908,22 @@ pub struct RunArgs {
     /// See `cascadia worker --help`.
     #[arg(long)]
     pub keep_serving_on_engine_failure: bool,
+    /// Output-token limit for a request that sets none. Default: one context
+    /// window. See `cascadia worker --help`.
+    #[arg(long, value_name = "N")]
+    pub default_max_tokens: Option<u32>,
+
+    /// Temperature for a request that sets none (0..=2). Default: the model's
+    /// `generation_config.json`, else 1.0; sycl-llama leaves it to
+    /// llama-server, and ov-runtime, ov-dist-spec, gemma4 and qwen35 decode
+    /// greedily. See `cascadia worker --help`.
+    #[arg(long, value_name = "T")]
+    pub default_temperature: Option<f32>,
+
+    /// top_p for a request that sets none (0 < P <= 1). Default: the model's
+    /// `generation_config.json`, else 1.0. See `cascadia worker --help`.
+    #[arg(long, value_name = "P")]
+    pub default_top_p: Option<f32>,
 
     /// Expert placement JSON (requires --ep-workers). See worker --help.
     #[arg(long)]
@@ -1014,6 +1054,9 @@ impl WorkerArgs {
             decision_dump_max_bytes: None,
             max_decision_requests: cascadia_api::DEFAULT_MAX_CONCURRENT_DECISIONS,
             keep_serving_on_engine_failure: false,
+            default_max_tokens: None,
+            default_temperature: None,
+            default_top_p: None,
             ep_workers,
             ep_worker_index: None,
             ep_worker_count: None,
@@ -1319,6 +1362,12 @@ pub async fn run(cli: Cli) -> Result<()> {
 
 async fn cmd_run(args: RunArgs) -> Result<()> {
     info!(model = %args.model, device = %args.device, engine = ?args.engine, "cascadia run (single machine)");
+    cmd_worker(worker_from_run(args)).await
+}
+
+/// The one-stage worker `cascadia run` starts. Pure, so a `run` flag that
+/// stops reaching the worker fails a test instead of being silently dropped.
+fn worker_from_run(args: RunArgs) -> WorkerArgs {
     let mut worker = WorkerArgs::single_node(
         args.model,
         args.device,
@@ -1348,7 +1397,10 @@ async fn cmd_run(args: RunArgs) -> Result<()> {
     worker.elastic_vram = args.elastic_vram;
     worker.elastic_share = args.elastic_share;
     worker.llama_mtp = args.llama_mtp;
-    cmd_worker(worker).await
+    worker.default_max_tokens = args.default_max_tokens;
+    worker.default_temperature = args.default_temperature;
+    worker.default_top_p = args.default_top_p;
+    worker
 }
 
 fn cmd_completions(args: CompletionsArgs) -> Result<()> {
@@ -1498,6 +1550,365 @@ fn resolve_api_max_body_bytes(mb: f64) -> Result<usize> {
         ));
     }
     Ok((mb * (1u64 << 20) as f64) as usize)
+}
+
+/// The `--default-max-tokens` / `--default-temperature` / `--default-top-p`
+/// flags, as one value so `run-placement` can forward them to the API head.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GenerationDefaultFlags {
+    pub max_tokens: Option<u32>,
+    pub temperature: Option<f32>,
+    pub top_p: Option<f32>,
+}
+
+impl GenerationDefaultFlags {
+    /// The worker flags that reproduce this value (empty when both unset).
+    pub fn to_argv(self) -> Vec<String> {
+        let mut a = Vec::new();
+        if let Some(n) = self.max_tokens {
+            a.extend(["--default-max-tokens".to_string(), n.to_string()]);
+        }
+        if let Some(t) = self.temperature {
+            a.extend(["--default-temperature".to_string(), t.to_string()]);
+        }
+        if let Some(p) = self.top_p {
+            a.extend(["--default-top-p".to_string(), p.to_string()]);
+        }
+        a
+    }
+}
+
+/// `--default-temperature` outside 0..=2 and `--default-top-p` outside
+/// (0, 1] (the OpenAI ranges), and `--default-max-tokens 0`, are
+/// configuration errors, reported before the model loads.
+fn validate_generation_default_flags(flags: GenerationDefaultFlags) -> Result<()> {
+    let GenerationDefaultFlags {
+        max_tokens,
+        temperature,
+        top_p,
+    } = flags;
+    if let Some(p) = top_p {
+        if !(p > 0.0 && p <= 1.0) {
+            return Err(anyhow!(
+                "--default-top-p must be a number in (0, 1] (got {p})"
+            ));
+        }
+    }
+    if let Some(t) = temperature {
+        if !(0.0..=2.0).contains(&t) {
+            return Err(anyhow!(
+                "--default-temperature must be a number in [0, 2] (got {t})"
+            ));
+        }
+    }
+    if max_tokens == Some(0) {
+        return Err(anyhow!("--default-max-tokens must be at least 1 (got 0)"));
+    }
+    Ok(())
+}
+
+/// ov-genai's NPU static-shape defaults (OpenVINO GenAI NPU guide): the
+/// pipeline's context is `MAX_PROMPT_LEN + MIN_RESPONSE_LEN`.
+const OVGENAI_NPU_MAX_PROMPT_LEN: u32 = 1024;
+const OVGENAI_NPU_MIN_RESPONSE_LEN: u32 = 128;
+
+/// The source label of an ov-genai NPU window.
+const NPU_WINDOW_SOURCE: &str =
+    "MAX_PROMPT_LEN + MIN_RESPONSE_LEN (--npu-max-prompt-len, --npu-min-response-len, --ov-config)";
+
+/// The source label of an ov-runtime `--packed-slots` window.
+const PACKED_WINDOW_SOURCE: &str =
+    "per-slot KV region ((static_context - 1 - packed_prefix) / packed_slots)";
+
+/// The source label of a staged sparse-moe context budget.
+const SPARSE_MOE_WINDOW_SOURCE: &str =
+    "sparse-moe context budget (--max-seq, CASCADIA_<FAMILY>_MAX_SEQ, else the family's default)";
+
+/// Where a resolved [`cascadia_api::GenerationDefaults`] value came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DefaultSource {
+    /// The `--default-*` flag named.
+    Flag(&'static str),
+    /// The engine's own window, named by what sets it.
+    EngineWindow(&'static str),
+    /// `config.json`'s context window.
+    ConfigJson,
+    /// `generation_config.json`'s sampling value.
+    GenerationConfig,
+    /// None of the above: 4096 tokens, or the OpenAI default 1.
+    Fallback,
+}
+
+impl DefaultSource {
+    /// The name in the startup log line.
+    fn label(self) -> &'static str {
+        match self {
+            Self::Flag(name) | Self::EngineWindow(name) => name,
+            Self::ConfigJson => "config.json",
+            Self::GenerationConfig => "generation_config.json",
+            Self::Fallback => "fallback",
+        }
+    }
+}
+
+/// Where each resolved [`cascadia_api::GenerationDefaults`] value came from,
+/// for the startup log line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GenerationDefaultSources {
+    max_tokens: DefaultSource,
+    temperature: DefaultSource,
+    top_p: DefaultSource,
+}
+
+/// The engine's own window, when it has one tighter than `config.json`:
+/// sycl-llama's child runs with `-c --llama-ctx`; ov-genai on NPU compiles
+/// `MAX_PROMPT_LEN + MIN_RESPONSE_LEN` (each from the plugin properties the
+/// engine gets, so `--npu-*` or a later `--ov-config` entry, last write wins
+/// and the key matched without regard to case; else ov-genai's default, so
+/// 1024 + 128 when neither is set); an ov-runtime NPU export has a fixed
+/// `static_context` KV; a staged sparse-moe model (qwen4_moe, glm5,
+/// deepseek_v4, inkling) has the context budget its engine resolves.
+///
+/// Returns the default answer limit, the context window and its source. They
+/// are the same number except with `--packed-slots`, where the limit is one
+/// slot's region and the window adds the shared prefix (see below).
+fn engine_window(
+    args: &WorkerArgs,
+    info: &cascadia_api::ModelGenerationInfo,
+) -> Option<(u32, u32, &'static str)> {
+    let same = |(w, src): (u32, &'static str)| (w, w, src);
+    match args.engine {
+        EngineKind::SyclLlama => {
+            (args.llama_ctx > 0).then_some(same((args.llama_ctx, "--llama-ctx")))
+        }
+        EngineKind::OvGenai if device_is_npu(&args.device) => {
+            let props = ov_perf_properties(args);
+            let prop = |key: &str| {
+                props
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                    .and_then(|(_, v)| v.trim().parse::<u32>().ok())
+            };
+            let prompt = prop("MAX_PROMPT_LEN")
+                .or(args.npu_max_prompt_len)
+                .unwrap_or(OVGENAI_NPU_MAX_PROMPT_LEN);
+            let response = prop("MIN_RESPONSE_LEN")
+                .or(args.npu_min_response_len)
+                .unwrap_or(OVGENAI_NPU_MIN_RESPONSE_LEN);
+            // A computed 0 is no window: fall through (and clamp nothing).
+            let window = prompt.saturating_add(response);
+            (window > 0).then_some(same((window, NPU_WINDOW_SOURCE)))
+        }
+        // A 0 is no window. With --packed-slots each request gets one slot's
+        // region of the static KV, by the engine's own formula
+        // (`PackedKv::new`): the prefix is clamped to leave a row per slot.
+        // The region is the default answer limit and the window. The packed
+        // engine does not end a request when its region fills (it slides the
+        // region, `PackedKv::absorb_row`), so the window must not pass it: a
+        // slot that reuses k shared-prefix tokens could hold k more, but one
+        // that reuses none starts sliding at the region. Requests that reuse
+        // the prefix therefore end up to k tokens early, with `length`.
+        EngineKind::OvRuntime => info.static_context.filter(|&c| c > 0).and_then(|c| {
+            if args.packed_slots == 0 {
+                return Some(same((c, "stage_config.json static_context")));
+            }
+            let slots = args.packed_slots;
+            let past_len = c - 1;
+            let prefix = args.packed_prefix.min(past_len.saturating_sub(slots));
+            let region = (past_len - prefix) / slots;
+            (region > 0).then_some((region, region, PACKED_WINDOW_SOURCE))
+        }),
+        // The staged families end at this budget themselves; the others read
+        // no --max-seq.
+        EngineKind::SparseMoe => cascadia_engine_sparse_moe::context_budget(
+            std::path::Path::new(&args.model),
+            args.max_seq,
+            args.total,
+        )
+        .map(|n| {
+            same((
+                u32::try_from(n).unwrap_or(u32::MAX),
+                SPARSE_MOE_WINDOW_SOURCE,
+            ))
+        }),
+        _ => None,
+    }
+}
+
+/// `config.json`'s window as the engine's own prompt check reads it:
+/// ov-runtime, ov-dist-spec, gemma4 and qwen35 end at the stated one, without
+/// the RoPE scaling that `info` applies.
+fn config_window(args: &WorkerArgs, info: &cascadia_api::ModelGenerationInfo) -> Option<u32> {
+    let dir = std::path::Path::new(&args.model);
+    match args.engine {
+        EngineKind::OvRuntime | EngineKind::OvDistSpec | EngineKind::Gemma4 => {
+            cascadia_engine_openvino::pipeline_model_window(dir)
+        }
+        // Not read when `info` found no window: the reader warns about that,
+        // and the engine has already done so.
+        EngineKind::Qwen36Moe => info
+            .context_window
+            .and_then(|_| cascadia_engine_openvino::qwen36::read_max_ctx(dir))
+            .and_then(|w| u32::try_from(w).ok()),
+        _ => info.context_window,
+    }
+}
+
+/// The server's values for unset `max_tokens` / `temperature` / `top_p`
+/// `max_tokens = flag ?? engine window ??
+/// config.json window ?? 4096`, `temperature = flag ?? generation_config.json
+/// ?? 1.0`, `top_p = flag ?? generation_config.json ?? 1.0`, a file value out
+/// of the OpenAI range counting as absent (see [`file_sampling_warnings`]).
+/// `context_window` is the engine or config.json window only.
+fn resolve_generation_defaults(
+    args: &WorkerArgs,
+    info: &cascadia_api::ModelGenerationInfo,
+) -> (cascadia_api::GenerationDefaults, GenerationDefaultSources) {
+    let window = engine_window(args, info)
+        .map(|(limit, w, src)| (limit, w, DefaultSource::EngineWindow(src)))
+        .or_else(|| config_window(args, info).map(|w| (w, w, DefaultSource::ConfigJson)));
+    let (max_tokens, max_tokens_src) = args
+        .default_max_tokens
+        .map(|n| (n, DefaultSource::Flag("--default-max-tokens")))
+        .or(window.map(|(limit, _, src)| (limit, src)))
+        .unwrap_or((cascadia_api::DEFAULT_MAX_TOKENS, DefaultSource::Fallback));
+    let (temperature, temperature_src) = args
+        .default_temperature
+        .map(|t| (t, DefaultSource::Flag("--default-temperature")))
+        .or_else(|| {
+            info.temperature
+                .filter(|t| temperature_in_range(*t))
+                .map(|t| (t, DefaultSource::GenerationConfig))
+        })
+        .unwrap_or((1.0, DefaultSource::Fallback));
+    let (top_p, top_p_src) = args
+        .default_top_p
+        .map(|p| (p, DefaultSource::Flag("--default-top-p")))
+        .or_else(|| {
+            info.top_p
+                .filter(|p| top_p_in_range(*p))
+                .map(|p| (p, DefaultSource::GenerationConfig))
+        })
+        .unwrap_or((1.0, DefaultSource::Fallback));
+    (
+        cascadia_api::GenerationDefaults {
+            max_tokens,
+            temperature,
+            temperature_unset: temperature_src == DefaultSource::Fallback,
+            top_p,
+            context_window: window.map(|(_, w, _)| w),
+        },
+        GenerationDefaultSources {
+            max_tokens: max_tokens_src,
+            temperature: temperature_src,
+            top_p: top_p_src,
+        },
+    )
+}
+
+/// The startup log's temperature / top_p source for an engine that decodes
+/// greedily (see [`sampling_log_label`]).
+const GREEDY_SAMPLING_LABEL: &str = "unused: this engine decodes greedily";
+
+/// The source the startup log names for the temperature / top_p default.
+/// ov-runtime, ov-dist-spec, gemma4 and qwen35 take the argmax and read
+/// neither, so for them it says so instead of naming a flag or
+/// `generation_config.json` value they never apply. Pure.
+fn sampling_log_label(engine: EngineKind, src: DefaultSource) -> &'static str {
+    match engine {
+        EngineKind::OvRuntime
+        | EngineKind::OvDistSpec
+        | EngineKind::Gemma4
+        | EngineKind::Qwen36Moe => GREEDY_SAMPLING_LABEL,
+        // Nothing sets it, so nothing is sent: llama-server's own default.
+        EngineKind::SyclLlama if src == DefaultSource::Fallback => {
+            "unset: llama-server's own default"
+        }
+        EngineKind::Mock | EngineKind::OvGenai | EngineKind::SparseMoe | EngineKind::SyclLlama => {
+            src.label()
+        }
+    }
+}
+
+/// The temperature / top_p value the startup log shows. sycl-llama sends no
+/// value nobody set, so its fallback is not what llama-server runs at: shown
+/// as `unset`. Every other value prints as tracing prints an f32. Pure.
+fn sampling_log_value(engine: EngineKind, src: DefaultSource, value: f32) -> String {
+    if engine == EngineKind::SyclLlama && src == DefaultSource::Fallback {
+        "unset".to_string()
+    } else {
+        format!("{:?}", value as f64)
+    }
+}
+
+/// The OpenAI temperature range, 0..=2.
+fn temperature_in_range(t: f32) -> bool {
+    (0.0..=2.0).contains(&t)
+}
+
+/// The OpenAI top_p range, (0, 1].
+fn top_p_in_range(p: f32) -> bool {
+    p > 0.0 && p <= 1.0
+}
+
+/// Warnings for `generation_config.json` sampling values outside the OpenAI
+/// ranges (temperature 0..=2, top_p (0, 1]) that no flag replaces: such a
+/// value is ignored (the default falls back to 1.0), and the warning says so.
+fn file_sampling_warnings(
+    args: &WorkerArgs,
+    info: &cascadia_api::ModelGenerationInfo,
+) -> Vec<String> {
+    let mut w = Vec::new();
+    if let Some(t) = info.temperature {
+        if args.default_temperature.is_none() && !temperature_in_range(t) {
+            w.push(format!(
+                "generation_config.json temperature {t} is outside 0..=2; ignoring it and \
+                 using 1.0 (set --default-temperature to choose)"
+            ));
+        }
+    }
+    if let Some(p) = info.top_p {
+        if args.default_top_p.is_none() && !top_p_in_range(p) {
+            w.push(format!(
+                "generation_config.json top_p {p} is outside (0, 1]; ignoring it and using \
+                 1.0 (set --default-top-p to choose)"
+            ));
+        }
+    }
+    w
+}
+
+/// The startup warning when speculative decoding meets a default
+/// temperature above 0, for requests that omit `temperature`:
+/// sparse-moe's (`--prompt-lookup`) runs only at temperature <= 0, so it is
+/// off for them; ov-genai's (`--draft-model` / `--prompt-lookup`) now
+/// samples, so its output is no longer the greedy one.
+fn spec_decode_sampling_warning(args: &WorkerArgs, default_temperature: f32) -> Option<String> {
+    if default_temperature <= 0.0 {
+        return None;
+    }
+    match args.engine {
+        // Multi-stage sparse-moe ignores --prompt-lookup (see build_builder).
+        EngineKind::SparseMoe if args.total == 1 && args.prompt_lookup > 0 => Some(format!(
+            "sparse-moe speculative decoding runs only at temperature 0; requests that omit \
+             temperature get {default_temperature} and decode without it. Pass \
+             --default-temperature 0 to keep it on"
+        )),
+        EngineKind::OvGenai if args.draft_model.is_some() || args.prompt_lookup > 0 => {
+            let flag = if args.draft_model.is_some() {
+                "--draft-model"
+            } else {
+                "--prompt-lookup"
+            };
+            Some(format!(
+                "ov-genai {flag} decoding samples at temperature {default_temperature} for \
+                 requests that omit temperature (it was greedy before). Pass \
+                 --default-temperature 0 for the greedy output"
+            ))
+        }
+        _ => None,
+    }
 }
 
 /// True when `device` names an OpenVINO NPU plugin (e.g. "NPU", "NPU.0").
@@ -1851,66 +2262,86 @@ fn preflight_model_path(args: &WorkerArgs) -> Result<()> {
     Ok(())
 }
 
+/// The ov-genai builder for `args`, as its own type so tests can read what the
+/// flags and the model directory set on it.
+fn ov_genai_builder(args: &WorkerArgs) -> Result<OvGenaiBuilder> {
+    if args.total != 1 {
+        return Err(anyhow!("ov-genai is single-stage only; use --total 1"));
+    }
+    if args.draft_model.is_some() && args.prompt_lookup > 0 {
+        return Err(anyhow!(
+            "--draft-model and --prompt-lookup are mutually exclusive"
+        ));
+    }
+    if args.cb && (args.draft_model.is_some() || args.prompt_lookup > 0) {
+        return Err(anyhow!(
+            "--cb is incompatible with --draft-model / --prompt-lookup"
+        ));
+    }
+    let mut b = OvGenaiBuilder::new(&args.model, &args.device);
+    if args.cb {
+        b = b.with_continuous_batching(cascadia_ov_genai_shim::CbSchedulerConfig {
+            cache_size_gb: args.cb_cache_size,
+            max_num_seqs: args.cb_max_num_seqs,
+            max_num_batched_tokens: args.cb_max_batched_tokens,
+            dynamic_split_fuse: args.cb_dynamic_split_fuse,
+            enable_prefix_caching: args.cb_prefix_caching,
+        });
+    }
+    if let Some(dir) = resolve_ov_cache_dir(args.ov_cache_dir.as_deref()) {
+        b = b.with_cache_dir(&dir);
+    }
+    if let Some(prec) = &args.ov_kv_precision {
+        b = b.with_kv_cache_precision(prec);
+    }
+    if let Some(group) = &args.ov_dyn_quant_group {
+        b = b.with_dyn_quant_group(group);
+    }
+    b = b.with_ov_properties(ov_perf_properties(args));
+    if let Some(draft) = &args.draft_model {
+        let device = args
+            .draft_device
+            .clone()
+            .unwrap_or_else(|| args.device.clone());
+        b = b.with_draft(draft, &device, args.spec_k);
+    } else if args.prompt_lookup > 0 {
+        b = b.with_prompt_lookup(args.prompt_lookup);
+    }
+    // If the model ships a chat template that minijinja can parse, the
+    // API renders it (honoring enable_thinking) and the engine tells
+    // ov-genai to skip its own internal apply. No parseable template →
+    // leave ov-genai's apply on as a safe fallback.
+    let api_renders_template = ovgenai_chat_template(&args.model)
+        .template
+        .as_deref()
+        .is_some_and(cascadia_api::chat_template_is_parseable);
+    b = b.with_prompt_pretemplated(api_renders_template);
+    // Without --cb one generate() call makes the whole answer, so the
+    // engine cuts its limit to what the prompt leaves of the window.
+    let info = cascadia_api::read_model_generation_info(std::path::Path::new(&args.model));
+    b = b.with_context_window(resolve_generation_defaults(args, &info).0.context_window);
+    Ok(b)
+}
+
+/// The sparse-moe config's model, placement and window, as its own function so
+/// tests can read the window the model directory sets on it.
+fn sparse_moe_base_config(args: &WorkerArgs) -> SparseMoEBuilderConfig {
+    // Kimi K2.6 and MiniMax-M2 make some answers in one step, which the API
+    // cannot cut, so the engine cuts its limit to what the prompt leaves.
+    let info = cascadia_api::read_model_generation_info(std::path::Path::new(&args.model));
+    SparseMoEBuilderConfig::new(&args.model, &args.device)
+        .with_rank(args.rank, args.total)
+        .with_kv_prefix_cache_size(args.kv_prefix_cache_size)
+        .with_context_window(resolve_generation_defaults(args, &info).0.context_window)
+}
+
 /// `prefix_cache_bytes` is resolved by the caller before the model loads (see
 /// [`cmd_worker`]); only the qwen35 arm has anywhere to put it.
 fn build_builder(args: &WorkerArgs, prefix_cache_bytes: usize) -> Result<Box<dyn Builder>> {
     warn_ignored_ov_perf_flags(args);
     match args.engine {
         EngineKind::Mock => Ok(Box::new(MockBuilder::new())),
-        EngineKind::OvGenai => {
-            if args.total != 1 {
-                return Err(anyhow!("ov-genai is single-stage only; use --total 1"));
-            }
-            if args.draft_model.is_some() && args.prompt_lookup > 0 {
-                return Err(anyhow!(
-                    "--draft-model and --prompt-lookup are mutually exclusive"
-                ));
-            }
-            if args.cb && (args.draft_model.is_some() || args.prompt_lookup > 0) {
-                return Err(anyhow!(
-                    "--cb is incompatible with --draft-model / --prompt-lookup"
-                ));
-            }
-            let mut b = OvGenaiBuilder::new(&args.model, &args.device);
-            if args.cb {
-                b = b.with_continuous_batching(cascadia_ov_genai_shim::CbSchedulerConfig {
-                    cache_size_gb: args.cb_cache_size,
-                    max_num_seqs: args.cb_max_num_seqs,
-                    max_num_batched_tokens: args.cb_max_batched_tokens,
-                    dynamic_split_fuse: args.cb_dynamic_split_fuse,
-                    enable_prefix_caching: args.cb_prefix_caching,
-                });
-            }
-            if let Some(dir) = resolve_ov_cache_dir(args.ov_cache_dir.as_deref()) {
-                b = b.with_cache_dir(&dir);
-            }
-            if let Some(prec) = &args.ov_kv_precision {
-                b = b.with_kv_cache_precision(prec);
-            }
-            if let Some(group) = &args.ov_dyn_quant_group {
-                b = b.with_dyn_quant_group(group);
-            }
-            b = b.with_ov_properties(ov_perf_properties(args));
-            if let Some(draft) = &args.draft_model {
-                let device = args
-                    .draft_device
-                    .clone()
-                    .unwrap_or_else(|| args.device.clone());
-                b = b.with_draft(draft, &device, args.spec_k);
-            } else if args.prompt_lookup > 0 {
-                b = b.with_prompt_lookup(args.prompt_lookup);
-            }
-            // If the model ships a chat template that minijinja can parse, the
-            // API renders it (honoring enable_thinking) and the engine tells
-            // ov-genai to skip its own internal apply. No parseable template →
-            // leave ov-genai's apply on as a safe fallback.
-            let api_renders_template = ovgenai_chat_template(&args.model)
-                .template
-                .as_deref()
-                .is_some_and(cascadia_api::chat_template_is_parseable);
-            b = b.with_prompt_pretemplated(api_renders_template);
-            Ok(Box::new(b))
-        }
+        EngineKind::OvGenai => Ok(Box::new(ov_genai_builder(args)?)),
         EngineKind::OvRuntime => {
             let mut b = OvRuntimeBuilder::new(&args.model, args.rank, args.total, &args.device);
             if let Some(dev) = &args.prefill_device {
@@ -1986,9 +2417,7 @@ fn build_builder(args: &WorkerArgs, prefix_cache_bytes: usize) -> Result<Box<dyn
             }
         }
         EngineKind::SparseMoe => {
-            let mut cfg = SparseMoEBuilderConfig::new(&args.model, &args.device)
-                .with_rank(args.rank, args.total)
-                .with_kv_prefix_cache_size(args.kv_prefix_cache_size);
+            let mut cfg = sparse_moe_base_config(args);
             if let Some(dir) = resolve_ov_cache_dir(args.ov_cache_dir.as_deref()) {
                 cfg.cache_dir = Some(dir);
             }
@@ -2590,6 +3019,11 @@ async fn cmd_worker(args: WorkerArgs) -> Result<()> {
     // engine). Cheap, pure, and the same answer either side of the load.
     let prefix_cache_bytes = resolve_prefix_cache_bytes(args.prefix_cache_gb)?;
     let max_body = resolve_api_max_body_bytes(args.api_max_body_mb)?;
+    validate_generation_default_flags(GenerationDefaultFlags {
+        max_tokens: args.default_max_tokens,
+        temperature: args.default_temperature,
+        top_p: args.default_top_p,
+    })?;
     // Expert-parallel roles (Inkling): a worker relays expert work like a
     // non-first pipeline stage (listens, no API); a driver is a single stage
     // that also dials its workers.
@@ -2969,6 +3403,33 @@ async fn cmd_worker(args: WorkerArgs) -> Result<()> {
         // windows admit. Both caps follow one operator-facing knob.
         cfg.max_body_bytes = max_body;
         cfg.max_prompt_bytes = max_body;
+        // Values for the request fields a client leaves unset.
+        let model_info =
+            cascadia_api::read_model_generation_info(std::path::Path::new(&args.model));
+        let (defaults, sources) = resolve_generation_defaults(&args, &model_info);
+        info!(
+            max_tokens = defaults.max_tokens,
+            max_tokens_source = sources.max_tokens.label(),
+            temperature = %sampling_log_value(args.engine, sources.temperature, defaults.temperature),
+            temperature_source = sampling_log_label(args.engine, sources.temperature),
+            top_p = %sampling_log_value(args.engine, sources.top_p, defaults.top_p),
+            top_p_source = sampling_log_label(args.engine, sources.top_p),
+            context_window = ?defaults.context_window,
+            "request defaults for unset max_tokens/temperature/top_p \
+             (override: --default-max-tokens, --default-temperature, --default-top-p); \
+             explicit limits are capped at context_window when known"
+        );
+        // Here only, not where build_builder reads the same files.
+        for w in cascadia_api::model_file_warnings(std::path::Path::new(&args.model)) {
+            warn!(model = %args.model, "{w}");
+        }
+        for w in file_sampling_warnings(&args, &model_info) {
+            warn!(model = %args.model, "{w}");
+        }
+        if let Some(w) = spec_decode_sampling_warning(&args, defaults.temperature) {
+            warn!(temperature = defaults.temperature, "{w}");
+        }
+        cfg.generation_defaults = defaults;
         // ov-genai: always render the full chat template API-side (system prompt,
         // multi-turn history, tools, enable_thinking, reasoning_effort) when a
         // template loaded; build_builder mirrors this via with_prompt_pretemplated
@@ -5509,5 +5970,848 @@ mod sycl_llama_flag_tests {
                 "{bad_n} must not parse"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod generation_defaults_tests {
+    use super::*;
+    use cascadia_api::{GenerationDefaults, ModelGenerationInfo};
+
+    fn worker(engine: EngineKind, device: &str) -> WorkerArgs {
+        WorkerArgs::single_node(
+            "model".into(),
+            device.into(),
+            engine,
+            ":8000".into(),
+            None,
+            1.0,
+            Vec::new(),
+            None,
+            None,
+        )
+    }
+
+    fn parse(argv: &[&str]) -> Command {
+        Cli::try_parse_from(argv)
+            .unwrap_or_else(|e| panic!("parse {argv:?}: {e}"))
+            .cmd
+    }
+
+    /// The documented restore recipe.
+    const RESTORE: [&str; 6] = [
+        "--default-max-tokens",
+        "256",
+        "--default-temperature",
+        "0",
+        "--default-top-p",
+        "1",
+    ];
+
+    #[test]
+    fn worker_parses_both_flags() {
+        let mut argv = vec![
+            "cascadia", "worker", "--rank", "0", "--total", "1", "--model", "m",
+        ];
+        argv.extend(RESTORE);
+        let Command::Worker(w) = parse(&argv) else {
+            panic!("expected worker");
+        };
+        assert_eq!(w.default_max_tokens, Some(256));
+        assert_eq!(w.default_temperature, Some(0.0));
+        assert_eq!(w.default_top_p, Some(1.0));
+    }
+
+    #[test]
+    fn flags_are_unset_by_default() {
+        let Command::Worker(w) = parse(&[
+            "cascadia", "worker", "--rank", "0", "--total", "1", "--model", "m",
+        ]) else {
+            panic!("expected worker");
+        };
+        assert_eq!(w.default_max_tokens, None);
+        assert_eq!(w.default_temperature, None);
+        assert_eq!(w.default_top_p, None);
+    }
+
+    #[test]
+    fn run_carries_both_flags_to_its_worker() {
+        let mut argv = vec!["cascadia", "run", "m"];
+        argv.extend(RESTORE);
+        let Command::Run(r) = parse(&argv) else {
+            panic!("expected run");
+        };
+        assert_eq!(r.default_max_tokens, Some(256));
+        assert_eq!(r.default_temperature, Some(0.0));
+        assert_eq!(r.default_top_p, Some(1.0));
+        let w = worker_from_run(r);
+        assert_eq!(w.default_max_tokens, Some(256));
+        assert_eq!(w.default_temperature, Some(0.0));
+        assert_eq!(w.default_top_p, Some(1.0));
+    }
+
+    #[test]
+    fn run_placement_forwards_both_flags_to_the_api_head_only() {
+        let mut argv = vec![
+            "cascadia",
+            "run-placement",
+            "--shard",
+            "/s",
+            "--placement",
+            "/p.json",
+        ];
+        argv.extend(RESTORE);
+        let Command::RunPlacement(a) = parse(&argv) else {
+            panic!("expected run-placement");
+        };
+        let flags = a.generation_default_flags();
+        assert_eq!(
+            flags,
+            GenerationDefaultFlags {
+                max_tokens: Some(256),
+                temperature: Some(0.0),
+                top_p: Some(1.0),
+            }
+        );
+        let placement = crate::placement::Placement {
+            assignment: vec!["GPU".into(), "NPU".into()],
+            total_lat_ms: 0.0,
+            per_device_mem: Default::default(),
+        };
+        let plans = run_placement::plan_workers(
+            &placement,
+            "/s",
+            "127.0.0.1:8000",
+            "127.0.0.1",
+            9100,
+            None,
+            flags,
+        )
+        .unwrap();
+        // The head's argv parses back into the same worker flags.
+        let mut head = vec!["cascadia"];
+        head.extend(plans[0].iter().map(String::as_str));
+        let Command::Worker(w) = parse(&head) else {
+            panic!("expected worker");
+        };
+        assert_eq!(w.default_max_tokens, Some(256));
+        assert_eq!(w.default_temperature, Some(0.0));
+        assert_eq!(w.default_top_p, Some(1.0));
+        // Non-head stages serve no API: no request defaults to carry.
+        assert!(!plans[1].join(" ").contains("--default-"));
+    }
+
+    #[test]
+    fn run_placement_without_flags_adds_nothing() {
+        assert!(GenerationDefaultFlags::default().to_argv().is_empty());
+    }
+
+    #[test]
+    fn flag_validation_rejects_out_of_range_values() {
+        let ok = |t: Option<f32>, n: Option<u32>| {
+            validate_generation_default_flags(GenerationDefaultFlags {
+                max_tokens: n,
+                temperature: t,
+                top_p: None,
+            })
+            .is_ok()
+        };
+        assert!(ok(None, None));
+        assert!(ok(Some(0.0), Some(1)));
+        assert!(ok(Some(2.0), Some(256)));
+        assert!(!ok(Some(-0.1), None));
+        assert!(!ok(Some(2.01), None));
+        assert!(!ok(Some(f32::NAN), None));
+        assert!(!ok(Some(f32::INFINITY), None));
+        assert!(!ok(None, Some(0)));
+        let top_p_ok = |p: f32| {
+            validate_generation_default_flags(GenerationDefaultFlags {
+                top_p: Some(p),
+                ..Default::default()
+            })
+        };
+        assert!(top_p_ok(1.0).is_ok());
+        assert!(top_p_ok(0.01).is_ok());
+        for bad in [0.0, -0.5, 1.01, f32::NAN] {
+            let e = top_p_ok(bad).unwrap_err().to_string();
+            assert!(e.contains("--default-top-p"), "{bad}: {e}");
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_rejects_bad_flags_before_loading_a_model() {
+        // The model path does not exist: an error naming the flag proves the
+        // check ran before anything tried to load it.
+        let mut w = worker(EngineKind::Mock, "CPU");
+        w.model = "/nonexistent/model".into();
+        w.default_temperature = Some(3.0);
+        let e = cmd_worker(w.clone()).await.unwrap_err().to_string();
+        assert!(e.contains("--default-temperature"), "{e}");
+        w.default_temperature = None;
+        w.default_max_tokens = Some(0);
+        let e = cmd_worker(w.clone()).await.unwrap_err().to_string();
+        assert!(e.contains("--default-max-tokens"), "{e}");
+        w.default_max_tokens = None;
+        w.default_top_p = Some(0.0);
+        let e = cmd_worker(w).await.unwrap_err().to_string();
+        assert!(e.contains("--default-top-p"), "{e}");
+    }
+
+    fn resolve(
+        args: &WorkerArgs,
+        info: ModelGenerationInfo,
+    ) -> (GenerationDefaults, GenerationDefaultSources) {
+        resolve_generation_defaults(args, &info)
+    }
+
+    fn info_from_dir(files: &[(&str, &str)]) -> ModelGenerationInfo {
+        let d = tempfile::tempdir().unwrap();
+        for (rel, body) in files {
+            let p = d.path().join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, body).unwrap();
+        }
+        cascadia_api::read_model_generation_info(d.path())
+    }
+
+    /// A model directory whose config.json states `window`.
+    fn dir_with_window(window: u32) -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        let config = format!(r#"{{"max_position_embeddings": {window}}}"#);
+        std::fs::write(d.path().join("config.json"), config).unwrap();
+        d
+    }
+
+    #[test]
+    fn nothing_known_falls_back_to_4096_and_1() {
+        let (d, s) = resolve(&worker(EngineKind::OvGenai, "GPU"), info_from_dir(&[]));
+        assert_eq!(
+            d,
+            GenerationDefaults {
+                max_tokens: 4096,
+                temperature: 1.0,
+                temperature_unset: true,
+                top_p: 1.0,
+                // The 4096 fallback is not a known window.
+                context_window: None,
+            }
+        );
+        assert_eq!(s.max_tokens, DefaultSource::Fallback);
+        assert_eq!(s.temperature, DefaultSource::Fallback);
+        assert_eq!(s.top_p, DefaultSource::Fallback);
+    }
+
+    #[test]
+    fn sampling_comes_from_generation_config() {
+        let info = info_from_dir(&[(
+            "generation_config.json",
+            r#"{"temperature": 0.6, "top_p": 0.95}"#,
+        )]);
+        let (d, s) = resolve(&worker(EngineKind::OvGenai, "GPU"), info);
+        assert_eq!(d.temperature, 0.6);
+        assert_eq!(d.top_p, 0.95);
+        assert_eq!(s.temperature, DefaultSource::GenerationConfig);
+        assert_eq!(s.top_p, DefaultSource::GenerationConfig);
+    }
+
+    #[test]
+    fn temperature_flag_beats_the_file() {
+        let info = info_from_dir(&[(
+            "generation_config.json",
+            r#"{"temperature": 0.6, "top_p": 0.95}"#,
+        )]);
+        let mut w = worker(EngineKind::OvGenai, "GPU");
+        w.default_temperature = Some(0.0);
+        let (d, s) = resolve(&w, info);
+        assert_eq!(d.temperature, 0.0);
+        assert_eq!(s.temperature, DefaultSource::Flag("--default-temperature"));
+        // Each flag is its own: top_p still comes from the file.
+        assert_eq!(d.top_p, 0.95);
+    }
+
+    #[test]
+    fn top_p_flag_beats_the_file() {
+        let info = info_from_dir(&[(
+            "generation_config.json",
+            r#"{"temperature": 0.6, "top_p": 0.95}"#,
+        )]);
+        let mut w = worker(EngineKind::OvGenai, "GPU");
+        w.default_top_p = Some(1.0);
+        let (d, s) = resolve(&w, info);
+        assert_eq!(d.top_p, 1.0);
+        assert_eq!(s.top_p, DefaultSource::Flag("--default-top-p"));
+        assert_eq!(d.temperature, 0.6);
+        assert_eq!(s.top_p.label(), "--default-top-p");
+        assert_eq!(
+            DefaultSource::GenerationConfig.label(),
+            "generation_config.json"
+        );
+    }
+
+    /// ov-runtime, ov-dist-spec, gemma4 and qwen35 take the argmax and read
+    /// no temperature or top_p, so the startup log must not name a
+    /// generation_config.json (or flag) value as theirs.
+    #[test]
+    fn greedy_engines_log_greedy_decoding_not_a_sampling_source() {
+        let info = info_from_dir(&[(
+            "generation_config.json",
+            r#"{"temperature": 0.6, "top_p": 0.95}"#,
+        )]);
+        for engine in [
+            EngineKind::OvRuntime,
+            EngineKind::OvDistSpec,
+            EngineKind::Gemma4,
+            EngineKind::Qwen36Moe,
+        ] {
+            let w = worker(engine, "GPU");
+            let (_, s) = resolve(&w, info);
+            assert_eq!(s.temperature, DefaultSource::GenerationConfig);
+            for src in [s.temperature, s.top_p, DefaultSource::Fallback] {
+                assert_eq!(
+                    sampling_log_label(engine, src),
+                    GREEDY_SAMPLING_LABEL,
+                    "{engine:?}"
+                );
+            }
+        }
+        for engine in [
+            EngineKind::OvGenai,
+            EngineKind::SyclLlama,
+            EngineKind::SparseMoe,
+            EngineKind::Mock,
+        ] {
+            assert_eq!(
+                sampling_log_label(engine, DefaultSource::GenerationConfig),
+                "generation_config.json",
+                "{engine:?}"
+            );
+        }
+        // sycl-llama sends no value nobody set (see the engine).
+        assert_eq!(
+            sampling_log_label(EngineKind::SyclLlama, DefaultSource::Fallback),
+            "unset: llama-server's own default"
+        );
+        assert_eq!(
+            sampling_log_label(EngineKind::OvGenai, DefaultSource::Fallback),
+            "fallback"
+        );
+    }
+
+    #[test]
+    fn sycl_llama_logs_an_unset_sampling_value_as_unset() {
+        // Nothing is sent, so the 1.0 fallback is not what llama-server runs at.
+        assert_eq!(
+            sampling_log_value(EngineKind::SyclLlama, DefaultSource::Fallback, 1.0),
+            "unset"
+        );
+        // A value that is sent prints as tracing printed the f32 before.
+        assert_eq!(
+            sampling_log_value(
+                EngineKind::SyclLlama,
+                DefaultSource::Flag("--default-temperature"),
+                0.3
+            ),
+            "0.30000001192092896"
+        );
+        assert_eq!(
+            sampling_log_value(EngineKind::OvGenai, DefaultSource::Fallback, 1.0),
+            "1.0"
+        );
+        assert_eq!(
+            sampling_log_value(EngineKind::Mock, DefaultSource::GenerationConfig, 0.7),
+            format!("{:?}", 0.7f32 as f64)
+        );
+    }
+
+    #[test]
+    fn context_window_is_known_only_from_a_real_source() {
+        let config = ModelGenerationInfo {
+            context_window: Some(32768),
+            ..Default::default()
+        };
+        let gpu = worker(EngineKind::OvGenai, "GPU");
+        assert_eq!(resolve(&gpu, config).0.context_window, Some(32768));
+        assert_eq!(
+            resolve(&gpu, ModelGenerationInfo::default())
+                .0
+                .context_window,
+            None
+        );
+        // --default-max-tokens sets the unset-limit default, not the window.
+        let mut flagged = gpu.clone();
+        flagged.default_max_tokens = Some(256);
+        let (d, _) = resolve(&flagged, config);
+        assert_eq!((d.max_tokens, d.context_window), (256, Some(32768)));
+        let (d, _) = resolve(&flagged, ModelGenerationInfo::default());
+        assert_eq!((d.max_tokens, d.context_window), (256, None));
+        // An engine window beats config.json here too.
+        let mut sycl = worker(EngineKind::SyclLlama, "GPU");
+        sycl.llama_ctx = 8192;
+        assert_eq!(resolve(&sycl, config).0.context_window, Some(8192));
+    }
+
+    #[test]
+    fn staged_sparse_moe_window_is_the_engine_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = |m: &str| std::fs::write(dir.path().join("manifest.json"), m).unwrap();
+        let mut w = worker(EngineKind::SparseMoe, "CPU");
+        w.model = dir.path().to_str().unwrap().into();
+        let budget = DefaultSource::EngineWindow(SPARSE_MOE_WINDOW_SOURCE);
+        let resolved = |w: &WorkerArgs| {
+            // The exports carry no config.json; one beside them does not win.
+            let (d, s) = resolve(
+                w,
+                ModelGenerationInfo {
+                    context_window: Some(131_072),
+                    ..Default::default()
+                },
+            );
+            (d.max_tokens, d.context_window, s.max_tokens)
+        };
+        for arch in ["inkling", "glm5", "deepseek_v4"] {
+            manifest(&format!(r#"{{"arch": "{arch}"}}"#));
+            w.max_seq = Some(8192);
+            assert_eq!(resolved(&w), (8192, Some(8192), budget), "{arch}");
+            w.max_seq = None;
+            assert_eq!(resolved(&w), (4096, Some(4096), budget), "{arch}");
+        }
+        // Kimi K2.6 and MiniMax-M2 do not read --max-seq.
+        w.max_seq = Some(8192);
+        for arch in ["kimi_k2.6", "minimax_m2"] {
+            manifest(&format!(r#"{{"arch": "{arch}"}}"#));
+            let want = (131_072, Some(131_072), DefaultSource::ConfigJson);
+            assert_eq!(resolved(&w), want, "{arch}");
+        }
+        manifest(
+            r#"{"arch": "qwen4_moe", "num_layers": 1, "hidden_size": 8, "vocab_size": 16,
+                "eos_token_ids": [0], "max_position_embeddings": 1048576, "hc_count": 2,
+                "hc_lowrank": 2, "rms_norm_eps": 1e-6, "full_attention_interval": 4,
+                "layer_types": ["linear_attention"], "linear_num_key_heads": 1,
+                "linear_key_head_dim": 4, "linear_num_value_heads": 1,
+                "linear_value_head_dim": 4, "linear_conv_kernel_dim": 4,
+                "num_attention_heads": 1, "num_key_value_heads": 1, "head_dim": 4,
+                "partial_rotary_factor": 0.5, "rope_theta": 10000.0, "indexer_n_heads": 1,
+                "indexer_kv_heads": 1, "indexer_head_dim": 4, "indexer_budget": 4,
+                "indexer_compress_ratio": 1, "num_experts": 2, "num_experts_per_tok": 1,
+                "moe_intermediate_size": 4, "shared_expert_intermediate_size": 4}"#,
+        );
+        w.total = 2;
+        w.max_seq = Some(262_144);
+        assert_eq!(resolved(&w), (262_144, Some(262_144), budget));
+        w.max_seq = None;
+        assert_eq!(resolved(&w), (32_768, Some(32_768), budget));
+        // One rank sizes its budget from the free RAM at load: not known here.
+        w.total = 1;
+        let (d, s) = resolve(&w, ModelGenerationInfo::default());
+        assert_eq!((d.max_tokens, d.context_window), (4096, None));
+        assert_eq!(s.max_tokens, DefaultSource::Fallback);
+    }
+
+    #[test]
+    fn window_comes_from_config_json() {
+        let info = info_from_dir(&[("config.json", r#"{"max_position_embeddings": 32768}"#)]);
+        let (d, s) = resolve(&worker(EngineKind::OvGenai, "GPU"), info);
+        assert_eq!(d.max_tokens, 32768);
+        assert_eq!(s.max_tokens, DefaultSource::ConfigJson);
+    }
+
+    /// `cascadia shard` bakes plain RoPE, so the engines that run its trees
+    /// refuse prompts past the unscaled window; the API must use the same one.
+    #[test]
+    fn shard_engines_use_the_window_their_prompt_check_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{"max_position_embeddings": 32768, "rope_scaling":
+                {"rope_type": "yarn", "factor": 4.0, "original_max_position_embeddings": 32768}}"#,
+        )
+        .unwrap();
+        let info = cascadia_api::read_model_generation_info(dir.path());
+        let resolved = |engine| {
+            let mut w = worker(engine, "GPU");
+            w.model = dir.path().to_str().unwrap().into();
+            let (d, s) = resolve(&w, info);
+            assert_eq!(s.max_tokens, DefaultSource::ConfigJson, "{engine:?}");
+            assert_eq!(Some(d.max_tokens), d.context_window, "{engine:?}");
+            d.max_tokens
+        };
+        for engine in [
+            EngineKind::OvRuntime,
+            EngineKind::OvDistSpec,
+            EngineKind::Gemma4,
+            EngineKind::Qwen36Moe,
+        ] {
+            assert_eq!(resolved(engine), 32_768, "{engine:?}");
+        }
+        assert_eq!(resolved(EngineKind::OvGenai), 131_072);
+        // tokenizer/ comes first, where the stages load their config. qwen35
+        // reads the model root.
+        std::fs::create_dir(dir.path().join("tokenizer")).unwrap();
+        std::fs::write(
+            dir.path().join("tokenizer/config.json"),
+            r#"{"max_position_embeddings": 8192}"#,
+        )
+        .unwrap();
+        assert_eq!(resolved(EngineKind::OvRuntime), 8192);
+        assert_eq!(resolved(EngineKind::Qwen36Moe), 32_768);
+    }
+
+    #[test]
+    fn ov_genai_builder_gets_the_served_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = worker(EngineKind::OvGenai, "CPU");
+        w.model = dir.path().to_str().unwrap().into();
+        assert_eq!(ov_genai_builder(&w).unwrap().context_window, None);
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{"max_position_embeddings": 4096}"#,
+        )
+        .unwrap();
+        assert_eq!(ov_genai_builder(&w).unwrap().context_window, Some(4096));
+    }
+
+    #[test]
+    fn sparse_moe_config_gets_the_served_window() {
+        let dir = dir_with_window(4096);
+        let mut w = worker(EngineKind::SparseMoe, "CPU");
+        w.model = dir.path().to_str().unwrap().into();
+        assert_eq!(sparse_moe_base_config(&w).context_window, Some(4096));
+        w.model = "/nonexistent/model".into();
+        assert_eq!(sparse_moe_base_config(&w).context_window, None);
+    }
+
+    #[test]
+    fn max_tokens_flag_beats_every_window() {
+        let info = ModelGenerationInfo {
+            context_window: Some(32768),
+            static_context: Some(1024),
+            ..Default::default()
+        };
+        for engine in [
+            EngineKind::OvGenai,
+            EngineKind::OvRuntime,
+            EngineKind::SyclLlama,
+        ] {
+            let mut w = worker(engine, "NPU");
+            w.npu_max_prompt_len = Some(2048);
+            w.default_max_tokens = Some(256);
+            let (d, s) = resolve(&w, info);
+            assert_eq!(d.max_tokens, 256, "{engine:?}");
+            assert_eq!(
+                s.max_tokens,
+                DefaultSource::Flag("--default-max-tokens"),
+                "{engine:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sycl_llama_uses_llama_ctx_over_config() {
+        let info = ModelGenerationInfo {
+            context_window: Some(32768),
+            ..Default::default()
+        };
+        let mut w = worker(EngineKind::SyclLlama, "GPU");
+        w.llama_ctx = 8192;
+        let (d, s) = resolve(&w, info);
+        assert_eq!(d.max_tokens, 8192);
+        assert_eq!(s.max_tokens, DefaultSource::EngineWindow("--llama-ctx"));
+    }
+
+    #[test]
+    fn sycl_llama_ctx_zero_is_not_a_window() {
+        // llama-server reads `-c 0` as "the model's own context": unknown here.
+        let mut w = worker(EngineKind::SyclLlama, "GPU");
+        w.llama_ctx = 0;
+        let (d, s) = resolve(&w, ModelGenerationInfo::default());
+        assert_eq!(d.max_tokens, 4096);
+        assert_eq!(s.max_tokens, DefaultSource::Fallback);
+    }
+
+    #[test]
+    fn ov_genai_npu_window_is_prompt_plus_response_len() {
+        let info = ModelGenerationInfo {
+            context_window: Some(32768),
+            ..Default::default()
+        };
+        let mut w = worker(EngineKind::OvGenai, "NPU");
+        w.npu_max_prompt_len = Some(2048);
+        w.npu_min_response_len = Some(512);
+        let (d, s) = resolve(&w, info);
+        assert_eq!(d.max_tokens, 2560);
+        assert_eq!(s.max_tokens, DefaultSource::EngineWindow(NPU_WINDOW_SOURCE));
+        // One flag set: the other takes ov-genai's NPU default (1024 / 128).
+        w.npu_min_response_len = None;
+        assert_eq!(resolve(&w, info).0.max_tokens, 2048 + 128);
+        w.npu_max_prompt_len = None;
+        w.npu_min_response_len = Some(512);
+        assert_eq!(resolve(&w, info).0.max_tokens, 1024 + 512);
+    }
+
+    #[test]
+    fn ov_genai_npu_flags_apply_only_on_npu_with_ov_genai() {
+        let info = ModelGenerationInfo {
+            context_window: Some(32768),
+            ..Default::default()
+        };
+        // Neither flag set on NPU: the pipeline still compiles ov-genai's
+        // default static shape, 1024 + 128, so that is the window.
+        let (d, s) = resolve(&worker(EngineKind::OvGenai, "NPU"), info);
+        assert_eq!(d.max_tokens, 1024 + 128);
+        assert_eq!(s.max_tokens, DefaultSource::EngineWindow(NPU_WINDOW_SOURCE));
+        // Flags on a GPU run, or on another engine, are dropped by the engine.
+        let dir = dir_with_window(32768);
+        for (engine, device) in [(EngineKind::OvGenai, "GPU"), (EngineKind::OvRuntime, "NPU")] {
+            let mut w = worker(engine, device);
+            w.model = dir.path().to_str().unwrap().into();
+            w.npu_max_prompt_len = Some(2048);
+            assert_eq!(resolve(&w, info).0.max_tokens, 32768, "{engine:?} {device}");
+        }
+    }
+
+    #[test]
+    fn ov_genai_npu_window_follows_ov_config_last_write_wins() {
+        let info = ModelGenerationInfo::default();
+        let mut w = worker(EngineKind::OvGenai, "NPU");
+        w.ov_config = vec!["MAX_PROMPT_LEN=4096".into()];
+        assert_eq!(resolve(&w, info).0.max_tokens, 4096 + 128);
+        // A later --ov-config beats the typed flag; the key is matched
+        // without regard to case.
+        w.npu_max_prompt_len = Some(2048);
+        w.ov_config = vec!["max_prompt_len=3000".into(), "MIN_RESPONSE_LEN=256".into()];
+        assert_eq!(resolve(&w, info).0.max_tokens, 3000 + 256);
+        // The last of several entries wins.
+        w.ov_config = vec!["MIN_RESPONSE_LEN=256".into(), "min_response_len=64".into()];
+        assert_eq!(resolve(&w, info).0.max_tokens, 2048 + 64);
+        // An unparsable value leaves the flag / default in place.
+        w.ov_config = vec!["MAX_PROMPT_LEN=lots".into()];
+        assert_eq!(resolve(&w, info).0.max_tokens, 2048 + 128);
+        // On a GPU run the keys are not the window.
+        let mut g = worker(EngineKind::OvGenai, "GPU");
+        g.ov_config = vec!["MAX_PROMPT_LEN=4096".into()];
+        assert_eq!(resolve(&g, info).0.max_tokens, 4096);
+        assert_eq!(resolve(&g, info).1.max_tokens, DefaultSource::Fallback);
+    }
+
+    #[test]
+    fn ov_runtime_packed_slots_use_the_per_slot_region() {
+        // The engine's formula (packed.rs): past_len = static_context - 1,
+        // prefix = min(packed_prefix, past_len - slots), region =
+        // (past_len - prefix) / slots.
+        let info = info_from_dir(&[
+            ("config.json", r#"{"max_position_embeddings": 131072}"#),
+            (
+                "stage_0/stage_config.json",
+                r#"{"stateful": false, "static_context": 1025, "packed_slots": 8,
+                    "packed_seq": 8, "packed_context": 1032}"#,
+            ),
+        ]);
+        let mut w = worker(EngineKind::OvRuntime, "NPU");
+        w.packed_slots = 8;
+        let (d, s) = resolve(&w, info);
+        assert_eq!((d.max_tokens, d.context_window), (128, Some(128)));
+        assert_eq!(
+            s.max_tokens,
+            DefaultSource::EngineWindow(PACKED_WINDOW_SOURCE)
+        );
+        // With a shared prefix the window is still one region: a slot that
+        // does not reuse the prefix starts sliding its region there, so the
+        // region is the only bound that holds for every request (one that
+        // reuses k prefix tokens ends up to k tokens early, with `length`).
+        w.packed_prefix = 512;
+        let d = resolve(&w, info).0;
+        assert_eq!(
+            (d.max_tokens, d.context_window),
+            ((1024 - 512) / 8, Some((1024 - 512) / 8))
+        );
+        // A prefix larger than the window is clamped as the engine clamps it.
+        w.packed_prefix = 5000;
+        let d = resolve(&w, info).0;
+        assert_eq!(
+            (d.max_tokens, d.context_window),
+            ((1024 - (1024 - 8)) / 8, Some((1024 - (1024 - 8)) / 8))
+        );
+        // Without --packed-slots the whole static context is the window.
+        w.packed_slots = 0;
+        w.packed_prefix = 0;
+        assert_eq!(resolve(&w, info).0.max_tokens, 1025);
+    }
+
+    #[test]
+    fn a_zero_static_context_is_unknown() {
+        let info = ModelGenerationInfo {
+            context_window: Some(32768),
+            static_context: Some(0),
+            ..Default::default()
+        };
+        let dir = dir_with_window(32768);
+        let mut w = worker(EngineKind::OvRuntime, "NPU");
+        w.model = dir.path().to_str().unwrap().into();
+        let (d, s) = resolve(&w, info);
+        assert_eq!(
+            (d.max_tokens, s.max_tokens),
+            (32768, DefaultSource::ConfigJson)
+        );
+    }
+
+    #[test]
+    fn a_zero_npu_window_is_unknown() {
+        // MAX_PROMPT_LEN=0 + MIN_RESPONSE_LEN=0 is no window: fall through to
+        // config.json (or the fallback), and clamp nothing.
+        let mut w = worker(EngineKind::OvGenai, "NPU");
+        w.ov_config = vec!["MAX_PROMPT_LEN=0".into(), "MIN_RESPONSE_LEN=0".into()];
+        let info = ModelGenerationInfo {
+            context_window: Some(32768),
+            ..Default::default()
+        };
+        let (d, s) = resolve(&w, info);
+        assert_eq!((d.max_tokens, d.context_window), (32768, Some(32768)));
+        assert_eq!(s.max_tokens, DefaultSource::ConfigJson);
+        let (d, s) = resolve(&w, ModelGenerationInfo::default());
+        assert_eq!((d.max_tokens, d.context_window), (4096, None));
+        assert_eq!(s.max_tokens, DefaultSource::Fallback);
+    }
+
+    #[test]
+    fn ov_runtime_uses_the_static_context_of_an_npu_export() {
+        let info = info_from_dir(&[
+            ("config.json", r#"{"max_position_embeddings": 131072}"#),
+            (
+                "stage_0/stage_config.json",
+                r#"{"stateful": false, "static_context": 1024}"#,
+            ),
+        ]);
+        let (d, s) = resolve(&worker(EngineKind::OvRuntime, "NPU"), info);
+        assert_eq!(d.max_tokens, 1024);
+        assert_eq!(
+            s.max_tokens,
+            DefaultSource::EngineWindow("stage_config.json static_context")
+        );
+        // Other engines do not read stage configs.
+        assert_eq!(
+            resolve(&worker(EngineKind::OvGenai, "GPU"), info)
+                .0
+                .max_tokens,
+            131072
+        );
+    }
+
+    #[test]
+    fn spec_decode_warning_fires_only_when_sampling_turns_it_off() {
+        let mut w = worker(EngineKind::SparseMoe, "CPU");
+        assert!(
+            spec_decode_sampling_warning(&w, 1.0).is_none(),
+            "spec decode not enabled"
+        );
+        w.prompt_lookup = 3;
+        let msg = spec_decode_sampling_warning(&w, 1.0).unwrap();
+        assert!(
+            msg.contains("sparse-moe") && msg.contains("--default-temperature 0"),
+            "{msg}"
+        );
+        assert!(spec_decode_sampling_warning(&w, 0.0).is_none());
+        // Multi-stage sparse-moe ignores --prompt-lookup: nothing to turn off.
+        w.total = 2;
+        assert!(spec_decode_sampling_warning(&w, 1.0).is_none());
+        // Other engines: no speculative decoding, no warning.
+        let mut r = worker(EngineKind::OvRuntime, "GPU");
+        r.prompt_lookup = 3;
+        assert!(spec_decode_sampling_warning(&r, 1.0).is_none());
+    }
+
+    #[test]
+    fn ov_genai_spec_decode_warns_that_it_now_samples() {
+        let mut g = worker(EngineKind::OvGenai, "GPU");
+        assert!(spec_decode_sampling_warning(&g, 1.0).is_none());
+        g.prompt_lookup = 3;
+        let msg = spec_decode_sampling_warning(&g, 1.0).unwrap();
+        assert!(
+            msg.contains("--prompt-lookup") && msg.contains("--default-temperature 0"),
+            "{msg}"
+        );
+        assert!(spec_decode_sampling_warning(&g, 0.0).is_none());
+        g.prompt_lookup = 0;
+        g.draft_model = Some("/draft".into());
+        let msg = spec_decode_sampling_warning(&g, 0.7).unwrap();
+        assert!(msg.contains("--draft-model"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn run_placement_rejects_bad_flags_before_spawning() {
+        // The placement file does not exist: an error naming the flag proves
+        // the check ran before anything was read or spawned.
+        let mut argv = vec![
+            "cascadia",
+            "run-placement",
+            "--shard",
+            "/s",
+            "--placement",
+            "/nonexistent/placement.json",
+            "--default-temperature",
+            "5",
+        ];
+        let Command::RunPlacement(a) = parse(&argv) else {
+            panic!("expected run-placement");
+        };
+        let e = run_placement::cmd_run_placement(a)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("--default-temperature"), "{e}");
+        for (flag, bad) in [("--default-max-tokens", "0"), ("--default-top-p", "2")] {
+            argv.truncate(6);
+            argv.extend([flag, bad]);
+            let Command::RunPlacement(a) = parse(&argv) else {
+                panic!("expected run-placement");
+            };
+            let e = run_placement::cmd_run_placement(a)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains(flag), "{e}");
+        }
+    }
+
+    #[test]
+    fn out_of_range_file_sampling_values_are_ignored_and_flagged() {
+        let w = worker(EngineKind::OvGenai, "GPU");
+        let run = |t: f32, p: f32| {
+            let info = ModelGenerationInfo {
+                temperature: Some(t),
+                top_p: Some(p),
+                ..Default::default()
+            };
+            let (d, _) = resolve(&w, info);
+            (d.temperature, d.top_p, file_sampling_warnings(&w, &info))
+        };
+        assert_eq!(run(0.7, 0.95), (0.7, 0.95, vec![]));
+        assert_eq!(run(0.0, 1.0), (0.0, 1.0, vec![]));
+        assert_eq!(run(2.0, 0.01), (2.0, 0.01, vec![]));
+        // Out of range: treated as absent (the fallback 1.0), and warned.
+        let (t, p, w1) = run(3.0, 0.9);
+        assert_eq!((t, p), (1.0, 0.9));
+        assert_eq!(w1.len(), 1);
+        assert!(
+            w1[0].contains("temperature") && w1[0].contains("generation_config.json"),
+            "{w1:?}"
+        );
+        let (t, p, w2) = run(-0.5, 0.0);
+        assert_eq!((t, p), (1.0, 1.0));
+        assert_eq!(w2.len(), 2, "{w2:?}");
+        assert!(
+            w2[1].contains("top_p") && w2[1].contains("--default-top-p"),
+            "{w2:?}"
+        );
+        assert_eq!(run(0.7, 1.5).1, 1.0);
+        // A flag replaces the file's value: no warning about it.
+        let mut f = worker(EngineKind::OvGenai, "GPU");
+        f.default_temperature = Some(0.0);
+        f.default_top_p = Some(1.0);
+        let info = ModelGenerationInfo {
+            temperature: Some(9.0),
+            top_p: Some(0.0),
+            ..Default::default()
+        };
+        assert!(file_sampling_warnings(&f, &info).is_empty());
     }
 }

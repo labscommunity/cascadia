@@ -1594,6 +1594,9 @@ struct ActiveSpec {
     /// Issue-34: the prompt tokens (capture key = prompt ++ out). `kv_coord` only.
     #[cfg(feature = "kv_coord")]
     prompt_ids: Vec<i64>,
+    /// The prompt's token count as sent (resume ids included), for the first
+    /// and the final chunk.
+    prompt_tokens: u32,
     /// Accumulated accepted tokens (including the first sampled token;
     /// preceded by the resume seed on a resumed turn).
     out: Vec<i64>,
@@ -1617,6 +1620,27 @@ struct ActiveSpec {
     stats: SpecDecodeStats,
     /// Whether we already emitted the first sampled token's chunk.
     initialized: bool,
+}
+
+/// The non-final chunk for `active`'s first sampled token.
+fn first_token_chunk(token: i64, text: String, active: &ActiveSpec) -> Chunk {
+    Chunk {
+        task_id: active.task.task_id.clone(),
+        token_id: token,
+        text,
+        is_final: false,
+        logprobs: None,
+        n_tokens: Some(1),
+        // The first chunk carries the prompt count (as sent,
+        // resume ids included), as the final one does.
+        prompt_tokens: Some(active.prompt_tokens),
+        completion_tokens: None,
+        error: None,
+        token_ids: Vec::new(),
+        decision_logits: None,
+        warm_prefix: None,
+        finish_reason: None,
+    }
 }
 
 pub struct OvDistSpecEngine {
@@ -1801,24 +1825,7 @@ impl Engine for OvDistSpecEngine {
             if finished {
                 self.finish_task(task_id.clone(), new_text, 1)
             } else {
-                vec![(
-                    task_id,
-                    Chunk {
-                        task_id: active.task.task_id.clone(),
-                        token_id: first_new,
-                        text: new_text,
-                        is_final: false,
-                        logprobs: None,
-                        n_tokens: Some(1),
-                        prompt_tokens: None,
-                        completion_tokens: None,
-                        error: None,
-                        token_ids: Vec::new(),
-                        decision_logits: None,
-                        warm_prefix: None,
-                        finish_reason: None,
-                    },
-                )]
+                vec![(task_id, first_token_chunk(first_new, new_text, active))]
             }
         } else {
             // Subsequent steps: do one full spec round.
@@ -1965,6 +1972,7 @@ impl OvDistSpecEngine {
             task,
             #[cfg(feature = "kv_coord")]
             prompt_ids: prompt_ids.to_vec(),
+            prompt_tokens: prompt_ids.len() as u32,
             out,
             emitted,
             resume_seed_len,
@@ -2131,15 +2139,39 @@ impl OvDistSpecEngine {
                 is_final: true,
                 logprobs: None,
                 n_tokens: if n_tokens > 0 { Some(n_tokens) } else { None },
-                prompt_tokens: None,
+                prompt_tokens: Some(active.prompt_tokens),
                 completion_tokens: None,
                 error: None,
                 token_ids,
                 decision_logits: None,
                 warm_prefix: None,
-                finish_reason: None,
+                finish_reason: Some(spec_finish_reason(
+                    active.out.last().copied(),
+                    &self.eos_token_ids,
+                    active.out.len(),
+                    active.task.max_tokens.max(1) as usize,
+                )),
             },
         )]
+    }
+}
+
+/// Why a finished answer ended. The first-token path pushes an EOS into
+/// `out`, so a last token that is EOS means `stop`; the round path stops on
+/// EOS without pushing it, while `out` is still below `max_tokens`, which
+/// also reads as `stop`. Reaching `max_tokens` (counted on `out`, as both
+/// loops count it) without a final EOS means `length`.
+fn spec_finish_reason(
+    last: Option<i64>,
+    eos: &[u32],
+    out_len: usize,
+    max_tokens: usize,
+) -> cascadia_types::FinishReason {
+    let ended_on_eos = last.is_some_and(|t| u32::try_from(t).is_ok_and(|t| eos.contains(&t)));
+    if !ended_on_eos && out_len >= max_tokens {
+        cascadia_types::FinishReason::Length
+    } else {
+        cascadia_types::FinishReason::Stop
     }
 }
 
@@ -3572,6 +3604,43 @@ fn lookup_eos(model_dir: &std::path::Path) -> Vec<u32> {
 mod tests {
     use super::*;
     use cascadia_transport::{ActivationClient, ActivationServer};
+
+    /// A finished answer says why it ended: its last token is EOS → `stop`;
+    /// it reached `max_tokens` → `length` (it used to carry no reason, so
+    /// every capped answer read as `stop`).
+    #[test]
+    fn finished_answer_reports_length_at_the_cap_and_stop_at_eos() {
+        use cascadia_types::FinishReason::{Length, Stop};
+        let eos = [2u32];
+        assert_eq!(spec_finish_reason(Some(7), &eos, 4, 4), Length);
+        assert_eq!(spec_finish_reason(Some(2), &eos, 3, 4), Stop);
+        assert_eq!(spec_finish_reason(Some(2), &eos, 4, 4), Stop);
+        assert_eq!(spec_finish_reason(None, &eos, 0, 4), Stop);
+    }
+
+    /// The prompt count rides the first chunk, so an answer cut before its
+    /// final chunk still has it.
+    #[test]
+    fn first_chunk_carries_the_prompt_count() {
+        let active = ActiveSpec {
+            task: GenerationTask::new("t", "hello"),
+            #[cfg(feature = "kv_coord")]
+            prompt_ids: vec![1, 2, 3],
+            prompt_tokens: 3,
+            out: vec![5],
+            resume_seed_len: 0,
+            emitted: Vec::new(),
+            prev_correction: 5,
+            d_last_logit: Vec::new(),
+            stats: SpecDecodeStats::default(),
+            initialized: true,
+        };
+        let c = first_token_chunk(5, String::new(), &active);
+        assert_eq!(c.prompt_tokens, Some(3));
+        assert_eq!(c.token_id, 5);
+        assert_eq!(c.token_count(), 1);
+        assert!(!c.is_final);
+    }
 
     /// `decode_delta` used to remember a byte LENGTH and slice `full[len..]`.
     /// Its only guard was `full.len() <= last_text_len`, which catches a decode

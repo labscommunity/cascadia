@@ -145,6 +145,7 @@ mod sys {
             cfg: *const cascadia_genconfig_t,
             out_text: *mut *mut c_char,
             out_token_count: *mut u32,
+            out_finish_reason: *mut i32,
         ) -> c_int;
 
         pub fn cascadia_free_string(s: *mut c_char);
@@ -491,6 +492,8 @@ impl PluginConfig {
 pub struct GenResult {
     pub text: String,
     pub generated_tokens: u32,
+    /// OpenVINO's own reason for stopping.
+    pub finish: CbFinish,
 }
 
 /// Owned LLMPipeline handle.
@@ -662,12 +665,14 @@ impl LlmPipeline {
             let raw_cfg = native_genconfig(cfg)?;
             let mut text_p: *mut c_char = ptr::null_mut();
             let mut tok_count: u32 = 0;
+            let mut finish: i32 = 0;
             let rc = sys::cascadia_pipeline_generate(
                 self.handle,
                 prompt_c.as_ptr(),
                 raw_cfg,
                 &mut text_p,
                 &mut tok_count,
+                &mut finish,
             );
             sys::cascadia_genconfig_destroy(raw_cfg);
             if rc != 0 || text_p.is_null() {
@@ -678,6 +683,7 @@ impl LlmPipeline {
             Ok(GenResult {
                 text,
                 generated_tokens: tok_count,
+                finish: CbFinish::from_code(finish),
             })
         }
     }
@@ -764,6 +770,18 @@ pub enum CbFinish {
     Unknown,
     Stop,
     Length,
+}
+
+#[cfg(feature = "openvino")]
+impl CbFinish {
+    /// From a `CASCADIA_CB_FINISH_*` code (shim.h).
+    fn from_code(code: i32) -> Self {
+        match code {
+            1 => CbFinish::Stop,
+            2 => CbFinish::Length,
+            _ => CbFinish::Unknown,
+        }
+    }
 }
 
 /// One incremental read: the newly generated text suffix plus its token count.
@@ -1124,11 +1142,7 @@ impl CbHandle {
                 new_tokens,
                 resynced,
                 status,
-                finish: match finish {
-                    1 => CbFinish::Stop,
-                    2 => CbFinish::Length,
-                    _ => CbFinish::Unknown,
-                },
+                finish: CbFinish::from_code(finish),
             })
         }
     }

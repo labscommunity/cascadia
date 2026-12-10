@@ -31,6 +31,12 @@ pub struct SamplingParams {
     /// any of these is produced. Maps to OpenAI `stop` (string or array).
     #[serde(default)]
     pub stop: Vec<String>,
+    /// The task's `temperature` is only the OpenAI default 1: the request
+    /// set none and no flag or model file gave one. An engine with its own
+    /// default (llama-server) applies that instead. Absent on the wire when
+    /// false, the old behaviour: the temperature is sent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub temperature_unset: bool,
 }
 
 fn default_top_p() -> f32 {
@@ -46,6 +52,7 @@ impl Default for SamplingParams {
             frequency_penalty: 0.0,
             presence_penalty: 0.0,
             stop: Vec::new(),
+            temperature_unset: false,
         }
     }
 }

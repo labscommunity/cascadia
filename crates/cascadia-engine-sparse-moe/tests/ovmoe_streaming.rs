@@ -186,17 +186,16 @@ fn two_rank_harness_faultable() -> (
     (head, worker_thread, kill, mute)
 }
 
-/// Single-stage (`total == 1`) OV-IR engine, used only to exercise the
-/// sentinel decline path — MiniMax-M2 single-stage has no forced-prefix
-/// resume implementation.
-fn single_stage_ovmoe_harness() -> Box<dyn Engine> {
+/// Single-stage (`total == 1`) OV-IR engine with the server's context
+/// `window`: exercises the window cut and the sentinel decline path —
+/// MiniMax-M2 single-stage has no forced-prefix resume implementation.
+fn single_stage_ovmoe_harness(window: Option<u32>) -> Box<dyn Engine> {
     let dir = model_dir().expect("caller must gate on model_dir() first");
     let rt = tokio::runtime::Runtime::new().expect("runtime");
     let engine: Box<dyn Engine> = rt.block_on(async move {
-        let mut b = SparseMoEBuilder::new(SparseMoEBuilderConfig::new(
-            dir.to_str().expect("utf8 path"),
-            "CPU",
-        ));
+        let cfg = SparseMoEBuilderConfig::new(dir.to_str().expect("utf8 path"), "CPU")
+            .with_context_window(window);
+        let mut b = SparseMoEBuilder::new(cfg);
         let _progress = b.load(shard(true, true)).await.expect("load");
         Box::new(b).build().expect("build")
     });
@@ -237,6 +236,14 @@ fn multi_stage_streams_per_token_with_empty_final() {
             "token_ids stamped (poison bypass)"
         );
     }
+    // The prompt count rides the first token and the final marker.
+    let prompt = finals[0]
+        .1
+        .prompt_tokens
+        .expect("final carries prompt_tokens");
+    assert!(prompt > 0);
+    assert_eq!(toks[0].1.prompt_tokens, Some(prompt), "first token's count");
+    assert!(toks[1..].iter().all(|(_, c)| c.prompt_tokens.is_none()));
 }
 
 /// OvMoe INCLUDES the EOS token in the output — push-then-test, preserved
@@ -387,6 +394,36 @@ fn cancel_mid_decode_clears_active() {
     );
 }
 
+/// Single-stage MiniMax-M2 answers on one final chunk, which the API cannot
+/// cut, so the engine ends it where the prompt and the answer fill the window.
+#[test]
+fn single_stage_answer_ends_at_the_context_window() {
+    let Some(_dir) = model_dir() else {
+        eprintln!("M2_MODEL_DIR not set; skipping");
+        return;
+    };
+    let run = |window| {
+        let mut eng = single_stage_ovmoe_harness(window);
+        eng.submit(GenerationTask::new("tw", "hello").with_max_tokens(8))
+            .unwrap();
+        let chunks = eng.step().unwrap();
+        assert_eq!(chunks.len(), 1, "one final chunk carries the answer");
+        let c = &chunks[0].1;
+        (
+            c.prompt_tokens.expect("prompt_tokens"),
+            c.n_tokens.expect("n_tokens"),
+            c.finish_reason,
+        )
+    };
+    let (prompt, uncut, _) = run(None);
+    if uncut <= 2 {
+        eprintln!("the model stops after {uncut} tokens; skipping");
+        return;
+    }
+    let cut = run(Some(prompt + 2));
+    assert_eq!(cut, (prompt, 2, Some(FinishReason::Length)));
+}
+
 /// Single-stage MiniMax-M2 has no forced-prefix resume implementation
 /// (unlike single-stage SparseMoE — see `crates/cascadia-types/src/task.rs`'s
 /// `append_resume_ids`). A resumed task must be declined with the
@@ -399,7 +436,7 @@ fn single_stage_declines_seeded_task_with_sentinel_first_chunk() {
         eprintln!("M2_MODEL_DIR not set; skipping");
         return;
     };
-    let mut eng = single_stage_ovmoe_harness();
+    let mut eng = single_stage_ovmoe_harness(None);
     let mut task = GenerationTask::new("t", "hi").with_max_tokens(4);
     task.resume_token_ids = Some(vec![3]);
     eng.submit(task).unwrap();

@@ -744,6 +744,25 @@ pub fn load_stage_model_with_quant(
     })
 }
 
+/// A one-layer `qwen4_moe` manifest with the given native window.
+#[cfg(test)]
+pub(crate) fn test_manifest_json(vocab: usize, hidden: usize, window: usize) -> serde_json::Value {
+    serde_json::json!({
+        "arch": "qwen4_moe", "num_layers": 1, "hidden_size": hidden,
+        "vocab_size": vocab, "eos_token_ids": [0], "max_position_embeddings": window,
+        "hc_count": 2, "hc_lowrank": 2, "rms_norm_eps": 1e-6,
+        "full_attention_interval": 4, "layer_types": ["linear_attention"],
+        "linear_num_key_heads": 1, "linear_key_head_dim": 4,
+        "linear_num_value_heads": 1, "linear_value_head_dim": 4,
+        "linear_conv_kernel_dim": 4, "num_attention_heads": 1,
+        "num_key_value_heads": 1, "head_dim": 4, "partial_rotary_factor": 0.5,
+        "rope_theta": 10000.0, "indexer_n_heads": 1, "indexer_kv_heads": 1,
+        "indexer_head_dim": 4, "indexer_budget": 4, "indexer_compress_ratio": 1,
+        "num_experts": 2, "num_experts_per_tok": 1, "moe_intermediate_size": 4,
+        "shared_expert_intermediate_size": 4
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -762,20 +781,7 @@ mod tests {
     }
 
     fn write_manifest(dir: &Path, vocab: usize, hidden: usize) {
-        let m = serde_json::json!({
-            "arch": "qwen4_moe", "num_layers": 1, "hidden_size": hidden,
-            "vocab_size": vocab, "eos_token_ids": [0], "max_position_embeddings": 64,
-            "hc_count": 2, "hc_lowrank": 2, "rms_norm_eps": 1e-6,
-            "full_attention_interval": 4, "layer_types": ["linear_attention"],
-            "linear_num_key_heads": 1, "linear_key_head_dim": 4,
-            "linear_num_value_heads": 1, "linear_value_head_dim": 4,
-            "linear_conv_kernel_dim": 4, "num_attention_heads": 1,
-            "num_key_value_heads": 1, "head_dim": 4, "partial_rotary_factor": 0.5,
-            "rope_theta": 10000.0, "indexer_n_heads": 1, "indexer_kv_heads": 1,
-            "indexer_head_dim": 4, "indexer_budget": 4, "indexer_compress_ratio": 1,
-            "num_experts": 2, "num_experts_per_tok": 1, "moe_intermediate_size": 4,
-            "shared_expert_intermediate_size": 4
-        });
+        let m = test_manifest_json(vocab, hidden, 64);
         std::fs::write(dir.join("manifest.json"), m.to_string()).unwrap();
     }
 

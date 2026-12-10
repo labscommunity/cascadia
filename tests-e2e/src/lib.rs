@@ -53,6 +53,11 @@ pub struct CascadiaProc {
 
 impl CascadiaProc {
     pub async fn spawn_mock_with_api() -> Self {
+        Self::spawn_mock_with("mock-model", &[]).await
+    }
+
+    /// A mock worker that serves `model`, with `extra` flags appended.
+    pub async fn spawn_mock_with(model: &str, extra: &[&str]) -> Self {
         let port = pick_free_port();
         let bin = binary_path();
         assert!(
@@ -70,12 +75,13 @@ impl CascadiaProc {
                 "--engine",
                 "mock",
                 "--model",
-                "mock-model",
+                model,
                 "--api",
                 &format!(":{port}"),
                 "--log-level",
                 "warn",
             ])
+            .args(extra)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true)
@@ -380,6 +386,59 @@ mod tests {
                 r.status()
             );
         }
+    }
+
+    /// The usage and finish reason of a chat answer to a 200-word prompt that
+    /// sets no limit. The mock counts its prompt's words and echoes them, so
+    /// the answer would be 200 tokens if nothing ended it earlier.
+    async fn unlimited_chat(model: &std::path::Path, extra: &[&str]) -> (u64, u64, String) {
+        let proc = CascadiaProc::spawn_mock_with(model.to_str().unwrap(), extra).await;
+        assert!(proc.wait_for_health(Duration::from_secs(10)).await);
+        let body = serde_json::json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": vec!["word"; 200].join(" ")}],
+        });
+        let r = reqwest::Client::new()
+            .post(proc.url("/v1/chat/completions"))
+            .json(&body)
+            .send()
+            .await
+            .expect("post chat");
+        assert!(r.status().is_success(), "chat status: {}", r.status());
+        let v: serde_json::Value = r.json().await.unwrap();
+        (
+            v["usage"]["prompt_tokens"].as_u64().expect("prompt_tokens"),
+            v["usage"]["completion_tokens"]
+                .as_u64()
+                .expect("completion_tokens"),
+            v["choices"][0]["finish_reason"]
+                .as_str()
+                .expect("finish_reason")
+                .to_string(),
+        )
+    }
+
+    /// The worker gives the API the request defaults it resolves from the
+    /// model directory and the `--default-*` flags. Without them the API runs
+    /// on its built-in ones: 4096 tokens and no known window.
+    #[tokio::test]
+    async fn worker_serves_the_resolved_request_defaults() {
+        let model = tempfile::tempdir().unwrap();
+        std::fs::write(
+            model.path().join("config.json"),
+            r#"{"max_position_embeddings": 300}"#,
+        )
+        .unwrap();
+
+        // No limit: the answer ends where prompt + answer fill the window.
+        let (prompt, completion, finish) = unlimited_chat(model.path(), &[]).await;
+        assert!(prompt >= 200, "prompt tokens: {prompt}");
+        assert_eq!((prompt + completion, finish.as_str()), (300, "length"));
+
+        // The flag sets the limit of a request that has none.
+        let (_, completion, finish) =
+            unlimited_chat(model.path(), &["--default-max-tokens", "7"]).await;
+        assert_eq!((completion, finish.as_str()), (7, "length"));
     }
 
     /// Sharded pipeline on one machine (loopback): two mock stages wired

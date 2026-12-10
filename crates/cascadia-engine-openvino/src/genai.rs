@@ -10,7 +10,8 @@
 //!
 //! Token counting uses the LlmPipeline tokenizer (per the c57 lesson —
 //! `perf_metrics` defaults to `max_new_tokens` when EOS fires early on
-//! short greedy decodes, which inflates reported tok/s).
+//! short greedy decodes, which inflates reported tok/s). The finish
+//! reason is the one the pipeline reports (see `stateful_finish`).
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -19,7 +20,7 @@ use async_trait::async_trait;
 use cascadia_engine::{Builder, Engine, EngineError, EngineResult, LoadStream};
 use cascadia_ov_genai_shim::{
     CbFinish, CbHandle, CbPipeline, CbRead, CbSchedulerConfig, CbStatus, Error as OvError,
-    GenConfig, LlmPipeline, PluginConfig,
+    GenConfig, GenResult, LlmPipeline, PluginConfig,
 };
 use cascadia_types::{
     Chunk, FinishReason, GenerationTask, LoadProgress, PeerLayout, SamplingParams, ShardSpec,
@@ -57,7 +58,11 @@ pub struct OvGenaiBuilder {
     /// Largest prompt, in tokens, `submit` accepts; 0 means the served window
     /// (see `with_prompt_token_limit`).
     pub prompt_token_limit: u32,
-    pipe: Option<LlmPipeline>,
+    /// The server's known context window. Without `--cb` one `generate()`
+    /// call makes the whole answer, so its limit is cut to what the prompt
+    /// leaves of this window.
+    pub context_window: Option<u32>,
+    pipe: Option<Box<dyn StatefulPipe>>,
     cb_pipe: Option<CbPipeline>,
 }
 
@@ -77,9 +82,16 @@ impl OvGenaiBuilder {
             prompt_pretemplated: false,
             continuous_batching: None,
             prompt_token_limit: 0,
+            context_window: None,
             pipe: None,
             cb_pipe: None,
         }
+    }
+
+    /// The server's known context window (see [`Self::context_window`]).
+    pub fn with_context_window(mut self, window: Option<u32>) -> Self {
+        self.context_window = window;
+        self
     }
 
     /// Enable continuous batching (#20) with the given scheduler knobs.
@@ -91,8 +103,8 @@ impl OvGenaiBuilder {
     /// Refuse prompts over `limit` tokens at `submit` with `PromptTooLong`, before any
     /// generation starts. Past the model's window ov-genai does not fail on its own: on CPU
     /// it generates junk with a normal finish. Unset, the limit is the served window: the NPU
-    /// `MAX_PROMPT_LEN` (GenAI's default 1024), else the model config's
-    /// `max_position_embeddings`. The count is of the prompt as submitted, so when ov-genai
+    /// `MAX_PROMPT_LEN` (GenAI's default 1024), else the model config's window
+    /// ([`cascadia_types::context_window_of`], RoPE scaling applied). The count is of the prompt as submitted, so when ov-genai
     /// applies the chat template itself the template's own tokens are not counted.
     pub fn with_prompt_token_limit(mut self, limit: u32) -> Self {
         self.prompt_token_limit = limit;
@@ -369,7 +381,7 @@ impl Builder for OvGenaiBuilder {
         };
         progress.push(LoadProgress::ready());
 
-        self.pipe = Some(pipe);
+        self.pipe = Some(Box::new(pipe));
         Ok(Box::pin(stream::iter(progress)))
     }
 
@@ -423,6 +435,7 @@ impl Builder for OvGenaiBuilder {
             prompt_token_limit,
             pending: Vec::new(),
             max_tokens_default: 256,
+            context_window: self.context_window,
         }))
     }
 }
@@ -476,8 +489,8 @@ fn has_recurrent_layers(cfg: &serde_json::Value) -> bool {
 }
 
 /// The prompt limit when the embedder sets none: on NPU the `MAX_PROMPT_LEN` GenAI is
-/// given (else its default 1024), elsewhere the model's window from its config
-/// (top level or `text_config`); 0 (off) when the model records none.
+/// given (else its default 1024), elsewhere the model's window from its config, read by
+/// [`cascadia_types::context_window_of`]; 0 (off) when the model records none.
 fn default_prompt_token_limit(device: &str, model_path: &str, props: &[(String, String)]) -> u32 {
     // Same NPU test the CLI uses to decide MAX_PROMPT_LEN applies ("NPU", "NPU.0").
     if device.trim().to_ascii_uppercase().starts_with("NPU") {
@@ -490,26 +503,11 @@ fn default_prompt_token_limit(device: &str, model_path: &str, props: &[(String, 
     let cfg = std::fs::read_to_string(std::path::Path::new(model_path).join("config.json"))
         .ok()
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
-    let window = |v: &serde_json::Value| -> Option<u64> {
-        let positions = v.get("max_position_embeddings")?.as_u64()?;
-        // YaRN / linear / dynamic scaling extend the window to original * factor.
-        // Without the original length, the stated positions are already the scaled
-        // window (Gemma 3), and llama3 and longrope configs state it too. Tradeoff:
-        // Llama-2-era linear configs without the original length (vicuna-7b-v1.5-16k)
-        // get the base 4096 and refuse longer prompts with a 413, not junk.
-        let scaled = v.get("rope_scaling").and_then(|r| {
-            let kind = r.get("rope_type").or_else(|| r.get("type"))?.as_str()?;
-            if !matches!(kind, "yarn" | "linear" | "dynamic") {
-                return None;
-            }
-            let base = r.get("original_max_position_embeddings")?.as_u64()?;
-            Some((base as f64 * r.get("factor")?.as_f64()?) as u64)
-        });
-        Some(positions.max(scaled.unwrap_or(0)))
-    };
+    // The same reader the API sizes answers by. Only a prompt over the window is refused: one
+    // shorter leaves the API's window room to answer, and one exactly at it is accepted with
+    // no room left, so the API's window cut skips it and the engine bounds that answer.
     cfg.as_ref()
-        .and_then(|c| window(c).or_else(|| window(c.get("text_config")?)))
-        .and_then(|n| u32::try_from(n).ok())
+        .and_then(cascadia_types::context_window_of)
         .unwrap_or(0)
 }
 
@@ -576,14 +574,76 @@ fn map_ov_err(err: OvError) -> EngineError {
     }
 }
 
+/// The answer limit for one stateful `generate()` call: `max_new`, cut to
+/// what is left of the server's known context window after the prompt, so
+/// the prompt plus the answer never run past it. Unchanged when either count
+/// is unknown, or when the prompt alone reaches the window (the pipeline
+/// accepted it, so that window is not its real limit).
+fn stateful_max_new(max_new: u32, prompt_tokens: Option<u32>, window: Option<u32>) -> u32 {
+    match (prompt_tokens, window) {
+        (Some(prompt), Some(window)) if prompt < window => max_new.min(window - prompt),
+        _ => max_new,
+    }
+}
+
+/// Why one stateful `generate()` call ended: cut at its token limit (`length`)
+/// or ended by the model (`stop`). The reason the pipeline reported decides.
+///
+/// Only when it reported none do the counts decide, which is an estimate.
+/// `generated` is the pipeline's own count, 0 when it reports none. It can be
+/// wrong: the static NPU pipeline leaves its first token out, and speculative
+/// decoding can count a rejected draft token twice. `text_tokens` is the
+/// decoded text encoded again, which can be fewer tokens than were made.
+fn stateful_finish(
+    reported: CbFinish,
+    max_new: u32,
+    generated: u32,
+    text_tokens: Option<u32>,
+) -> FinishReason {
+    match reported {
+        CbFinish::Stop => return FinishReason::Stop,
+        CbFinish::Length => return FinishReason::Length,
+        CbFinish::Unknown => {}
+    }
+    let text_at_limit = text_tokens.is_some_and(|n| n >= max_new);
+    let at_limit = match generated {
+        0 => text_at_limit,
+        n => n >= max_new || (n + 1 == max_new && text_at_limit),
+    };
+    if at_limit {
+        FinishReason::Length
+    } else {
+        FinishReason::Stop
+    }
+}
+
+/// The slice of [`LlmPipeline`] the stateful engine actually uses. As
+/// [`CbPipe`], it exists so the engine is testable without OpenVINO.
+trait StatefulPipe: Send {
+    fn generate(&self, prompt: &str, cfg: &GenConfig) -> Result<GenResult, OvError>;
+    fn count_tokens(&self, text: &str) -> Option<u32>;
+}
+
+impl StatefulPipe for LlmPipeline {
+    fn generate(&self, prompt: &str, cfg: &GenConfig) -> Result<GenResult, OvError> {
+        LlmPipeline::generate(self, prompt, cfg)
+    }
+    fn count_tokens(&self, text: &str) -> Option<u32> {
+        LlmPipeline::count_tokens(self, text)
+    }
+}
+
 pub struct OvGenaiEngine {
-    pipe: LlmPipeline,
+    pipe: Box<dyn StatefulPipe>,
     speculative_k: u32,
     prompt_lookup_ngram: u32,
     prompt_pretemplated: bool,
     prompt_token_limit: u32,
     pending: Vec<GenerationTask>,
     max_tokens_default: u32,
+    /// The server's known context window: one `generate()` call makes the
+    /// whole answer, so its limit is cut to what the prompt leaves of it.
+    context_window: Option<u32>,
 }
 
 impl Engine for OvGenaiEngine {
@@ -656,6 +716,10 @@ impl Engine for OvGenaiEngine {
         } else {
             self.max_tokens_default
         };
+        let prompt_tokens = self.pipe.count_tokens(&task.prompt);
+        // The pipeline does not stop at the window itself; capped here,
+        // `stateful_finish` below reports `length` there.
+        let max_new = stateful_max_new(max_new, prompt_tokens, self.context_window);
         let cfg = self.gen_config(
             max_new,
             task.temperature,
@@ -686,10 +750,8 @@ impl Engine for OvGenaiEngine {
             text = stripped.trim_start().to_string();
         }
         // Prefer tokenizer-based count; fall back to perf_metrics value.
-        let tokens = self
-            .pipe
-            .count_tokens(&text)
-            .unwrap_or(result.generated_tokens);
+        let text_tokens = self.pipe.count_tokens(&text);
+        let tokens = text_tokens.unwrap_or(result.generated_tokens);
         let tok_s = if elapsed > 0.0 {
             tokens as f64 / elapsed
         } else {
@@ -711,19 +773,11 @@ impl Engine for OvGenaiEngine {
         // (`skip_chat_template`) and a slight undercount when ov-genai
         // applies its own template internally (the template wrapping isn't
         // counted). None when the tokenizer is unavailable.
-        // finish_reason: ov-genai's GenResult doesn't report why it stopped,
-        // so infer — reaching the token cap is `length`, anything short of it
-        // (EOS / stop) is `stop`. Exact for the common case; an EOS landing
-        // exactly at the cap reports `length` (OpenAI is also ambiguous here).
-        let finish = if tokens >= max_new {
-            FinishReason::Length
-        } else {
-            FinishReason::Stop
-        };
+        let finish = stateful_finish(result.finish, max_new, result.generated_tokens, text_tokens);
         let mut chunk = Chunk::final_marker(task.task_id.clone(), text)
             .with_n_tokens(tokens)
             .with_finish_reason(finish);
-        if let Some(prompt_tokens) = self.pipe.count_tokens(&task.prompt) {
+        if let Some(prompt_tokens) = prompt_tokens {
             chunk = chunk.with_prompt_tokens(prompt_tokens);
         }
         Ok(vec![(task.task_id, chunk)])
@@ -832,6 +886,8 @@ struct ActiveCbTask {
     total_tokens: u32,
     max_tokens: u32,
     prompt_tokens: Option<u32>,
+    /// `prompt_tokens` has ridden a chunk already (the first one).
+    prompt_reported: bool,
     started: Instant,
 }
 
@@ -1047,6 +1103,7 @@ impl Engine for OvGenaiCbEngine {
             .map_err(map_ov_err)?;
         self.active.push(ActiveCbTask {
             prompt_tokens,
+            prompt_reported: false,
             task_id: task.task_id,
             handle,
             total_tokens: 0,
@@ -1138,36 +1195,71 @@ impl Engine for OvGenaiCbEngine {
                     // when the text delta is empty (UTF-8 hold-back) so those
                     // tokens are still counted.
                     if !read.text_delta.is_empty() || read.new_tokens > 0 {
-                        let t = &self.active[idx];
-                        out.push((
-                            t.task_id.clone(),
-                            Chunk::token(t.task_id.clone(), 0, read.text_delta)
-                                .with_n_tokens(read.new_tokens),
-                        ));
+                        let t = &mut self.active[idx];
+                        let mut chunk = Chunk::token(t.task_id.clone(), 0, read.text_delta)
+                            .with_n_tokens(read.new_tokens);
+                        // The first emitted chunk carries the prompt count
+                        // too, so a consumer that stops early has it.
+                        if let Some(n) = t.prompt_tokens {
+                            chunk = chunk.with_first_prompt_tokens(&mut t.prompt_reported, n);
+                        }
+                        out.push((t.task_id.clone(), chunk));
                     }
                     idx += 1;
                 }
                 CbStatus::Ignored => {
                     // OpenVINO ran out of KV cache and abandoned the request.
-                    // Finalising it like a normal completion handed the client
-                    // HTTP 200, finish_reason "stop" and a truncated body —
-                    // indistinguishable from a model that chose to stop. Fail
-                    // it loudly and name the knobs that fix it.
+                    // Name the knobs that fix it either way.
                     let t = self.active.swap_remove(idx);
-                    warn!(
-                        task = %t.task_id,
-                        tokens = t.total_tokens,
-                        in_flight = self.active.len(),
-                        "cb scheduler dropped a request: KV cache exhausted"
-                    );
+                    let outcome = if t.total_tokens > 0 {
+                        "length"
+                    } else {
+                        "error"
+                    };
+                    cascadia_metrics::KV_CACHE_EXHAUSTED_TOTAL
+                        .with_label_values(&[outcome])
+                        .inc();
+                    if t.total_tokens > 0 {
+                        warn!(
+                            task = %t.task_id,
+                            tokens = t.total_tokens,
+                            in_flight = self.active.len(),
+                            "cb scheduler ran out of KV cache: request ended with \
+                             finish_reason length after {} tokens. Raise --cb-cache-size \
+                             or lower --cb-max-num-seqs.",
+                            t.total_tokens
+                        );
+                    } else {
+                        warn!(
+                            task = %t.task_id,
+                            in_flight = self.active.len(),
+                            "cb scheduler dropped a request before it produced output: KV \
+                             cache exhausted. Raise --cb-cache-size or lower --cb-max-num-seqs."
+                        );
+                    }
+                    if t.total_tokens > 0 {
+                        // It already produced output: keep it and end like an
+                        // answer that hit its limit (`length`), counted as the
+                        // Finished branch counts, rather than losing the text
+                        // to an error.
+                        let mut chunk = Chunk::final_marker(t.task_id.clone(), read.text_delta)
+                            .with_n_tokens(read.new_tokens)
+                            .with_finish_reason(FinishReason::Length);
+                        if let Some(prompt_tokens) = t.prompt_tokens {
+                            chunk = chunk.with_prompt_tokens(prompt_tokens);
+                        }
+                        out.push((t.task_id, chunk));
+                        continue;
+                    }
+                    // Nothing produced: finalising it like a normal completion
+                    // would hand the client HTTP 200 with an empty body, so
+                    // fail it loudly.
                     let chunk = Chunk::error(
                         t.task_id.clone(),
-                        format!(
-                            "continuous-batching scheduler dropped this request after {} \
-                             tokens: KV cache exhausted. Raise --cb-cache-size or lower \
-                             --cb-max-num-seqs.",
-                            t.total_tokens
-                        ),
+                        "continuous-batching scheduler dropped this request before it \
+                         produced output: KV cache exhausted. Raise --cb-cache-size or \
+                         lower --cb-max-num-seqs."
+                            .to_string(),
                     );
                     out.push((t.task_id, chunk));
                 }
@@ -1356,6 +1448,147 @@ mod tests {
 
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn stateful_answers_end_where_prompt_plus_answer_fill_the_window() {
+        // (max_new, prompt, window) -> limit
+        for (max_new, prompt, window, want) in [
+            // An unset limit is the whole window: cut to what the prompt left.
+            (4096, Some(1000), Some(4096), 3096),
+            // A smaller explicit limit stays.
+            (256, Some(1000), Some(4096), 256),
+            (3096, Some(1000), Some(4096), 3096),
+            // Unknown prompt count or window: unchanged.
+            (4096, None, Some(4096), 4096),
+            (4096, Some(1000), None, 4096),
+            // A prompt that alone reaches the window: unchanged.
+            (4096, Some(4096), Some(4096), 4096),
+            (4096, Some(5000), Some(4096), 4096),
+            // One token of room left.
+            (4096, Some(4095), Some(4096), 1),
+        ] {
+            assert_eq!(
+                stateful_max_new(max_new, prompt, window),
+                want,
+                "max_new {max_new}, prompt {prompt:?}, window {window:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn stateful_finish_follows_the_reported_reason() {
+        use FinishReason::{Length, Stop};
+        // (reported, max_new, generated, text_tokens) -> reason
+        for (reported, max_new, generated, text, want) in [
+            // An EOS that is the last permitted token.
+            (CbFinish::Stop, 8, 8, Some(7), Stop),
+            // Speculative decoding can count a rejected draft token twice.
+            (CbFinish::Stop, 8, 8, Some(5), Stop),
+            (CbFinish::Stop, 8, 9, None, Stop),
+            // Cut on the static NPU pipeline: its first token is not counted,
+            // and the text encodes short.
+            (CbFinish::Length, 8, 7, Some(6), Length),
+            (CbFinish::Length, 8, 0, None, Length),
+        ] {
+            assert_eq!(
+                stateful_finish(reported, max_new, generated, text),
+                want,
+                "{reported:?}, max_new {max_new}, generated {generated}, text {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn stateful_finish_falls_back_to_the_counts() {
+        use FinishReason::{Length, Stop};
+        // (max_new, generated, text_tokens) -> reason
+        for (max_new, generated, text, want) in [
+            // Cut at the limit, but the text encodes to fewer tokens.
+            (3096, 3096, Some(3090), Length),
+            (3096, 3096, Some(3096), Length),
+            (3096, 3096, None, Length),
+            // A model stop, the EOS counted by the pipeline only.
+            (3096, 12, Some(11), Stop),
+            (3096, 3095, Some(3094), Stop),
+            // A model stop whose text encodes to more tokens than were made.
+            (3096, 3000, Some(3100), Stop),
+            // The static NPU pipeline does not count its first token.
+            (3096, 3095, Some(3096), Length),
+            // No pipeline count: the text decides.
+            (3096, 0, Some(3096), Length),
+            (3096, 0, Some(11), Stop),
+            (1, 0, Some(1), Length),
+            (3096, 0, None, Stop),
+        ] {
+            assert_eq!(
+                stateful_finish(CbFinish::Unknown, max_new, generated, text),
+                want,
+                "max_new {max_new}, generated {generated}, text {text:?}"
+            );
+        }
+    }
+
+    /// Records the token limit of each `generate()` call, and fills that limit.
+    struct MockStatefulPipe {
+        limits: Arc<Mutex<Vec<u32>>>,
+        finish: CbFinish,
+    }
+
+    impl StatefulPipe for MockStatefulPipe {
+        fn generate(&self, _prompt: &str, cfg: &GenConfig) -> Result<GenResult, OvError> {
+            self.limits.lock().unwrap().push(cfg.max_new_tokens);
+            Ok(GenResult {
+                text: "answer".into(),
+                generated_tokens: cfg.max_new_tokens,
+                finish: self.finish,
+            })
+        }
+        fn count_tokens(&self, text: &str) -> Option<u32> {
+            Some(if text == "hello" { 1000 } else { 1 })
+        }
+    }
+
+    /// The window set on the builder reaches the pipeline as the token limit,
+    /// and an answer cut there says `length`.
+    #[test]
+    fn stateful_step_caps_generate_at_the_builder_window() {
+        for (window, want) in [(Some(4096), 3096), (None, 4096)] {
+            let limits = Arc::new(Mutex::new(Vec::new()));
+            let mut b = OvGenaiBuilder::new("no-model", "CPU").with_context_window(window);
+            b.pipe = Some(Box::new(MockStatefulPipe {
+                limits: limits.clone(),
+                finish: CbFinish::Unknown,
+            }));
+            let mut e = Box::new(b).build().unwrap();
+            e.submit(task("t1", 4096)).unwrap();
+            let out = e.step().unwrap();
+            assert_eq!(*limits.lock().unwrap(), [want], "window {window:?}");
+            assert_eq!(out[0].1.finish_reason, Some(FinishReason::Length));
+            assert_eq!(out[0].1.prompt_tokens, Some(1000));
+        }
+    }
+
+    /// The pipeline's own reason reaches the final chunk, also when the counts
+    /// say `length`. The token count stays the text's.
+    #[test]
+    fn stateful_step_reports_the_pipeline_finish_reason() {
+        for (finish, want) in [
+            (CbFinish::Stop, FinishReason::Stop),
+            (CbFinish::Length, FinishReason::Length),
+            (CbFinish::Unknown, FinishReason::Length),
+        ] {
+            let mut b = OvGenaiBuilder::new("no-model", "CPU");
+            b.pipe = Some(Box::new(MockStatefulPipe {
+                limits: Arc::default(),
+                finish,
+            }));
+            let mut e = Box::new(b).build().unwrap();
+            e.submit(task("t1", 8)).unwrap();
+            let out = e.step().unwrap();
+            assert_eq!(out[0].1.finish_reason, Some(want), "{finish:?}");
+            assert_eq!(out[0].1.n_tokens, Some(1), "{finish:?}");
+        }
+    }
 
     // ---- CB engine state machine -------------------------------------------
     //
@@ -1636,7 +1869,8 @@ mod tests {
         assert_eq!(default_prompt_token_limit("CPU", model, &[]), 40960);
         // Gemma 3 (google/gemma-3-4b-it): 131072 is the scaled window, not the base.
         write(
-            r#"{"text_config":{"max_position_embeddings":131072,
+            r#"{"model_type":"gemma3","text_config":{"model_type":"gemma3_text",
+                "max_position_embeddings":131072,
                 "rope_scaling":{"factor":8.0,"rope_type":"linear"}}}"#,
         );
         assert_eq!(default_prompt_token_limit("CPU", model, &[]), 131072);
@@ -1648,8 +1882,8 @@ mod tests {
     }
 
     /// Linear and dynamic scale like YaRN, also under `text_config`. A missing factor or a
-    /// factor below 1 keeps `max_position_embeddings`, and the top level wins over
-    /// `text_config`.
+    /// factor below 1 keeps `max_position_embeddings`, and `text_config` wins over the top
+    /// level.
     #[test]
     fn default_prompt_limit_scales_linear_dynamic_and_nested_rope() {
         let dir = tempfile::tempdir().unwrap();
@@ -1680,10 +1914,15 @@ mod tests {
                 "original_max_position_embeddings":8192}}"#,
         );
         assert_eq!(default_prompt_token_limit("CPU", model, &[]), 8192);
+        // The language model's own config wins, as in vLLM's `hf_text_config`.
         write(
             r#"{"max_position_embeddings":4096,"text_config":{"max_position_embeddings":131072}}"#,
         );
-        assert_eq!(default_prompt_token_limit("CPU", model, &[]), 4096);
+        assert_eq!(default_prompt_token_limit("CPU", model, &[]), 131072);
+        // Without the original length, linear and dynamic multiply the stated window
+        // (lmsys/vicuna-7b-v1.5-16k: 4096 x 4).
+        write(r#"{"max_position_embeddings":4096,"rope_scaling":{"type":"linear","factor":4.0}}"#);
+        assert_eq!(default_prompt_token_limit("CPU", model, &[]), 16384);
     }
 
     /// Past the window ov-genai generates junk instead of failing, so the limit must be
@@ -1798,10 +2037,16 @@ mod tests {
         }
     }
 
-    /// The B2 fix: a request OpenVINO abandoned for want of KV cache must not
-    /// be finalised like a normal completion.
+    /// A request OpenVINO abandoned for want of KV cache before it produced
+    /// anything must not be finalised like a normal (empty) completion.
     #[test]
     fn cb_ignored_status_is_reported_as_an_error() {
+        let exhausted = || {
+            cascadia_metrics::KV_CACHE_EXHAUSTED_TOTAL
+                .with_label_values(&["error"])
+                .get()
+        };
+        let before = exhausted();
         let st = Arc::new(Mutex::new(MockState::default()));
         st.lock()
             .unwrap()
@@ -1823,8 +2068,72 @@ mod tests {
             .as_deref()
             .expect("eviction must surface as an error");
         assert!(err.contains("KV cache exhausted"), "{err}");
+        assert!(
+            !err.contains("after"),
+            "nothing was produced, so no count: {err}"
+        );
         assert!(c.is_final);
         assert!(e.active.is_empty());
+        assert!(exhausted() > before, "not counted");
+    }
+
+    /// A request dropped for want of KV cache AFTER it produced output keeps
+    /// that output: its last text goes out and it ends with `length`, like an
+    /// answer that hit its limit, not as an error.
+    #[test]
+    fn cb_ignored_after_output_ends_with_length_and_keeps_the_text() {
+        let exhausted = || {
+            cascadia_metrics::KV_CACHE_EXHAUSTED_TOTAL
+                .with_label_values(&["length"])
+                .get()
+        };
+        let before = exhausted();
+        let st = Arc::new(Mutex::new(MockState::default()));
+        st.lock().unwrap().reads.push(VecDeque::from(vec![
+            Ok(read_of(CbStatus::Running, 3, "abc", CbFinish::Unknown)),
+            Ok(read_of(CbStatus::Ignored, 2, "de", CbFinish::Unknown)),
+        ]));
+        let mut e = mock_engine(&st);
+        e.submit(task("t1", 4096)).unwrap();
+
+        let first = e.step().unwrap();
+        let out = e.step().unwrap();
+        assert_eq!(out.len(), 1);
+        let c = &out[0].1;
+        assert!(c.error.is_none(), "{:?}", c.error);
+        assert!(c.is_final);
+        assert_eq!(c.text, "de");
+        assert_eq!(c.n_tokens, Some(2));
+        assert_eq!(c.finish_reason, Some(FinishReason::Length));
+        assert_eq!(c.prompt_tokens, Some(7));
+        assert!(e.active.is_empty());
+        let mut total = 0;
+        first[0].1.accumulate_tokens(&mut total);
+        c.accumulate_tokens(&mut total);
+        assert_eq!(total, 5);
+        assert!(exhausted() > before, "not counted");
+    }
+
+    /// Tokens produced by the very read that reports the drop count too.
+    #[test]
+    fn cb_ignored_on_the_first_read_with_tokens_ends_with_length() {
+        let st = Arc::new(Mutex::new(MockState::default()));
+        st.lock()
+            .unwrap()
+            .reads
+            .push(VecDeque::from(vec![Ok(read_of(
+                CbStatus::Ignored,
+                1,
+                "x",
+                CbFinish::Unknown,
+            ))]));
+        let mut e = mock_engine(&st);
+        e.submit(task("t1", 8)).unwrap();
+        let out = e.step().unwrap();
+        let c = &out[0].1;
+        assert!(c.error.is_none(), "{:?}", c.error);
+        assert_eq!(c.text, "x");
+        assert_eq!(c.finish_reason, Some(FinishReason::Length));
     }
 
     /// Prefer OpenVINO's own reason over guessing from token counts.
@@ -1896,6 +2205,31 @@ mod tests {
         }
         assert_eq!(counts, vec![3, 4, 2], "must be increments, not 3,7,9");
         assert_eq!(text, "abcdefghi");
+    }
+
+    /// The prompt count rides the first emitted chunk as well as the
+    /// final one, so a consumer that stops early (the API on a `stop` match)
+    /// still has it. A zero-token liveness chunk before it does not count.
+    #[test]
+    fn cb_first_and_final_chunks_carry_the_prompt_count() {
+        let st = Arc::new(Mutex::new(MockState::default()));
+        st.lock().unwrap().reads.push(VecDeque::from(vec![
+            Ok(idle_read()),
+            Ok(read_of(CbStatus::Running, 3, "abc", CbFinish::Unknown)),
+            Ok(read_of(CbStatus::Running, 4, "defg", CbFinish::Unknown)),
+            Ok(read_of(CbStatus::Finished, 2, "hi", CbFinish::Unknown)),
+        ]));
+        let mut e = mock_engine(&st);
+        e.submit(task("t1", 4096)).unwrap();
+        let mut counts = Vec::new();
+        for _ in 0..4 {
+            for (_, c) in e.step().unwrap() {
+                if !c.is_progress() {
+                    counts.push(c.prompt_tokens);
+                }
+            }
+        }
+        assert_eq!(counts, vec![Some(7), None, Some(7)]);
     }
 
     /// A failed scheduler iteration poisons the whole batch: every in-flight

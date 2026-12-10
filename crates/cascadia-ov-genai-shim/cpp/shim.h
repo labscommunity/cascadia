@@ -119,12 +119,15 @@ void cascadia_genconfig_set_rng_seed(cascadia_genconfig_t* cfg, uint64_t v);
 
 // ---- Generation -----------------------------------------------------------
 
+/// `out_finish_reason` (may be null) is one of CASCADIA_CB_FINISH_*; NONE when
+/// the pipeline reports no reason.
 int32_t cascadia_pipeline_generate(
     cascadia_pipeline_t* handle,
     const char* prompt,
     const cascadia_genconfig_t* cfg,
     char** out_text,
-    uint32_t* out_token_count);
+    uint32_t* out_token_count,
+    int32_t* out_finish_reason);
 
 void cascadia_free_string(char* s);
 
@@ -146,8 +149,9 @@ typedef struct cascadia_cb_handle_t cascadia_cb_handle_t;
 #define CASCADIA_CB_STATUS_CANCELLED 2
 #define CASCADIA_CB_STATUS_IGNORED 3
 
-// Values for cascadia_cb_handle_read's out_finish_reason. NONE means OpenVINO
-// has not reported one yet; the caller falls back to its own inference.
+// Values for out_finish_reason of cascadia_cb_handle_read and
+// cascadia_pipeline_generate. NONE means OpenVINO has not reported one (yet);
+// the caller falls back to its own inference.
 #define CASCADIA_CB_FINISH_NONE 0
 #define CASCADIA_CB_FINISH_STOP 1
 #define CASCADIA_CB_FINISH_LENGTH 2

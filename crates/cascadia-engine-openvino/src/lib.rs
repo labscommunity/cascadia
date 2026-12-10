@@ -70,8 +70,10 @@ pub(crate) fn timeout_knob_lock() -> std::sync::MutexGuard<'static, ()> {
 }
 
 /// `max_position_embeddings` (top level or `text_config`) from a pipeline's HF config where its
-/// stages load it, `tokenizer/` then the pipeline root. `None` when neither records one.
-pub(crate) fn pipeline_model_window(pipeline_dir: &std::path::Path) -> Option<u32> {
+/// stages load it, `tokenizer/` then the pipeline root. `None` when neither records one. The
+/// shards bake plain RoPE, so a `rope_scaling` in that config does not widen the window. The API
+/// sizes default answers and ends streams at this one too.
+pub fn pipeline_model_window(pipeline_dir: &std::path::Path) -> Option<u32> {
     pipeline_config_value(pipeline_dir, "max_position_embeddings")
 }
 
