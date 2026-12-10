@@ -743,7 +743,8 @@ pub(crate) mod tests {
 
     /// `swiglu_mmap_batch_q8` over scattered rows of once-quantized tokens
     /// equals `swiglu_mmap_batch` on those f32 rows gathered, bit for bit.
-    /// Needs the `u4 x s8` path (x86_64 SIMD); skipped elsewhere.
+    /// Needs the `u4 x s8` path (`CASCADIA_QWEN4_Q8_ACT` on, the default);
+    /// skipped otherwise.
     #[test]
     fn swiglu_q8_rows_match_gathered_batch_bitwise() {
         if !q8_path_active() {

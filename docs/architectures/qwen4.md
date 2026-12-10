@@ -38,14 +38,15 @@ serving via Cascadia's `sparse-moe` engine (`--engine sparse-moe`).
    keeping tiny routing/gating weights (`router`, `shared_expert_gate`,
    `in_proj_a/b`, Hyper-Connections) in BF16. Override via
    `CASCADIA_QWEN4_SHELL_QUANT=bf16|int4|auto` (default `auto`). Activations
-   are dynamically quantized per-32-group to signed INT8 (`Q8Tile`, toggle via
+   are dynamically quantized per-32-group to signed INT8 (`Q8Act`, toggle via
    `CASCADIA_QWEN4_Q8_ACT=1|0`, default `1`) and multiplied against unsigned
-   4-bit nibbles via 256-bit AVX-512-VNNI (`_mm256_dpbusd_epi32`), AVX-VNNI
-   on AVX2-only CPUs (`_mm256_dpbusd_avx_epi32`, e.g. Lunar Lake), or AVX2
-   (`_mm256_maddubs_epi16` + `_mm256_madd_epi16`) in 8-token register tiles
-   (zero nibble-shuffle unpack, **1.76×–1.88× faster** on Intel Core Ultra 9
-   285H AVX2 and **+25% faster prefill** on AMD Ryzen 7 255 AVX-512-VNNI,
-   bit-exact between single-token and batched forward). GDN prefill runs a
+   4-bit nibbles 8 weight rows at a time: the packed rows are interleaved in
+   registers so one 256-bit AVX-VNNI `_mm256_dpbusd_avx_epi32` (or AVX2
+   `_mm256_maddubs_epi16` + `_mm256_madd_epi16`) yields 8 rows' exact int32
+   group sums, then one FMA per group into 8 row accumulators. AVX-512 hosts
+   use the AVX-VNNI kernel when the CPU has it, else AVX2; other hosts run
+   the same arithmetic in portable scalar code. Every kernel, single-token
+   or batched, gives the same bits. GDN prefill runs a
    single head-parallel recurrence pass keeping each head's `64 KiB` state
    matrix L1/L2 resident.
 4. **Optional OpenVINO iGPU/NPU `lm_head` offload (`head_ov`):** On Intel
@@ -102,20 +103,22 @@ On real-sized models the defaults trade exactness for speed:
   projections and `lm_head` to INT4 at load (`hidden_size >= 512` and a
   multiple of 32); tiny
   fixtures stay BF16. Routed experts are INT4 in the `int4_bin` export itself.
-- On x86_64 hosts with AVX2 or AVX-512, `CASCADIA_QWEN4_Q8_ACT` (default `1`)
-  also quantizes the activations of every INT4 matmul (shells, `lm_head`, and
-  routed experts held as `mmap`) to per-32-group INT8. The variable exists only on x86_64:
-  arm64 always multiplies INT4 weights by f32 activations.
+- `CASCADIA_QWEN4_Q8_ACT` (default `1`, every host) also quantizes the
+  activations of every INT4 matmul (shells, `lm_head`, and routed experts held
+  as `mmap`) to per-32-group INT8. These INT4 x INT8 products give the same
+  bits on every host (AVX-VNNI, AVX2 and the portable scalar code on arm64 or
+  older x86_64 compute the same integer sums and the same FMAs in the same
+  order).
 
-So by default an x86_64 head rank and an arm64 head rank produce slightly
-different logits for the same prompt, and greedy output can diverge after a
-near-tie. To remove the INT8 activation step, set `CASCADIA_QWEN4_Q8_ACT=0` on
-x86_64 ranks: both architectures then run INT4 x f32 math. To remove the INT4
+To remove the INT8 activation step, set `CASCADIA_QWEN4_Q8_ACT=0` on every
+rank: INT4 weights are then multiplied by f32 activations. To remove the INT4
 shell loss as well, set `CASCADIA_QWEN4_SHELL_QUANT=bf16` on every rank (more
-RAM, slower); the routed experts stay INT4 either way. Even then the results
-match only to f32 rounding, not bit for bit: the SIMD kernels (AVX2, AVX-512)
-and arm64's scalar loops sum the INT4 and BF16 dot products in a different
-order.
+RAM, slower); the routed experts stay INT4 either way. The INT4 x f32 and BF16
+paths match across architectures only to f32 rounding, not bit for bit: the
+SIMD kernels (AVX2, AVX-512) and arm64's scalar loops sum those dot products
+in a different order. The router, gates and Hyper-Connections stay BF16 in
+every mode, so even by default the logits match across architectures only
+to f32 rounding.
 
 ## Measured Performance (`Qwen/Qwen4-35B-A3B`)
 
