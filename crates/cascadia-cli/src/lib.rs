@@ -3534,11 +3534,23 @@ async fn cmd_worker(args: WorkerArgs) -> Result<()> {
     use tokio::io::{AsyncBufReadExt, BufReader};
     let stdin = BufReader::new(tokio::io::stdin());
     let mut lines = stdin.lines();
-    let result = stdin_loop(&runner, &mut lines, args.max_tokens).await;
+    stdin_loop_then_close(&runner, &mut lines, args.max_tokens).await
+}
+
+/// Run [`stdin_loop`], then close the runner, also when the loop failed.
+async fn stdin_loop_then_close<R>(
+    runner: &Arc<Runner>,
+    lines: &mut tokio::io::Lines<R>,
+    max_tokens: u32,
+) -> anyhow::Result<()>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+{
+    let result = stdin_loop(runner, lines, max_tokens).await;
     // EOF or a fatal error: run the same bounded teardown as API mode, so
     // close() is never skipped (in stream mode a parked relay only returns
     // once close() runs).
-    close_runner_bounded(&runner).await;
+    close_runner_bounded(runner).await;
     result
 }
 
@@ -3653,7 +3665,104 @@ fn write_stdin_chunk(
 #[cfg(test)]
 mod stdin_mode_tests {
     use super::*;
-    use cascadia_engine::EngineError;
+    use cascadia_engine::{Engine, EngineError};
+    use cascadia_types::{Chunk, TaskId};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+    use tokio::io::AsyncBufReadExt;
+
+    /// What the fake engine saw: the prompts it received, and its `close`.
+    #[derive(Default)]
+    struct Seen {
+        prompts: Mutex<Vec<String>>,
+        closed: AtomicBool,
+    }
+
+    /// A fake engine that refuses the prompt "bad", fails on "fatal" and
+    /// answers each other prompt with one final chunk.
+    struct PromptEngine {
+        seen: Arc<Seen>,
+        queued: Vec<TaskId>,
+    }
+
+    impl Engine for PromptEngine {
+        fn warmup(&mut self) {}
+        fn submit(&mut self, task: GenerationTask) -> Result<(), EngineError> {
+            self.seen.prompts.lock().unwrap().push(task.prompt.clone());
+            match task.prompt.as_str() {
+                "bad" => Err(EngineError::InvalidConfig("bad prompt".into())),
+                "fatal" => Err(EngineError::Backend("boom".into())),
+                _ => {
+                    self.queued.push(task.task_id);
+                    Ok(())
+                }
+            }
+        }
+        fn step(&mut self) -> Result<Vec<(TaskId, Chunk)>, EngineError> {
+            Ok(self
+                .queued
+                .drain(..)
+                .map(|id| (id.clone(), Chunk::final_marker(id, "")))
+                .collect())
+        }
+        fn close(&mut self) {
+            self.seen.closed.store(true, Ordering::SeqCst);
+        }
+    }
+
+    struct PromptEngineBuilder(Arc<Seen>);
+
+    #[async_trait::async_trait]
+    impl Builder for PromptEngineBuilder {
+        async fn connect(&mut self, _peers: PeerLayout) -> Result<(), EngineError> {
+            Ok(())
+        }
+        async fn load(
+            &mut self,
+            _shard: ShardSpec,
+        ) -> Result<cascadia_engine::LoadStream, EngineError> {
+            Ok(Box::pin(futures::stream::empty()))
+        }
+        fn build(self: Box<Self>) -> Result<Box<dyn Engine>, EngineError> {
+            Ok(Box::new(PromptEngine {
+                seen: self.0,
+                queued: Vec::new(),
+            }))
+        }
+    }
+
+    async fn started() -> (Arc<Runner>, Arc<Seen>) {
+        let seen = Arc::new(Seen::default());
+        let runner = Arc::new(Runner::new(Box::new(PromptEngineBuilder(seen.clone()))));
+        runner
+            .start(
+                PeerLayout::single_stage(),
+                ShardSpec::single_stage("m", "CPU"),
+            )
+            .await
+            .unwrap();
+        (runner, seen)
+    }
+
+    #[tokio::test]
+    async fn a_refused_request_does_not_end_the_stdin_loop() {
+        let (runner, seen) = started().await;
+        let mut lines = "bad\ngood\n".as_bytes().lines();
+        stdin_loop(&runner, &mut lines, 4).await.unwrap();
+        assert_eq!(*seen.prompts.lock().unwrap(), ["bad", "good"]);
+    }
+
+    #[tokio::test]
+    async fn a_fatal_error_ends_the_stdin_loop_and_closes_the_runner() {
+        let (runner, seen) = started().await;
+        let mut lines = "fatal\ngood\n".as_bytes().lines();
+        let err = stdin_loop_then_close(&runner, &mut lines, 4)
+            .await
+            .expect_err("a backend error ends the loop");
+        assert!(err.to_string().contains("boom"), "{err}");
+        assert_eq!(*seen.prompts.lock().unwrap(), ["fatal"]);
+        assert!(seen.closed.load(Ordering::SeqCst), "the engine is closed");
+    }
 
     #[test]
     fn client_refusals_keep_the_stdin_loop_going() {
