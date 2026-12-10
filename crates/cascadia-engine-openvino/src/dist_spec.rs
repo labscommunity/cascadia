@@ -4858,7 +4858,7 @@ mod tests {
 
     /// Build an `OvDistSpecEngine` (driver) without weights. `OvRuntime` is a zero-field struct in a
     /// stub (non-`openvino`) build, so `OvRuntime {}` constructs with no IR or device; every OV call
-    /// on it returns `Err(Stub)`. Enough to drive the swap and the reset dispatch.
+    /// on it returns an error. Enough to drive the swap and the reset dispatch.
     #[cfg(not(feature = "openvino"))]
     fn stub_driver(downstream: Arc<tokio::sync::Mutex<ActivationClient>>) -> OvDistSpecEngine {
         OvDistSpecEngine {
@@ -5142,22 +5142,69 @@ mod tests {
         assert_eq!(n, 0, "the next rank reads EOF");
     }
 
-    /// The driver's cold-turn reset and the worker's Reset handler both go through
-    /// `clear_ov_state`, so a restored state is rebuilt, not reset. With the stub runtime every OV
-    /// call fails, which leaves the flag set: the next cold reset retries the rebuild.
+    /// The driver's cold-turn reset goes through `clear_ov_state`, so a restored state is rebuilt,
+    /// not reset, on both models. With the stub runtime every OV call fails, which leaves the flag
+    /// set: the next cold reset retries the rebuild. A state that was never restored keeps the
+    /// cheap reset.
     #[cfg(not(feature = "openvino"))]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_restored_driver_keeps_the_flag_until_a_rebuild_succeeds() {
+        use crate::runtime::stub_clear_was_rebuild;
         let (dead, _far) = tokio::io::duplex(64);
         let ds = Arc::new(tokio::sync::Mutex::new(ActivationClient::from_stream(
             Box::new(dead),
         )));
         let mut e = stub_driver(ds);
-        e.target.state_restored = true;
-        e.draft.state_restored = true;
-        assert!(e.target.reset().is_err());
-        assert!(e.draft.reset().is_err());
-        assert!(e.target.state_restored && e.draft.state_restored);
+        for restored in [true, false] {
+            e.target.state_restored = restored;
+            e.draft.state_restored = restored;
+            let target = e.target.reset().unwrap_err();
+            let draft = e.draft.reset().unwrap_err();
+            assert_eq!(stub_clear_was_rebuild(&target), restored, "target");
+            assert_eq!(stub_clear_was_rebuild(&draft), restored, "draft");
+            assert_eq!(e.target.state_restored, restored);
+            assert_eq!(e.draft.state_restored, restored);
+        }
+    }
+
+    /// The same for the worker's two clears: the driver's Reset frame and a re-attach.
+    #[cfg(not(feature = "openvino"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_worker_rebuilds_only_a_restored_state() {
+        use crate::runtime::stub_clear_was_rebuild;
+        for restored in [true, false] {
+            let (up_near, up_far) = tokio::io::duplex(1 << 16);
+            let (down_near, _down_far) = tokio::io::duplex(1 << 16);
+            let mut w = stub_worker(up_near, down_near);
+            w.state_restored = restored;
+            let mut driver = ActivationClient::from_stream(Box::new(up_far));
+            driver
+                .send_raw(&(FrameKind::Reset as u32).to_be_bytes())
+                .await
+                .unwrap();
+            let (mut w, res) = tokio::task::spawn_blocking(move || {
+                let res = w.handle_one_frame();
+                (w, res)
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                stub_clear_was_rebuild(&res.unwrap_err()),
+                restored,
+                "Reset frame"
+            );
+
+            let (up, _up_far) = tokio::io::duplex(64);
+            let (down, _down_far) = tokio::io::duplex(64);
+            let err = w
+                .reattach_streams(cascadia_engine::StreamLinks::pipeline(
+                    Some(Box::new(up)),
+                    Some(Box::new(down)),
+                ))
+                .unwrap_err();
+            assert_eq!(stub_clear_was_rebuild(&err), restored, "re-attach");
+            assert_eq!(w.state_restored, restored);
+        }
     }
 
     fn sample_wire_tensor() -> WireTensor {

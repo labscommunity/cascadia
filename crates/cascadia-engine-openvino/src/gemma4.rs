@@ -4305,7 +4305,7 @@ mod tests {
     /// state logic of `cancel()` / `reattach_streams`. That literal does not
     /// compile against the real shim, so this helper and every test using it are
     /// stub-only. In the stub every OV call (`reset_state`, `recreate_request`)
-    /// returns `Err(Stub)`; the tests assert on engine state, not on that error.
+    /// returns an error; the tests assert on engine state, not on that error.
     /// Injected handles are built from throwaway duplex pairs whose far ends are
     /// dropped unless a test keeps them to check the swapped stream is live.
     #[cfg(not(feature = "openvino"))]

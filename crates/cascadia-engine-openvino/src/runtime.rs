@@ -276,6 +276,18 @@ pub(crate) fn clear_ov_state(
     }
 }
 
+/// Which clear [`clear_ov_state`] chose, read from its error on the stub runtime: true for the
+/// rebuild, false for the cheap reset.
+#[cfg(all(test, not(feature = "openvino")))]
+pub(crate) fn stub_clear_was_rebuild(err: &EngineError) -> bool {
+    match err {
+        EngineError::Backend(m) if m.contains("without --features openvino") => {
+            m.starts_with("recreate_request")
+        }
+        _ => panic!("not an error of a stub clear: {err:?}"),
+    }
+}
+
 /// Undo a restore right now (a failed `set_state_blob`, a rejected warm verdict):
 /// rebuild the request, because `reset_state` cannot scrub restore residue.
 /// Rebuilds at most once per restore: a successful rebuild clears
@@ -9254,7 +9266,7 @@ mod tests {
 
     /// Build an `OvRuntimeEngine` without weights. `OvRuntime` is a zero-field
     /// struct in a stub (non-`openvino`) build, so `OvRuntime {}` constructs
-    /// with no IR or device; every OV call on it returns `Err(Stub)`. Enough to
+    /// with no IR or device; every OV call on it returns an error. Enough to
     /// drive the stream swap and the host-side half of `reset_for_reattach`.
     /// Each side the stage has gets an injected handle over a duplex half whose
     /// far end is dropped, i.e. a dead link waiting to be re-attached.
@@ -9803,21 +9815,60 @@ mod tests {
 
     /// Re-attach of a stateful stage goes through the same clear: with a restored state it
     /// rebuilds, and a failed rebuild (the stub fails every OV call) is post-swap `Backend` that
-    /// keeps the flag, so the retry re-attach rebuilds again instead of resetting.
+    /// keeps the flag, so the retry re-attach rebuilds again instead of resetting. Without one it
+    /// keeps the cheap reset.
     #[cfg(not(feature = "openvino"))]
     #[tokio::test(flavor = "multi_thread")]
     async fn reattach_keeps_the_restore_flag_until_a_rebuild_succeeds() {
         let mut e = stub_engine(false, true, false); // stateful tail
-        e.state_restored = true;
-        let (up, _far) = tokio::io::duplex(64);
-        assert!(matches!(
-            e.reattach_streams(cascadia_engine::StreamLinks::pipeline(
-                Some(Box::new(up)),
-                None
-            )),
-            Err(EngineError::Backend(_))
-        ));
-        assert!(e.state_restored);
+        for restored in [true, false] {
+            e.state_restored = restored;
+            let (up, _far) = tokio::io::duplex(64);
+            let err = e
+                .reattach_streams(cascadia_engine::StreamLinks::pipeline(
+                    Some(Box::new(up)),
+                    None,
+                ))
+                .unwrap_err();
+            assert_eq!(stub_clear_was_rebuild(&err), restored);
+            assert_eq!(e.state_restored, restored);
+        }
+    }
+
+    /// The head's cold admission rebuilds a restored request and only resets one that was never
+    /// restored.
+    #[cfg(not(feature = "openvino"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cold_admission_rebuilds_only_a_restored_state() {
+        let mut e = stub_engine(true, true, false);
+        e.tokenizer = Some(Arc::new(tiny_tokenizer()));
+        for restored in [true, false] {
+            e.state_restored = restored;
+            e.submit(GenerationTask::new("t", "hi hi")).unwrap();
+            let err = e.step_first().unwrap_err();
+            assert_eq!(stub_clear_was_rebuild(&err), restored);
+            assert_eq!(e.state_restored, restored);
+        }
+    }
+
+    /// The same for a relay's cold prefill frame, on a last and on a middle stage.
+    #[cfg(not(feature = "openvino"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_relays_cold_prefill_rebuilds_only_a_restored_state() {
+        let mut last = stub_engine(false, true, false);
+        let mut middle = stub_engine(false, false, false);
+        for restored in [true, false] {
+            last.state_restored = restored;
+            let err = last
+                .relay_last_body(vec![0.0; 8], [1, 2, 4], None)
+                .unwrap_err();
+            assert_eq!(stub_clear_was_rebuild(&err), restored, "last stage");
+            middle.state_restored = restored;
+            let err = middle
+                .relay_middle_body(vec![0.0; 8], [1, 2, 4], None)
+                .unwrap_err();
+            assert_eq!(stub_clear_was_rebuild(&err), restored, "middle stage");
+        }
     }
 
     // ---- 1-token prompts on a stateful multi-stage chain ----
