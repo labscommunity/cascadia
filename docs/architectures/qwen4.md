@@ -44,8 +44,9 @@ serving via Cascadia's `sparse-moe` engine (`--engine sparse-moe`).
    registers so one 256-bit AVX-VNNI `_mm256_dpbusd_avx_epi32` (or AVX2
    `_mm256_maddubs_epi16` + `_mm256_madd_epi16`) yields 8 rows' exact int32
    group sums, then one FMA per group into 8 row accumulators. AVX-512 hosts
-   use the AVX-VNNI kernel when the CPU has it, else AVX2; other hosts run
-   the same arithmetic in portable scalar code. Every kernel, single-token
+   use the AVX-VNNI kernel when the CPU has it, else 256-bit AVX-512-VNNI
+   (`_mm256_dpbusd_epi32`), else AVX2; other hosts run the same arithmetic in
+   portable scalar code. Every kernel, single-token
    or batched, gives the same bits. GDN prefill runs a
    single head-parallel recurrence pass keeping each head's `64 KiB` state
    matrix L1/L2 resident.
