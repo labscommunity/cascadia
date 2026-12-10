@@ -74,7 +74,8 @@ fn tune_pipeline_socket(sock: &TcpStream) {
 ///    `tokio_util::compat` adapters; recombined `tokio::io::split` halves are
 ///    fine because a handle is never read and written concurrently);
 /// 3. surface death promptly on every operation - `read`, `write`, `flush`
-///    and `shutdown` return EOF or an error when the outer transport dies;
+///    and `shutdown` return EOF or an error when the outer transport dies.
+///    The transport waits at most 2 s for `shutdown`, then drops the stream;
 /// 4. be byte-transparent and in order;
 /// 5. be fresh: never a stream that already carried frames for this engine;
 /// 6. avoid Nagle-style coalescing: token frames are small and
@@ -203,13 +204,20 @@ impl ActivationStream {
         }
     }
 
-    /// Graceful write-side shutdown (best-effort, both flavors).
+    /// Graceful write-side shutdown (best-effort, all flavors). Only an injected
+    /// stream is bounded ([`INJECTED_SHUTDOWN_TIMEOUT`]): a socket shutdown
+    /// does not wait for the peer.
     async fn shutdown(&mut self) -> io::Result<()> {
         match self {
             ActivationStream::Tcp(s) => s.shutdown().await,
             #[cfg(unix)]
             ActivationStream::Unix(s) => s.shutdown().await,
-            ActivationStream::Injected(s) => s.shutdown().await,
+            // Callers hold the transport and engine locks, and drop the stream next.
+            ActivationStream::Injected(s) => {
+                tokio::time::timeout(INJECTED_SHUTDOWN_TIMEOUT, s.shutdown())
+                    .await
+                    .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
+            }
         }
     }
 
@@ -338,6 +346,9 @@ pub const HEADER_SIZE: usize = 20;
 pub const MAX_RANK: usize = 3;
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Limit for the `shutdown` of an injected stream. Such a stream may have to
+/// write pending bytes first, which never completes if the peer does not read.
+const INJECTED_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Maximum tensor payload accepted on the wire. Caps the worst-case
 /// allocation when reading a length-prefixed tensor from an untrusted
@@ -4779,6 +4790,92 @@ mod tests {
             c.send_raw(&[1]).await,
             Err(TransportError::StreamFailed(_))
         ));
+    }
+
+    /// A stream with undeliverable pending bytes: writes fail, and the shutdown
+    /// never completes (as tokio-rustls behind a live peer that does not read).
+    struct StuckShutdownStream;
+
+    impl tokio::io::AsyncRead for StuckShutdownStream {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    impl tokio::io::AsyncWrite for StuckShutdownStream {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &[u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            std::task::Poll::Ready(Err(io::Error::from(io::ErrorKind::TimedOut)))
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Pending
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    /// A failed send, `disconnect` and `close` shut the stream down under the
+    /// caller's locks, so a shutdown that never completes must not block them.
+    /// The cases run at the same time: the test waits one shutdown limit.
+    #[tokio::test]
+    async fn injected_stuck_shutdown_does_not_block_send_or_close() {
+        let server = || ActivationServer::from_stream(Box::new(StuckShutdownStream));
+        let client = || ActivationClient::from_stream(Box::new(StuckShutdownStream));
+        let tensor = sample_tensor();
+        let bound = Duration::from_secs(10);
+        let (server_send, server_disconnect, server_close, client_send, client_close) = tokio::join!(
+            tokio::time::timeout(bound, async {
+                let mut s = server();
+                assert!(s.send(&tensor).await.is_err());
+                s.send(&tensor).await
+            }),
+            tokio::time::timeout(bound, async {
+                let mut s = server();
+                s.disconnect().await;
+                s.send(&tensor).await
+            }),
+            tokio::time::timeout(bound, async {
+                let mut s = server();
+                s.close().await;
+                s.send(&tensor).await
+            }),
+            tokio::time::timeout(bound, async {
+                let mut c = client();
+                assert!(c.send(&tensor).await.is_err());
+                c.send(&tensor).await
+            }),
+            tokio::time::timeout(bound, async {
+                let mut c = client();
+                c.close().await;
+                c.send(&tensor).await
+            }),
+        );
+        for (case, next) in [
+            ("server send", server_send),
+            ("server disconnect", server_disconnect),
+            ("server close", server_close),
+            ("client send", client_send),
+            ("client close", client_close),
+        ] {
+            assert!(
+                matches!(next, Ok(Err(TransportError::NotConnected))),
+                "{case}: got {next:?}"
+            );
+        }
     }
 
     #[test]
