@@ -4787,6 +4787,15 @@ mod tests {
         ));
         let mut c = ActivationClient::from_stream(Box::new(OtherErrStream));
         assert!(matches!(
+            c.send_prefill_hidden(&sample_tensor()).await,
+            Err(TransportError::StreamFailed(_))
+        ));
+        assert!(matches!(
+            c.send_prefill_hidden(&sample_tensor()).await,
+            Err(TransportError::NotConnected)
+        ));
+        let mut c = ActivationClient::from_stream(Box::new(OtherErrStream));
+        assert!(matches!(
             c.send_raw(&[1]).await,
             Err(TransportError::StreamFailed(_))
         ));

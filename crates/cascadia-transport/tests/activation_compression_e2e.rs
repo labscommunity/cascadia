@@ -228,3 +228,41 @@ async fn activation_client_on_loopback_sends_prefill_hidden_raw_even_when_compre
     assert_eq!(recv_stats.bytes, stats.bytes);
     assert_eq!(got.data, raw, "raw frame must arrive bit-exact");
 }
+
+/// An injected link has no target address, so it counts as off-host: also when the client was
+/// built for a loopback target before the stream was attached.
+#[tokio::test]
+async fn attached_client_with_a_loopback_target_compresses_prefill_hidden() {
+    let _lock = COMPRESSION_LOCK.lock().await;
+    let _guard = CompressionGuard;
+    set_activation_compression(Some(ActivationCompression::Int8RotHad128));
+
+    let raw: Vec<u8> = (0..(64 * 256))
+        .flat_map(|i| (((i % 73) as f32 - 36.0) * 0.05).to_le_bytes())
+        .collect();
+    let tensor = Tensor::new(DType::F32, [1, 64, 256], raw.clone());
+    // The buffer holds a full raw frame, so the send completes before the receive starts.
+    let (near, far) = tokio::io::duplex(1 << 20);
+    let mut client = ActivationClient::new("127.0.0.1", 0);
+    client.attach(Box::new(near));
+    let mut server = ActivationServer::from_stream(Box::new(far));
+    let stats = client.send_prefill_hidden(&tensor).await.unwrap();
+    let (got, recv_stats) = server.recv().await.unwrap();
+
+    assert!(
+        stats.bytes < raw.len() / 3,
+        "injected link must compress, sent {} bytes",
+        stats.bytes
+    );
+    assert_eq!(recv_stats.bytes, stats.bytes);
+    assert_eq!(got.dtype, DType::F32);
+    assert_eq!(got.shape, [1, 64, 256]);
+    assert_eq!(got.data.len(), raw.len());
+    // Position 0 is sent bit-exact; the other positions are lossy.
+    assert_eq!(&got.data[..256 * 4], &raw[..256 * 4]);
+    for (g, r) in got.data.chunks_exact(4).zip(raw.chunks_exact(4)) {
+        let g = f32::from_le_bytes(g.try_into().unwrap());
+        let r = f32::from_le_bytes(r.try_into().unwrap());
+        assert!((g - r).abs() < 0.1, "decoded {g}, sent {r}");
+    }
+}
