@@ -497,6 +497,7 @@ async fn run_passes(
             resume_token_ids: None,
             media: Vec::new(),
             prompt_rendered: false,
+            reasoning_as_text: false,
             decision: Some(pass.readout.clone()),
         };
         let started = std::time::Instant::now();

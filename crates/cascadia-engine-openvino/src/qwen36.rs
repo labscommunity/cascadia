@@ -6713,6 +6713,7 @@ mod tests {
             resume_token_ids: None,
             media: Vec::new(),
             prompt_rendered: false,
+            reasoning_as_text: false,
             decision: Some(cascadia_types::DecisionReadout {
                 prompt_ids: vec![7, 8, 9, 10],
                 head,

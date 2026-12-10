@@ -69,6 +69,11 @@ pub struct ChatTurn {
     /// Optional participant name (multi-agent / tool messages).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// An assistant turn's replayed reasoning, apart from `content`, for a
+    /// downstream template that places it itself (llama-server's
+    /// `reasoning_content`). Off the wire when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
 }
 
 /// One generation request, end-to-end.
@@ -162,6 +167,13 @@ pub struct GenerationTask {
     /// placeholder lands inside the right message.
     #[serde(default)]
     pub prompt_rendered: bool,
+    /// Return reasoning as text. An engine that receives the model's
+    /// reasoning on a separate channel (llama-server's
+    /// `delta.reasoning_content`) streams it as text framed by the model's
+    /// `<think>` / `</think>` markers instead of dropping it, so the API can
+    /// split it from the answer. Off the wire when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reasoning_as_text: bool,
 }
 
 /// See `resume_token_ids`: `Some([])` on the wire normalizes to `None`.
@@ -241,6 +253,7 @@ impl GenerationTask {
             decision: None,
             media: Vec::new(),
             prompt_rendered: false,
+            reasoning_as_text: false,
         }
     }
 
@@ -290,6 +303,7 @@ mod tests {
             decision: None,
             media: Vec::new(),
             prompt_rendered: false,
+            reasoning_as_text: false,
         };
         let json = serde_json::to_string(&t).unwrap();
         let back: GenerationTask = serde_json::from_str(&json).unwrap();
@@ -303,6 +317,45 @@ mod tests {
         });
         let back: GenerationTask = serde_json::from_value(without_field).unwrap();
         assert_eq!(back.resume_token_ids, None);
+    }
+
+    /// A turn's `reasoning_content` is left out of the wire form when
+    /// `None`, and round-trips when set.
+    #[test]
+    fn chat_turn_reasoning_content_is_off_the_wire_unless_set() {
+        let turn = ChatTurn {
+            role: "assistant".into(),
+            content: "51".into(),
+            ..Default::default()
+        };
+        let json = serde_json::to_value(&turn).unwrap();
+        assert!(json.get("reasoning_content").is_none(), "{json}");
+        let set = ChatTurn {
+            reasoning_content: Some("17 times 3".into()),
+            ..turn
+        };
+        let json = serde_json::to_value(&set).unwrap();
+        assert_eq!(json["reasoning_content"], "17 times 3");
+        let back: ChatTurn = serde_json::from_value(json).unwrap();
+        assert_eq!(back, set);
+    }
+
+    /// `reasoning_as_text` is left out of the wire form when false, so a
+    /// task that does not set it serializes as before, and round-trips.
+    #[test]
+    fn reasoning_as_text_is_off_the_wire_unless_set() {
+        let t = GenerationTask::new("t1", "hello");
+        assert!(!t.reasoning_as_text);
+        let json = serde_json::to_value(&t).unwrap();
+        assert!(json.get("reasoning_as_text").is_none(), "{json}");
+        let set = GenerationTask {
+            reasoning_as_text: true,
+            ..t
+        };
+        let json = serde_json::to_value(&set).unwrap();
+        assert_eq!(json["reasoning_as_text"], true);
+        let back: GenerationTask = serde_json::from_value(json).unwrap();
+        assert!(back.reasoning_as_text);
     }
 
     #[test]

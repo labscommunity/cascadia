@@ -6,6 +6,8 @@
 //! Ollama dialect deferred — see Phase 5 follow-up.
 
 pub mod decisions;
+#[cfg(test)]
+mod spec_schema;
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -72,6 +74,12 @@ fn record_stream_tokens(
     let mut after = before;
     chunk.accumulate_tokens(&mut after);
     completion.store(after, Ordering::Relaxed);
+    move_tokens_total(stats, before, after);
+}
+
+/// Move the global token counter by a request's change from `before` to
+/// `after` completion tokens (down, when an authoritative total is lower).
+fn move_tokens_total(stats: &ApiStats, before: u32, after: u32) {
     if after >= before {
         stats
             .tokens_total
@@ -83,6 +91,7 @@ fn record_stream_tokens(
     }
 }
 
+pub mod gguf;
 mod media;
 pub use media::{
     check_request_pixels, image_url_bytes, is_remote, source_size, FetchPolicy, MediaConfig, Remote,
@@ -93,6 +102,8 @@ pub use media_setup::{attach_ffmpeg, media_setup, MediaEngine, MediaSetup};
 pub use video::{video_url_bytes, Ffmpeg};
 mod responses;
 pub use responses::{ReasoningParam, ResponsesRequest};
+
+pub mod responses_api;
 
 /// Tokens a chunk contributes to the cumulative counter. The convention
 /// (engine `n_tokens` authoritative, else one per non-empty chunk — #55)
@@ -150,23 +161,33 @@ fn api_error_for(
     param: Option<&str>,
     code: Option<&str>,
 ) -> Response {
+    (
+        status,
+        Json(error_json(status, &message.into(), param, code)),
+    )
+        .into_response()
+}
+
+/// The body of [`api_error_for`].
+fn error_json(
+    status: StatusCode,
+    message: &str,
+    param: Option<&str>,
+    code: Option<&str>,
+) -> serde_json::Value {
     let kind = if status.is_client_error() {
         "invalid_request_error"
     } else {
         "server_error"
     };
-    (
-        status,
-        Json(serde_json::json!({
-            "error": {
-                "message": message.into(),
-                "type": kind,
-                "param": param,
-                "code": code,
-            }
-        })),
-    )
-        .into_response()
+    serde_json::json!({
+        "error": {
+            "message": message,
+            "type": kind,
+            "param": param,
+            "code": code,
+        }
+    })
 }
 
 /// `Json<T>` whose rejections (bad JSON, wrong field types, unsupported
@@ -289,13 +310,34 @@ pub struct AppState {
     /// non-alternating roles), render it again on the last user turn alone
     /// and serve that, logging the refusal — the single-turn prompt ov-genai
     /// served before the API rendered its template. Other engines, tool
-    /// requests and a refused single turn keep the 400.
+    /// requests and a refused single turn keep the 400. `/v1/responses`
+    /// first tries folding refused system turns into user turns (see
+    /// [`fold_refused_system_turns`]); the fallback serves only when no fold
+    /// helps.
     pub single_turn_on_template_reject: bool,
+    /// The template the engine renders itself, when the API has none
+    /// (`chat_env` is `None`): sycl-llama's GGUF `tokenizer.chat_template`.
+    /// Used only to decide whether `/v1/responses` folds system turns the
+    /// template refuses (see [`fold_refused_system_turns`]); nothing is
+    /// rendered with it for the engine, so chat, the reasoning and effort
+    /// probes and the tool refusal behave as with no template.
+    pub fold_probe_env: Option<Arc<minijinja::Environment<'static>>>,
+    /// The engine's template ([`Config::fold_probe_template`]) refuses an
+    /// assistant turn with tool calls, content and thinking all at once
+    /// (gpt-oss: "Cannot pass both content and thinking"), or is unknown, so
+    /// a replayed reasoning beside content is dropped there (see
+    /// [`chat_turns`]). Only read where the engine applies its own template.
+    pub probe_refuses_content_with_thinking: bool,
     /// The chat template distinguishes OpenAI's `reasoning_effort` words
     /// (probed at load: "low" and "medium" render differently). When true the
     /// caller's own word reaches the template; when false the GLM high/max
     /// mapping applies. See [`EffortArgs`].
     pub effort_words: bool,
+    /// The chat template's generation prompt opens `<think>` with thinking on
+    /// (probed at load, see [`template_opens_think`]). Used by `/v1/responses`
+    /// only where `task.prompt` is a placeholder (see [`opens_think`]).
+    /// `false` without a chat template.
+    pub template_opens_think: bool,
     /// Special-token message framing to translate back into text delimiters
     /// (Inkling). See [`MarkerDialect`].
     pub marker_dialect: Option<MarkerDialect>,
@@ -324,6 +366,8 @@ pub struct AppState {
     /// full-size source image, so this bounds the API's decode memory to
     /// about this many times the largest accepted image.
     pub decode_permits: Arc<Semaphore>,
+    /// The output items `/v1/responses` keeps for `item_reference` (`store`).
+    pub(crate) item_cache: Arc<responses::ItemCache>,
 }
 
 /// Where the dump's bytes go: the opened file, or a test double.
@@ -466,6 +510,9 @@ pub struct Config {
     pub engine_applies_template: bool,
     /// See [`AppState::single_turn_on_template_reject`]. Set by the CLI for ov-genai.
     pub single_turn_on_template_reject: bool,
+    /// The source of [`AppState::fold_probe_env`]; the CLI reads it from a
+    /// sycl-llama GGUF (see [`gguf::chat_template`]).
+    pub fold_probe_template: Option<String>,
     /// See [`MarkerDialect`]; the CLI loads it with [`MarkerDialect::load`].
     pub marker_dialect: Option<MarkerDialect>,
     /// See [`AppState::decisions`]; the CLI loads it with [`decisions::DecisionService::load`].
@@ -503,6 +550,7 @@ impl Default for Config {
             defer_template_on_thinking: false,
             engine_applies_template: false,
             single_turn_on_template_reject: false,
+            fold_probe_template: None,
             marker_dialect: None,
             decisions: None,
             decision_dump: None,
@@ -905,7 +953,27 @@ fn make_router_inner(
         defer_template_on_thinking: cfg.defer_template_on_thinking,
         engine_applies_template: cfg.engine_applies_template,
         single_turn_on_template_reject: cfg.single_turn_on_template_reject,
+        fold_probe_env: cfg
+            .fold_probe_template
+            .as_deref()
+            .and_then(|src| match build_chat_env(src) {
+                Ok(env) => Some(Arc::new(env)),
+                Err(e) => {
+                    warn!(error = %e, "the engine's chat template failed to parse; /v1/responses will not fold system turns it refuses");
+                    None
+                }
+            }),
+        // Without the engine's template text (none in the GGUF, unreadable,
+        // or replaced by the operator's `--chat-template*` llama args) it may
+        // be one that refuses, so the reasoning is dropped there too: losing
+        // a replayed thought beside content costs little, a refusal fails the
+        // turn.
+        probe_refuses_content_with_thinking: cfg
+            .fold_probe_template
+            .as_deref()
+            .is_none_or(|src| src.contains("Cannot pass both content and thinking")),
         effort_words: false,
+        template_opens_think: false,
         marker_dialect: cfg.marker_dialect.clone(),
         ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         decisions: cfg.decisions.clone(),
@@ -914,12 +982,18 @@ fn make_router_inner(
         no_media_reason: cfg.no_media_reason.as_deref().map(Arc::from),
         max_text_bytes: cfg.media.as_ref().map(|_| cfg.max_body_bytes),
         decode_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_DECODES)),
+        item_cache: Arc::default(),
     };
     let state = AppState {
         effort_words: state
             .chat_env
             .as_deref()
             .map(|env| template_speaks_effort_words(env, &state.bos_token, &state.eos_token))
+            .unwrap_or(false),
+        template_opens_think: state
+            .chat_env
+            .as_deref()
+            .map(|env| template_opens_think(env, &state.bos_token, &state.eos_token))
             .unwrap_or(false),
         ..state
     };
@@ -1305,6 +1379,64 @@ impl TryFrom<RawChatMessage> for ChatMessage {
 }
 
 impl ChatMessage {
+    /// The message as an OpenAI chat request's `messages[]` entry: `role`,
+    /// `content` (the string, or the content parts when the message came
+    /// with an array; `null` for an assistant turn with only tool calls),
+    /// and `name`, `tool_calls` and `tool_call_id` when set. It reads back
+    /// as the same message.
+    pub fn to_openai_json(&self) -> serde_json::Value {
+        use serde_json::{json, Map, Value};
+        let media = |url: Value, detail: &Option<String>| {
+            let mut obj = Map::new();
+            obj.insert("url".into(), url);
+            if let Some(d) = detail {
+                obj.insert("detail".into(), json!(d));
+            }
+            obj
+        };
+        let content = if !self.parts.is_empty() {
+            Value::Array(
+                self.parts
+                    .iter()
+                    .map(|p| match p {
+                        ContentPart::Text(t) => json!({"type": "text", "text": t}),
+                        ContentPart::ImageUrl { url, detail } => {
+                            json!({"type": "image_url", "image_url": media(json!(url), detail)})
+                        }
+                        ContentPart::VideoUrl { url, detail } => {
+                            json!({"type": "video_url", "video_url": media(json!(url), detail)})
+                        }
+                        ContentPart::VideoFrames { urls, detail, fps } => {
+                            let mut obj = media(json!(urls), detail);
+                            if let Some(fps) = fps {
+                                obj.insert("fps".into(), json!(fps));
+                            }
+                            json!({"type": "video_url", "video_url": obj})
+                        }
+                    })
+                    .collect(),
+            )
+        } else if self.content.is_empty() && self.tool_calls.as_ref().is_some_and(|c| !c.is_empty())
+        {
+            Value::Null
+        } else {
+            json!(self.content)
+        };
+        let mut out = Map::new();
+        out.insert("role".into(), json!(self.role));
+        out.insert("content".into(), content);
+        if let Some(name) = &self.name {
+            out.insert("name".into(), json!(name));
+        }
+        if let Some(calls) = &self.tool_calls {
+            out.insert("tool_calls".into(), json!(calls));
+        }
+        if let Some(id) = &self.tool_call_id {
+            out.insert("tool_call_id".into(), json!(id));
+        }
+        Value::Object(out)
+    }
+
     /// The image parts, in order.
     pub fn images(&self) -> impl Iterator<Item = (&str, Option<&str>)> {
         self.parts.iter().filter_map(|p| match p {
@@ -2551,6 +2683,52 @@ pub fn template_speaks_effort_words(
     }
 }
 
+/// Does `env`'s generation prompt open `<think>` with thinking on? Probed once
+/// at load by rendering one user message (no tools): Qwen3-style templates end
+/// the prompt in `<think>\n`, so the model's reply starts inside reasoning. A
+/// render error is a `false` with a warning, like the effort probe.
+pub fn template_opens_think(env: &minijinja::Environment<'static>, bos: &str, eos: &str) -> bool {
+    let msgs = [ChatMessage {
+        role: "user".into(),
+        content: "probe".into(),
+        name: None,
+        tool_calls: None,
+        tool_call_id: None,
+        parts: Vec::new(),
+    }];
+    match render_with_chat_env(env, &msgs, bos, eos, true, None, None) {
+        Ok(prompt) => prompt.trim_end().ends_with("<think>"),
+        Err(e) => {
+            warn!(
+                error = %e,
+                "<think> probe could not render the chat template; assuming the generation prompt does not open reasoning"
+            );
+            false
+        }
+    }
+}
+
+/// Did this request's generation prompt open `<think>`? When the API rendered
+/// the prompt it is read off `task.prompt` (per request, so a template whose
+/// generation prompt depends on the effort word is right); when `task.prompt`
+/// is a placeholder (the engine renders: sycl-llama, or ov-genai thinking-on
+/// without an API render) the load-time `probe` stands in.
+pub(crate) fn opens_think(
+    engine_applies_template: bool,
+    defer: bool,
+    enable_thinking: bool,
+    probe: bool,
+    task: &GenerationTask,
+) -> bool {
+    let placeholder =
+        engine_applies_template || (defer && enable_thinking && !task.prompt_rendered);
+    if placeholder {
+        probe
+    } else {
+        task.prompt.trim_end().ends_with("<think>")
+    }
+}
+
 /// Whether a render dropped every user message's text (each non-empty one
 /// is missing from it): the sign of a template that reads only typed parts.
 fn user_text_lost(messages: &[ChatMessage], rendered: &str) -> bool {
@@ -2564,6 +2742,39 @@ fn user_text_lost(messages: &[ChatMessage], rendered: &str) -> bool {
 }
 
 fn render_or_fallback(
+    env: Option<&minijinja::Environment<'static>>,
+    messages: &[ChatMessage],
+    bos_token: &str,
+    eos_token: &str,
+    enable_thinking: bool,
+    effort: EffortArgs<'_>,
+    tools: Option<&[Tool]>,
+) -> Result<String, PromptRenderError> {
+    let has_tools = tools.is_some_and(|t| !t.is_empty());
+    match render_template(
+        env,
+        messages,
+        bos_token,
+        eos_token,
+        enable_thinking,
+        effort,
+        tools,
+    ) {
+        Err(e @ PromptRenderError::Failed(_)) if !has_tools => {
+            tracing::error!(
+                error = %e,
+                "chat_template render failed; falling back to legacy formatter — prompt will lack role markers"
+            );
+            Ok(render_prompt_legacy(messages))
+        }
+        r => r,
+    }
+}
+
+/// [`render_or_fallback`] without the fallback: a template that fails to
+/// render is `Failed`, tools or not. (No template is still the legacy render,
+/// or a rejection when tools were sent.)
+fn render_template(
     env: Option<&minijinja::Environment<'static>>,
     messages: &[ChatMessage],
     bos_token: &str,
@@ -2706,20 +2917,10 @@ fn render_or_fallback(
             }
         }
     }
-    match first {
-        Ok(s) => Ok(s),
-        // A raise_exception is the template validating its own input; other
-        // engines surface it rather than papering over it.
-        Err(e @ PromptRenderError::Rejected(_)) => Err(e),
-        Err(e @ PromptRenderError::Failed(_)) if has_tools => Err(e),
-        Err(e) => {
-            tracing::error!(
-                error = %e,
-                "chat_template render failed; falling back to legacy formatter — prompt will lack role markers"
-            );
-            Ok(render_prompt_legacy(messages))
-        }
-    }
+    // A raise_exception (`Rejected`) is the template validating its own
+    // input; other engines surface it rather than papering over it. A
+    // `Failed` is the caller's to handle (`render_or_fallback` falls back).
+    first
 }
 
 /// A chat request's images, decoded, and its messages with each image part
@@ -3672,13 +3873,18 @@ fn text_messages<'a>(
     }
 }
 
+/// `single_turn_fallback` lets a tool-less request the template refuses fall
+/// back to its last user turn (see [`AppState::single_turn_on_template_reject`]);
+/// `/v1/responses` passes `false` to try its fold first.
 fn render_prompt(
     state: &AppState,
     messages: &[ChatMessage],
     enable_thinking: bool,
     effort: EffortArgs<'_>,
     tools: Option<&[Tool]>,
-) -> Result<String, PromptRenderError> {
+    must_render: bool,
+    single_turn_fallback: bool,
+) -> Result<(String, bool), PromptRenderError> {
     // ov-genai applies the model's own template, so the engine gets raw text.
     // Tools would be dropped on the floor here, so refuse rather than pretend.
     // `reasoning_effort` (the caller's parameter above) is also dropped on
@@ -3687,21 +3893,44 @@ fn render_prompt(
     if state.engine_applies_template {
         // the child renders the GGUF chat template on the forwarded turns;
         // the prompt is a fallback and must simply be non-empty
-        return Ok(render_prompt_legacy(messages));
+        return Ok((render_prompt_legacy(messages), false));
     }
+    let effort = EffortArgs {
+        template_words: state.effort_words,
+        ..effort
+    };
     if state.defer_template_on_thinking && enable_thinking {
+        // `must_render` (D19, D23): the API renders this thinking request
+        // itself, and the `true` tells the engine not to template again
+        // (`prompt_rendered`). Only a render that succeeded counts: on a
+        // template failure the request takes the engine path below, as
+        // before, rather than reaching the engine as bare text marked rendered.
+        if must_render {
+            match render_template(
+                state.chat_env.as_deref(),
+                messages,
+                &state.bos_token,
+                &state.eos_token,
+                enable_thinking,
+                effort,
+                tools,
+            ) {
+                Ok(p) => return Ok((p, true)),
+                Err(e @ PromptRenderError::Rejected(_)) => return Err(e),
+                Err(e) => tracing::error!(
+                    error = %e,
+                    "chat_template render failed; leaving the thinking request to the engine's template"
+                ),
+            }
+        }
         if tools.is_some_and(|t| !t.is_empty()) {
             return Err(PromptRenderError::Failed(
                 "engine-side templating is active for thinking requests; tools cannot be forwarded"
                     .into(),
             ));
         }
-        return Ok(render_prompt_legacy(messages));
+        return Ok((render_prompt_legacy(messages), false));
     }
-    let effort = EffortArgs {
-        template_words: state.effort_words,
-        ..effort
-    };
     let render = |msgs: &[ChatMessage]| {
         render_or_fallback(
             state.chat_env.as_deref(),
@@ -3715,7 +3944,9 @@ fn render_prompt(
     };
     match render(messages) {
         Err(PromptRenderError::Rejected(why))
-            if state.single_turn_on_template_reject && !tools.is_some_and(|t| !t.is_empty()) =>
+            if single_turn_fallback
+                && state.single_turn_on_template_reject
+                && tools.is_none_or(|t| t.is_empty()) =>
         {
             // The turn render_prompt_legacy picks: the last user message, else
             // the last message.
@@ -3740,6 +3971,7 @@ fn render_prompt(
         }
         other => other,
     }
+    .map(|p| (p, false))
 }
 
 /// Decide the response message + finish_reason from accumulated text.
@@ -4330,19 +4562,67 @@ pub fn render_chat_prompt(
 
 /// The engine-side structured turns from a chat request: tool fields travel
 /// as the OpenAI wire JSON a downstream chat server (llama-server's jinja)
-/// expects verbatim.
-fn chat_turns(req: &ChatCompletionRequest) -> Vec<ChatTurn> {
-    req.messages
+/// expects verbatim. With
+/// `split_reasoning`, an assistant turn whose content opens with
+/// `<think>…</think>` (a `/v1/responses` replayed reasoning item) carries
+/// that reasoning as `reasoning_content` and the rest as its content, for a
+/// downstream template that places reasoning itself. With
+/// `drop_beside_content` as well (the engine's template refuses content and
+/// thinking together on a tool-call turn, as gpt-oss's does), a turn with
+/// tool calls and non-blank content drops the reasoning instead; other
+/// templates (Qwen's render it for the turns after the last user query)
+/// keep it.
+fn chat_turns(
+    messages: &[ChatMessage],
+    split_reasoning: bool,
+    drop_beside_content: bool,
+) -> Vec<ChatTurn> {
+    messages
         .iter()
-        .map(|m| ChatTurn {
-            role: m.role.clone(),
-            content: m.content.clone(),
-            tool_calls: m
-                .tool_calls
-                .as_ref()
-                .and_then(|cs| serde_json::to_value(cs).ok()),
-            tool_call_id: m.tool_call_id.clone(),
-            name: m.name.clone(),
+        .map(|m| {
+            let (reasoning_content, content) = match m
+                .content
+                .strip_prefix("<think>")
+                .and_then(|rest| rest.split_once("</think>"))
+            {
+                // gpt-oss's template refuses a tool-call turn with both
+                // content and thinking (llama.cpp's name for
+                // `reasoning_content`), so under it such a turn drops the
+                // reasoning and keeps its content and calls.
+                Some((_, rest))
+                    if split_reasoning
+                        && drop_beside_content
+                        && m.role == "assistant"
+                        && m.tool_calls.as_ref().is_some_and(|c| !c.is_empty())
+                        && !rest.trim().is_empty() =>
+                {
+                    (None, rest.to_owned())
+                }
+                Some((r, rest)) if split_reasoning && m.role == "assistant" => {
+                    // Jinja reads a whitespace-only string as true, so a
+                    // tool-call turn's blank content is sent empty, or
+                    // gpt-oss's template sees content and thinking both.
+                    let has_calls = m.tool_calls.as_ref().is_some_and(|c| !c.is_empty());
+                    let content = if has_calls && rest.trim().is_empty() {
+                        String::new()
+                    } else {
+                        rest.to_owned()
+                    };
+                    (Some(r.to_owned()), content)
+                }
+                _ => (None, m.content.clone()),
+            };
+            ChatTurn {
+                role: m.role.clone(),
+                content,
+                tool_calls: m
+                    .tool_calls
+                    .as_ref()
+                    .and_then(|cs| serde_json::to_value(cs).ok()),
+                tool_call_id: m.tool_call_id.clone(),
+                name: m.name.clone(),
+                reasoning_content,
+            }
         })
         .collect()
 }
@@ -4352,6 +4632,161 @@ fn chat_tools(req: &ChatCompletionRequest) -> Option<serde_json::Value> {
     req.tools
         .as_ref()
         .and_then(|ts| serde_json::to_value(ts).ok())
+}
+
+/// A request's messages with refused system turns folded (see
+/// [`fold_refused_system_turns`]), and its media-prepared messages folded
+/// alike.
+struct FoldedTurns {
+    messages: Vec<ChatMessage>,
+    media: Option<Vec<ChatMessage>>,
+    /// The prompt the probe rendered, and whether the API rendered it for
+    /// a deferring engine (`api_rendered`), where that is the prompt admit
+    /// serves (`templated_here`), so it is not rendered twice; `None` where
+    /// the engine renders, and the API's prompt is its own fallback render.
+    prompt: Option<(String, bool)>,
+}
+
+/// `messages` with their system turns folded into user turns, when the chat
+/// template refuses them where they stand and a fold makes it take them;
+/// `None` leaves the request as it is (no system turn, the template takes
+/// it, or no fold helps and its 400 stands). Where the engine renders the
+/// template, every request is probed, system turn or not, and a rejection
+/// no fold helps is returned as the request's `Err`, its 400.
+///
+/// `rendered` is the request's own render. Where the API renders the
+/// template (`templated_here`) its rejection is read off that, so a request
+/// the template takes costs no extra render. Where the engine renders the
+/// template from the forwarded turns instead (sycl-llama), the API has no
+/// template to render, and probes the one the engine will use
+/// ([`AppState::fold_probe_env`], the GGUF's) here, as the engine's
+/// rejection would otherwise surface as an engine error. (ov-genai with
+/// thinking on also renders itself, but not here: the fold's only caller,
+/// `/v1/responses`, sets `api_render_on_thinking`, so with a template the API
+/// renders those requests.) Later
+/// system turns are folded first (skipped when there are none), then every
+/// one; the first fold the template renders wins. `media` (the
+/// placeholder-bearing messages, one per request message) is folded alike,
+/// so each image stays in its turn.
+#[allow(clippy::too_many_arguments)]
+fn fold_refused_system_turns(
+    state: &AppState,
+    messages: &[ChatMessage],
+    media: Option<&[ChatMessage]>,
+    rendered: &Result<(String, bool), PromptRenderError>,
+    must_render: bool,
+    enable_thinking: bool,
+    effort: EffortArgs<'_>,
+    tools: Option<&[Tool]>,
+) -> Result<Option<FoldedTurns>, PromptRenderError> {
+    use responses::{fold_system_turns, folds_to_try};
+    let templated_here =
+        state.chat_env.is_some() && (media.is_some() || !state.engine_applies_template);
+    // Where the API renders, a request with no system turn has nothing to
+    // fold, and a rejection is admit's own 400.
+    if templated_here && !messages.iter().any(|m| m.role == "system") {
+        return Ok(None);
+    }
+    let env = match (state.chat_env.as_deref(), state.fold_probe_env.as_deref()) {
+        (Some(env), _) => env,
+        (None, Some(env)) if state.engine_applies_template => env,
+        _ => return Ok(None),
+    };
+    let probe = |messages: &[ChatMessage], media: Option<&[ChatMessage]>| {
+        let text;
+        let seen = match media {
+            Some(m) => m,
+            None => {
+                text = text_messages(state, messages);
+                &text[..]
+            }
+        };
+        render_template(
+            Some(env),
+            seen,
+            &state.bos_token,
+            &state.eos_token,
+            enable_thinking,
+            EffortArgs {
+                template_words: state.effort_words,
+                ..effort
+            },
+            tools,
+        )
+    };
+    // Where the engine renders, the probe's rejection (a `raise_exception`,
+    // never a render failure: llama.cpp's Jinja is not minijinja) is the
+    // request's 400 when no fold helps, as where the API renders, rather
+    // than an engine error once the response has started.
+    let rejection = if templated_here {
+        None
+    } else {
+        match probe(messages, None) {
+            Err(e @ PromptRenderError::Rejected(_)) => Some(e),
+            _ => return Ok(None),
+        }
+    };
+    if templated_here && !matches!(rendered, Err(PromptRenderError::Rejected(_))) {
+        return Ok(None);
+    }
+    let folds = folds_to_try(messages);
+    // Where the API renders, the probe is admit's own render: the template
+    // with the same inputs, rendered for the deferring engine (`true`) on its
+    // thinking path.
+    let api_rendered =
+        media.is_none() && state.defer_template_on_thinking && enable_thinking && must_render;
+    // The last fold's own rejection, when every fold was refused: with the
+    // system turns out of the way it names what the template still refuses
+    // (a tool turn, say), where the request's first rejection would blame
+    // the system turns the folds dealt with.
+    let mut refused = None;
+    for fold in folds {
+        let messages = fold_system_turns(messages.to_vec(), fold);
+        let media = media.map(|m| fold_system_turns(m.to_vec(), fold));
+        match probe(&messages, media.as_deref()) {
+            Ok(prompt) => {
+                info!(
+                    "the chat template refuses system turns where they stand; folded them into user turns"
+                );
+                return Ok(Some(FoldedTurns {
+                    messages,
+                    media,
+                    prompt: templated_here.then_some((prompt, api_rendered)),
+                }));
+            }
+            Err(e @ PromptRenderError::Rejected(_)) => refused = Some(e),
+            Err(PromptRenderError::Failed(_)) => {}
+        }
+    }
+    refused.or(rejection).map_or(Ok(None), Err)
+}
+
+/// Per-endpoint knobs for [`admit_chat`].
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct AdmitOpts {
+    /// On an engine that templates thinking requests itself (ov-genai,
+    /// `defer_template_on_thinking`), render every thinking request through
+    /// the API instead (D23). That engine's own template sees only the last
+    /// user message, so `instructions`, developer messages and history would
+    /// be lost. Set by `/v1/responses`; chat keeps the engine render.
+    pub(crate) api_render_on_thinking: bool,
+    /// When the chat template refuses the request's system turns where they
+    /// stand, fold them into user turns and serve that (see
+    /// [`responses::fold_system_turns`]). Set by `/v1/responses`, whose
+    /// Codex histories carry `developer` turns mid-history; chat keeps the
+    /// template's 400.
+    pub(crate) fold_refused_system_turns: bool,
+    /// Ask the engine for reasoning it gets on a separate channel as text
+    /// inside `<think>` / `</think>` (`GenerationTask::reasoning_as_text`),
+    /// so it can be returned as a reasoning item; only for a thinking
+    /// request. Set by `/v1/responses`; chat keeps the engine's output as it
+    /// was.
+    pub(crate) reasoning_as_text: bool,
+    /// On an engine that templates itself, forward an assistant turn's
+    /// leading `<think>…</think>` (replayed reasoning) as the turn's
+    /// `reasoning_content`, not as text in its content (see [`chat_turns`]).
+    /// Set by `/v1/responses`; chat forwards its turns as sent.
+    pub(crate) reasoning_content_turns: bool,
 }
 
 /// A chat request past every pre-engine check: the task to submit, and the
@@ -4372,6 +4807,7 @@ async fn admit_chat(
     req: &ChatCompletionRequest,
     task_id: String,
     empty_hint: &str,
+    opts: AdmitOpts,
 ) -> Result<AdmittedChat, Response> {
     // First, before any scan or render: the body limit was raised for
     // images, so the text alone is held to the text limit here.
@@ -4447,34 +4883,113 @@ async fn admit_chat(
     ) {
         return Err(resp);
     }
-    let media = prepare_media(state, &req.messages).await?;
+    let mut media = prepare_media(state, &req.messages).await?;
     let effort = EffortArgs {
         mapped: Some(req.effective_reasoning_effort()),
         raw: req.reasoning_effort.as_deref(),
         explicit_thinking: req.enable_thinking.is_some(),
         template_words: state.effort_words,
     };
-    let rendered = match &media {
+    // ov-genai thinking-on hands its own template only the last user message
+    // (`render_prompt_legacy`), so the API renders the full prompt itself
+    // whenever that would lose something: tools (D19), a tool-call history
+    // (D19 amended), or a `/v1/responses` request (D23). Needs a template;
+    // without one, today's behaviour (tools are refused). Plain chat without
+    // tools keeps the engine render, so its output is unchanged.
+    let must_render = state.defer_template_on_thinking
+        && enable_thinking
+        && state.chat_env.is_some()
+        && (req.tools.as_ref().is_some_and(|t| !t.is_empty())
+            || req
+                .messages
+                .iter()
+                .any(|m| m.tool_calls.as_ref().is_some_and(|c| !c.is_empty()) || m.role == "tool")
+            || opts.api_render_on_thinking);
+    // Set when the API rendered a thinking request for the deferring engine.
+    let mut api_rendered = false;
+    // The prompt, and whether the API rendered a thinking request for the
+    // deferring engine, from the template's view of the messages (`media`'s
+    // when the request has media, the request's otherwise).
+    let render = |messages: &[ChatMessage], media: Option<&[ChatMessage]>| match media {
         // Image requests always render here, thinking or not, so each
         // placeholder sits inside its own message; the engine is told not to
         // template again (`prompt_rendered`).
         Some(m) => render_or_fallback(
             state.chat_env.as_deref(),
-            &m.messages,
+            m,
             &state.bos_token,
             &state.eos_token,
             enable_thinking,
             effort,
             req.tools.as_deref(),
-        ),
+        )
+        .map(|p| (p, false)),
         None => render_prompt(
             state,
-            &text_messages(state, &req.messages),
+            &text_messages(state, messages),
             enable_thinking,
             effort,
             req.tools.as_deref(),
+            must_render,
+            // `/v1/responses` tries the fold first; the fallback comes after
+            // it, below.
+            !opts.fold_refused_system_turns,
         ),
     };
+    let mut rendered = render(&req.messages, media.as_ref().map(|m| &m.messages[..]));
+    // The request's messages with refused system turns folded, when that
+    // made the template take them.
+    let mut folded: Option<Vec<ChatMessage>> = None;
+    if opts.fold_refused_system_turns {
+        match fold_refused_system_turns(
+            state,
+            &req.messages,
+            media.as_ref().map(|m| &m.messages[..]),
+            &rendered,
+            must_render,
+            enable_thinking,
+            effort,
+            req.tools.as_deref(),
+        ) {
+            Ok(Some(f)) => {
+                rendered = match f.prompt {
+                    Some(p) => Ok(p),
+                    None => render(&f.messages, f.media.as_deref()),
+                };
+                if let (Some(m), Some(fm)) = (media.as_mut(), f.media) {
+                    m.messages = fm;
+                }
+                folded = Some(f.messages);
+            }
+            Ok(None) => {}
+            Err(rejection) => rendered = Err(rejection),
+        }
+        // No fold made the template take the request: the single-turn
+        // fallback chat applies straight away (see `render_prompt`). Where
+        // the single turn is refused too, the refusal stands.
+        if media.is_none()
+            && state.single_turn_on_template_reject
+            && !state.engine_applies_template
+            && matches!(rendered, Err(PromptRenderError::Rejected(_)))
+        {
+            if let Ok(p) = render_prompt(
+                state,
+                &text_messages(state, &req.messages),
+                enable_thinking,
+                effort,
+                req.tools.as_deref(),
+                must_render,
+                true,
+            ) {
+                rendered = Ok(p);
+            }
+        }
+    }
+    let messages: &[ChatMessage] = folded.as_deref().unwrap_or(&req.messages);
+    let rendered = rendered.map(|(p, api)| {
+        api_rendered = api;
+        p
+    });
     let prompt = match rendered {
         Ok(p) => p,
         // A tools request that cannot be templated must not return a 200: the
@@ -4521,8 +5036,7 @@ async fn admit_chat(
     // Same bound on the structured turns: tool-call results ride as
     // messages and never count toward prompt.len(), so a request could
     // pass the prompt check while shipping a megabyte of tool output.
-    let messages_bytes: usize = req
-        .messages
+    let messages_bytes: usize = messages
         .iter()
         .map(|m| {
             m.content.len()
@@ -4572,7 +5086,7 @@ async fn admit_chat(
             None,
         ));
     }
-    let prompt_rendered = media.is_some() && state.chat_env.is_some();
+    let prompt_rendered = (media.is_some() && state.chat_env.is_some()) || api_rendered;
     let media = media.map(|m| m.inputs).unwrap_or_default();
     let task = GenerationTask {
         task_id,
@@ -4581,7 +5095,11 @@ async fn admit_chat(
         // downstream chat server applying its own template (sycl-llama:
         // llama-server renders the GGUF chat template). Other engines ignore
         // the field and keep consuming `prompt`.
-        messages: chat_turns(&req),
+        messages: chat_turns(
+            messages,
+            opts.reasoning_content_turns && state.engine_applies_template,
+            state.probe_refuses_content_with_thinking,
+        ),
         tools: chat_tools(&req),
         tool_choice: req.tool_choice.clone(),
         max_tokens: req.effective_max_tokens(),
@@ -4602,6 +5120,10 @@ async fn admit_chat(
         decision: None,
         media,
         prompt_rendered,
+        // Only a thinking request's reply is split into reasoning; with
+        // thinking off, markers around a model's unasked reasoning would
+        // land in the answer.
+        reasoning_as_text: opts.reasoning_as_text && enable_thinking,
     };
 
     // Acquire a request slot before touching the engine. Contended streams
@@ -4657,6 +5179,17 @@ struct Collected {
 /// until the task completes; drop frees the slot.
 async fn collect_generation(
     state: &AppState,
+    admitted: AdmittedChat,
+    stops: &[String],
+    prompt_param: &str,
+) -> Result<Collected, Response> {
+    collect_generation_with(state, admitted, stops, prompt_param, &mut |_, _| {}).await
+}
+
+/// [`collect_generation`], handing `on_chunk` each chunk's translated text
+/// (before `stops` trims the whole) and its token count, as it arrives.
+async fn collect_generation_with(
+    state: &AppState,
     AdmittedChat {
         task,
         permit,
@@ -4664,6 +5197,7 @@ async fn collect_generation(
     }: AdmittedChat,
     stops: &[String],
     prompt_param: &str,
+    on_chunk: &mut (dyn FnMut(&str, u32) + Send),
 ) -> Result<Collected, Response> {
     let _permit = permit;
     let _inflight = inflight;
@@ -4697,15 +5231,18 @@ async fn collect_generation(
         }
         // Count every chunk, but replace the running sum when the final
         // carries authoritative usage (including hidden thinking/tools).
-        match marker.as_mut() {
+        let text = match marker.as_mut() {
             Some(f) => {
-                buf.push_str(&f.feed(&chunk));
+                let mut t = f.feed(&chunk);
                 if chunk.is_final {
-                    buf.push_str(&f.finish());
+                    t.push_str(&f.finish());
                 }
+                t
             }
-            None => buf.push_str(&chunk.text),
-        }
+            None => chunk.text.clone(),
+        };
+        buf.push_str(&text);
+        on_chunk(&text, chunk_token_count(&chunk));
         chunk.accumulate_tokens(&mut completion_tokens);
         if let Some(lp) = &chunk.logprobs {
             logprobs_content.push(lp.clone());
@@ -4763,6 +5300,7 @@ async fn chat_completions(
         &req,
         task_id.clone(),
         "`messages` is empty or rendered to an empty prompt",
+        AdmitOpts::default(),
     )
     .await
     {
@@ -4916,6 +5454,7 @@ async fn completions(
         decision: None,
         media: Vec::new(),
         prompt_rendered: false,
+        reasoning_as_text: false,
     };
 
     let permit = match state.permits.clone().try_acquire_owned() {
@@ -11505,6 +12044,62 @@ mod tests {
         assert_eq!(calls[0].function.arguments, "{\"k\":1}");
     }
 
+    #[test]
+    fn mock_tools_fixture_loads() {
+        // tests/fixtures/mock-tools-model: the template `cascadia run … --engine
+        // mock` renders tools with, so OpenAI clients can run tool loops on it.
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/mock-tools-model");
+        let cfg = load_chat_template_config(&dir);
+        let src = cfg
+            .template
+            .as_deref()
+            .expect("fixture has a chat_template");
+        assert_eq!(cfg.bos_token, None);
+        assert_eq!(cfg.eos_token.as_deref(), Some("<|im_end|>"));
+        let env = build_chat_env(src).expect("fixture template parses");
+        let msg = |role: &str, content: &str| ChatMessage {
+            role: role.into(),
+            content: content.into(),
+            name: None,
+            tool_calls: None,
+            tool_call_id: None,
+            parts: Vec::new(),
+        };
+        let mut assistant = msg("assistant", "");
+        assistant.tool_calls = Some(vec![serde_json::from_value(serde_json::json!({
+            "id": "call_1",
+            "type": "function",
+            "function": {"name": "get_weather", "arguments": "{\"city\":\"mock\"}"}
+        }))
+        .expect("tool call")]);
+        let mut tool = msg("tool", "sunny and 20C");
+        tool.tool_call_id = Some("call_1".into());
+        let msgs = [msg("user", "weather __mock_tool_call__"), assistant, tool];
+        let tools = vec![Tool {
+            r#type: "function".into(),
+            function: serde_json::json!({"name": "get_weather", "parameters": {"type": "object"}}),
+        }];
+        let out = render_with_chat_env(&env, &msgs, "", "<|im_end|>", false, None, Some(&tools))
+            .expect("fixture renders");
+        assert!(out.contains("<tools>"), "no tools block: {out}");
+        assert!(out.contains("get_weather"), "tool not listed: {out}");
+        assert!(
+            out.contains(
+                r#"<tool_call>{"name": "get_weather", "arguments": {"city": "mock"}}</tool_call>"#
+            ),
+            "assistant call not rendered: {out}"
+        );
+        assert!(
+            out.contains("sunny and 20C"),
+            "tool result not rendered: {out}"
+        );
+        assert!(
+            out.ends_with("<|im_start|>assistant\n"),
+            "no generation prompt: {out}"
+        );
+    }
+
     const TOOL_TEMPLATE: &str = "{% for m in messages %}<|{{ m.role }}|>{{ m.content }}\
         {% if m.tool_calls %}[CALLS:{% for c in m.tool_calls %}{{ c.function.name }}{% endfor %}]{% endif %}\
         {% if m.tool_call_id %}[TCID:{{ m.tool_call_id }}]{% endif %}\n{% endfor %}\
@@ -11936,7 +12531,7 @@ mod tests {
                 {"role":"user","content":"thanks"}
             ]
         }));
-        let turns = chat_turns(&req);
+        let turns = chat_turns(&req.messages, false, false);
         assert_eq!(turns.len(), 3);
         let calls = turns[0].tool_calls.as_ref().expect("tool_calls forwarded");
         assert_eq!(calls[0]["id"], "call_1");
@@ -12294,6 +12889,43 @@ level={{ effort_map[eff] }}";
             render_or_fallback(Some(&env), &msgs, "", "", true, effort, None).unwrap(),
             "effort=max"
         );
+    }
+
+    #[test]
+    fn think_probe_reads_the_generation_prompt() {
+        let opens = build_chat_env("{{ '<|im_start|>assistant\n<think>\n' }}").unwrap();
+        assert!(template_opens_think(&opens, "", ""));
+        let plain = build_chat_env("{{ 'x' }}").unwrap();
+        assert!(!template_opens_think(&plain, "", ""));
+        let broken = build_chat_env("{{ raise_exception('no') }}").unwrap();
+        assert!(!template_opens_think(&broken, "", ""));
+    }
+
+    #[test]
+    fn opens_think_reads_the_prompt_unless_it_is_a_placeholder() {
+        let rendered = |prompt: &str, prompt_rendered: bool| {
+            let mut t = GenerationTask::new("t", prompt);
+            t.prompt_rendered = prompt_rendered;
+            t
+        };
+        // API-rendered prompt: read per request, whatever the probe says
+        let t = rendered("<|im_start|>assistant\n<think>\n", false);
+        assert!(opens_think(false, false, true, false, &t));
+        let t = rendered("<|im_start|>assistant\n", false);
+        assert!(!opens_think(false, false, true, true, &t));
+        // ov-genai with an API render (`prompt_rendered`) is read too
+        let t = rendered("<|im_start|>assistant\n<think>\n", true);
+        assert!(opens_think(false, true, true, false, &t));
+        // placeholder (deferred, thinking on, not rendered): the probe
+        let t = rendered("hi", false);
+        assert!(opens_think(false, true, true, true, &t));
+        assert!(!opens_think(false, true, true, false, &t));
+        // deferred but thinking off: the API rendered it
+        assert!(!opens_think(false, true, false, true, &t));
+        // the engine applies the template: always the probe
+        let t = rendered("<think>", true);
+        assert!(opens_think(true, false, true, true, &t));
+        assert!(!opens_think(true, false, true, false, &t));
     }
 
     /// Inkling's special-token framing → the textual delimiters the rest of
@@ -14160,5 +14792,317 @@ level={{ effort_map[eff] }}";
         let text = echo(v.clone());
         // The echo splits on whitespace: "[ a b ]" comes back as its words.
         assert!(text.contains("[ a b ]"), "{text:?}");
+    }
+
+    /// Records every submitted task and answers each with one token, then stop.
+    struct TaskLogEngine {
+        tasks: Arc<parking_lot::Mutex<Vec<GenerationTask>>>,
+        pending: Option<cascadia_types::TaskId>,
+    }
+
+    impl cascadia_engine::Engine for TaskLogEngine {
+        fn warmup(&mut self) {}
+        fn submit(&mut self, task: GenerationTask) -> cascadia_engine::EngineResult<()> {
+            self.pending = Some(task.task_id.clone());
+            self.tasks.lock().push(task);
+            Ok(())
+        }
+        fn step(&mut self) -> cascadia_engine::EngineResult<Vec<(cascadia_types::TaskId, Chunk)>> {
+            let Some(id) = self.pending.take() else {
+                return Ok(Vec::new());
+            };
+            Ok(vec![
+                (id.clone(), Chunk::token(&id, 0, "ok")),
+                (id.clone(), Chunk::final_marker(&id, "")),
+            ])
+        }
+    }
+
+    struct TaskLogBuilder(Arc<parking_lot::Mutex<Vec<GenerationTask>>>);
+
+    #[::async_trait::async_trait]
+    impl cascadia_engine::Builder for TaskLogBuilder {
+        async fn connect(&mut self, _peers: PeerLayout) -> cascadia_engine::EngineResult<()> {
+            Ok(())
+        }
+        async fn load(
+            &mut self,
+            _shard: ShardSpec,
+        ) -> cascadia_engine::EngineResult<cascadia_engine::LoadStream> {
+            Ok(Box::pin(stream::empty()))
+        }
+        fn build(
+            self: Box<Self>,
+        ) -> cascadia_engine::EngineResult<Box<dyn cascadia_engine::Engine>> {
+            Ok(Box::new(TaskLogEngine {
+                tasks: self.0,
+                pending: None,
+            }))
+        }
+    }
+
+    /// Prints the tools and every message (with its tool calls).
+    const PRINT_ALL: &str = "{% if tools %}TOOLS{{ tools | tojson }}\n{% endif %}\
+         {% for m in messages %}{{ m.role }}: {{ m.content }}\
+         {% if m.tool_calls %} CALLS{{ m.tool_calls | tojson }}{% endif %}\n{% endfor %}";
+
+    /// Like [`PRINT_ALL`], but the render fails at runtime (an undefined
+    /// function) on a message of role `role`.
+    fn failing_on(role: &str) -> String {
+        format!(
+            "{{% for m in messages %}}{{% if m.role == '{role}' %}}{{{{ no_such_fn() }}}}{{% endif %}}\
+             {{{{ m.role }}}}: {{{{ m.content }}}}\n{{% endfor %}}"
+        )
+    }
+
+    /// An ov-genai-style router (`defer_template_on_thinking`) whose engine
+    /// logs each task, with `template` as the model's chat template.
+    async fn deferred_app(
+        template: Option<&str>,
+    ) -> (Router, Arc<parking_lot::Mutex<Vec<GenerationTask>>>) {
+        let tasks = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let runner = Runner::new(Box::new(TaskLogBuilder(tasks.clone())));
+        runner
+            .start(
+                PeerLayout::single_stage(),
+                ShardSpec::single_stage("mock-model", "CPU"),
+            )
+            .await
+            .unwrap();
+        let template = template.map(str::to_string);
+        let cfg = Config {
+            defer_template_on_thinking: true,
+            chat_template: ChatTemplateConfig {
+                template,
+                bos_token: None,
+                eos_token: None,
+            },
+            ..Config::default()
+        };
+        (
+            make_router_with_config(Arc::new(runner), "mock-model", cfg),
+            tasks,
+        )
+    }
+
+    fn weather_tool() -> Value {
+        serde_json::json!([{
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Weather for a city",
+                "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}
+            }
+        }])
+    }
+
+    /// D19: ov-genai thinking-on with tools renders through the API (was a 500).
+    #[tokio::test]
+    async fn deferred_thinking_with_tools_renders_through_the_api() {
+        let (app, tasks) = deferred_app(Some(PRINT_ALL)).await;
+        let (status, body) = post_to(
+            app,
+            "/v1/chat/completions",
+            serde_json::json!({
+                "model": "mock-model",
+                "messages": [{"role": "user", "content": "weather in Paris?"}],
+                "tools": weather_tool(),
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let tasks = tasks.lock();
+        let task = tasks.last().expect("a task was submitted");
+        assert!(task.enable_thinking);
+        assert!(task.prompt_rendered);
+        assert!(task.prompt.contains("get_weather"), "{:?}", task.prompt);
+        assert!(
+            task.prompt.contains("user: weather in Paris?"),
+            "{:?}",
+            task.prompt
+        );
+    }
+
+    /// D19 amended: a tool-call history with `tools: []` renders every turn.
+    #[tokio::test]
+    async fn deferred_thinking_with_tool_history_renders_through_the_api() {
+        let (app, tasks) = deferred_app(Some(PRINT_ALL)).await;
+        let (status, body) = post_to(
+            app,
+            "/v1/chat/completions",
+            serde_json::json!({
+                "model": "mock-model",
+                "tools": [],
+                "messages": [
+                    {"role": "user", "content": "weather in Paris?"},
+                    {"role": "assistant", "content": "", "tool_calls": [{
+                        "id": "call_1", "type": "function",
+                        "function": {"name": "get_weather", "arguments": "{\"city\":\"Paris\"}"}
+                    }]},
+                    {"role": "tool", "tool_call_id": "call_1", "content": "sunny, 21C"},
+                    {"role": "user", "content": "and tomorrow?"}
+                ],
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let tasks = tasks.lock();
+        let task = tasks.last().expect("a task was submitted");
+        assert!(task.prompt_rendered);
+        assert!(task.prompt.contains("CALLS"), "{:?}", task.prompt);
+        assert!(task.prompt.contains("get_weather"), "{:?}", task.prompt);
+        assert!(
+            task.prompt.contains("tool: sunny, 21C"),
+            "{:?}",
+            task.prompt
+        );
+        assert!(
+            task.prompt.contains("user: and tomorrow?"),
+            "{:?}",
+            task.prompt
+        );
+    }
+
+    /// Scope limit: plain multi-turn chat without tools keeps the legacy
+    /// placeholder and lets ov-genai template it, exactly as before.
+    #[tokio::test]
+    async fn deferred_thinking_plain_chat_is_unchanged() {
+        let (app, tasks) = deferred_app(Some(PRINT_ALL)).await;
+        let (status, body) = post_to(
+            app,
+            "/v1/chat/completions",
+            serde_json::json!({
+                "model": "mock-model",
+                "messages": [
+                    {"role": "user", "content": "first question"},
+                    // Clients echo an empty array: that is no tool history.
+                    {"role": "assistant", "content": "first answer", "tool_calls": []},
+                    {"role": "user", "content": "second question"}
+                ],
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let tasks = tasks.lock();
+        let task = tasks.last().expect("a task was submitted");
+        assert!(task.enable_thinking);
+        assert!(!task.prompt_rendered);
+        assert_eq!(task.prompt, "second question");
+    }
+
+    /// D23: `/v1/responses` always renders through the API on ov-genai
+    /// thinking-on, so `instructions` and history reach the model.
+    #[tokio::test]
+    async fn deferred_thinking_responses_renders_through_the_api() {
+        let (app, tasks) = deferred_app(Some(PRINT_ALL)).await;
+        let (status, body) = post_to(
+            app,
+            "/v1/responses",
+            serde_json::json!({
+                "model": "mock-model",
+                "instructions": "be terse",
+                "input": [
+                    {"role": "user", "content": "first question"},
+                    {"role": "assistant", "content": "first answer"},
+                    {"role": "user", "content": "second question"}
+                ],
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let tasks = tasks.lock();
+        let task = tasks.last().expect("a task was submitted");
+        assert!(task.enable_thinking);
+        assert!(task.prompt_rendered);
+        assert!(task.prompt.contains("be terse"), "{:?}", task.prompt);
+        assert!(task.prompt.contains("first question"), "{:?}", task.prompt);
+        assert!(task.prompt.contains("second question"), "{:?}", task.prompt);
+    }
+
+    /// Without a chat template there is nothing to render tools with: still
+    /// refused, and nothing reaches the engine.
+    #[tokio::test]
+    async fn deferred_thinking_tools_without_template_still_refused() {
+        let (app, tasks) = deferred_app(None).await;
+        let (status, body) = post_to(
+            app,
+            "/v1/chat/completions",
+            serde_json::json!({
+                "model": "mock-model",
+                "messages": [{"role": "user", "content": "weather in Paris?"}],
+                "tools": weather_tool(),
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert!(tasks.lock().is_empty());
+    }
+
+    /// A must-render request whose template fails at runtime keeps today's
+    /// path: the legacy last-user-message prompt, templated by the engine
+    /// (`prompt_rendered` false), never bare text marked as rendered.
+    #[tokio::test]
+    async fn deferred_thinking_failed_render_keeps_the_engine_template() {
+        let (app, tasks) = deferred_app(Some(&failing_on("tool"))).await;
+        let (status, body) = post_to(
+            app,
+            "/v1/chat/completions",
+            serde_json::json!({
+                "model": "mock-model",
+                "messages": [
+                    {"role": "user", "content": "weather in Paris?"},
+                    {"role": "assistant", "content": "", "tool_calls": [{
+                        "id": "call_1", "type": "function",
+                        "function": {"name": "get_weather", "arguments": "{\"city\":\"Paris\"}"}
+                    }]},
+                    {"role": "tool", "tool_call_id": "call_1", "content": "sunny, 21C"},
+                    {"role": "user", "content": "and tomorrow?"}
+                ],
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        {
+            let tasks = tasks.lock();
+            let task = tasks.last().expect("a task was submitted");
+            assert!(!task.prompt_rendered);
+            assert_eq!(task.prompt, "and tomorrow?");
+        }
+
+        // `/v1/responses` (D23): `instructions` arrive as a system message.
+        let (app, tasks) = deferred_app(Some(&failing_on("system"))).await;
+        let (status, body) = post_to(
+            app,
+            "/v1/responses",
+            serde_json::json!({
+                "model": "mock-model",
+                "instructions": "be terse",
+                "input": "the question",
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let tasks = tasks.lock();
+        let task = tasks.last().expect("a task was submitted");
+        assert!(!task.prompt_rendered);
+        assert_eq!(task.prompt, "the question");
+    }
+
+    /// With tools, a failed render is still refused (no tool-less answer).
+    #[tokio::test]
+    async fn deferred_thinking_failed_render_with_tools_is_refused() {
+        let (app, tasks) = deferred_app(Some(&failing_on("user"))).await;
+        let (status, body) = post_to(
+            app,
+            "/v1/chat/completions",
+            serde_json::json!({
+                "model": "mock-model",
+                "messages": [{"role": "user", "content": "weather in Paris?"}],
+                "tools": weather_tool(),
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert!(tasks.lock().is_empty());
     }
 }
