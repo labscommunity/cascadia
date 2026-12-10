@@ -7378,9 +7378,61 @@ impl<R: StagedRunner> PipelineEngine<R> {
         // has no error channel: catch it here, reset the sequence state the
         // half-finished turn left behind, and fail THIS task instead of the
         // process. The panic message carries the worker/layer diagnostics.
+        //
+        // KV-prefix cache (opt-in), the same one the multi-rank path uses: on a
+        // hit the runner restores the longest cached strict prefix and only the
+        // suffix is prefilled; the prompt-end state (runners that ask for it)
+        // and the prompt+answer state are saved under keys `prefix_remember`
+        // hands out, keeping this index and the runner's slice cache in
+        // lockstep. Off (`prefix_cache_enabled() == false`): base 0 and no
+        // snapshot, the original full-prefill path.
+        let n_prefill = prompt_ids.len().min(max_seq);
+        let use_cache = self.runner.prefix_cache_enabled();
+        let mut base = 0usize;
+        if use_cache {
+            match self.prefix_reuse(&prompt_ids[..n_prefill]) {
+                Some((key, k)) if self.runner.restore_prefix(key) == Some(k) => {
+                    info!(
+                        task = %task.task_id,
+                        arch = self.runner.arch_name(),
+                        reused = k,
+                        prompt = n_prefill,
+                        suffix = n_prefill - k,
+                        "kv-prefix cache HIT: prefilling suffix only"
+                    );
+                    base = k;
+                }
+                Some((key, k)) => {
+                    warn!(
+                        task = %task.task_id,
+                        arch = self.runner.arch_name(),
+                        expected = k,
+                        "kv-prefix cache index/slice disagreement; full prefill"
+                    );
+                    // Drop the stale entry so the next turn of this
+                    // conversation does not re-miss on the same key. The
+                    // base-0 generate below resets whatever the restore set.
+                    self.prefix_index.retain(|(_, k2)| *k2 != key);
+                }
+                None => {}
+            }
+        }
+        // Indexed before the forward, cached by the runner right after the
+        // prefill; a panic in between is handled by forgetting the index below.
+        let prompt_end_key = (use_cache && self.runner.save_prompt_end_prefix())
+            .then(|| self.prefix_remember(&prompt_ids[..n_prefill]));
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.runner
-                .generate_reason_timed(&prompt_ids, max_new, &sampling_cfg)
+            self.runner.generate_reason_timed_from(
+                &prompt_ids,
+                base,
+                max_new,
+                &sampling_cfg,
+                &mut |r: &mut R| {
+                    if let Some(key) = prompt_end_key {
+                        r.cache_prefix(key);
+                    }
+                },
+            )
         }));
         let (generated, hit_context_cap, timing) = match outcome {
             Ok(r) => r,
@@ -7392,9 +7444,23 @@ impl<R: StagedRunner> PipelineEngine<R> {
                     .unwrap_or_else(|| "forward panicked".to_string());
                 warn!(task = %task.task_id, error = %msg, "single-stage forward failed; task aborted");
                 self.runner.reset();
+                // The prompt-end key may be indexed without the runner having
+                // cached it; see `prefix_index_forget_all` for why the whole
+                // index goes.
+                self.prefix_index_forget_all(&task.task_id, "single-stage forward failed");
                 return vec![(task.task_id.clone(), Chunk::error(task.task_id, msg))];
             }
         };
+        // Save the prompt+answer state as `finalize_pipeline` does: the key is
+        // exactly the tokens the runner holds, positions [0, n_prefill +
+        // decode_steps) — the last sampled token is never forwarded.
+        if use_cache {
+            let gen_cached = timing.decode_steps.min(generated.len());
+            let mut key_tokens = prompt_ids[..n_prefill].to_vec();
+            key_tokens.extend_from_slice(&generated[..gen_cached]);
+            let key = self.prefix_remember(&key_tokens);
+            self.runner.cache_prefix(key);
+        }
         let n_tokens = generated.len() as u32;
         let elapsed = started.elapsed().as_secs_f64();
         info!(
@@ -7415,6 +7481,11 @@ impl<R: StagedRunner> PipelineEngine<R> {
         // special-token framing → <think>/<tool_call> delimiters) reads the
         // token ids off each chunk, and a single chunk carrying the whole turn
         // has no ids to align its text with. Same text, same count.
+        // Re-borrowed here: the prefix-cache bookkeeping above takes `&mut self`.
+        let tok = self
+            .tokenizer
+            .as_ref()
+            .expect("checked at the top of step_single_stage");
         let eos_ids = self.runner.eos_token_ids();
         let preserve = self.runner.preserve_special_delimiters();
         let mut out = Vec::with_capacity(generated.len() + 1);
@@ -9953,6 +10024,64 @@ mod tests {
         }
     }
 
+    /// [`run_turns`] on one machine (`total == 1`, the `step_single_stage`
+    /// path): same turns, same outputs. `rank_keys[1]` stays empty.
+    async fn run_turns_single(
+        cap: usize,
+        opts: HashOpts,
+        first: &str,
+        follow_up: fn(&str, &[i64]) -> String,
+        turns: usize,
+    ) -> TurnRun {
+        let r0 = HashRunner::new(cap, opts);
+        let (batches0, cache0) = (r0.batches.clone(), r0.cache.clone());
+        let mut e0 = PipelineEngine::new(
+            r0,
+            Some(hash_tokenizer()),
+            StageTransport {
+                upstream: None,
+                downstream: None,
+            },
+            tokio::runtime::Handle::current(),
+            0,
+            1,
+            Some(cap),
+        );
+        let mut outputs: Vec<Vec<i64>> = Vec::new();
+        let mut batches = Vec::new();
+        let mut prompt = first.to_string();
+        for turn in 0..turns {
+            if turn > 0 {
+                prompt = follow_up(&prompt, outputs.last().unwrap());
+            }
+            batches0.lock().unwrap().clear();
+            let mut task = GenerationTask::new(format!("t{turn}"), prompt.clone());
+            task.max_tokens = 4;
+            task.temperature = 0.0;
+            e0.submit(task).unwrap();
+            let chunks = e0.step().expect("step");
+            assert!(chunks.iter().all(|(_, c)| c.error.is_none()));
+            assert!(chunks.last().is_some_and(|(_, c)| c.is_final));
+            let toks: Vec<i64> = chunks
+                .iter()
+                .filter(|(_, c)| !c.is_final)
+                .map(|(_, c)| c.token_id)
+                .collect();
+            assert_eq!(toks.len(), 4, "turn {turn} did not finish");
+            outputs.push(toks);
+            batches.push(batches0.lock().unwrap().clone());
+        }
+        let index_keys = e0.prefix_index.iter().map(|(_, k)| *k).collect::<Vec<_>>();
+        let rank0 = cache0.lock().unwrap().iter().map(|(k, _)| *k).collect();
+        TurnRun {
+            errors: vec![None; turns],
+            outputs,
+            batches,
+            index_keys,
+            rank_keys: [rank0, Vec::new()],
+        }
+    }
+
     /// The next chat turn as a thinking template renders it: the earlier
     /// prompt, then something that is NOT the earlier answer (its first word
     /// differs from the answer's first token), then the new user message.
@@ -10092,5 +10221,55 @@ mod tests {
         assert_eq!(run.index_keys, vec![2, 3]);
         assert_eq!(run.rank_keys[0], vec![1, 2, 3]);
         assert_eq!(run.rank_keys[1], vec![1, 2, 3]);
+    }
+
+    /// One machine (`total == 1`) uses the same prefix cache: each rewritten
+    /// follow-up prefills only its suffix, from the earlier prompt's length,
+    /// the tokens equal a cache-off run, and the index equals the runner's
+    /// slice cache in LRU order.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn single_stage_prefix_cache_reuses_prompt_end() {
+        let first = "w1 w2 w3 w4 w5";
+        let on = run_turns_single(3, QWEN_LIKE, first, rewritten_history, 3).await;
+        let off = run_turns_single(0, QWEN_LIKE, first, rewritten_history, 3).await;
+        assert_eq!(on.batches[0], vec![(0, 5)]);
+        assert_eq!(
+            on.batches[1],
+            vec![(5, 3)],
+            "turn 2 must reuse turn 1's prompt"
+        );
+        assert_eq!(
+            on.batches[2],
+            vec![(8, 3)],
+            "turn 3 must reuse turn 2's prompt"
+        );
+        assert_eq!(off.batches[1], vec![(0, 8)], "cache off: full prefill");
+        assert_eq!(
+            on.outputs, off.outputs,
+            "cache on must not change the tokens"
+        );
+        assert_eq!(on.index_keys.len(), 3);
+        assert_eq!(on.rank_keys[0], on.index_keys, "slice cache vs index");
+        assert!(off.index_keys.is_empty() && off.rank_keys[0].is_empty());
+    }
+
+    /// One machine, prompt-end save off (glm5): the follow-up that starts with
+    /// prompt + answer reuses the prompt plus the 3 forwarded answer tokens.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn single_stage_prefix_cache_reuses_prompt_and_answer() {
+        let glm_like = HashOpts {
+            prompt_end: false,
+            ..QWEN_LIKE
+        };
+        let run = run_turns_single(3, glm_like, "w1 w2 w3 w4 w5", appended_history, 2).await;
+        assert_eq!(run.index_keys, vec![0, 1], "one snapshot per request");
+        assert_eq!(run.rank_keys[0], run.index_keys);
+        assert_eq!(
+            run.batches[1],
+            vec![(8, 3)],
+            "turn 2 reuses prompt + answer"
+        );
+        let off = run_turns_single(0, glm_like, "w1 w2 w3 w4 w5", appended_history, 2).await;
+        assert_eq!(run.outputs, off.outputs);
     }
 }
