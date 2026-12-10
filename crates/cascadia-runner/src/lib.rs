@@ -5207,11 +5207,14 @@ mod tests {
         // `upstream`: the side the per-side metric tests leave unpinned.
         let upstream = || cascadia_engine::StreamLinks::pipeline(Some(duplex_end()), None);
         let runner = Runner::for_test(Box::new(AnyLinkEngine), true);
-        // Register the re-attach log callsites on this thread first. Other
-        // tests in this binary hit them with no subscriber installed; a
-        // registration racing ours could otherwise cache "never interested"
-        // after the rebuild below and hide the event from the scoped
-        // subscriber.
+        // Hold a second live dispatch for the whole test. While only one is
+        // live, tracing asks only the thread that registers a callsite for
+        // its subscriber. A parallel test has none, so it would cache "never
+        // interested" and hide the event from the scoped subscriber.
+        let _second = tracing::Dispatch::new(tracing_subscriber::registry());
+        // Register the re-attach log callsites before the scoped subscriber
+        // is installed. With no live dispatch the level is OFF, and this
+        // call would register nothing.
         rt.block_on(runner.reattach(upstream())).unwrap();
 
         let recorder = SpanRecorder::default();
