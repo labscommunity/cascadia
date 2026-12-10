@@ -107,7 +107,9 @@ serving via Cascadia's `sparse-moe` engine (`--engine sparse-moe`).
 - `CASCADIA_QWEN4_PROFILE=1`: per-token decode profiler (measurement only; off
   by default, and off for `0`/`false`/`no`/`off`). Each rank prints one
   `QWEN4_PROF` line on stderr every 64 decoded tokens and at the next request's
-  reset, with ms per token and % of the layer loop (`WALL`) for PLE, HC mixes,
+  reset (a prefix-cache hit restores instead of resetting, so that request
+  prints no boundary line and its first window includes the previous
+  request's last tokens), with ms per token and % of the layer loop (`WALL`) for PLE, HC mixes,
   GDN, QSA, inject/residual, MoE (router, expert prefetch hints, routed
   experts, shared expert), the head (final mixer, OV head, CPU `lm_head`, with
   call counts), `QLinear` GEMV calls and expert read-ahead hints per token, and
