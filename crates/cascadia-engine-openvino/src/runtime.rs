@@ -4790,6 +4790,12 @@ impl Engine for OvRuntimeEngine {
             self.block_on(cascadia_transport::attach_client(&handle, s));
             // Acks the old stream owed never arrive on the fresh one.
             clear_owed_acks(&self.control_acks_owed);
+            // The measured rate is the old link's. Kept, a slow or timed-out
+            // reading would hold warm turns cold on a fast fresh link.
+            #[cfg(feature = "kv_coord")]
+            {
+                self.restore_link_rate = LinkRate::default();
+            }
         }
         self.reset_for_reattach()
     }
@@ -9395,6 +9401,43 @@ mod tests {
         up_peer.lock().await.send(&t).await.unwrap();
         let (got, _) = up_clone.lock().await.recv().await.unwrap();
         assert_eq!(got.data, t.data);
+    }
+
+    /// The measured RESTORE link rate belongs to one downstream stream: a
+    /// re-attach that replaces the downstream forgets it, one that keeps the
+    /// downstream keeps it. The cold prefill cost is the stage's own and stays.
+    #[cfg(all(feature = "kv_coord", not(feature = "openvino")))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reattach_forgets_the_link_rate_of_a_replaced_downstream() {
+        let (mut e, _up_far, _down_far) = middle_with_far_ends();
+        e.restore_link_rate
+            .lock()
+            .unwrap()
+            .record(1000.0, std::time::Instant::now());
+        e.cold_prefill_cost.record(2.0, 1000);
+        let cost = e.cold_prefill_cost;
+
+        let (up_near, _up_far) = tokio::io::duplex(64);
+        e.reattach_streams(cascadia_engine::StreamLinks::pipeline(
+            Some(Box::new(up_near)),
+            None,
+        ))
+        .expect("a static relay may keep its live downstream");
+        assert_eq!(lock_link_rate(&e.restore_link_rate), Some(1000.0));
+
+        let (up_near, _up_far) = tokio::io::duplex(64);
+        let (down_near, _down_far) = tokio::io::duplex(64);
+        e.reattach_streams(cascadia_engine::StreamLinks::pipeline(
+            Some(Box::new(up_near)),
+            Some(Box::new(down_near)),
+        ))
+        .expect("a static relay replacing both links re-attaches");
+        assert_eq!(
+            *e.restore_link_rate.lock().unwrap(),
+            LinkReading::default(),
+            "nothing is measured on the fresh downstream yet"
+        );
+        assert_eq!(e.cold_prefill_cost, cost);
     }
 
     /// A stateful stage's reset is fatal on failure (it is the only thing that
