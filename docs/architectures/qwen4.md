@@ -81,10 +81,19 @@ serving via Cascadia's `sparse-moe` engine (`--engine sparse-moe`).
   `experts_mode` setting, when given, wins over the variable. `bf16_st`
   exports ignore it.
 - `CASCADIA_QWEN4_PREFIX_CACHE=<n>`: how many hybrid stage states each rank's
-  `SliceHybridCache` keeps for prefix reuse (least recently used evicted).
-  Default `0`, which turns the prefix cache off; a value that is not a whole
-  number is ignored (also `0`). The engine's `prefix_cache_depth` setting,
-  when given, wins over the variable.
+  `SliceHybridCache` keeps for prefix reuse (the oldest saved state is evicted
+  first; restoring one does not refresh it, so rank 0's index and every rank
+  evict the same one). Default `0`, which turns the prefix cache off; a value
+  that is not a whole number is ignored (also `0`). The engine's
+  `prefix_cache_depth` setting, when given, wins over the variable.
+  Each request saves up to 2 states, so uses up to 2 of the `n` slots: one at
+  the end of the prompt and one at the end of the answer. The prompt-end state
+  is the one a chat follow-up reuses: the thinking chat template ends the
+  generation prompt with `<|im_start|>assistant\n<think>` but writes that turn
+  into the next request's history as `<think></think>` + answer, so the next
+  prompt starts with the earlier prompt but not with the earlier answer. GDN
+  state cannot be rolled back to an arbitrary token, so only saved points can
+  be restored. A reused state must be a strict prefix of the new prompt.
 - `CASCADIA_QWEN4_PROFILE=1`: per-token decode profiler (measurement only; off
   by default, and off for `0`/`false`/`no`/`off`). Each rank prints one
   `QWEN4_PROF` line on stderr every 64 decoded tokens and at the next request's

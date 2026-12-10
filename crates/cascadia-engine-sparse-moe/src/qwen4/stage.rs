@@ -859,14 +859,23 @@ impl StagedRunner for Qwen4Runner {
     }
 
     fn restore_prefix(&mut self, key: u64) -> Option<usize> {
-        let snap = self.prefix_cache.take(key)?;
-        let restored_pos = snap.pos;
-        if self.restore_state(&snap).is_ok() {
-            self.prefix_cache.insert(key, snap);
-            Some(restored_pos)
-        } else {
-            None
+        // Read the snapshot in place: a hit must NOT move it to MRU. Rank 0's
+        // token index and every rank's slice cache evict in lockstep only as a
+        // pure insertion-order LRU (the glm stage does the same). Taking and
+        // re-inserting here moved the key on the ranks but not in the index, so
+        // the two sides evicted different keys once a chat follow-up restored
+        // the earlier prompt and then saved new snapshots. The cache is moved
+        // out for the call because `restore_state` borrows `self` mutably.
+        let cache = std::mem::replace(&mut self.prefix_cache, SliceHybridCache::new(0));
+        let snap = cache.get(key);
+        let restored = snap.and_then(|s| self.restore_state(s).ok().map(|()| s.pos));
+        let unusable = snap.is_some() && restored.is_none();
+        self.prefix_cache = cache;
+        if unusable {
+            // A snapshot this stage rejects is dropped, as before.
+            self.prefix_cache.take(key);
         }
+        restored
     }
 
     fn cache_prefix(&mut self, key: u64) {

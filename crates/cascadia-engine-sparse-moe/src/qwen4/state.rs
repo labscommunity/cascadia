@@ -283,6 +283,11 @@ impl SliceHybridCache {
         self.cap > 0
     }
 
+    /// The snapshot cached under `key`, without changing the LRU order.
+    pub fn get(&self, key: u64) -> Option<&StageStateSnapshot> {
+        self.entries.iter().find(|(k, _)| *k == key).map(|(_, s)| s)
+    }
+
     pub fn take(&mut self, key: u64) -> Option<StageStateSnapshot> {
         self.entries
             .iter()
@@ -360,6 +365,26 @@ impl<'a> Cursor<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `get` (what `restore_prefix` reads through) must not move the entry to
+    /// MRU: rank 0's token index never refreshes on a hit, so a refresh here
+    /// would make the ranks evict a different key than the index does.
+    #[test]
+    fn slice_hybrid_cache_get_keeps_lru_order() {
+        let snap = |pos| StageStateSnapshot {
+            pos,
+            ple: None,
+            layers: Vec::new(),
+        };
+        let mut c = SliceHybridCache::new(2);
+        c.insert(10, snap(3)); // oldest
+        c.insert(11, snap(4));
+        assert_eq!(c.get(10).map(|s| s.pos), Some(3));
+        c.insert(12, snap(5));
+        assert!(c.get(10).is_none(), "a read must not save the oldest entry");
+        assert_eq!(c.get(11).map(|s| s.pos), Some(4));
+        assert_eq!(c.get(12).map(|s| s.pos), Some(5));
+    }
 
     #[test]
     fn hybrid_snapshot_roundtrips_and_detects_corruption() {
