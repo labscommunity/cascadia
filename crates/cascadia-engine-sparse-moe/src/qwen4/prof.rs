@@ -17,6 +17,8 @@
 //!     (outside `WALL`; the call counts say which head path ran);
 //!   * inside a GDN layer: projections, conv + norm, recurrence, out_proj —
 //!     subsets of `gdn`;
+//!   * inside a QSA layer: q/k/v/indexer projections, the per-row attention
+//!     step, o_proj — subsets of `qsa`;
 //!   * `QLinear::forward_vec` calls (each one rayon-dispatched GEMV for the
 //!     shell projections, router, shared expert and `lm_head`; mmap routed
 //!     experts are not counted), and `regions`: those plus every other rayon
@@ -65,11 +67,14 @@ pub const GDN_PROJ: usize = 11; // subset of GDN: in_proj qkv, z, a, b
 pub const GDN_CONV: usize = 12; // subset of GDN: conv1d + q/k norm
 pub const GDN_REC: usize = 13; // subset of GDN: the per-head recurrence
 pub const GDN_OUT: usize = 14; // subset of GDN: out_proj
-pub const FINAL_MIX: usize = 15; // head, outside WALL
-pub const OV_HEAD: usize = 16; // head, outside WALL
-pub const LM_HEAD: usize = 17; // head, outside WALL
-pub const WALL: usize = 18; // whole layer loop of one token — the denominator
-const N: usize = 19;
+pub const QSA_PROJ: usize = 15; // subset of QSA: q, k, v, idx_qk projections
+pub const QSA_SDPA: usize = 16; // subset of QSA: the per-row attention step
+pub const QSA_OUT: usize = 17; // subset of QSA: o_proj
+pub const FINAL_MIX: usize = 18; // head, outside WALL
+pub const OV_HEAD: usize = 19; // head, outside WALL
+pub const LM_HEAD: usize = 20; // head, outside WALL
+pub const WALL: usize = 21; // whole layer loop of one token — the denominator
+const N: usize = 22;
 const NAMES: [&str; N] = [
     "ple",
     "attn_mix",
@@ -86,6 +91,9 @@ const NAMES: [&str; N] = [
     "gdn_conv",
     "gdn_rec",
     "gdn_out",
+    "qsa_proj",
+    "qsa_sdpa",
+    "qsa_out",
     "final_mix",
     "ov_head",
     "lm_head",
@@ -503,7 +511,8 @@ mod tests {
              mlp_mix=0.00ms(0.0%) moe=0.00ms(0.0%) router=0.00ms(0.0%) \
              experts=0.00ms(0.0%) shared=0.00ms(0.0%) prefetch=0.00ms(0.0%) \
              gdn_proj=0.00ms(0.0%) gdn_conv=0.00ms(0.0%) gdn_rec=0.00ms(0.0%) \
-             gdn_out=0.00ms(0.0%) final_mix=0.00ms(0.0%)[n=0] ov_head=1.00ms(10.0%)[n=4] \
+             gdn_out=0.00ms(0.0%) qsa_proj=0.00ms(0.0%) qsa_sdpa=0.00ms(0.0%) \
+             qsa_out=0.00ms(0.0%) final_mix=0.00ms(0.0%)[n=0] ov_head=1.00ms(10.0%)[n=4] \
              lm_head=0.00ms(0.0%)[n=0] other=7.50ms(75.0%) gemv=2/tok hints=0.5/tok \
              regions=3/tok"
         );
@@ -521,15 +530,20 @@ mod tests {
         w.ns[MOE] = 250_000_000;
         w.ns[EXPERTS] = 200_000_000;
         w.ns[GDN_REC] = 50_000_000;
+        w.ns[QSA] = 100_000_000;
+        w.ns[QSA_PROJ] = 20_000_000;
+        w.ns[QSA_SDPA] = 75_000_000;
+        w.ns[QSA_OUT] = 5_000_000;
         let line = format_prefill_line(100, &w);
         assert_eq!(
             line,
             "QWEN4_PROF prefill rows=100 wall=500.00ms (5.00ms/row, 200.0 rows/s) \
-             ple=0.00ms(0.0%) attn_mix=0.00ms(0.0%) gdn=0.00ms(0.0%) qsa=0.00ms(0.0%) \
+             ple=0.00ms(0.0%) attn_mix=0.00ms(0.0%) gdn=0.00ms(0.0%) qsa=100.00ms(20.0%) \
              inject=0.00ms(0.0%) mlp_mix=0.00ms(0.0%) moe=250.00ms(50.0%) \
              router=0.00ms(0.0%) experts=200.00ms(40.0%) shared=0.00ms(0.0%) \
              prefetch=0.00ms(0.0%) gdn_proj=0.00ms(0.0%) gdn_conv=0.00ms(0.0%) \
-             gdn_rec=50.00ms(10.0%) gdn_out=0.00ms(0.0%) other=250.00ms(50.0%) \
+             gdn_rec=50.00ms(10.0%) gdn_out=0.00ms(0.0%) qsa_proj=20.00ms(4.0%) \
+             qsa_sdpa=75.00ms(15.0%) qsa_out=5.00ms(1.0%) other=150.00ms(30.0%) \
              gemv=120 hints=7 regions=150"
         );
         // An empty window must not divide by zero.
