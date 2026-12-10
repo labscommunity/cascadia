@@ -2256,7 +2256,8 @@ enum DownLink {
     Owed,
     /// The startup HELLO timed out before its reply's first byte (a slow peer load). Its
     /// HELLO_ACK/NAK carries no task tag, so the retried handshake reads that reply instead of
-    /// sending a second HELLO, whose reply would be left behind for the first task.
+    /// sending a second HELLO, whose reply would be left behind for the first task. Tagged replies
+    /// owed from before the HELLO may still arrive ahead of it; the retry skips them.
     HelloOwed,
     /// Alignment lost: every later exchange fails fast with this message until restart, and the
     /// engine is failed with it so the rank exits for that restart.
@@ -2311,7 +2312,8 @@ impl ExchangePhase {
 /// On a clean link (`drain` false) the next frame is returned as is and the caller checks it as
 /// before. On an [`DownLink::Owed`] link, frames of earlier exchanges are skipped (body
 /// included) until `(kind, epoch)` arrives, bounded by [`MAX_STALE_REPLY_FRAMES`] and
-/// [`MAX_STALE_REPLY_BYTES`]; the caller's `recv_timeout` bounds the time.
+/// [`MAX_STALE_REPLY_BYTES`]; the caller's `recv_timeout` bounds the time. The handshake
+/// (`kind` HELLO_ACK) has two possible replies, so a HELLO_NAK ends its skip too.
 async fn recv_reply_header<G: RawRecv>(
     g: &mut G,
     phase: &ExchangePhase,
@@ -2327,7 +2329,8 @@ async fn recv_reply_header<G: RawRecv>(
         phase.set(ExchangePhase::READING);
         hb.extend(g.recv_raw(11).await?);
         let (k, e, p) = parse_header(&hb);
-        if !drain || (k == kind && e == epoch) {
+        let refused = kind == FRAME_HELLO_ACK && k == FRAME_HELLO_NAK;
+        if !drain || (k == kind && e == epoch) || refused {
             return Ok((k, e, p));
         }
         frames += 1;
@@ -3485,6 +3488,8 @@ impl Qwen36Engine {
         }
         // A HELLO that timed out is still answered (the peer was loading): read that reply.
         let resend = self.down_link != DownLink::HelloOwed;
+        // Late tagged replies of earlier exchanges come before the HELLO's: skip them.
+        let drain = self.down_link != DownLink::Clean;
         let h = self.handle()?;
         let payload = payload.to_vec();
         let phase = ExchangePhase::new();
@@ -3496,7 +3501,7 @@ impl Qwen36Engine {
                 g.send_raw(&(payload.len() as u32).to_be_bytes()).await?;
                 g.send_raw(&payload).await?;
             }
-            let (kind, _, cap) = recv_reply_header(&mut *g, ph, false, FRAME_HELLO_ACK, 0).await?;
+            let (kind, _, cap) = recv_reply_header(&mut *g, ph, drain, FRAME_HELLO_ACK, 0).await?;
             match kind {
                 FRAME_HELLO_ACK => Ok((None, cap)),
                 FRAME_HELLO_NAK => {
@@ -11295,6 +11300,113 @@ mod tests {
         relay_serves_one_reset(&rt, &mut e, &mut head, last, 2);
         assert_eq!(e.down_link, DownLink::Clean);
         assert!(e.engine_failed.is_none());
+        cascadia_transport::set_activation_timeout_secs(0);
+    }
+
+    /// After a re-attach the head sends HELLO before any RESET. A relay whose kept downstream
+    /// still owes a late TOKEN must skip it, body included, and answer with the HELLO_ACK behind
+    /// it, not refuse the chain on the stale frame.
+    #[test]
+    fn a_hello_after_a_reattach_skips_the_kept_downstreams_late_reply() {
+        let _knob = crate::timeout_knob_lock();
+        cascadia_transport::set_activation_timeout_secs(30);
+        let rt = pipe_rt();
+        let (mut e, head, mut last) = injected_relay(&rt);
+        // The TOKEN of epoch 1 timed out before its first byte and is still on its way.
+        e.down_link = DownLink::Owed;
+        rt.block_on(fake_token(&mut last, 1, 7));
+        drop(head); // the head-relay hop dies
+
+        let (h, u) = tokio::io::duplex(1 << 16);
+        e.reattach_streams(cascadia_engine::StreamLinks::pipeline(
+            Some(Box::new(u)),
+            None,
+        ))
+        .expect("re-attach the upstream, keep the live downstream");
+        let mut head = rt.block_on(async { ActivationClient::from_stream(Box::new(h)) });
+        let payload = e.hello_payload();
+        let fake_last = rt.spawn(async move {
+            fake_hello_ack(&mut last).await;
+            last
+        });
+        rt.block_on(async {
+            head.send_raw(&frame_header(FRAME_HELLO, 0, 0))
+                .await
+                .unwrap();
+            head.send_raw(&(payload.len() as u32).to_be_bytes())
+                .await
+                .unwrap();
+            head.send_raw(&payload).await.unwrap();
+        });
+        e.step().expect("the relay serves the HELLO");
+        let (k, _, _) = parse_header(&rt.block_on(head.recv_raw(12)).unwrap());
+        assert_eq!(k, FRAME_HELLO_ACK, "refused: {:?}", e.poisoned);
+        assert_eq!(e.down_link, DownLink::Clean);
+        let last = rt.block_on(fake_last).unwrap();
+        relay_serves_one_reset(&rt, &mut e, &mut head, last, 2);
+        assert!(e.engine_failed.is_none());
+        cascadia_transport::set_activation_timeout_secs(0);
+    }
+
+    /// A real HELLO_NAK behind late replies is still read as the refusal, and leaves the link
+    /// aligned. On a link that owes nothing, a reply of another kind is refused as before.
+    #[test]
+    fn a_handshake_refusal_behind_late_replies_is_read_as_the_refusal() {
+        let _knob = crate::timeout_knob_lock();
+        cascadia_transport::set_activation_timeout_secs(30);
+        let rt = pipe_rt();
+        let (mut e, _head, mut last) = injected_relay(&rt);
+        e.down_link = DownLink::Owed;
+        rt.block_on(async {
+            fake_ack(&mut last, FRAME_RESET_ACK, 1).await;
+            fake_token(&mut last, 2, 7).await;
+            fake_ack(&mut last, FRAME_HELLO_NAK, 0).await;
+            last.send_raw(&2u32.to_be_bytes()).await.unwrap();
+            last.send_raw(b"no").await.unwrap();
+        });
+        assert_eq!(
+            e.forward_hello_downstream(b"m").unwrap(),
+            (Some("no".into()), 0)
+        );
+        assert_eq!(e.down_link, DownLink::Clean);
+
+        rt.block_on(fake_ack(&mut last, FRAME_RESET_ACK, 3));
+        let (refusal, _) = e.forward_hello_downstream(b"m").unwrap();
+        assert_eq!(
+            refusal.as_deref(),
+            Some("unexpected handshake reply kind 5")
+        );
+        cascadia_transport::set_activation_timeout_secs(0);
+    }
+
+    /// A HELLO that times out on a link that already owes a tagged reply leaves both owed: the
+    /// retry skips the tagged one and reads the HELLO_ACK behind it, without a second HELLO.
+    #[test]
+    fn a_handshake_retry_skips_the_tagged_reply_owed_before_its_own() {
+        let _knob = crate::timeout_knob_lock();
+        cascadia_transport::set_activation_timeout_secs(1);
+        let rt = pipe_rt();
+        let (mut e, _head, mut last) = injected_relay(&rt);
+        e.down_link = DownLink::Owed;
+        assert!(
+            e.forward_hello_downstream(b"m").is_err(),
+            "HELLO past the bound"
+        );
+        assert_eq!(e.down_link, DownLink::HelloOwed);
+        cascadia_transport::set_activation_timeout_secs(30);
+        rt.block_on(async {
+            fake_token(&mut last, 1, 7).await;
+            fake_hello_ack(&mut last).await;
+        });
+        assert_eq!(e.forward_hello_downstream(b"m").unwrap(), (None, 0));
+        assert_eq!(e.down_link, DownLink::Clean);
+        let fake = rt.spawn(async move {
+            fake_expect(&mut last, FRAME_RESET, 2).await;
+            fake_ack(&mut last, FRAME_RESET_ACK, 2).await;
+        });
+        e.forward_reset_downstream(2)
+            .expect("RESET on an aligned link");
+        rt.block_on(fake).unwrap();
         cascadia_transport::set_activation_timeout_secs(0);
     }
 }
