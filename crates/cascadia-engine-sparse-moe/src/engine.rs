@@ -7295,6 +7295,37 @@ impl<R: StagedRunner> PipelineEngine<R> {
         key
     }
 
+    /// Forget every indexed prefix after a prefix-cache frame may not have
+    /// reached every rank: a failed `send_cache_prefix`, or a failure after a
+    /// hit (`send_restore_prefix` or the suffix prefill). Left in place, a key
+    /// some downstream rank lacks is restored again on rank 0 by the next turn
+    /// of that chat, the downstream misses it and drops its links, and every
+    /// retry of the chat fails the same way until the key is evicted.
+    ///
+    /// The whole index goes, not just the one key, because only the whole
+    /// index puts the lockstep back for every rank whatever it did or did not
+    /// receive. Lockstep here means rank 0's index is the newest-end suffix of
+    /// every rank's slice cache, in the same order: then a key rank 0 hands out
+    /// is held by every rank, and every insert evicts a key the index no longer
+    /// names or the same key on both sides. Dropping one key breaks that on a
+    /// rank that did receive it (it now holds a newer key the index lacks, so it
+    /// evicts an indexed key one insert early), and the next hit on that
+    /// evicted key fails the same way. An empty index is a suffix of anything,
+    /// keys are never reused, and the stale entries left in rank 0's and the
+    /// ranks' slice caches are older than every key inserted after this, so they
+    /// are evicted first and never restored. Costs one full prefill per cached
+    /// chat, only after a link failure.
+    fn prefix_index_forget_all(&mut self, task: &TaskId, why: &str) {
+        if !self.prefix_index.is_empty() {
+            warn!(
+                task = %task,
+                dropped = self.prefix_index.len(),
+                "kv-prefix cache index cleared ({why}); the next turns prefill in full"
+            );
+            self.prefix_index.clear();
+        }
+    }
+
     fn block_on<F: std::future::Future>(&self, fut: F) -> F::Output {
         cascadia_runner::run_async(&self.runtime_handle, fut)
     }
@@ -7631,6 +7662,7 @@ impl<R: StagedRunner> PipelineEngine<R> {
                     Some((key, k)) if self.runner.restore_prefix(key) == Some(k) => {
                         if let Err(e) = self.block_on(send_restore_prefix(&downstream, key)) {
                             warn!(task = %id, "send_restore_prefix failed: {e}");
+                            self.prefix_index_forget_all(&id, "restore_prefix send failed");
                             return Some(vec![(
                                 id.clone(),
                                 Chunk::error(id, format!("restore_prefix: {e}")),
@@ -7684,6 +7716,11 @@ impl<R: StagedRunner> PipelineEngine<R> {
                     }
                     Err(e) => {
                         warn!(task = %id, "batched prefill window {wi} failed: {e}");
+                        if reuse > 0 {
+                            // A downstream that lacked the restored key drops its
+                            // links, which surfaces here.
+                            self.prefix_index_forget_all(&id, "prefill failed after a hit");
+                        }
                         return Some(vec![(id.clone(), Chunk::error(id, e))]);
                     }
                 }
@@ -7724,11 +7761,20 @@ impl<R: StagedRunner> PipelineEngine<R> {
         // `prefix_remember` + `cache_prefix` on every rank, in the same order as
         // finalize, keeps the index and the ranks' slice caches in lockstep.
         // Each request can therefore use up to 2 of the `prefix_cap` slots.
-        if self.runner.prefix_cache_enabled() && n_prefill > 0 {
+        // A failed send leaves a rank without the key: forget the index (see
+        // `prefix_index_forget_all`).
+        // Only for runners that ask for it (`save_prompt_end_prefix`): where
+        // the prompt+answer snapshot already matches a follow-up (glm5) this
+        // point would only spend a slot and a snapshot before the first token.
+        if self.runner.prefix_cache_enabled()
+            && self.runner.save_prompt_end_prefix()
+            && n_prefill > 0
+        {
             let key = self.prefix_remember(&prompt_ids[..n_prefill]);
             self.runner.cache_prefix(key);
             if let Err(e) = self.block_on(send_cache_prefix(&downstream, key)) {
                 warn!(task = %id, "prompt-end send_cache_prefix failed: {e}");
+                self.prefix_index_forget_all(&id, "cache_prefix send failed");
             }
         }
 
@@ -7900,6 +7946,7 @@ impl<R: StagedRunner> PipelineEngine<R> {
             self.runner.cache_prefix(key);
             if let Err(e) = self.block_on(send_cache_prefix(&a.downstream, key)) {
                 warn!(task = %a.id, "post-decode send_cache_prefix failed: {e}");
+                self.prefix_index_forget_all(&a.id, "cache_prefix send failed");
             }
         }
         let mut chunk = Chunk::final_marker(a.id.clone(), "");
@@ -9636,18 +9683,39 @@ mod tests {
         cache: HashCache,
         /// `(base, rows)` of every batched-prefill call (rank 0 reads it).
         batches: Arc<std::sync::Mutex<Vec<(usize, usize)>>>,
+        opts: HashOpts,
     }
+
+    /// Behaviour switches for [`HashRunner`] (the same on every rank, except
+    /// `lose_key`, which only rank 1 applies).
+    #[derive(Clone, Copy)]
+    struct HashOpts {
+        /// The `save_prompt_end_prefix` hook (qwen4: true, glm5: false).
+        prompt_end: bool,
+        /// Move a restored key to MRU, like the old qwen4 take+reinsert.
+        refresh_on_restore: bool,
+        /// Rank 1 ignores the `CachePrefix` for this key, as if the frame was
+        /// lost on the wire.
+        lose_key: Option<u64>,
+    }
+
+    const QWEN_LIKE: HashOpts = HashOpts {
+        prompt_end: true,
+        refresh_on_restore: false,
+        lose_key: None,
+    };
 
     const HASH_VOCAB: usize = 16;
 
     impl HashRunner {
-        fn new(cap: usize) -> Self {
+        fn new(cap: usize, opts: HashOpts) -> Self {
             Self {
                 acc: 0,
                 pos: 0,
                 cap,
                 cache: Default::default(),
                 batches: Default::default(),
+                opts,
             }
         }
     }
@@ -9704,14 +9772,25 @@ mod tests {
         fn prefix_cache_enabled(&self) -> bool {
             self.cap > 0
         }
+        fn save_prompt_end_prefix(&self) -> bool {
+            self.opts.prompt_end
+        }
         fn restore_prefix(&mut self, key: u64) -> Option<usize> {
-            let cache = self.cache.lock().unwrap();
-            let &(_, (pos, acc)) = cache.iter().find(|(k, _)| *k == key)?;
+            let mut cache = self.cache.lock().unwrap();
+            let i = cache.iter().position(|(k, _)| *k == key)?;
+            let (pos, acc) = cache[i].1;
+            if self.opts.refresh_on_restore {
+                let entry = cache.remove(i);
+                cache.push(entry);
+            }
             self.pos = pos;
             self.acc = acc;
             Some(pos)
         }
         fn cache_prefix(&mut self, key: u64) {
+            if self.opts.lose_key == Some(key) {
+                return;
+            }
             let mut cache = self.cache.lock().unwrap();
             cache.retain(|(k, _)| *k != key);
             cache.push((key, (self.pos, self.acc)));
@@ -9735,8 +9814,10 @@ mod tests {
     }
 
     struct TurnRun {
-        /// Generated token ids per turn.
+        /// Generated token ids per turn (empty for a turn that errored).
         outputs: Vec<Vec<i64>>,
+        /// The error chunk's message per turn, `None` when the turn finished.
+        errors: Vec<Option<String>>,
         /// Rank 0's `(base, rows)` batched-prefill calls per turn.
         batches: Vec<Vec<(usize, usize)>>,
         /// Rank 0's index keys, rank 0's slice-cache keys and rank 1's, in
@@ -9747,9 +9828,11 @@ mod tests {
 
     /// Run `prompts` in order (greedy, 4 new tokens each) through a 2-rank
     /// loopback pipeline of `HashRunner`s with a prefix cache of `cap` slots.
-    /// `follow_up(prev_answer)` builds each prompt after the first.
+    /// `follow_up(prev_prompt, prev_answer)` builds each prompt after the
+    /// first (`prev_answer` is empty when the previous turn errored).
     async fn run_turns(
         cap: usize,
+        opts: HashOpts,
         first: &str,
         follow_up: fn(&str, &[i64]) -> String,
         turns: usize,
@@ -9762,8 +9845,14 @@ mod tests {
         let up = Arc::new(TokioMutex::new(srv));
         let down = Arc::new(TokioMutex::new(cli));
 
-        let r0 = HashRunner::new(cap);
-        let r1 = HashRunner::new(cap);
+        let r0 = HashRunner::new(
+            cap,
+            HashOpts {
+                lose_key: None,
+                ..opts
+            },
+        );
+        let r1 = HashRunner::new(cap, opts);
         let (batches0, cache0, cache1) = (r0.batches.clone(), r0.cache.clone(), r1.cache.clone());
         let mut e0 = PipelineEngine::new(
             r0,
@@ -9800,8 +9889,9 @@ mod tests {
         });
 
         let first = first.to_string();
-        let (outputs, batches, index_keys) = tokio::task::spawn_blocking(move || {
+        let (outputs, errors, batches, index_keys) = tokio::task::spawn_blocking(move || {
             let mut outputs: Vec<Vec<i64>> = Vec::new();
+            let mut errors = Vec::new();
             let mut batches = Vec::new();
             let mut prompt = first;
             for turn in 0..turns {
@@ -9814,12 +9904,14 @@ mod tests {
                 task.temperature = 0.0;
                 e0.submit(task).unwrap();
                 let mut toks = Vec::new();
+                let mut error = None;
                 for _ in 0..50 {
                     let chunks = e0.step().expect("step");
-                    let done = chunks.iter().any(|(_, c)| c.is_final);
+                    let done = chunks.iter().any(|(_, c)| c.is_final || c.error.is_some());
                     for (_, c) in chunks {
-                        assert!(c.error.is_none(), "turn {turn} errored: {:?}", c.error);
-                        if !c.is_final {
+                        if c.error.is_some() {
+                            error = c.error;
+                        } else if !c.is_final {
                             toks.push(c.token_id);
                         }
                     }
@@ -9827,12 +9919,17 @@ mod tests {
                         break;
                     }
                 }
-                assert_eq!(toks.len(), 4, "turn {turn} did not finish");
+                if error.is_some() {
+                    toks.clear();
+                } else {
+                    assert_eq!(toks.len(), 4, "turn {turn} did not finish");
+                }
                 outputs.push(toks);
+                errors.push(error);
                 batches.push(batches0.lock().unwrap().clone());
             }
             let index_keys = e0.prefix_index.iter().map(|(_, k)| *k).collect::<Vec<_>>();
-            (outputs, batches, index_keys)
+            (outputs, errors, batches, index_keys)
         })
         .await
         .unwrap();
@@ -9849,6 +9946,7 @@ mod tests {
         };
         TurnRun {
             outputs,
+            errors,
             batches,
             index_keys,
             rank_keys: [keys(&cache0), keys(&cache1)],
@@ -9873,8 +9971,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn prefix_cache_reuses_prompt_end_on_rewritten_follow_up() {
         let first = "w1 w2 w3 w4 w5";
-        let on = run_turns(3, first, rewritten_history, 3).await;
-        let off = run_turns(0, first, rewritten_history, 3).await;
+        let on = run_turns(3, QWEN_LIKE, first, rewritten_history, 3).await;
+        let off = run_turns(0, QWEN_LIKE, first, rewritten_history, 3).await;
+        assert!(on.errors.iter().chain(&off.errors).all(Option::is_none));
 
         // Turn 1 is cold; turn 2 starts at turn 1's 5 prompt tokens, turn 3 at
         // turn 2's 8.
@@ -9907,5 +10006,91 @@ mod tests {
             "rank 1 slice cache vs index"
         );
         assert!(off.index_keys.is_empty() && off.rank_keys.iter().all(Vec::is_empty));
+    }
+
+    /// The "slice caches == index" checks above can see a broken restore: a
+    /// runner that moves a restored key to MRU (the old qwen4 take+reinsert)
+    /// ends the same 3 turns with the ranks evicting a different key from the
+    /// index. Keys: P1=0, P1A1=1, P2=2, P2A2=3, P3=4, P3A3=5; turns 2 and 3
+    /// restore P1 and P2.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn prefix_cache_refresh_on_restore_breaks_lockstep() {
+        let refresh = HashOpts {
+            refresh_on_restore: true,
+            ..QWEN_LIKE
+        };
+        let run = run_turns(3, refresh, "w1 w2 w3 w4 w5", rewritten_history, 3).await;
+        assert!(run.errors.iter().all(Option::is_none));
+        assert_eq!(run.index_keys, vec![3, 4, 5], "index: P2A2, P3, P3A3");
+        assert_eq!(
+            run.rank_keys[0],
+            vec![2, 4, 5],
+            "ranks kept P2, dropped P2A2"
+        );
+        assert_eq!(run.rank_keys[1], vec![2, 4, 5]);
+    }
+
+    /// The next chat turn as glm5's template renders it: the earlier prompt,
+    /// the earlier answer as generated, then the new user message.
+    fn appended_history(prev_prompt: &str, prev_answer: &[i64]) -> String {
+        let answer: Vec<String> = prev_answer.iter().map(|t| format!("w{t}")).collect();
+        format!("{prev_prompt} {} w7 w8", answer.join(" "))
+    }
+
+    /// A runner whose `save_prompt_end_prefix` is false (glm5) saves only the
+    /// prompt+answer state: one key per request, and the follow-up still
+    /// reuses the prompt plus the 3 forwarded answer tokens.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn prefix_cache_skips_prompt_end_when_runner_opts_out() {
+        let glm_like = HashOpts {
+            prompt_end: false,
+            ..QWEN_LIKE
+        };
+        let run = run_turns(3, glm_like, "w1 w2 w3 w4 w5", appended_history, 2).await;
+        assert!(run.errors.iter().all(Option::is_none));
+        assert_eq!(run.index_keys, vec![0, 1], "one snapshot per request");
+        assert_eq!(run.rank_keys[0], run.index_keys);
+        assert_eq!(run.rank_keys[1], run.index_keys);
+        assert_eq!(
+            run.batches[1],
+            vec![(8, 3)],
+            "turn 2 reuses prompt + answer"
+        );
+    }
+
+    /// Retry the same prompt after a failed turn, otherwise the rewritten
+    /// follow-up.
+    fn retry_or_rewritten(prev_prompt: &str, prev_answer: &[i64]) -> String {
+        if prev_answer.is_empty() {
+            prev_prompt.to_string()
+        } else {
+            rewritten_history(prev_prompt, prev_answer)
+        }
+    }
+
+    /// Rank 1 never got turn 1's prompt-end key (P1 = key 0). Turn 2 hits it
+    /// on rank 0, rank 1 misses the restore and drops its links, and turn 2
+    /// fails. The failure clears rank 0's index, so the retry prefills in
+    /// full and answers like a run with the cache off, instead of hitting the
+    /// same key and failing until it is evicted. Afterwards the index (P2=2,
+    /// P2A2=3) is again the newest end of both ranks' slice caches.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn prefix_cache_failure_after_hit_forgets_the_index() {
+        let first = "w1 w2 w3 w4 w5";
+        let lossy = HashOpts {
+            lose_key: Some(0),
+            ..QWEN_LIKE
+        };
+        let run = run_turns(3, lossy, first, retry_or_rewritten, 3).await;
+        let off = run_turns(0, QWEN_LIKE, first, rewritten_history, 2).await;
+
+        assert!(run.errors[0].is_none(), "turn 1: {:?}", run.errors[0]);
+        assert!(run.errors[1].is_some(), "turn 2 must fail on the lost key");
+        assert!(run.errors[2].is_none(), "retry failed: {:?}", run.errors[2]);
+        assert_eq!(run.batches[2], vec![(0, 8)], "retry prefills in full");
+        assert_eq!(run.outputs[2], off.outputs[1]);
+        assert_eq!(run.index_keys, vec![2, 3]);
+        assert_eq!(run.rank_keys[0], vec![1, 2, 3]);
+        assert_eq!(run.rank_keys[1], vec![1, 2, 3]);
     }
 }

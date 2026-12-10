@@ -858,6 +858,13 @@ impl StagedRunner for Qwen4Runner {
         self.prefix_cache.enabled()
     }
 
+    fn save_prompt_end_prefix(&self) -> bool {
+        // The thinking template writes this turn into the next request's
+        // history differently from what was generated, so only the prompt-end
+        // state is ever a prefix of a follow-up.
+        true
+    }
+
     fn restore_prefix(&mut self, key: u64) -> Option<usize> {
         // Read the snapshot in place: a hit must NOT move it to MRU. Rank 0's
         // token index and every rank's slice cache evict in lockstep only as a
