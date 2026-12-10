@@ -5752,11 +5752,14 @@ pub struct PipelineEngine<R: StagedRunner> {
     last_rank_history: Vec<i64>,
     last_rank_rng: u64,
     last_rank_rng_seeded: bool,
-    /// Rank-0 KV-prefix index: `(cached prompt prefix tokens, its key)`.
-    /// Insertion-ordered LRU capped at `prefix_cap`, in lockstep with every
-    /// rank's `SliceKvCache`, so a rank-0 index hit is guaranteed still cached on
-    /// all ranks. Unused unless the runner enables prefix caching.
-    prefix_index: Vec<(Vec<u32>, u64)>,
+    /// Rank-0 KV-prefix index: `((tenant, cached prompt prefix tokens), its
+    /// key)`. Insertion-ordered LRU capped at `prefix_cap` (counted across all
+    /// tenants), in lockstep with every rank's `SliceKvCache`, so a rank-0 index
+    /// hit is guaranteed still cached on all ranks. An entry is only reused by a
+    /// request of the same `GenerationTask::tenant`, so one tenant never
+    /// resumes from (or times a hit on) another's prompt. Unused unless the
+    /// runner enables prefix caching.
+    prefix_index: Vec<((String, Vec<u32>), u64)>,
     prefix_next_key: u64,
     prefix_cap: usize,
     /// In-flight streamed generation for rank 0. `None` between tasks; `Some`
@@ -6087,6 +6090,8 @@ struct PipeActive {
     /// The prompt tokens actually prefilled (`prompt_ids[..n_prefill]`), kept
     /// for the post-decode prefix-cache key.
     prompt_ids: Vec<u32>,
+    /// The task's tenant: the post-decode prefix-cache entry is filed under it.
+    tenant: String,
     n_prefill: usize,
     next: i64,
     pos: usize,
@@ -7252,14 +7257,19 @@ impl<R: StagedRunner> PipelineEngine<R> {
         Ok(())
     }
 
-    /// Longest cached prompt prefix that is a STRICT prefix of `prompt` (length
-    /// `< prompt.len()`, so at least the last token is always prefilled to
-    /// produce logits). Returns `(key, len)`.
-    fn prefix_reuse(&self, prompt: &[u32]) -> Option<(u64, usize)> {
+    /// Longest prompt prefix cached for `tenant` that is a STRICT prefix of
+    /// `prompt` (length `< prompt.len()`, so at least the last token is always
+    /// prefilled to produce logits). Returns `(key, len)`. Another tenant's
+    /// entries never match, however identical their tokens.
+    fn prefix_reuse(&self, tenant: &str, prompt: &[u32]) -> Option<(u64, usize)> {
         let mut best: Option<(u64, usize)> = None;
-        for (toks, key) in &self.prefix_index {
+        for ((owner, toks), key) in &self.prefix_index {
             let k = toks.len();
-            if k < prompt.len() && prompt[..k] == toks[..] && best.map_or(true, |(_, b)| k > b) {
+            if owner == tenant
+                && k < prompt.len()
+                && prompt[..k] == toks[..]
+                && best.is_none_or(|(_, b)| k > b)
+            {
                 best = Some((*key, k));
             }
         }
@@ -7278,8 +7288,17 @@ impl<R: StagedRunner> PipelineEngine<R> {
     /// apart and `prefix_reuse` could hand out a key no rank still held. With
     /// the key reused, `cache_prefix` hits the key-dedup branch in
     /// `SliceKvCache::insert` and both sides refresh the same entry to MRU.
-    fn prefix_remember(&mut self, prompt: &[u32]) -> u64 {
-        if let Some(i) = self.prefix_index.iter().position(|(t, _)| t == prompt) {
+    ///
+    /// Entries dedup by `(tenant, tokens)`: two tenants with the same tokens get
+    /// two keys. Keys stay unique across tenants and eviction is by count over
+    /// the whole index, so the ranks (keyed by u64 alone) still see the same
+    /// inserts and evictions in the same order.
+    fn prefix_remember(&mut self, tenant: &str, prompt: &[u32]) -> u64 {
+        if let Some(i) = self
+            .prefix_index
+            .iter()
+            .position(|((owner, t), _)| owner == tenant && t == prompt)
+        {
             // Refresh to MRU without changing the set; no trim can be due.
             let entry = self.prefix_index.remove(i);
             let key = entry.1;
@@ -7288,7 +7307,8 @@ impl<R: StagedRunner> PipelineEngine<R> {
         }
         let key = self.prefix_next_key;
         self.prefix_next_key += 1;
-        self.prefix_index.push((prompt.to_vec(), key));
+        self.prefix_index
+            .push(((tenant.to_string(), prompt.to_vec()), key));
         while self.prefix_index.len() > self.prefix_cap {
             self.prefix_index.remove(0);
         }
@@ -7390,7 +7410,7 @@ impl<R: StagedRunner> PipelineEngine<R> {
         let use_cache = self.runner.prefix_cache_enabled();
         let mut base = 0usize;
         if use_cache {
-            match self.prefix_reuse(&prompt_ids[..n_prefill]) {
+            match self.prefix_reuse(&task.tenant, &prompt_ids[..n_prefill]) {
                 Some((key, k)) if self.runner.restore_prefix(key) == Some(k) => {
                     info!(
                         task = %task.task_id,
@@ -7420,7 +7440,7 @@ impl<R: StagedRunner> PipelineEngine<R> {
         // Indexed before the forward, cached by the runner right after the
         // prefill; a panic in between is handled by forgetting the index below.
         let prompt_end_key = (use_cache && self.runner.save_prompt_end_prefix())
-            .then(|| self.prefix_remember(&prompt_ids[..n_prefill]));
+            .then(|| self.prefix_remember(&task.tenant, &prompt_ids[..n_prefill]));
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.runner.generate_reason_timed_from(
                 &prompt_ids,
@@ -7458,7 +7478,7 @@ impl<R: StagedRunner> PipelineEngine<R> {
             let gen_cached = timing.decode_steps.min(generated.len());
             let mut key_tokens = prompt_ids[..n_prefill].to_vec();
             key_tokens.extend_from_slice(&generated[..gen_cached]);
-            let key = self.prefix_remember(&key_tokens);
+            let key = self.prefix_remember(&task.tenant, &key_tokens);
             self.runner.cache_prefix(key);
         }
         let n_tokens = generated.len() as u32;
@@ -7722,7 +7742,7 @@ impl<R: StagedRunner> PipelineEngine<R> {
             // decode time on this NVMe-bound workload. `reuse == 0` (disabled or a
             // miss) is the original full-prefill behaviour.
             let reuse = if self.runner.prefix_cache_enabled() {
-                match self.prefix_reuse(&prompt_ids[..n_prefill]) {
+                match self.prefix_reuse(&task.tenant, &prompt_ids[..n_prefill]) {
                     // Only reuse when this rank actually restored, and to the
                     // length the index promised. A miss means the index and the
                     // slice caches disagree; a different length means the cached
@@ -7841,7 +7861,7 @@ impl<R: StagedRunner> PipelineEngine<R> {
             && self.runner.save_prompt_end_prefix()
             && n_prefill > 0
         {
-            let key = self.prefix_remember(&prompt_ids[..n_prefill]);
+            let key = self.prefix_remember(&task.tenant, &prompt_ids[..n_prefill]);
             self.runner.cache_prefix(key);
             if let Err(e) = self.block_on(send_cache_prefix(&downstream, key)) {
                 warn!(task = %id, "prompt-end send_cache_prefix failed: {e}");
@@ -7861,6 +7881,7 @@ impl<R: StagedRunner> PipelineEngine<R> {
             max_seq,
             started,
             prompt_ids: prompt_ids[..n_prefill].to_vec(),
+            tenant: task.tenant,
             n_prefill,
             next,
             pos,
@@ -8013,7 +8034,7 @@ impl<R: StagedRunner> PipelineEngine<R> {
             let gen_cached = a.pos.saturating_sub(a.n_prefill).min(a.generated.len());
             let mut key_tokens = a.prompt_ids.clone();
             key_tokens.extend_from_slice(&a.generated[..gen_cached]);
-            let key = self.prefix_remember(&key_tokens);
+            let key = self.prefix_remember(&a.tenant, &key_tokens);
             self.runner.cache_prefix(key);
             if let Err(e) = self.block_on(send_cache_prefix(&a.downstream, key)) {
                 warn!(task = %a.id, "post-decode send_cache_prefix failed: {e}");
@@ -9908,6 +9929,18 @@ mod tests {
         follow_up: fn(&str, &[i64]) -> String,
         turns: usize,
     ) -> TurnRun {
+        run_turns_as(cap, opts, first, follow_up, &vec![""; turns]).await
+    }
+
+    /// [`run_turns`] with turn `i` submitted as tenant `tenants[i]`.
+    async fn run_turns_as(
+        cap: usize,
+        opts: HashOpts,
+        first: &str,
+        follow_up: fn(&str, &[i64]) -> String,
+        tenants: &[&str],
+    ) -> TurnRun {
+        let tenants: Vec<String> = tenants.iter().map(|t| t.to_string()).collect();
         let handle = tokio::runtime::Handle::current();
         let (mut srv, port) = listening().await;
         let mut cli = ActivationClient::new("127.0.0.1", port);
@@ -9965,7 +9998,7 @@ mod tests {
             let mut errors = Vec::new();
             let mut batches = Vec::new();
             let mut prompt = first;
-            for turn in 0..turns {
+            for (turn, tenant) in tenants.into_iter().enumerate() {
                 if turn > 0 {
                     prompt = follow_up(&prompt, outputs.last().unwrap());
                 }
@@ -9973,6 +10006,7 @@ mod tests {
                 let mut task = GenerationTask::new(format!("t{turn}"), prompt.clone());
                 task.max_tokens = 4;
                 task.temperature = 0.0;
+                task.tenant = tenant;
                 e0.submit(task).unwrap();
                 let mut toks = Vec::new();
                 let mut error = None;
@@ -10033,6 +10067,18 @@ mod tests {
         follow_up: fn(&str, &[i64]) -> String,
         turns: usize,
     ) -> TurnRun {
+        run_turns_single_as(cap, opts, first, follow_up, &vec![""; turns]).await
+    }
+
+    /// [`run_turns_single`] with turn `i` submitted as tenant `tenants[i]`.
+    async fn run_turns_single_as(
+        cap: usize,
+        opts: HashOpts,
+        first: &str,
+        follow_up: fn(&str, &[i64]) -> String,
+        tenants: &[&str],
+    ) -> TurnRun {
+        let turns = tenants.len();
         let r0 = HashRunner::new(cap, opts);
         let (batches0, cache0) = (r0.batches.clone(), r0.cache.clone());
         let mut e0 = PipelineEngine::new(
@@ -10050,7 +10096,7 @@ mod tests {
         let mut outputs: Vec<Vec<i64>> = Vec::new();
         let mut batches = Vec::new();
         let mut prompt = first.to_string();
-        for turn in 0..turns {
+        for (turn, tenant) in tenants.iter().enumerate() {
             if turn > 0 {
                 prompt = follow_up(&prompt, outputs.last().unwrap());
             }
@@ -10058,6 +10104,7 @@ mod tests {
             let mut task = GenerationTask::new(format!("t{turn}"), prompt.clone());
             task.max_tokens = 4;
             task.temperature = 0.0;
+            task.tenant = tenant.to_string();
             e0.submit(task).unwrap();
             let chunks = e0.step().expect("step");
             assert!(chunks.iter().all(|(_, c)| c.error.is_none()));
@@ -10271,5 +10318,66 @@ mod tests {
         );
         let off = run_turns_single(0, glm_like, "w1 w2 w3 w4 w5", appended_history, 2).await;
         assert_eq!(run.outputs, off.outputs);
+    }
+
+    /// Tenant A's prompt is not reused by tenant B's follow-up that starts with
+    /// it (B prefills in full), but is by A's next follow-up (from A's 5
+    /// prompt tokens, not B's 8). Cap 6 holds all six snapshots; the index
+    /// still equals both ranks' slice caches.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn prefix_cache_is_not_shared_across_tenants() {
+        let run = run_turns_as(
+            6,
+            QWEN_LIKE,
+            "w1 w2 w3 w4 w5",
+            rewritten_history,
+            &["a", "b", "a"],
+        )
+        .await;
+        assert!(run.errors.iter().all(Option::is_none));
+        assert_eq!(
+            run.batches[1],
+            vec![(0, 8)],
+            "tenant b must not reuse a's prompt"
+        );
+        assert_eq!(
+            run.batches[2],
+            vec![(5, 6)],
+            "tenant a reuses its own prompt"
+        );
+        assert_eq!(run.index_keys.len(), 6);
+        assert_eq!(
+            run.rank_keys[0], run.index_keys,
+            "rank 0 slice cache vs index"
+        );
+        assert_eq!(
+            run.rank_keys[1], run.index_keys,
+            "rank 1 slice cache vs index"
+        );
+    }
+
+    /// [`prefix_cache_is_not_shared_across_tenants`] on one machine.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn single_stage_prefix_cache_is_not_shared_across_tenants() {
+        let run = run_turns_single_as(
+            6,
+            QWEN_LIKE,
+            "w1 w2 w3 w4 w5",
+            rewritten_history,
+            &["a", "b", "a"],
+        )
+        .await;
+        assert_eq!(
+            run.batches[1],
+            vec![(0, 8)],
+            "tenant b must not reuse a's prompt"
+        );
+        assert_eq!(
+            run.batches[2],
+            vec![(5, 6)],
+            "tenant a reuses its own prompt"
+        );
+        assert_eq!(run.index_keys.len(), 6);
+        assert_eq!(run.rank_keys[0], run.index_keys, "slice cache vs index");
     }
 }
