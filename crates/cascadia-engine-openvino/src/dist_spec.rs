@@ -5021,6 +5021,76 @@ mod tests {
         assert_eq!(got, kind);
     }
 
+    /// Build a middle-stage `OvDistSpecWorkerEngine` on injected links without weights (see
+    /// `stub_driver`).
+    #[cfg(not(feature = "openvino"))]
+    fn stub_worker(
+        upstream: tokio::io::DuplexStream,
+        downstream: tokio::io::DuplexStream,
+    ) -> OvDistSpecWorkerEngine {
+        OvDistSpecWorkerEngine {
+            is_last: false,
+            runtime: OvRuntime {},
+            inputs: std::collections::HashMap::new(),
+            upstream: Arc::new(tokio::sync::Mutex::new(ActivationServer::from_stream(
+                Box::new(upstream),
+            ))),
+            downstream: Some(Arc::new(tokio::sync::Mutex::new(
+                ActivationClient::from_stream(Box::new(downstream)),
+            ))),
+            runtime_handle: tokio::runtime::Handle::current(),
+            reply_owed: false,
+            #[cfg(feature = "kv_coord")]
+            kv: crate::kv_coordination::OvKvCache::default(),
+            #[cfg(feature = "kv_coord")]
+            kv_share: Arc::new(std::sync::Mutex::new(
+                crate::kv_coordination::OvKvCache::default(),
+            )),
+            #[cfg(feature = "kv_coord")]
+            kv_handoff: Arc::new(crate::kv_coordination::KvHandoffMailbox::new()),
+            #[cfg(feature = "kv_coord")]
+            kv_model_id: String::new(),
+            state_restored: false,
+        }
+    }
+
+    /// A worker whose injected upstream died drops both links, and every later step reports a
+    /// connection-fatal error: an injected link is never accepted again, so only that error makes
+    /// the relay loop park for a re-attach.
+    #[cfg(not(feature = "openvino"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_worker_with_a_dead_injected_upstream_reports_a_fatal_error() {
+        use tokio::io::AsyncReadExt;
+        let (up_near, up_far) = tokio::io::duplex(1 << 16);
+        let (down_near, mut down_far) = tokio::io::duplex(1 << 16);
+        let mut w = stub_worker(up_near, down_near);
+        drop(up_far);
+        // `_w` stays alive, so the EOF below comes from the dropped link and not from the drop of
+        // the engine.
+        let (_w, steps) = tokio::task::spawn_blocking(move || {
+            let steps = [w.step(), w.step(), w.step()];
+            (w, steps)
+        })
+        .await
+        .unwrap();
+        let [first, later @ ..] = steps;
+        assert!(
+            matches!(&first, Ok(chunks) if chunks.is_empty()),
+            "the step that finds the dead link drops the links: {first:?}"
+        );
+        for res in later {
+            let err = res.expect_err("a later step must not look idle");
+            assert!(matches!(err, EngineError::NotConnected), "got {err:?}");
+            assert!(err.is_connection_fatal());
+        }
+        let mut buf = [0u8; 1];
+        let n = tokio::time::timeout(Duration::from_secs(5), down_far.read(&mut buf))
+            .await
+            .expect("the downstream link must be closed")
+            .unwrap();
+        assert_eq!(n, 0, "the next rank reads EOF");
+    }
+
     /// The driver's cold-turn reset and the worker's Reset handler both go through
     /// `clear_ov_state`, so a restored state is rebuilt, not reset. With the stub runtime every OV
     /// call fails, which leaves the flag set: the next cold reset retries the rebuild.
