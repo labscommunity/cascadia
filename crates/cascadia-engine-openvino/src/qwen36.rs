@@ -4310,6 +4310,9 @@ impl Qwen36Engine {
                 let upstream = self.upstream.clone().unwrap();
                 match reason {
                     None => {
+                        // This HELLO validated the rank and all ranks below it again, so an
+                        // earlier refusal no longer holds.
+                        self.poisoned = None;
                         run_async(&h, async move {
                             let mut g = upstream.lock().await;
                             g.send_raw(&frame_header(FRAME_HELLO_ACK, 0, cap)).await
@@ -11382,6 +11385,43 @@ mod tests {
         let last = rt.block_on(fake_last).unwrap();
         relay_serves_one_reset(&rt, &mut e, &mut head, last, 2);
         assert!(e.engine_failed.is_none());
+        cascadia_transport::set_activation_timeout_secs(0);
+    }
+
+    /// A relay that refused an earlier handshake serves again once it accepts a HELLO: a
+    /// re-attach of a hop nearer to the head does not reach its own `reattach_streams`.
+    #[test]
+    fn a_relay_that_accepts_a_new_handshake_is_no_longer_poisoned() {
+        let _knob = crate::timeout_knob_lock();
+        cascadia_transport::set_activation_timeout_secs(30);
+        let rt = pipe_rt();
+        let (mut e, mut head, mut last) = injected_relay(&rt);
+        let stage = MockStage::new(&LAST_STAGE_INPUTS, MOCK_HIDDEN, Some(1));
+        e.stages = vec![OvStage::Mock(stage)];
+        e.poisoned = Some("downstream handshake forward failed: timed out".into());
+        let payload = e.hello_payload();
+        let fake_last = rt.spawn(async move {
+            fake_hello_ack(&mut last).await;
+            fake_expect(&mut last, FRAME_FORWARD, 0).await;
+            fake_token(&mut last, 0, 7).await;
+        });
+        rt.block_on(async {
+            head.send_raw(&frame_header(FRAME_HELLO, 0, 0))
+                .await
+                .unwrap();
+            head.send_raw(&(payload.len() as u32).to_be_bytes())
+                .await
+                .unwrap();
+            head.send_raw(&payload).await.unwrap();
+        });
+        e.step().expect("the relay serves the HELLO");
+        let (k, _, _) = parse_header(&rt.block_on(head.recv_raw(12)).unwrap());
+        assert_eq!(k, FRAME_HELLO_ACK);
+        rt.block_on(fake_forward(&mut head, 1));
+        e.step().expect("the relay serves a FORWARD");
+        let (k, _, _) = parse_header(&rt.block_on(head.recv_raw(12)).unwrap());
+        assert_eq!(k, FRAME_TOKEN);
+        rt.block_on(fake_last).unwrap();
         cascadia_transport::set_activation_timeout_secs(0);
     }
 
