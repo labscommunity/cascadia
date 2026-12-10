@@ -1993,6 +1993,31 @@ fn round_rewinds(n_drafts: usize, kept: usize) -> RoundRewinds {
 /// so the draft drops it again to sit level with the target for a capture of the turn.
 const FIRST_TOKEN_FINISH_DRAFT_REWIND: usize = 1;
 
+/// What a spec round does to a model. A trait only so that tests can drive
+/// `OvDistSpecEngine::run_round` with scripted models.
+trait RoundModel {
+    fn feed(&mut self, input_ids: &[i64]) -> Result<(Vec<f32>, [usize; 3]), EngineError>;
+    fn rewind(&mut self, k: usize);
+}
+
+impl RoundModel for MaskedReq {
+    fn feed(&mut self, input_ids: &[i64]) -> Result<(Vec<f32>, [usize; 3]), EngineError> {
+        MaskedReq::feed(self, input_ids)
+    }
+    fn rewind(&mut self, k: usize) {
+        MaskedReq::rewind(self, k)
+    }
+}
+
+impl RoundModel for DistributedMaskedReq {
+    fn feed(&mut self, input_ids: &[i64]) -> Result<(Vec<f32>, [usize; 3]), EngineError> {
+        DistributedMaskedReq::feed(self, input_ids)
+    }
+    fn rewind(&mut self, k: usize) {
+        DistributedMaskedReq::rewind(self, k)
+    }
+}
+
 struct RoundResult {
     delta: String,
     finished: bool,
@@ -2086,16 +2111,37 @@ impl OvDistSpecEngine {
     /// accepted tokens (truncated at EOS) → set up state for next round.
     fn do_one_round(&mut self, max_tokens: usize) -> Result<RoundResult, EngineError> {
         let active = self.active.as_mut().expect("active set");
+        Self::run_round(
+            active,
+            &mut self.draft,
+            &mut self.target,
+            &self.tokenizer,
+            &self.eos_token_ids,
+            self.k,
+            max_tokens,
+        )
+    }
+
+    /// The round of `do_one_round`, on borrowed models so that tests can script them.
+    fn run_round(
+        active: &mut ActiveSpec,
+        draft: &mut impl RoundModel,
+        target: &mut impl RoundModel,
+        tokenizer: &Tokenizer,
+        eos_token_ids: &[u32],
+        k: usize,
+        max_tokens: usize,
+    ) -> Result<RoundResult, EngineError> {
         active.stats.n_steps += 1;
 
         // Generate K drafts greedily off the draft model.
         let mut drafts: Vec<i64> = vec![argmax(&active.d_last_logit) as i64];
-        for _ in 1..self.k {
+        for _ in 1..k {
             if active.out.len() + drafts.len() >= max_tokens {
                 break;
             }
             let prev = *drafts.last().unwrap();
-            let (l, sh) = self.draft.feed(&[prev])?;
+            let (l, sh) = draft.feed(&[prev])?;
             let dv = sh[2];
             drafts.push(argmax(&l[l.len() - dv..]) as i64);
         }
@@ -2106,7 +2152,7 @@ impl OvDistSpecEngine {
         let mut verify = Vec::with_capacity(drafts.len() + 1);
         verify.push(active.prev_correction);
         verify.extend_from_slice(&drafts);
-        let (t_logits, t_shape) = self.target.feed(&verify)?;
+        let (t_logits, t_shape) = target.feed(&verify)?;
         check_verify_rows(t_shape, t_logits.len(), verify.len())?;
         let v = t_shape[2];
         let mut t_greedy = Vec::with_capacity(verify.len());
@@ -2143,7 +2189,7 @@ impl OvDistSpecEngine {
             &drafts[..accepted],
             correction,
             max_tokens,
-            &self.eos_token_ids,
+            eos_token_ids,
         );
         let n_tokens_added = (active.out.len() - out_len_before) as u32;
         // Slice the ids this round actually appended to `out`, in order — the
@@ -2153,13 +2199,13 @@ impl OvDistSpecEngine {
         debug_assert_eq!(rewinds.draft_fed, d_advanced);
 
         // Drop the target's rejected drafts and any accepted ones past an EOS.
-        self.target.rewind(rewinds.target);
+        target.rewind(rewinds.target);
 
         // Reconcile the draft's KV cache to match what the target kept, then
         // re-prime with the correction so next round's drafts continue from
         // the right state.
         if !hit_eos && !hit_max {
-            self.draft.rewind(rewinds.draft);
+            draft.rewind(rewinds.draft);
             // All drafts accepted: the last one was never fed to the draft (it came from the
             // previous logits), so feed it ahead of the correction.
             let mut feed = Vec::with_capacity(2);
@@ -2167,18 +2213,18 @@ impl OvDistSpecEngine {
                 feed.push(*drafts.last().expect("a round has at least one draft"));
             }
             feed.push(correction);
-            let (l, sh) = self.draft.feed(&feed)?;
+            let (l, sh) = draft.feed(&feed)?;
             let dv = sh[2];
             active.d_last_logit = l[l.len() - dv..].to_vec();
             active.prev_correction = correction;
         } else {
             // The turn ends here. Still drop what the target dropped from the draft's mask so a
             // KV capture of this turn holds the draft level with the target (or one behind it).
-            self.draft.rewind(rewinds.draft);
+            draft.rewind(rewinds.draft);
         }
 
         let delta = decode_delta(
-            &self.tokenizer,
+            tokenizer,
             &active.out,
             &mut active.emitted,
             !(hit_eos || hit_max),
@@ -4802,14 +4848,19 @@ mod tests {
         );
     }
 
+    /// A tokenizer whose only word is "hi" (id 0).
+    fn tiny_tokenizer() -> Tokenizer {
+        let json = r#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],
+            "normalizer":null,"pre_tokenizer":{"type":"Whitespace"},"post_processor":null,
+            "decoder":null,"model":{"type":"WordLevel","vocab":{"hi":0},"unk_token":"[UNK]"}}"#;
+        Tokenizer::from_bytes(json.as_bytes()).unwrap()
+    }
+
     /// Build an `OvDistSpecEngine` (driver) without weights. `OvRuntime` is a zero-field struct in a
     /// stub (non-`openvino`) build, so `OvRuntime {}` constructs with no IR or device; every OV call
     /// on it returns `Err(Stub)`. Enough to drive the swap and the reset dispatch.
     #[cfg(not(feature = "openvino"))]
     fn stub_driver(downstream: Arc<tokio::sync::Mutex<ActivationClient>>) -> OvDistSpecEngine {
-        let json = r#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],
-            "normalizer":null,"pre_tokenizer":{"type":"Whitespace"},"post_processor":null,
-            "decoder":null,"model":{"type":"WordLevel","vocab":{"hi":0},"unk_token":"[UNK]"}}"#;
         OvDistSpecEngine {
             target: DistributedMaskedReq {
                 stage0: OvRuntime {},
@@ -4834,7 +4885,7 @@ mod tests {
                 inputs: std::collections::HashMap::new(),
                 state_restored: false,
             },
-            tokenizer: Arc::new(Tokenizer::from_bytes(json.as_bytes()).unwrap()),
+            tokenizer: Arc::new(tiny_tokenizer()),
             prompt_window: None,
             eos_token_ids: Vec::new(),
             k: 1,
@@ -5111,6 +5162,161 @@ mod tests {
 
     fn sample_wire_tensor() -> WireTensor {
         WireTensor::new(WireDType::I64, [1, 1, 2], i64_to_bytes(&[1, 2]))
+    }
+
+    // ---- what a round does to the two models ----
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum ModelCall {
+        Feed(Vec<i64>),
+        Rewind(usize),
+    }
+    use ModelCall::{Feed, Rewind};
+
+    /// Records its calls. Each feed is answered with the next scripted reply: the greedy token of
+    /// every logits row.
+    struct FakeModel {
+        replies: std::collections::VecDeque<Vec<i64>>,
+        calls: Vec<ModelCall>,
+    }
+
+    impl FakeModel {
+        fn new(replies: &[&[i64]]) -> Self {
+            Self {
+                replies: replies.iter().map(|r| r.to_vec()).collect(),
+                calls: Vec::new(),
+            }
+        }
+    }
+
+    impl RoundModel for FakeModel {
+        fn feed(&mut self, input_ids: &[i64]) -> Result<(Vec<f32>, [usize; 3]), EngineError> {
+            self.calls.push(Feed(input_ids.to_vec()));
+            let greedy = self.replies.pop_front().expect("an unscripted feed");
+            assert_eq!(greedy.len(), input_ids.len(), "one logits row per token");
+            let logits: Vec<f32> = greedy.iter().flat_map(|&t| one_hot(t)).collect();
+            Ok((logits, [1, greedy.len(), FAKE_VOCAB]))
+        }
+        fn rewind(&mut self, k: usize) {
+            self.calls.push(Rewind(k));
+        }
+    }
+
+    const FAKE_VOCAB: usize = 8;
+
+    fn one_hot(token: i64) -> Vec<f32> {
+        let mut row = vec![0.0; FAKE_VOCAB];
+        row[token as usize] = 1.0;
+        row
+    }
+
+    /// A task whose first sampled token is 0 and whose draft proposes 1 next.
+    fn active_after_first_token(max_tokens: u32) -> ActiveSpec {
+        let mut task = GenerationTask::new("t0", "hi");
+        task.max_tokens = max_tokens;
+        ActiveSpec {
+            task,
+            #[cfg(feature = "kv_coord")]
+            prompt_ids: vec![0, 0],
+            prompt_tokens: 2,
+            out: vec![0],
+            emitted: Vec::new(),
+            resume_seed_len: 0,
+            prev_correction: 0,
+            d_last_logit: one_hot(1),
+            stats: SpecDecodeStats::default(),
+            initialized: false,
+        }
+    }
+
+    /// One round with the drafts [1, 2, 3]. The target answers `[0, 1, 2, 3]` with `t_greedy`; the
+    /// draft answers its re-prime feed, if the round makes one, with `reprime`.
+    fn round_of_three_drafts(
+        t_greedy: &[i64],
+        reprime: &[i64],
+        eos: &[u32],
+    ) -> (ActiveSpec, RoundResult, FakeModel, FakeModel) {
+        let mut active = active_after_first_token(16);
+        let mut draft = FakeModel::new(&[&[2], &[3], reprime]);
+        let mut target = FakeModel::new(&[t_greedy]);
+        let round = OvDistSpecEngine::run_round(
+            &mut active,
+            &mut draft,
+            &mut target,
+            &tiny_tokenizer(),
+            eos,
+            3,
+            16,
+        )
+        .unwrap();
+        assert_eq!(target.calls[0], Feed(vec![0, 1, 2, 3]));
+        assert_eq!(draft.calls[..2], [Feed(vec![1]), Feed(vec![2])]);
+        (active, round, draft, target)
+    }
+
+    /// The last draft came from the previous logits, so the draft never fed it. When the target
+    /// accepts every draft, the draft must feed it ahead of the correction.
+    #[test]
+    fn a_round_that_accepts_every_draft_feeds_the_last_one_to_the_draft() {
+        let (active, round, draft, target) = round_of_three_drafts(&[1, 2, 3, 4], &[6, 5], &[]);
+        assert!(!round.finished);
+        assert_eq!(round.token_ids, [1, 2, 3, 4]);
+        assert_eq!(target.calls[1..], [Rewind(0)]);
+        assert_eq!(draft.calls[2..], [Rewind(0), Feed(vec![3, 4])]);
+        assert_eq!(active.prev_correction, 4);
+        assert_eq!(active.d_last_logit, one_hot(5));
+    }
+
+    /// An accepted draft that is EOS ends the answer. The target drops it and the drafts after it,
+    /// although it accepted all of them, and the draft drops what it fed of them.
+    #[test]
+    fn a_round_that_accepts_an_eos_rewinds_both_models_to_the_kept_drafts() {
+        let (_, round, draft, target) = round_of_three_drafts(&[1, 2, 3, 4], &[], &[2]);
+        assert!(round.finished);
+        assert_eq!(round.token_ids, [1]);
+        assert_eq!(target.calls[1..], [Rewind(2)]);
+        assert_eq!(draft.calls[2..], [Rewind(1)]);
+    }
+
+    /// A rejected draft is dropped from the target. The draft fed every draft but the last, so it
+    /// drops one fewer, and feeds only the correction.
+    #[test]
+    fn a_round_that_rejects_a_draft_rewinds_and_feeds_only_the_correction() {
+        // The last draft is rejected.
+        let (_, round, draft, target) = round_of_three_drafts(&[1, 2, 7, 4], &[5], &[]);
+        assert!(!round.finished);
+        assert_eq!(round.token_ids, [1, 2, 7]);
+        assert_eq!(target.calls[1..], [Rewind(1)]);
+        assert_eq!(draft.calls[2..], [Rewind(0), Feed(vec![7])]);
+        // The second draft is rejected, so the third goes too.
+        let (_, round, draft, target) = round_of_three_drafts(&[1, 7, 3, 4], &[5], &[]);
+        assert_eq!(round.token_ids, [1, 7]);
+        assert_eq!(target.calls[1..], [Rewind(2)]);
+        assert_eq!(draft.calls[2..], [Rewind(1), Feed(vec![7])]);
+    }
+
+    /// A task that ends on its first token: only the draft fed that token, so it drops it again
+    /// and sits level with the target.
+    #[cfg(not(feature = "openvino"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_first_token_finish_rewinds_the_draft_by_that_token() {
+        let (near, _far) = tokio::io::duplex(64);
+        let mut e = stub_driver(Arc::new(tokio::sync::Mutex::new(
+            ActivationClient::from_stream(Box::new(near)),
+        )));
+        e.draft.cache_len = 3;
+        e.draft.logical_pos = 3;
+        e.active = Some(active_after_first_token(1));
+        let (e, chunks) = tokio::task::spawn_blocking(move || {
+            let chunks = e.step();
+            (e, chunks)
+        })
+        .await
+        .unwrap();
+        let chunks = chunks.unwrap();
+        assert!(chunks.len() == 1 && chunks[0].1.is_final, "{chunks:?}");
+        assert_eq!(e.draft.logical_pos, 2);
+        assert_eq!(e.draft.valid_mask[..3], [1, 1, 0]);
     }
 
     // ---- warm resume on restored depths, round finish, draft reconcile ----
