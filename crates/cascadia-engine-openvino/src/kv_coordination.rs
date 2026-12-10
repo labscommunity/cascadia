@@ -637,6 +637,38 @@ impl OvKvCache {
         self.downstream.remove(&k)
     }
 
+    /// Head: the length of the blob `take_downstream(epoch, rank)` would return, else the one
+    /// `take_downstream_single(rank)` would fall back to, without removing anything. Lets the head
+    /// weigh shipping that blob before committing to the warm resume.
+    pub(crate) fn peek_downstream_len(&self, epoch: u64, rank: u16) -> Option<usize> {
+        if let Some(b) = self.downstream.get(&(epoch, rank)) {
+            return Some(b.len());
+        }
+        if self.downstream.len() != 1 {
+            return None;
+        }
+        let (k, b) = self.downstream.iter().next()?;
+        (k.1 == rank).then_some(b.len())
+    }
+
+    /// Head: drop the downstream slice(s) of a turn whose warm resume was skipped, so none is left
+    /// as an orphan for a later RESTORE's single-slot fallback (see `clear_downstream`). Removes
+    /// every rank's blob under `epoch`; if there is none, removes what `take_downstream_single(rank)`
+    /// would have taken. Returns how many blobs were removed.
+    pub(crate) fn discard_downstream_for_restore(&mut self, epoch: u64, rank: u16) -> usize {
+        let before = self.downstream.len();
+        self.downstream.retain(|k, _| k.0 != epoch);
+        let mut removed = before - self.downstream.len();
+        if removed == 0 && self.take_downstream_single(rank).is_some() {
+            removed = 1;
+        }
+        if removed > 0 {
+            tracing::info!(target: "cascadia::kv", event = "kv_downstream_discarded_on_cold_choice",
+                epoch, removed);
+        }
+        removed
+    }
+
     /// Serve the snapshot asserted by `(epoch, len)` — `offers` first (head NEGOTIATE→GET, single
     /// use), then `captures` (worker stash, repeat-serve). `None` if absent or the length drifted.
     pub(crate) fn serve(
@@ -2141,5 +2173,70 @@ mod tests {
         }
         // ...and the tenant that actually asserted the pull still warms at full length.
         assert_eq!(c.lookup(asserted, &[11, 22, 33]).map(|(_, l)| l), Some(3));
+    }
+
+    /// The warm-or-cold choice weighs the blob `take_downstream`/`take_downstream_single` would ship,
+    /// so the peek must find exactly that blob (same rules) and remove nothing.
+    #[test]
+    fn peek_downstream_len_matches_the_take_rules_without_removing() {
+        // Epoch-keyed hit.
+        let mut c = OvKvCache::default();
+        c.stash_downstream(7, 1, vec![1u8; 10]);
+        c.stash_downstream(8, 1, vec![2u8; 20]);
+        assert_eq!(c.peek_downstream_len(7, 1), Some(10));
+        assert_eq!(c.downstream_len(), 2, "peek removes nothing");
+        assert_eq!(c.take_downstream(7, 1).map(|b| b.len()), Some(10));
+        // Epoch miss with two stashed: no single-slot fallback, for the peek as for the take.
+        let mut c = OvKvCache::default();
+        c.stash_downstream(7, 1, vec![1u8; 10]);
+        c.stash_downstream(8, 1, vec![2u8; 20]);
+        assert_eq!(c.peek_downstream_len(9, 1), None);
+        assert_eq!(c.take_downstream_single(1), None);
+        // Epoch miss with exactly one stashed for this rank: the single-slot fallback.
+        let mut c = OvKvCache::default();
+        c.stash_downstream(8, 1, vec![2u8; 20]);
+        assert_eq!(c.peek_downstream_len(9, 1), Some(20));
+        assert_eq!(c.downstream_len(), 1, "peek removes nothing");
+        assert_eq!(c.take_downstream(9, 1), None);
+        assert_eq!(c.take_downstream_single(1).map(|b| b.len()), Some(20));
+        // Exactly one stashed but for another rank: no fallback.
+        let mut c = OvKvCache::default();
+        c.stash_downstream(8, 2, vec![2u8; 20]);
+        assert_eq!(c.peek_downstream_len(9, 1), None);
+        assert_eq!(c.take_downstream_single(1), None);
+        // Empty.
+        assert_eq!(OvKvCache::default().peek_downstream_len(9, 1), None);
+    }
+
+    /// A skipped warm resume must leave no orphan for a later RESTORE's single-slot fallback.
+    #[test]
+    fn discard_on_a_cold_choice_leaves_no_orphan() {
+        // Epoch-keyed: every rank's blob under that epoch goes, other turns' blobs stay.
+        let mut c = OvKvCache::default();
+        c.stash_downstream(7, 1, vec![1u8; 10]);
+        c.stash_downstream(7, 2, vec![1u8; 10]);
+        c.stash_downstream(8, 1, vec![2u8; 20]);
+        assert_eq!(c.discard_downstream_for_restore(7, 1), 2);
+        assert_eq!(
+            c.peek_downstream_len(7, 1),
+            Some(20),
+            "only the other turn's blob is left"
+        );
+        assert_eq!(c.downstream_len(), 1);
+        // Epoch drift: the single stashed blob the fallback would have shipped goes.
+        let mut c = OvKvCache::default();
+        c.stash_downstream(8, 1, vec![2u8; 20]);
+        assert_eq!(c.discard_downstream_for_restore(9, 1), 1);
+        assert_eq!(c.downstream_len(), 0);
+        assert_eq!(
+            c.take_downstream_single(1),
+            None,
+            "no orphan for a later fallback"
+        );
+        // Nothing the take would have shipped: nothing removed.
+        let mut c = OvKvCache::default();
+        c.stash_downstream(8, 2, vec![2u8; 20]);
+        assert_eq!(c.discard_downstream_for_restore(9, 1), 0);
+        assert_eq!(c.downstream_len(), 1);
     }
 }

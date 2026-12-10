@@ -839,10 +839,11 @@ async fn recv_hidden_frames(
 /// exists to cap (internal tracker, issue #40). A token *response* of an ACTIVE
 /// generation has a tight real deadline regardless, so cap it here.
 const TOKEN_RECV_DEADLINE_CEILING: std::time::Duration = std::time::Duration::from_secs(120);
-// Issue-34 warm-resume: bound the downstream RESTORE/ABORT ack. A lost or raced ack must degrade
-// to cold reprefill (the caller aborts + reprefills on Err), never hang the serve at the client
-// deadline. Warm-resume is an optimization, not a correctness gate — generous enough for a valid
-// tail restore, well under any client timeout.
+// Issue-34 warm-resume: bound the downstream CAPTURE/RESTORE/ABORT ack. A lost or raced ack must
+// degrade to cold reprefill (the caller aborts + reprefills on Err), never hang the serve at the
+// client deadline. Warm-resume is an optimization, not a correctness gate. This is the whole bound
+// for CAPTURE and ABORT (small frames) and the FLOOR of the RESTORE bound, which grows with the
+// size of the KV slice the RESTORE frame carries (see `restore_ack_budget`).
 const RESTORE_ACK_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Overall budget for one token wait.
@@ -875,6 +876,397 @@ fn token_recv_deadline(recv_timeout: std::time::Duration, prefill: bool) -> std:
     recv_timeout
         .saturating_mul(factor)
         .min(TOKEN_RECV_DEADLINE_CEILING.saturating_mul(factor))
+}
+
+/// The link rate the RESTORE ack budget assumes: a slow 1 MiB/s (the rig measured ~2.8 MB/s).
+#[cfg(feature = "kv_coord")]
+const RESTORE_FLOOR_LINK_BYTES_PER_SEC: u64 = 1 << 20;
+
+/// Budget for one RESTORE exchange, counted from before the frame is sent. `restore_exchange`
+/// extends it when the send leaves less than `floor` of it for the ack wait.
+///
+/// A cross-chain RESTORE carries the tail's KV slice inline (~97 MB for a ~1,500-token Llama-8B
+/// prompt). Once that frame is on the wire the tail cannot read anything else until it has the
+/// whole frame, so giving up early never makes the turn faster: the cold prefill queues behind the
+/// same bytes. So the budget is `floor` ([`RESTORE_ACK_TIMEOUT`] in production) plus the frame's
+/// transfer time at a slow 1 MiB/s link (+1 s per MiB), capped at what a cold prefill reply may
+/// take (`token_recv_deadline(recv_timeout, true)`, 600 s at the default 60 s), and never below
+/// `floor`.
+///
+/// Pure, for testing.
+#[cfg(feature = "kv_coord")]
+fn restore_ack_budget(frame_bytes: usize, floor: Duration, recv_timeout: Duration) -> Duration {
+    let transfer_ms = (frame_bytes as u64).saturating_mul(1000) / RESTORE_FLOOR_LINK_BYTES_PER_SEC;
+    floor
+        .saturating_add(Duration::from_millis(transfer_ms))
+        .min(token_recv_deadline(recv_timeout, true))
+        .max(floor)
+}
+
+// -------- warm-or-cold choice for a carried RESTORE --------
+//
+// A cross-chain warm resume ships the downstream rank's KV slice inline in the RESTORE frame. On a
+// fast link that wins easily; on a slow relayed link the transfer can take longer than simply
+// re-prefilling the prefix cold (measured: a ~97 MB slice took ~35 s at ~2.8 MB/s, while the whole
+// cold prefill took ~5.5 s). So the head measures both sides and skips the warm resume when the
+// transfer is estimated to cost more than re-prefilling the matched prefix.
+
+/// Weight of the newest sample in the head's smoothed link rate and cold prefill cost: an EWMA with
+/// α = 0.5, so the estimate follows a changed link within a few turns but one outlier only moves it
+/// halfway.
+#[cfg(feature = "kv_coord")]
+const WARM_COST_EWMA_ALPHA: f64 = 0.5;
+
+/// RESTORE frames smaller than this are latency-dominated, so their bytes ÷ time says little about
+/// the link's throughput: they are not recorded.
+#[cfg(feature = "kv_coord")]
+const LINK_RATE_MIN_FRAME_BYTES: usize = 1 << 20;
+
+/// Cold prefills of fewer prompt tokens are dominated by fixed per-turn overhead, so their
+/// ms-per-token over-states the marginal cost: they are not recorded.
+#[cfg(feature = "kv_coord")]
+const COLD_COST_MIN_PROMPT_TOKENS: usize = 64;
+
+/// The driver is rank 0 by construction (rank > 0 runs the worker engine), so the RESTORE it sends,
+/// and the downstream slice it carries, always address rank 1.
+#[cfg(feature = "kv_coord")]
+const HEAD_DOWN_RANK: u16 = 1;
+
+/// A link-rate reading older than this counts as unmeasured, so the next carried RESTORE goes warm
+/// (`warm_unmeasured`) and measures the link again. Without it a reading that chose cold would be
+/// permanent: a cold turn sends no carried RESTORE, so nothing would ever re-measure the link. One
+/// bad reading (a timed-out ack wait, see `timed_restore_exchange`) or a link that has since got
+/// faster then costs at most one slow warm move per 10 minutes per chain.
+#[cfg(feature = "kv_coord")]
+const LINK_RATE_MAX_AGE: Duration = Duration::from_secs(600);
+
+/// An exponentially weighted moving average (α = [`WARM_COST_EWMA_ALPHA`]). Empty until the first
+/// sample, which sets the value outright; each later sample moves it halfway towards itself.
+#[cfg(feature = "kv_coord")]
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+struct Ewma(Option<f64>);
+
+#[cfg(feature = "kv_coord")]
+impl Ewma {
+    /// Blend in `sample`. A non-finite or non-positive sample is ignored: neither a rate nor a
+    /// per-token cost can be zero, and one bad sample must not poison the estimate.
+    /// Returns whether the sample was taken.
+    fn update(&mut self, sample: f64) -> bool {
+        if !sample.is_finite() || sample <= 0.0 {
+            return false;
+        }
+        self.0 = Some(match self.0 {
+            None => sample,
+            Some(v) => v + WARM_COST_EWMA_ALPHA * (sample - v),
+        });
+        true
+    }
+
+    fn value(&self) -> Option<f64> {
+        self.0
+    }
+}
+
+/// The head's smoothed downstream link rate in bytes/s and when it was last updated. A reading
+/// older than [`LINK_RATE_MAX_AGE`] counts as unmeasured, and the next sample after that starts a
+/// new average rather than blending with the stale one.
+#[cfg(feature = "kv_coord")]
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+struct LinkReading {
+    rate: Ewma,
+    updated_at: Option<std::time::Instant>,
+}
+
+#[cfg(feature = "kv_coord")]
+impl LinkReading {
+    fn record(&mut self, sample: f64, now: std::time::Instant) {
+        if self.fresh(now).is_none() {
+            self.rate = Ewma::default();
+        }
+        if self.rate.update(sample) {
+            self.updated_at = Some(now);
+        }
+    }
+
+    /// The rate, unless it is unmeasured or older than [`LINK_RATE_MAX_AGE`] at `now`.
+    fn fresh(&self, now: std::time::Instant) -> Option<f64> {
+        let at = self.updated_at?;
+        if now.saturating_duration_since(at) > LINK_RATE_MAX_AGE {
+            return None;
+        }
+        self.rate.value()
+    }
+}
+
+/// The head's [`LinkReading`], written by [`timed_restore_exchange`]. A std mutex (never held
+/// across an await) because the exchange runs inside `block_on(&self)`.
+#[cfg(feature = "kv_coord")]
+type LinkRate = std::sync::Mutex<LinkReading>;
+
+/// The head's smoothed cold prefill cost (ms per prompt token) and the smoothed prompt length of
+/// the samples behind it. Per-token cost is not flat in prompt length, so the estimate is only
+/// applied to a prefix of comparable length: within [half, double] the averaged prompt length.
+/// Both are EWMAs with the same α, updated together in `record`, so the length stays paired with
+/// the cost it describes. Averaging the length (rather than keeping the latest one) stops a single
+/// short cold turn from another conversation from switching the estimate off for long prefixes;
+/// it takes a run of them. Outside the window the head stays warm, as before this choice existed.
+#[cfg(feature = "kv_coord")]
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+struct ColdCost {
+    ms_per_token: Ewma,
+    prompt_tokens: Ewma,
+}
+
+#[cfg(feature = "kv_coord")]
+impl ColdCost {
+    fn record(&mut self, ms_per_token: f64, prompt_tokens: usize) {
+        // A zero length is never recorded (`cold_cost_sample` needs a long prompt); checked here
+        // too so the cost is never blended without its length.
+        if prompt_tokens > 0 && self.ms_per_token.update(ms_per_token) {
+            self.prompt_tokens.update(prompt_tokens as f64);
+        }
+    }
+
+    /// The per-token cost, if the averaged prompt length is within
+    /// [`prefix_tokens`/2, 2·`prefix_tokens`].
+    fn for_prefix(&self, prefix_tokens: usize) -> Option<f64> {
+        let n = self.prompt_tokens.value()?;
+        let len = prefix_tokens as f64;
+        (2.0 * n >= len && n <= 2.0 * len)
+            .then_some(())
+            .and(self.ms_per_token.value())
+    }
+}
+
+/// One link-rate sample (bytes/s) from a RESTORE frame of `frame_bytes` whose ack came back (or
+/// whose ack wait ran out) `elapsed` after the send began. `None` for a frame under
+/// [`LINK_RATE_MIN_FRAME_BYTES`] or a zero `elapsed`.
+///
+/// Pure, for testing.
+#[cfg(feature = "kv_coord")]
+fn link_rate_sample(frame_bytes: usize, elapsed: Duration) -> Option<f64> {
+    let secs = elapsed.as_secs_f64();
+    (frame_bytes >= LINK_RATE_MIN_FRAME_BYTES && secs > 0.0).then(|| frame_bytes as f64 / secs)
+}
+
+/// One cold-prefill cost sample (ms per prompt token) from a finished turn. `None` unless the turn
+/// was fully cold (`warm_prefix == 0`) with at least [`COLD_COST_MIN_PROMPT_TOKENS`] prompt tokens,
+/// and started with no control ack still owed: a late ack means the downstream was still working
+/// through an earlier frame (e.g. a big RESTORE), which inflates this turn's prefill time.
+///
+/// Pure, for testing.
+#[cfg(feature = "kv_coord")]
+fn cold_cost_sample(
+    warm_prefix: usize,
+    prompt_tokens: usize,
+    prefill: Duration,
+    acks_owed_at_start: bool,
+) -> Option<f64> {
+    (warm_prefix == 0 && prompt_tokens >= COLD_COST_MIN_PROMPT_TOKENS && !acks_owed_at_start)
+        .then(|| prefill.as_secs_f64() * 1000.0 / prompt_tokens as f64)
+}
+
+/// What the head does with a turn whose RESTORE would carry a downstream slice.
+#[cfg(feature = "kv_coord")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WarmChoice {
+    /// Both sides measured and the transfer is estimated no slower than a cold reprefill.
+    Warm,
+    /// Both sides measured and the transfer is estimated slower: skip the warm resume.
+    Cold,
+    /// The link rate or the cold cost is not measured (or stale, or from a prompt of another
+    /// length): warm, as before this choice existed.
+    WarmUnmeasured,
+    /// Plane mode is in effect for the turn: no choice is made, warm as before (logged only).
+    WarmPlane,
+}
+
+#[cfg(feature = "kv_coord")]
+impl WarmChoice {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Warm => "warm",
+            Self::Cold => "cold",
+            Self::WarmUnmeasured => "warm_unmeasured",
+            Self::WarmPlane => "warm_plane",
+        }
+    }
+}
+
+/// The head's estimate for one carried RESTORE; the `_ms` fields are 0 when unmeasured.
+#[cfg(feature = "kv_coord")]
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct WarmEstimate {
+    choice: WarmChoice,
+    transfer_est_ms: u64,
+    cold_est_ms: u64,
+}
+
+/// Choose warm or cold for a RESTORE carrying `carried_bytes` to warm `prefix_tokens` tokens.
+/// Cold only when both measurements exist and shipping the bytes at `link_bytes_per_s` is estimated
+/// to take longer than re-prefilling the prefix at `cold_ms_per_token`.
+///
+/// Pure, for testing.
+#[cfg(feature = "kv_coord")]
+fn choose_warm_or_cold(
+    carried_bytes: usize,
+    link_bytes_per_s: Option<f64>,
+    cold_ms_per_token: Option<f64>,
+    prefix_tokens: usize,
+) -> WarmEstimate {
+    let transfer_ms = link_bytes_per_s
+        .filter(|r| r.is_finite() && *r > 0.0)
+        .map(|r| carried_bytes as f64 * 1000.0 / r);
+    let cold_ms = cold_ms_per_token
+        .filter(|c| c.is_finite() && *c > 0.0)
+        .map(|c| c * prefix_tokens as f64);
+    let choice = match (transfer_ms, cold_ms) {
+        (Some(t), Some(c)) if t > c => WarmChoice::Cold,
+        (Some(_), Some(_)) => WarmChoice::Warm,
+        _ => WarmChoice::WarmUnmeasured,
+    };
+    WarmEstimate {
+        choice,
+        transfer_est_ms: transfer_ms.unwrap_or(0.0).round() as u64,
+        cold_est_ms: cold_ms.unwrap_or(0.0).round() as u64,
+    }
+}
+
+/// The head's warm-or-cold step for one turn, before any state is applied: peek the downstream
+/// slice this turn's RESTORE would carry, choose (see [`choose_warm_or_cold`]) and log
+/// `ov_warm_choice`. On a cold choice the turn's stashed slice(s) are dropped, so no orphan is left
+/// to satisfy a later RESTORE's single-slot fallback. `None` (and no log) when no slice would be
+/// carried: the same-chain path sends a bare RESTORE, with no big transfer to weigh. In plane mode
+/// (`plane_turn`) nothing is decided: the choice is logged as `warm_plane` and nothing is dropped.
+#[cfg(feature = "kv_coord")]
+fn decide_carried_restore(
+    kv: &mut crate::kv_coordination::OvKvCache,
+    epoch: u64,
+    prefix_tokens: usize,
+    plane_turn: bool,
+    link: &LinkReading,
+    cold: &ColdCost,
+    now: std::time::Instant,
+) -> Option<WarmEstimate> {
+    let carried_bytes = kv.peek_downstream_len(epoch, HEAD_DOWN_RANK)?;
+    let link_bytes_per_s = link.fresh(now);
+    let mut est = choose_warm_or_cold(
+        carried_bytes,
+        link_bytes_per_s,
+        cold.for_prefix(prefix_tokens),
+        prefix_tokens,
+    );
+    if plane_turn {
+        est.choice = WarmChoice::WarmPlane;
+    }
+    info!(
+        carried_bytes,
+        link_bytes_per_s = link_bytes_per_s.unwrap_or(0.0).round() as u64,
+        transfer_est_ms = est.transfer_est_ms,
+        cold_est_ms = est.cold_est_ms,
+        prefix_tokens,
+        choice = est.choice.as_str(),
+        "ov_warm_choice"
+    );
+    if est.choice == WarmChoice::Cold {
+        kv.discard_downstream_for_restore(epoch, HEAD_DOWN_RANK);
+    }
+    Some(est)
+}
+
+/// Whether `t` is a CAPTURE/RESTORE/ABORT ack: I8 (no token or hidden frame is) with an ack opcode.
+#[cfg(feature = "kv_coord")]
+fn is_control_ack(t: &WireTensor) -> bool {
+    t.dtype == WireDType::I8
+        && matches!(
+            t.data.first(),
+            Some(&(OPCODE_CAPTURE_ACK | OPCODE_RESTORE_ACK | OPCODE_ABORT_ACK))
+        )
+}
+
+/// Without `kv_coord` the head sends no control frames, so no ack is ever owed.
+#[cfg(not(feature = "kv_coord"))]
+fn is_control_ack(_: &WireTensor) -> bool {
+    false
+}
+
+/// Control acks the downstream link still owes, by ack opcode, oldest first.
+///
+/// Each CAPTURE/RESTORE/ABORT ack wait that times out (or reads a frame that is not its ack)
+/// pushes the opcode of the ack it was waiting for. The downstream answers in order, so owed acks
+/// arrive in the order their waits gave up. Tracking the opcode, not just a count, matters because
+/// a tail can fail a control frame WITHOUT acking it (a bad body, or an older build meeting
+/// CAPTURE_V2): a bare count would then make the next exchange skip its own real ack as "late".
+/// A std mutex, never held across an await.
+type OwedAcks = std::sync::Mutex<std::collections::VecDeque<u8>>;
+
+/// At most this many owed acks are remembered. On a full queue the NEW ack is not tracked (and is
+/// warned about): the front is the ack that arrives first, so dropping it would make that ack
+/// abandon the rest. The untracked ack then arrives as a stray: a token read fails on it with its
+/// loud decode error, an exchange waiting for a different ack reports it through
+/// `owe_unanswered_ack`, and an exchange waiting for the same ack takes it as its own reply.
+#[cfg(feature = "kv_coord")]
+const OWED_ACKS_CAP: usize = 8;
+
+fn lock_owed(owed: &OwedAcks) -> std::sync::MutexGuard<'_, std::collections::VecDeque<u8>> {
+    owed.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Record that the ack `opcode` is still on its way (its wait gave up before it arrived).
+#[cfg(feature = "kv_coord")]
+fn owe_control_ack(owed: &OwedAcks, opcode: u8) {
+    let mut q = lock_owed(owed);
+    if q.len() >= OWED_ACKS_CAP {
+        warn!(
+            event = "ov_owed_ctrl_ack_overflow",
+            opcode,
+            cap = OWED_ACKS_CAP,
+            "too many owed control acks; this one is not tracked"
+        );
+        return;
+    }
+    q.push_back(opcode);
+}
+
+/// Nothing can still be owed once the downstream has answered a later request (it answers in
+/// order), so the queue is cleared.
+fn clear_owed_acks(owed: &OwedAcks) {
+    lock_owed(owed).clear();
+}
+
+/// Skip a control ack the link still owes when it arrives on a later read.
+///
+/// For a control-ack frame with opcode `op`, the owed queue is walked from the front: an `op`
+/// equal to the front is that late ack (popped, frame skipped); a different front is an ack that
+/// will never come (the tail failed that frame without acking), so it is popped as abandoned and
+/// `op` is tested against the next one. With nothing (left) owed the frame is NOT skipped: an ack
+/// wait returns it as its own reply, and a token read hits the decode error, so it stays loud.
+fn skip_late_control_ack(t: &WireTensor, owed: &OwedAcks, reader: &str) -> bool {
+    if !is_control_ack(t) {
+        return false;
+    }
+    let op = t.data[0];
+    let mut q = lock_owed(owed);
+    while let Some(front) = q.pop_front() {
+        if front == op {
+            info!(
+                event = "ov_late_ctrl_ack_skipped",
+                opcode = op,
+                owed = q.len(),
+                reader,
+                "skipped a late control ack whose wait had timed out"
+            );
+            return true;
+        }
+        warn!(
+            event = "ov_owed_ctrl_ack_abandoned",
+            opcode = front,
+            got = op,
+            reader,
+            "an owed control ack never came (the downstream failed that frame without acking)"
+        );
+    }
+    false
 }
 
 /// Consecutive token-wait timeouts after which a RELAY rank gives up on its
@@ -979,10 +1371,16 @@ fn token_wait_timeout_error(
 /// each `recv_token` gets the REMAINING budget, and the deadline elapsing (or a
 /// bounded frame-start timeout) returns the Err so the engine lock releases for a
 /// retry (#40 self-heal). Returns the token whose echoed seq matches `awaiting_seq`.
+///
+/// `owed` holds the control acks (CAPTURE/RESTORE/ABORT) whose wait gave up on this link. The
+/// downstream answers in order, so such an ack arrives ahead of this token and is skipped (it is
+/// not a stale token, so it does not count as a discard; see `skip_late_control_ack`). Once the
+/// matching token arrives nothing more can be owed, so `owed` is cleared.
 async fn recv_token_seq_checked(
     downstream: &Arc<tokio::sync::Mutex<ActivationClient>>,
     awaiting_seq: u32,
     prefill: bool,
+    owed: &OwedAcks,
 ) -> Result<i32, TokenWaitFailure> {
     let budget = token_recv_deadline(cascadia_transport::recv_timeout(), prefill);
     let deadline_at = std::time::Instant::now() + budget;
@@ -1030,6 +1428,9 @@ async fn recv_token_seq_checked(
                 other => TokenWaitFailure::Other(EngineError::Backend(other.to_string())),
             }
         })?;
+        if skip_late_control_ack(&tensor, owed, "token_wait") {
+            continue;
+        }
         let (token, echo_seq) = decode_token_with_seq(&tensor).map_err(TokenWaitFailure::Other)?;
         if echo_seq != awaiting_seq {
             // First discard only: one line says the guard fired and names the
@@ -1056,6 +1457,8 @@ async fn recv_token_seq_checked(
                 "downstream token arrived after discarding stale orphans"
             );
         }
+        // An ack still owed behind this reply never comes: the downstream answers in order.
+        clear_owed_acks(owed);
         // A NACK for THIS generation: the downstream consumed our activation
         // group and then failed. The batch is lost, the link is not — so this
         // is `BatchAborted`, which `is_connection_fatal` answers false to
@@ -1442,6 +1845,11 @@ struct ActiveTask {
     /// and including the first generated token). TTFT proxy for the task-done
     /// log; also splits decode tok/s out of the blended rate.
     t_prefill: std::time::Duration,
+    /// Whether a control ack was still owed on the downstream link when this task became active:
+    /// the downstream was then still busy with an earlier frame, so this turn's prefill time is
+    /// not a clean cold-cost sample.
+    #[cfg(feature = "kv_coord")]
+    acks_owed_at_start: bool,
 }
 
 pub struct OvRuntimeEngine {
@@ -1516,6 +1924,10 @@ pub struct OvRuntimeEngine {
     /// link. Reset by any answer at all (a token, a NACK, even a malformed
     /// frame). Drives `escalate_if_downstream_is_gone`.
     consecutive_token_timeouts: u32,
+    /// Control acks the downstream link still owes: each CAPTURE/RESTORE/ABORT ack wait that
+    /// timed out leaves one ack in flight, and the next read on the link skips it when it arrives
+    /// late. See `skip_late_control_ack`.
+    control_acks_owed: OwedAcks,
     /// Issue-34 Option C: opaque KV blob cache + NEGOTIATE/GET offers for the coordination plane.
     #[cfg(feature = "kv_coord")]
     kv: crate::kv_coordination::OvKvCache,
@@ -1537,6 +1949,14 @@ pub struct OvRuntimeEngine {
     /// in both modes, so this only labels the mode in the warm-resume logs the cert greps.
     #[cfg(feature = "kv_coord")]
     plane_restore: bool,
+    /// Head: smoothed downstream link rate (bytes/s), measured by RESTORE frames that carried a
+    /// slice of at least `LINK_RATE_MIN_FRAME_BYTES`. One side of the warm-or-cold choice.
+    #[cfg(feature = "kv_coord")]
+    restore_link_rate: LinkRate,
+    /// Head: smoothed cold prefill cost (ms per prompt token), measured by fully cold turns of at
+    /// least `COLD_COST_MIN_PROMPT_TOKENS` tokens. The other side of the warm-or-cold choice.
+    #[cfg(feature = "kv_coord")]
+    cold_prefill_cost: ColdCost,
 }
 
 impl OvRuntimeEngine {
@@ -2004,7 +2424,8 @@ impl OvRuntimeEngine {
         // Unlike the idle-between-requests wait in `recv_hidden_from_upstream`,
         // this one has a real deadline: an active generation owes a token.
         let awaiting = self.awaiting_token_seq;
-        let outcome = self.block_on(recv_token_seq_checked(&downstream, awaiting, prefill));
+        let owed = &self.control_acks_owed;
+        let outcome = self.block_on(recv_token_seq_checked(&downstream, awaiting, prefill, owed));
         // Only SILENCE moves the escalation streak. A token, a downstream NACK
         // and a malformed frame all reset it — see `next_timeout_streak`.
         let timed_out = matches!(outcome, Err(TokenWaitFailure::TimedOut(_)));
@@ -2157,66 +2578,74 @@ impl OvRuntimeEngine {
                 if let Some((blob, len, plane_pulled)) =
                     self.kv.take_warm(&task.tenant, &prompt_i32)
                 {
-                    match self.runtime.set_state_blob(&blob) {
-                        Ok(()) => {
-                            // Multi-stage: RESTORE the whole downstream chain too (all-or-nothing).
-                            // Any rank short ⇒ ABORT everyone + cold (never a partial/corrupt warm).
-                            // Dropping the frame skipped the SAME-CHAIN restore too (where no plane pull
-                            // ever armed the downstream ranks), leaving head-warm/tail-cold with no
-                            // verdict and no fallback; it also starved the downstream `peer_epoch`.
-                            let multi = self.downstream.is_some() && !self.spec.is_last_stage;
-                            // Effective mode for THIS turn, not the process — what a cert should read.
-                            let plane_turn = self.plane_restore && plane_pulled;
-                            // Raw bit alongside: the AND is identically false in chain mode, which
-                            // hides whether this blob was pulled cross-chain or captured locally.
-                            info!(
-                                plane_restore = plane_turn,
-                                plane_pulled, "ov_step_first_warm_mode"
-                            );
-                            let chain_ok = !multi || {
-                                let epoch = crate::kv_coordination::synth_epoch(&prompt_i32[..len]);
-                                // Binding in BOTH modes: a plane rank now arms in-band, inside its own
-                                // `OPCODE_RESTORE` handler, so a `false` here means it really is cold.
-                                // The old `chain_verdict` override existed for the out-of-band arm and
-                                // would now mask exactly that.
-                                let ok = matches!(self.send_restore_downstream(epoch), Ok(true));
-                                if !ok {
-                                    if let Err(e) = self.send_abort_downstream() {
-                                        error!(error = %e,
+                    // Multi-stage: RESTORE the whole downstream chain too (all-or-nothing).
+                    // Any rank short ⇒ ABORT everyone + cold (never a partial/corrupt warm).
+                    // Dropping the frame skipped the SAME-CHAIN restore too (where no plane pull
+                    // ever armed the downstream ranks), leaving head-warm/tail-cold with no
+                    // verdict and no fallback; it also starved the downstream `peer_epoch`.
+                    let multi = self.downstream.is_some() && !self.spec.is_last_stage;
+                    // Effective mode for THIS turn, not the process — what a cert should read.
+                    let plane_turn = self.plane_restore && plane_pulled;
+                    // A RESTORE carrying the downstream slice may cost more on a slow link than a
+                    // cold reprefill of the prefix: then skip the warm resume before touching state.
+                    let epoch = crate::kv_coordination::synth_epoch(&prompt_i32[..len]);
+                    let skip_warm = multi && self.skip_carried_warm_restore(epoch, len, plane_turn);
+                    if !skip_warm {
+                        match self.runtime.set_state_blob(&blob) {
+                            Ok(()) => {
+                                // Raw bit alongside: the AND is identically false in chain mode, which
+                                // hides whether this blob was pulled cross-chain or captured locally.
+                                info!(
+                                    plane_restore = plane_turn,
+                                    plane_pulled, "ov_step_first_warm_mode"
+                                );
+                                let chain_ok = !multi || {
+                                    // Binding in BOTH modes: a plane rank now arms in-band, inside its own
+                                    // `OPCODE_RESTORE` handler, so a `false` here means it really is cold.
+                                    // The old `chain_verdict` override existed for the out-of-band arm and
+                                    // would now mask exactly that.
+                                    let ok =
+                                        matches!(self.send_restore_downstream(epoch), Ok(true));
+                                    if !ok {
+                                        if let Err(e) = self.send_abort_downstream() {
+                                            error!(error = %e,
                                             "ov-runtime: ABORT after failed chain restore failed; \
                                              downstream ranks may stay armed warm");
+                                        }
                                     }
+                                    ok
+                                };
+                                if chain_ok {
+                                    // Real KV depth, not the token count (off-by-one — see kv_seq_from_blob).
+                                    warm_prefix = crate::kv_coordination::kv_seq_from_blob(&blob)
+                                        .map(|s| s.min(len))
+                                        .unwrap_or(len);
+                                    // Probe A on the HEAD. Every probe so far looked only at the tail; in
+                                    // plane mode the head self-pulls (possibly from a different store than
+                                    // chain mode negotiates against), so if the head's digest differs
+                                    // between modes the defect is one rank up from where we have been
+                                    // looking.
+                                    info!(
+                                        warm_prefix,
+                                        matched = len,
+                                        blob_digest = crate::kv_coordination::byte_digest(&blob),
+                                        blob_len = blob.len(),
+                                        plane = plane_turn,
+                                        plane_pulled,
+                                        "ov-runtime warm-resumed from KV blob"
+                                    );
+                                } else {
+                                    // The blob WAS applied — reset_state cannot un-apply it.
+                                    self.scrub_after_set_state("head chain-restore incomplete");
+                                    warn!(
+                                        "ov-runtime: pipeline restore incomplete; cold reprefill"
+                                    );
                                 }
-                                ok
-                            };
-                            if chain_ok {
-                                // Real KV depth, not the token count (off-by-one — see kv_seq_from_blob).
-                                warm_prefix = crate::kv_coordination::kv_seq_from_blob(&blob)
-                                    .map(|s| s.min(len))
-                                    .unwrap_or(len);
-                                // Probe A on the HEAD. Every probe so far looked only at the tail; in
-                                // plane mode the head self-pulls (possibly from a different store than
-                                // chain mode negotiates against), so if the head's digest differs
-                                // between modes the defect is one rank up from where we have been
-                                // looking.
-                                info!(
-                                    warm_prefix,
-                                    matched = len,
-                                    blob_digest = crate::kv_coordination::byte_digest(&blob),
-                                    blob_len = blob.len(),
-                                    plane = plane_turn,
-                                    plane_pulled,
-                                    "ov-runtime warm-resumed from KV blob"
-                                );
-                            } else {
-                                // The blob WAS applied — reset_state cannot un-apply it.
-                                self.scrub_after_set_state("head chain-restore incomplete");
-                                warn!("ov-runtime: pipeline restore incomplete; cold reprefill");
                             }
-                        }
-                        Err(e) => {
-                            warn!(error = %e, "set_state_blob failed; cold reprefill");
-                            self.scrub_after_set_state("head set_state failed");
+                            Err(e) => {
+                                warn!(error = %e, "set_state_blob failed; cold reprefill");
+                                self.scrub_after_set_state("head set_state failed");
+                            }
                         }
                     }
                 }
@@ -2278,6 +2707,8 @@ impl OvRuntimeEngine {
                 t_alpha_compute: std::time::Duration::ZERO,
                 t_wire: std::time::Duration::ZERO,
                 t_prefill: std::time::Duration::ZERO,
+                #[cfg(feature = "kv_coord")]
+                acks_owed_at_start: !lock_owed(&self.control_acks_owed).is_empty(),
             });
         }
 
@@ -3172,6 +3603,17 @@ impl OvRuntimeEngine {
                 other_ms,
                 "ov-runtime task done"
             );
+            // One side of the warm-or-cold choice: what a cold prefill costs per prompt token here.
+            #[cfg(feature = "kv_coord")]
+            if let Some(sample) = cold_cost_sample(
+                active.warm_prefix,
+                active.prompt_ids.len(),
+                active.t_prefill,
+                active.acks_owed_at_start,
+            ) {
+                self.cold_prefill_cost
+                    .record(sample, active.prompt_ids.len());
+            }
             if std::env::var("CASCADIA_PERF_DUMP").is_ok_and(|v| v == "1") {
                 dump_decode_profile(&self.runtime);
             }
@@ -4295,6 +4737,251 @@ const OPCODE_ABORT_ACK: u8 = 6;
 #[cfg(feature = "kv_coord")]
 const OPCODE_CAPTURE_V2: u8 = 7;
 
+/// Await a downstream control ack until `deadline_at` (`budget` is that deadline's length, for the
+/// error text). Shared by the CAPTURE, RESTORE and ABORT exchanges.
+///
+/// Reads with the transport's frame-start deadline (`recv_token`), which times out only before a
+/// frame starts, so a timeout never cuts a frame in half and the link stays aligned. A timed-out
+/// wait pushes `own_ack` (the opcode of the ack it waited for) onto `owed`; the next read on the
+/// link skips it when it arrives late. While reading, it also skips:
+/// - a control ack owed by an EARLIER timed-out exchange (the link is in order, so it comes first);
+/// - a seq-tagged token reply (NACK included) left by an earlier timed-out token wait: no control
+///   exchange is ever answered with one.
+///
+/// Anything else is returned, and the caller checks its opcode. An ack that was never owed is
+/// returned as is, so a wrong one stays a loud error.
+#[cfg(feature = "kv_coord")]
+async fn recv_control_ack(
+    g: &mut ActivationClient,
+    deadline_at: std::time::Instant,
+    budget: Duration,
+    owed: &OwedAcks,
+    own_ack: u8,
+    what: &str,
+    on_timeout: &str,
+) -> EngineResult<WireTensor> {
+    let timed_out = || {
+        owe_control_ack(owed, own_ack);
+        EngineError::Backend(format!(
+            "ov-runtime: {what} ack timed out after {budget:?} (the late ack is skipped when it \
+             arrives); {on_timeout}"
+        ))
+    };
+    let mut orphans_skipped = 0u32;
+    loop {
+        let remaining = deadline_at.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(timed_out());
+        }
+        let (t, _) = match g.recv_token(remaining).await {
+            Ok(frame) => frame,
+            Err(cascadia_transport::TransportError::FrameStartTimeout(_)) => {
+                return Err(timed_out())
+            }
+            Err(e) => {
+                // A non-fatal error leaves the link open, so this exchange's ack may still
+                // arrive: owe it. A dropped socket will never deliver it, so owe nothing.
+                if g.is_connected() {
+                    owe_control_ack(owed, own_ack);
+                }
+                return Err(EngineError::Backend(e.to_string()));
+            }
+        };
+        if skip_late_control_ack(&t, owed, what) {
+            continue;
+        }
+        if let Ok((token, echo_seq)) = decode_token_with_seq(&t) {
+            if orphans_skipped == 0 {
+                info!(
+                    event = "ov_orphan_token_skipped_in_ack_wait",
+                    token,
+                    echo_seq,
+                    what,
+                    "skipped an orphan token reply of an earlier timed-out token wait; further \
+                     ones in this wait are not logged"
+                );
+            }
+            orphans_skipped += 1;
+            continue;
+        }
+        return Ok(t);
+    }
+}
+
+/// An exchange read a frame that is not its own ack: that ack is still on its way, so it is owed.
+#[cfg(feature = "kv_coord")]
+fn owe_unanswered_ack(owed: &OwedAcks, own_ack: u8, what: &str, got: &WireTensor) {
+    warn!(
+        event = "ov_ctrl_ack_mismatch",
+        what,
+        got_dtype = ?got.dtype,
+        got_opcode = ?got.data.first().copied(),
+        "read a frame that is not this exchange's ack; its ack is now owed"
+    );
+    owe_control_ack(owed, own_ack);
+}
+
+/// The wire body of `send_capture_downstream`: send the CAPTURE frame and await its ack within
+/// `budget` (counted from before the send). A free function over the downstream link so the
+/// loopback tests can drive it; `OvRuntimeEngine` needs a compiled IR to exist at all.
+#[cfg(feature = "kv_coord")]
+async fn capture_exchange(
+    downstream: &Arc<tokio::sync::Mutex<ActivationClient>>,
+    frame: &WireTensor,
+    budget: Duration,
+    owed: &OwedAcks,
+) -> EngineResult<()> {
+    let deadline_at = std::time::Instant::now() + budget;
+    let ack = {
+        let mut g = downstream.lock().await;
+        g.send(frame)
+            .await
+            .map_err(|e| EngineError::Backend(e.to_string()))?;
+        // Bounded like the RESTORE ack: a peer that errors on the frame (e.g. an old build meeting
+        // CAPTURE_V2) never ACKs, and an unbounded wait wedges the head while it holds the
+        // downstream lock. Timing out degrades exactly as a failed capture already does — the
+        // caller warns and the turn simply isn't cached.
+        recv_control_ack(
+            &mut g,
+            deadline_at,
+            budget,
+            owed,
+            OPCODE_CAPTURE_ACK,
+            "CAPTURE",
+            "turn not cached",
+        )
+        .await?
+    };
+    if ack.dtype == WireDType::I8 && ack.data.first() == Some(&OPCODE_CAPTURE_ACK) {
+        Ok(())
+    } else {
+        owe_unanswered_ack(owed, OPCODE_CAPTURE_ACK, "CAPTURE", &ack);
+        Err(EngineError::Backend("ov-runtime: bad CAPTURE ack".into()))
+    }
+}
+
+/// The wire body of `send_restore_downstream`: send the RESTORE frame, await the ack within
+/// `budget` (counted from before the send, see `restore_ack_budget`), and read the chain verdict.
+/// The send can use up the whole budget on a slow link, so the wait after it never gets less than
+/// `floor`. A free function over the downstream link so the loopback tests can drive it.
+#[cfg(feature = "kv_coord")]
+async fn restore_exchange(
+    downstream: &Arc<tokio::sync::Mutex<ActivationClient>>,
+    frame: &WireTensor,
+    budget: Duration,
+    floor: Duration,
+    owed: &OwedAcks,
+) -> EngineResult<bool> {
+    let started = std::time::Instant::now();
+    let ack = {
+        let mut g = downstream.lock().await;
+        g.send(frame)
+            .await
+            .map_err(|e| EngineError::Backend(e.to_string()))?;
+        let budget = budget.max(started.elapsed() + floor);
+        info!(
+            frame_bytes = frame.data.len(),
+            budget_s = budget.as_secs_f64(),
+            send_ms = started.elapsed().as_millis() as u64,
+            "ov_restore_sent"
+        );
+        recv_control_ack(
+            &mut g,
+            started + budget,
+            budget,
+            owed,
+            OPCODE_RESTORE_ACK,
+            "RESTORE",
+            "cold reprefill",
+        )
+        .await?
+    };
+    if ack.dtype == WireDType::I8 && ack.data.first() == Some(&OPCODE_RESTORE_ACK) {
+        Ok(ack.data.get(1) == Some(&1))
+    } else {
+        owe_unanswered_ack(owed, OPCODE_RESTORE_ACK, "RESTORE", &ack);
+        Err(EngineError::Backend("ov-runtime: bad RESTORE ack".into()))
+    }
+}
+
+/// [`restore_exchange`] with the frame's [`restore_ack_budget`], timed: a frame of at least
+/// [`LINK_RATE_MIN_FRAME_BYTES`] records a link-rate sample (frame bytes ÷ time from before the
+/// send to the ack) into `link_rate`. The time covers the downstream's read and apply as well as
+/// the wire, which is what a warm move costs.
+///
+/// A timed-out ack wait records bytes ÷ elapsed too, so that a very slow link learns to go cold.
+/// While the budget is under its cap, that sample is below 1 MiB/s whatever the link's speed
+/// (elapsed ≥ the budget, which allows 1 s per MiB on top of a fixed floor), so a single stall
+/// on a fast link with a slow tail can also push the reading towards cold. [`LINK_RATE_MAX_AGE`]
+/// bounds that: the reading expires and the next carried move re-measures. Any other failure
+/// (send error, broken link, a frame that is not the ack) records nothing, since its time says
+/// nothing about throughput.
+#[cfg(feature = "kv_coord")]
+async fn timed_restore_exchange(
+    downstream: &Arc<tokio::sync::Mutex<ActivationClient>>,
+    frame: &WireTensor,
+    floor: Duration,
+    recv_timeout: Duration,
+    owed: &OwedAcks,
+    link_rate: &LinkRate,
+) -> EngineResult<bool> {
+    let budget = restore_ack_budget(frame.data.len(), floor, recv_timeout);
+    let started = std::time::Instant::now();
+    let res = restore_exchange(downstream, frame, budget, floor, owed).await;
+    let elapsed = started.elapsed();
+    let timed_out = matches!(&res, Err(e) if e.to_string().contains("RESTORE ack timed out"));
+    if res.is_ok() || timed_out {
+        if let Some(sample) = link_rate_sample(frame.data.len(), elapsed) {
+            let now = std::time::Instant::now();
+            let mut g = link_rate.lock().unwrap_or_else(|e| e.into_inner());
+            g.record(sample, now);
+            info!(
+                frame_bytes = frame.data.len(),
+                elapsed_ms = elapsed.as_millis() as u64,
+                timed_out,
+                sample_bytes_per_s = sample.round() as u64,
+                link_bytes_per_s = g.fresh(now).unwrap_or(0.0).round() as u64,
+                "ov_restore_link_rate"
+            );
+        }
+    }
+    res
+}
+
+/// The wire body of `send_abort_downstream`: send ABORT, await the ack best-effort within `budget`
+/// (counted from before the send). A timed-out ack, or a frame that is not the ABORT ack, still
+/// leaves the ABORT ack owed.
+#[cfg(feature = "kv_coord")]
+async fn abort_exchange(
+    downstream: &Arc<tokio::sync::Mutex<ActivationClient>>,
+    budget: Duration,
+    owed: &OwedAcks,
+) -> EngineResult<()> {
+    let deadline_at = std::time::Instant::now() + budget;
+    let t = WireTensor::new(WireDType::I8, [1, 1, 1], vec![OPCODE_ABORT]);
+    let mut g = downstream.lock().await;
+    g.send(&t)
+        .await
+        .map_err(|e| EngineError::Backend(e.to_string()))?;
+    // Best-effort ack, bounded: a silent downstream must not wedge the abort path.
+    if let Ok(ack) = recv_control_ack(
+        &mut g,
+        deadline_at,
+        budget,
+        owed,
+        OPCODE_ABORT_ACK,
+        "ABORT",
+        "best-effort",
+    )
+    .await
+    {
+        if !(ack.dtype == WireDType::I8 && ack.data.first() == Some(&OPCODE_ABORT_ACK)) {
+            owe_unanswered_ack(owed, OPCODE_ABORT_ACK, "ABORT", &ack);
+        }
+    }
+    Ok(())
+}
+
 #[cfg(feature = "kv_coord")]
 impl OvRuntimeEngine {
     /// True once this rank holds OV state worth coordinating (stateful, post-load).
@@ -4328,28 +5015,12 @@ impl OvRuntimeEngine {
             ));
         }
         let t = WireTensor::new(WireDType::I8, [1, 1, data.len() as u32], data);
-        let ack = self.block_on(async move {
-            let mut g = downstream.lock().await;
-            g.send(&t)
-                .await
-                .map_err(|e| EngineError::Backend(e.to_string()))?;
-            // Bounded like the RESTORE ack: a peer that errors on the frame (e.g. an old build
-            // meeting CAPTURE_V2) never ACKs, and an unbounded wait wedges the head while it holds
-            // the downstream lock. Timing out degrades exactly as a failed capture already does —
-            // the caller warns and the turn simply isn't cached.
-            match tokio::time::timeout(RESTORE_ACK_TIMEOUT, g.recv()).await {
-                Ok(Ok((ack, _))) => Ok(ack),
-                Ok(Err(e)) => Err(EngineError::Backend(e.to_string())),
-                Err(_) => Err(EngineError::Backend(
-                    "ov-runtime: CAPTURE ack timed out; turn not cached".into(),
-                )),
-            }
-        })?;
-        if ack.dtype == WireDType::I8 && ack.data.first() == Some(&OPCODE_CAPTURE_ACK) {
-            Ok(())
-        } else {
-            Err(EngineError::Backend("ov-runtime: bad CAPTURE ack".into()))
-        }
+        self.block_on(capture_exchange(
+            &downstream,
+            &t,
+            RESTORE_ACK_TIMEOUT,
+            &self.control_acks_owed,
+        ))
     }
 
     /// Worker → upstream: ACK a control frame (`payload` carries e.g. the RESTORE verdict).
@@ -4389,7 +5060,7 @@ impl OvRuntimeEngine {
         // (3+-stage needs per-(epoch,rank) keying — follow-up).
         // This engine is the DRIVER, which is rank 0 by construction (rank>0 runs the worker engine),
         // so the RESTORE it sends always addresses rank 1.
-        let down_rank: u16 = 1;
+        let down_rank = HEAD_DOWN_RANK;
         let carried = self.kv.take_downstream(epoch, down_rank).or_else(|| {
             let n = self.kv.downstream_len();
             let single = self.kv.take_downstream_single(down_rank);
@@ -4406,24 +5077,43 @@ impl OvRuntimeEngine {
             data.extend_from_slice(&blob);
         }
         let t = WireTensor::new(WireDType::I8, [1, 1, data.len() as u32], data);
-        let ack = self.block_on(async move {
-            let mut g = downstream.lock().await;
-            g.send(&t)
-                .await
-                .map_err(|e| EngineError::Backend(e.to_string()))?;
-            match tokio::time::timeout(RESTORE_ACK_TIMEOUT, g.recv()).await {
-                Ok(Ok((ack, _))) => Ok(ack),
-                Ok(Err(e)) => Err(EngineError::Backend(e.to_string())),
-                Err(_) => Err(EngineError::Backend(
-                    "ov-runtime: RESTORE ack timed out; cold reprefill".into(),
-                )),
-            }
-        })?;
-        if ack.dtype == WireDType::I8 && ack.data.first() == Some(&OPCODE_RESTORE_ACK) {
-            Ok(ack.data.get(1) == Some(&1))
-        } else {
-            Err(EngineError::Backend("ov-runtime: bad RESTORE ack".into()))
-        }
+        self.block_on(timed_restore_exchange(
+            &downstream,
+            &t,
+            RESTORE_ACK_TIMEOUT,
+            cascadia_transport::recv_timeout(),
+            &self.control_acks_owed,
+            &self.restore_link_rate,
+        ))
+    }
+
+    /// Head, multi-stage: whether to skip this turn's warm resume because its RESTORE would carry a
+    /// downstream slice that is estimated to take longer to ship than re-prefilling the
+    /// `prefix_tokens` matched prefix cold (see [`decide_carried_restore`], which also drops the
+    /// slice on a skip). Never skips in plane mode or without a carried slice.
+    ///
+    /// The skip sends no RESTORE and no ABORT: a downstream rank arms warm only inside its
+    /// `OPCODE_RESTORE` handler, so with no RESTORE this turn nothing below is armed by it.
+    fn skip_carried_warm_restore(
+        &mut self,
+        epoch: u64,
+        prefix_tokens: usize,
+        plane_turn: bool,
+    ) -> bool {
+        let link = *self
+            .restore_link_rate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        decide_carried_restore(
+            &mut self.kv,
+            epoch,
+            prefix_tokens,
+            plane_turn,
+            &link,
+            &self.cold_prefill_cost,
+            std::time::Instant::now(),
+        )
+        .is_some_and(|est| est.choice == WarmChoice::Cold)
     }
 
     /// Head/middle → downstream: `ABORT` (reset cold + clear warm); await ACK. Best-effort.
@@ -4432,15 +5122,11 @@ impl OvRuntimeEngine {
             .downstream
             .clone()
             .ok_or_else(|| EngineError::Backend("no downstream".into()))?;
-        let t = WireTensor::new(WireDType::I8, [1, 1, 1], vec![OPCODE_ABORT]);
-        self.block_on(async move {
-            let mut g = downstream.lock().await;
-            g.send(&t).await?;
-            // Best-effort ack, bounded: a silent downstream must not wedge the abort path.
-            let _ = tokio::time::timeout(RESTORE_ACK_TIMEOUT, g.recv()).await;
-            Ok::<_, cascadia_transport::TransportError>(())
-        })
-        .map_err(|e| EngineError::Backend(e.to_string()))
+        self.block_on(abort_exchange(
+            &downstream,
+            RESTORE_ACK_TIMEOUT,
+            &self.control_acks_owed,
+        ))
     }
 
     /// Handle an inbound I8 control tensor on a worker (called transparently inside the recv loop).
@@ -5446,6 +6132,7 @@ impl Builder for OvRuntimeBuilder {
             awaiting_token_seq: 0,
             inbound_seq: None,
             consecutive_token_timeouts: 0,
+            control_acks_owed: Default::default(),
             #[cfg(feature = "kv_coord")]
             kv: crate::kv_coordination::OvKvCache::default(),
             #[cfg(feature = "kv_coord")]
@@ -5460,6 +6147,10 @@ impl Builder for OvRuntimeBuilder {
             plane_restore: std::env::var("CASCADIA_KV_PLANE_RESTORE")
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false),
+            #[cfg(feature = "kv_coord")]
+            restore_link_rate: LinkRate::default(),
+            #[cfg(feature = "kv_coord")]
+            cold_prefill_cost: ColdCost::default(),
         }))
     }
 }
@@ -6360,10 +7051,454 @@ mod tests {
             .await
             .unwrap();
         let downstream = Arc::new(tokio::sync::Mutex::new(client));
-        let tok = recv_token_seq_checked(&downstream, awaiting, false)
+        let tok = recv_token_seq_checked(&downstream, awaiting, false, &OwedAcks::default())
             .await
             .unwrap();
         assert_eq!(tok, 42, "stale token must be skipped, correct one returned");
+    }
+
+    // -------- late RESTORE/ABORT acks (warm restore of a large KV blob) --------
+    //
+    // A cross-chain warm restore ships the tail's KV slice inline in the RESTORE frame (~97 MB
+    // for a ~1,500-token Llama-8B prompt). On a slow link the tail is still reading it when the
+    // head's ack wait runs out, so the head gives up, sends ABORT and reprefills cold — and the
+    // tail's acks then arrive late, ahead of the cold prefill's token. These drive the exact head
+    // wire sequence (`restore_exchange` → `abort_exchange` → `send_hidden_frames` →
+    // `recv_token_seq_checked`) against a fake tail on a loopback pair.
+
+    /// The fake tail: answer RESTORE only after `release` fires (the head's wait has run out),
+    /// then ABORT, then the cold prefill's `[lead][hidden]` with a token echoing its seq.
+    #[cfg(feature = "kv_coord")]
+    fn spawn_late_ack_tail(
+        mut tail: ActivationServer,
+        release: tokio::sync::oneshot::Receiver<()>,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let (restore, _) = tail.recv().await.unwrap();
+            assert_eq!(restore.data.first(), Some(&OPCODE_RESTORE));
+            release.await.unwrap();
+            let ack = WireTensor::new(WireDType::I8, [1, 1, 2], vec![OPCODE_RESTORE_ACK, 1]);
+            tail.send(&ack).await.unwrap();
+            let (abort, _) = tail.recv().await.unwrap();
+            assert_eq!(abort.data.first(), Some(&OPCODE_ABORT));
+            let ack = WireTensor::new(WireDType::I8, [1, 1, 1], vec![OPCODE_ABORT_ACK]);
+            tail.send(&ack).await.unwrap();
+            let (lead, _) = tail.recv().await.unwrap();
+            let (seq, _) = decode_wire_lead(&lead, false).unwrap();
+            let _hidden = tail.recv().await.unwrap();
+            tail.send(&encode_token_with_seq(42, seq)).await.unwrap();
+        })
+    }
+
+    #[cfg(feature = "kv_coord")]
+    fn restore_frame(epoch: u64) -> WireTensor {
+        let mut data = vec![OPCODE_RESTORE];
+        data.extend_from_slice(&epoch.to_le_bytes());
+        WireTensor::new(WireDType::I8, [1, 1, data.len() as u32], data)
+    }
+
+    #[cfg(feature = "kv_coord")]
+    fn owed_now(owed: &OwedAcks) -> Vec<u8> {
+        lock_owed(owed).iter().copied().collect()
+    }
+
+    /// The rig failure: the RESTORE ack misses the head's deadline, the ABORT wait then reads
+    /// that late RESTORE ack, and the ABORT ack is left in the stream ahead of the cold prefill's
+    /// token. The cold reprefill must still get its token.
+    #[cfg(feature = "kv_coord")]
+    #[tokio::test]
+    async fn a_late_restore_ack_does_not_desync_the_cold_reprefill() {
+        let (client, tail) = loopback().await;
+        let downstream = Arc::new(tokio::sync::Mutex::new(client));
+        let owed = OwedAcks::default();
+        let (release, released) = tokio::sync::oneshot::channel();
+        let tail = spawn_late_ack_tail(tail, released);
+
+        let err = restore_exchange(
+            &downstream,
+            &restore_frame(7),
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+            &owed,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("RESTORE ack timed out"), "{err}");
+        assert_eq!(
+            owed_now(&owed),
+            [OPCODE_RESTORE_ACK],
+            "the timed-out RESTORE ack is owed"
+        );
+        release.send(()).unwrap();
+        abort_exchange(&downstream, Duration::from_secs(5), &owed)
+            .await
+            .unwrap();
+        assert!(
+            owed_now(&owed).is_empty(),
+            "the ABORT wait skipped the late RESTORE ack"
+        );
+
+        let hid = WireTensor::new(WireDType::F16, [1, 1, 2], vec![1, 2, 3, 4]);
+        send_hidden_frames(&downstream, 3, None, hid).await.unwrap();
+        let tok = recv_token_seq_checked(&downstream, 3, true, &owed)
+            .await
+            .map_err(TokenWaitFailure::into_error)
+            .unwrap();
+        assert_eq!(tok, 42);
+        assert!(owed_now(&owed).is_empty());
+        tail.await.unwrap();
+    }
+
+    /// Both acks late: the RESTORE and the ABORT waits both run out, so both acks sit ahead of
+    /// the cold prefill's token. The cold reprefill must still get its token.
+    #[cfg(feature = "kv_coord")]
+    #[tokio::test]
+    async fn late_restore_and_abort_acks_do_not_desync_the_cold_reprefill() {
+        let (client, tail) = loopback().await;
+        let downstream = Arc::new(tokio::sync::Mutex::new(client));
+        let owed = OwedAcks::default();
+        let (release, released) = tokio::sync::oneshot::channel();
+        let tail = spawn_late_ack_tail(tail, released);
+
+        assert!(restore_exchange(
+            &downstream,
+            &restore_frame(7),
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+            &owed
+        )
+        .await
+        .is_err());
+        abort_exchange(&downstream, Duration::from_millis(50), &owed)
+            .await
+            .unwrap();
+        assert_eq!(
+            owed_now(&owed),
+            [OPCODE_RESTORE_ACK, OPCODE_ABORT_ACK],
+            "both timed-out acks are owed, in order"
+        );
+        release.send(()).unwrap();
+
+        let hid = WireTensor::new(WireDType::F16, [1, 1, 2], vec![1, 2, 3, 4]);
+        send_hidden_frames(&downstream, 3, None, hid).await.unwrap();
+        let tok = recv_token_seq_checked(&downstream, 3, true, &owed)
+            .await
+            .map_err(TokenWaitFailure::into_error)
+            .unwrap();
+        assert_eq!(tok, 42);
+        assert!(owed_now(&owed).is_empty());
+        tail.await.unwrap();
+    }
+
+    /// A control ack that was never owed is not skipped: ahead of a token it still fails the
+    /// token read loudly, exactly as before owed-ack counting.
+    #[cfg(feature = "kv_coord")]
+    #[tokio::test]
+    async fn an_unowed_control_ack_still_fails_the_token_read() {
+        let (client, mut server) = loopback().await;
+        let ack = WireTensor::new(WireDType::I8, [1, 1, 1], vec![OPCODE_ABORT_ACK]);
+        server.send(&ack).await.unwrap();
+        server.send(&encode_token_with_seq(42, 5)).await.unwrap();
+        let downstream = Arc::new(tokio::sync::Mutex::new(client));
+        let owed = OwedAcks::default();
+        let err = recv_token_seq_checked(&downstream, 5, false, &owed)
+            .await
+            .map_err(TokenWaitFailure::into_error)
+            .unwrap_err();
+        assert!(err.to_string().contains("expected an I32"), "{err}");
+        assert!(owed_now(&owed).is_empty());
+    }
+
+    /// A late CAPTURE ack: its wait times out (owed 1), and the next RESTORE's ack wait skips the
+    /// late CAPTURE ack and reads its own verdict.
+    #[cfg(feature = "kv_coord")]
+    #[tokio::test]
+    async fn a_late_capture_ack_is_skipped_by_the_next_restore() {
+        let (client, mut tail) = loopback().await;
+        let downstream = Arc::new(tokio::sync::Mutex::new(client));
+        let owed = OwedAcks::default();
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let tail = tokio::spawn(async move {
+            let (capture, _) = tail.recv().await.unwrap();
+            assert_eq!(capture.data.first(), Some(&OPCODE_CAPTURE));
+            released.await.unwrap();
+            let ack = WireTensor::new(WireDType::I8, [1, 1, 1], vec![OPCODE_CAPTURE_ACK]);
+            tail.send(&ack).await.unwrap();
+            let (restore, _) = tail.recv().await.unwrap();
+            assert_eq!(restore.data.first(), Some(&OPCODE_RESTORE));
+            let ack = WireTensor::new(WireDType::I8, [1, 1, 2], vec![OPCODE_RESTORE_ACK, 1]);
+            tail.send(&ack).await.unwrap();
+        });
+
+        let capture = WireTensor::new(WireDType::I8, [1, 1, 1], vec![OPCODE_CAPTURE]);
+        let err = capture_exchange(&downstream, &capture, Duration::from_millis(50), &owed)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("CAPTURE ack timed out"), "{err}");
+        assert_eq!(owed_now(&owed), [OPCODE_CAPTURE_ACK]);
+        release.send(()).unwrap();
+
+        let ok = restore_exchange(
+            &downstream,
+            &restore_frame(9),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            &owed,
+        )
+        .await
+        .unwrap();
+        assert!(
+            ok,
+            "the RESTORE verdict must be read past the late CAPTURE ack"
+        );
+        assert!(owed_now(&owed).is_empty());
+        tail.await.unwrap();
+    }
+
+    /// An orphan token reply (left by an earlier timed-out token wait) ahead of a RESTORE ack is
+    /// skipped, not read as a "bad RESTORE ack".
+    #[cfg(feature = "kv_coord")]
+    #[tokio::test]
+    async fn an_orphan_token_ahead_of_a_restore_ack_is_skipped() {
+        let (client, mut tail) = loopback().await;
+        let downstream = Arc::new(tokio::sync::Mutex::new(client));
+        let owed = OwedAcks::default();
+        let tail = tokio::spawn(async move {
+            let (restore, _) = tail.recv().await.unwrap();
+            assert_eq!(restore.data.first(), Some(&OPCODE_RESTORE));
+            tail.send(&encode_token_with_seq(17, 2)).await.unwrap();
+            let ack = WireTensor::new(WireDType::I8, [1, 1, 2], vec![OPCODE_RESTORE_ACK, 1]);
+            tail.send(&ack).await.unwrap();
+        });
+
+        let ok = restore_exchange(
+            &downstream,
+            &restore_frame(9),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            &owed,
+        )
+        .await
+        .unwrap();
+        assert!(ok);
+        assert!(owed_now(&owed).is_empty());
+        tail.await.unwrap();
+    }
+
+    /// A CAPTURE the tail fails WITHOUT acking (a bad body, or an older build meeting CAPTURE_V2):
+    /// the owed CAPTURE ack never comes, so the next RESTORE must read its own ack at once rather
+    /// than skip it as "late" and burn its whole budget.
+    #[cfg(feature = "kv_coord")]
+    #[tokio::test]
+    async fn a_capture_ack_that_never_comes_does_not_eat_the_next_restore_ack() {
+        let (client, mut tail) = loopback().await;
+        let downstream = Arc::new(tokio::sync::Mutex::new(client));
+        let owed = OwedAcks::default();
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let tail = tokio::spawn(async move {
+            let (capture, _) = tail.recv().await.unwrap();
+            assert_eq!(capture.data.first(), Some(&OPCODE_CAPTURE));
+            // The tail rejects the frame and sends nothing back.
+            released.await.unwrap();
+            let (restore, _) = tail.recv().await.unwrap();
+            assert_eq!(restore.data.first(), Some(&OPCODE_RESTORE));
+            let ack = WireTensor::new(WireDType::I8, [1, 1, 2], vec![OPCODE_RESTORE_ACK, 1]);
+            tail.send(&ack).await.unwrap();
+        });
+
+        let capture = WireTensor::new(WireDType::I8, [1, 1, 1], vec![OPCODE_CAPTURE]);
+        capture_exchange(&downstream, &capture, Duration::from_millis(50), &owed)
+            .await
+            .unwrap_err();
+        assert_eq!(owed_now(&owed), [OPCODE_CAPTURE_ACK]);
+        release.send(()).unwrap();
+
+        let budget = Duration::from_secs(5);
+        let started = std::time::Instant::now();
+        let ok = restore_exchange(&downstream, &restore_frame(9), budget, budget, &owed)
+            .await
+            .unwrap();
+        assert!(ok, "the RESTORE must read its own verdict");
+        assert!(
+            started.elapsed() < budget / 2,
+            "the RESTORE ack was read at once, not after the budget ran out"
+        );
+        assert!(
+            owed_now(&owed).is_empty(),
+            "the never-sent CAPTURE ack is abandoned"
+        );
+        tail.await.unwrap();
+    }
+
+    /// A CAPTURE ack that never comes, then a matching token: the token clears the owed queue, so the
+    /// next CAPTUREs read their own acks rather than skip them as "late".
+    #[cfg(feature = "kv_coord")]
+    #[tokio::test]
+    async fn a_matching_token_clears_the_owed_acks_for_the_next_captures() {
+        let (client, mut tail) = loopback().await;
+        let downstream = Arc::new(tokio::sync::Mutex::new(client));
+        let owed = OwedAcks::default();
+        let (done, finished) = tokio::sync::oneshot::channel::<()>();
+        let tail = tokio::spawn(async move {
+            // The tail rejects the first CAPTURE and sends nothing back.
+            let (capture, _) = tail.recv().await.unwrap();
+            assert_eq!(capture.data.first(), Some(&OPCODE_CAPTURE));
+            for _ in 0..2 {
+                let (lead, _) = tail.recv().await.unwrap();
+                let (seq, _) = decode_wire_lead(&lead, false).unwrap();
+                let _hidden = tail.recv().await.unwrap();
+                tail.send(&encode_token_with_seq(42, seq)).await.unwrap();
+                let (capture, _) = tail.recv().await.unwrap();
+                assert_eq!(capture.data.first(), Some(&OPCODE_CAPTURE));
+                let ack = WireTensor::new(WireDType::I8, [1, 1, 1], vec![OPCODE_CAPTURE_ACK]);
+                tail.send(&ack).await.unwrap();
+            }
+            // Keep the link open, so a skipped ack shows as a timeout.
+            let _ = finished.await;
+        });
+
+        let capture = WireTensor::new(WireDType::I8, [1, 1, 1], vec![OPCODE_CAPTURE]);
+        capture_exchange(&downstream, &capture, Duration::from_millis(50), &owed)
+            .await
+            .unwrap_err();
+        assert_eq!(owed_now(&owed), [OPCODE_CAPTURE_ACK]);
+
+        for seq in 1..=2 {
+            let hid = WireTensor::new(WireDType::F16, [1, 1, 2], vec![1, 2, 3, 4]);
+            send_hidden_frames(&downstream, seq, None, hid)
+                .await
+                .unwrap();
+            let tok = recv_token_seq_checked(&downstream, seq, false, &owed)
+                .await
+                .map_err(TokenWaitFailure::into_error)
+                .unwrap();
+            assert_eq!(tok, 42);
+            capture_exchange(&downstream, &capture, Duration::from_secs(2), &owed)
+                .await
+                .expect("the CAPTURE must read its own ack");
+            assert!(owed_now(&owed).is_empty());
+        }
+        let _ = done.send(());
+        tail.await.unwrap();
+    }
+
+    /// A left-over RESTORE ack and ABORT ack (owed [4, 6]) ahead of a new RESTORE's ack: both are
+    /// skipped in order and the new RESTORE reads its own verdict.
+    #[cfg(feature = "kv_coord")]
+    #[tokio::test]
+    async fn owed_restore_and_abort_acks_are_skipped_before_a_new_restore_verdict() {
+        let (client, mut tail) = loopback().await;
+        let downstream = Arc::new(tokio::sync::Mutex::new(client));
+        let owed = OwedAcks::default();
+        owe_control_ack(&owed, OPCODE_RESTORE_ACK);
+        owe_control_ack(&owed, OPCODE_ABORT_ACK);
+        let tail = tokio::spawn(async move {
+            let (restore, _) = tail.recv().await.unwrap();
+            assert_eq!(restore.data.first(), Some(&OPCODE_RESTORE));
+            let old = WireTensor::new(WireDType::I8, [1, 1, 2], vec![OPCODE_RESTORE_ACK, 1]);
+            tail.send(&old).await.unwrap();
+            let abort = WireTensor::new(WireDType::I8, [1, 1, 1], vec![OPCODE_ABORT_ACK]);
+            tail.send(&abort).await.unwrap();
+            let new = WireTensor::new(WireDType::I8, [1, 1, 2], vec![OPCODE_RESTORE_ACK, 0]);
+            tail.send(&new).await.unwrap();
+        });
+
+        let ok = restore_exchange(
+            &downstream,
+            &restore_frame(9),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            &owed,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !ok,
+            "the new RESTORE's own verdict (0) must be read, not the old one (1)"
+        );
+        assert!(owed_now(&owed).is_empty());
+        tail.await.unwrap();
+    }
+
+    /// The ABORT wait reads a frame that is not its ack (an unowed CAPTURE ack): ABORT stays
+    /// best-effort (Ok), and its own ack becomes owed so the token read skips it when it arrives.
+    #[cfg(feature = "kv_coord")]
+    #[tokio::test]
+    async fn an_abort_wait_that_reads_a_foreign_frame_owes_its_ack() {
+        let (client, mut tail) = loopback().await;
+        let downstream = Arc::new(tokio::sync::Mutex::new(client));
+        let owed = OwedAcks::default();
+        let tail = tokio::spawn(async move {
+            let (abort, _) = tail.recv().await.unwrap();
+            assert_eq!(abort.data.first(), Some(&OPCODE_ABORT));
+            let stray = WireTensor::new(WireDType::I8, [1, 1, 1], vec![OPCODE_CAPTURE_ACK]);
+            tail.send(&stray).await.unwrap();
+            let ack = WireTensor::new(WireDType::I8, [1, 1, 1], vec![OPCODE_ABORT_ACK]);
+            tail.send(&ack).await.unwrap();
+            let (lead, _) = tail.recv().await.unwrap();
+            let (seq, _) = decode_wire_lead(&lead, false).unwrap();
+            let _hidden = tail.recv().await.unwrap();
+            tail.send(&encode_token_with_seq(42, seq)).await.unwrap();
+        });
+
+        abort_exchange(&downstream, Duration::from_secs(5), &owed)
+            .await
+            .unwrap();
+        assert_eq!(owed_now(&owed), [OPCODE_ABORT_ACK]);
+
+        let hid = WireTensor::new(WireDType::F16, [1, 1, 2], vec![1, 2, 3, 4]);
+        send_hidden_frames(&downstream, 3, None, hid).await.unwrap();
+        let tok = recv_token_seq_checked(&downstream, 3, true, &owed)
+            .await
+            .map_err(TokenWaitFailure::into_error)
+            .unwrap();
+        assert_eq!(tok, 42);
+        assert!(owed_now(&owed).is_empty());
+        tail.await.unwrap();
+    }
+
+    /// A full owed queue keeps its front (the ack that arrives first) and does not track the new
+    /// ack, so the acks already owed still match in order.
+    #[cfg(feature = "kv_coord")]
+    #[test]
+    fn a_full_owed_queue_keeps_its_front_and_drops_the_new_ack() {
+        let owed = OwedAcks::default();
+        for _ in 0..OWED_ACKS_CAP {
+            owe_control_ack(&owed, OPCODE_RESTORE_ACK);
+        }
+        owe_control_ack(&owed, OPCODE_ABORT_ACK);
+        assert_eq!(owed_now(&owed), vec![OPCODE_RESTORE_ACK; OWED_ACKS_CAP]);
+        let late = WireTensor::new(WireDType::I8, [1, 1, 2], vec![OPCODE_RESTORE_ACK, 1]);
+        assert!(skip_late_control_ack(&late, &owed, "test"));
+        assert_eq!(owed_now(&owed).len(), OWED_ACKS_CAP - 1);
+    }
+
+    #[cfg(feature = "kv_coord")]
+    #[test]
+    fn restore_ack_budget_grows_with_the_frame_and_is_capped() {
+        let base = Duration::from_secs(60);
+        let floor = RESTORE_ACK_TIMEOUT;
+        // An empty frame gets today's fixed bound.
+        assert_eq!(restore_ack_budget(0, floor, base), RESTORE_ACK_TIMEOUT);
+        // The rig's ~97 MB slice: 15 s + 97,061,017 B at 1 MiB/s (92.564 s).
+        assert_eq!(
+            restore_ack_budget(97_061_017, floor, base),
+            Duration::from_millis(15_000 + 92_564)
+        );
+        // A huge frame is capped at the cold prefill reply budget (600 s at the default 60 s).
+        assert_eq!(
+            restore_ack_budget(usize::MAX, floor, base),
+            token_recv_deadline(base, true)
+        );
+        assert_eq!(token_recv_deadline(base, true), Duration::from_secs(600));
+        // A tiny recv_timeout (cap 10 s) never drops the bound below the 15 s floor.
+        let tiny = Duration::from_secs(1);
+        assert_eq!(token_recv_deadline(tiny, true), Duration::from_secs(10));
+        assert_eq!(restore_ack_budget(0, floor, tiny), RESTORE_ACK_TIMEOUT);
+        assert_eq!(
+            restore_ack_budget(97_061_017, floor, tiny),
+            RESTORE_ACK_TIMEOUT
+        );
     }
 
     /// A matching echo returns that token. (Named for what it asserts — the
@@ -6377,7 +7512,7 @@ mod tests {
             .await
             .unwrap();
         let downstream = Arc::new(tokio::sync::Mutex::new(client));
-        let tok = recv_token_seq_checked(&downstream, awaiting, false)
+        let tok = recv_token_seq_checked(&downstream, awaiting, false, &OwedAcks::default())
             .await
             .unwrap();
         assert_eq!(tok, 123);
@@ -6412,7 +7547,7 @@ mod tests {
             .await
             .unwrap();
         let downstream = Arc::new(tokio::sync::Mutex::new(client));
-        let err = recv_token_seq_checked(&downstream, awaiting, false)
+        let err = recv_token_seq_checked(&downstream, awaiting, false, &OwedAcks::default())
             .await
             .unwrap_err();
         // `Other`, not `TimedOut`: a NACK proves the link delivered bytes, so
@@ -6446,7 +7581,9 @@ mod tests {
         // ...then the current generation's real token.
         server.send(&encode_token_with_seq(42, 5)).await.unwrap();
         let downstream = Arc::new(tokio::sync::Mutex::new(client));
-        let tok = recv_token_seq_checked(&downstream, 5, false).await.unwrap();
+        let tok = recv_token_seq_checked(&downstream, 5, false, &OwedAcks::default())
+            .await
+            .unwrap();
         assert_eq!(tok, 42, "a stale NACK must be discarded, not honoured");
     }
 
@@ -6464,7 +7601,7 @@ mod tests {
             server.send(&encode_token_with_seq(5, s)).await.unwrap();
         }
         let downstream = Arc::new(tokio::sync::Mutex::new(client));
-        let err = recv_token_seq_checked(&downstream, 99, false)
+        let err = recv_token_seq_checked(&downstream, 99, false, &OwedAcks::default())
             .await
             .unwrap_err();
         cascadia_transport::set_activation_timeout_secs(0);
@@ -6485,7 +7622,7 @@ mod tests {
         let _knob = crate::timeout_knob_lock();
         cascadia_transport::set_activation_timeout_secs(1);
         let downstream = Arc::new(tokio::sync::Mutex::new(client));
-        let err = recv_token_seq_checked(&downstream, 7, false)
+        let err = recv_token_seq_checked(&downstream, 7, false, &OwedAcks::default())
             .await
             .unwrap_err();
         cascadia_transport::set_activation_timeout_secs(0);
@@ -6607,7 +7744,7 @@ mod tests {
         let downstream = Arc::new(tokio::sync::Mutex::new(client));
         let _knob = crate::timeout_knob_lock();
         cascadia_transport::set_activation_timeout_secs(1);
-        let err = recv_token_seq_checked(&downstream, 0, false)
+        let err = recv_token_seq_checked(&downstream, 0, false, &OwedAcks::default())
             .await
             .unwrap_err();
         cascadia_transport::set_activation_timeout_secs(0);
@@ -6618,7 +7755,7 @@ mod tests {
         let (client, mut server) = loopback().await;
         server.send(&encode_wire_tokens(&[7])).await.unwrap();
         let downstream = Arc::new(tokio::sync::Mutex::new(client));
-        let err = recv_token_seq_checked(&downstream, 0, false)
+        let err = recv_token_seq_checked(&downstream, 0, false, &OwedAcks::default())
             .await
             .unwrap_err();
         assert!(matches!(err, TokenWaitFailure::Other(_)), "{err:?}");
@@ -6822,7 +7959,7 @@ mod tests {
             .send(&encode_token_with_seq(55, inbound))
             .await
             .unwrap();
-        let tok = recv_token_seq_checked(&downstream, stamped, false)
+        let tok = recv_token_seq_checked(&downstream, stamped, false, &OwedAcks::default())
             .await
             .unwrap();
         assert_eq!(tok, 55);
@@ -6905,9 +8042,390 @@ mod tests {
             .await
             .unwrap();
         let downstream = Arc::new(tokio::sync::Mutex::new(client));
-        let tok = recv_token_seq_checked(&downstream, u32::MAX, false)
+        let tok = recv_token_seq_checked(&downstream, u32::MAX, false, &OwedAcks::default())
             .await
             .unwrap();
         assert_eq!(tok, 8);
+    }
+
+    // -------- warm-or-cold choice for a carried RESTORE --------
+
+    #[cfg(feature = "kv_coord")]
+    #[test]
+    fn warm_choice_compares_transfer_against_cold_reprefill() {
+        // Measured over a slow relayed link: a 97,061,017-byte slice at ~2.8 MB/s (~34.7 s) against
+        // ~3.7 ms/token x 1,481 tokens (~5.5 s) of cold prefill: cold.
+        let est = choose_warm_or_cold(97_061_017, Some(2.8e6), Some(3.7), 1_481);
+        assert_eq!(est.choice, WarmChoice::Cold);
+        assert_eq!(est.transfer_est_ms, 34_665);
+        assert_eq!(est.cold_est_ms, 5_480);
+        // The same slice on a fast LAN (~100 MB/s, ~0.97 s): warm.
+        let est = choose_warm_or_cold(97_061_017, Some(100e6), Some(3.7), 1_481);
+        assert_eq!(est.choice, WarmChoice::Warm);
+        // Equal estimates keep warm (cold only when the transfer is strictly slower).
+        let est = choose_warm_or_cold(1_000_000, Some(1e6), Some(1.0), 1_000);
+        assert_eq!((est.transfer_est_ms, est.cold_est_ms), (1_000, 1_000));
+        assert_eq!(est.choice, WarmChoice::Warm);
+        // Either measurement missing: warm as before, with the missing estimate reported as 0.
+        let est = choose_warm_or_cold(97_061_017, None, Some(3.7), 1_481);
+        assert_eq!(est.choice, WarmChoice::WarmUnmeasured);
+        assert_eq!((est.transfer_est_ms, est.cold_est_ms), (0, 5_480));
+        let est = choose_warm_or_cold(97_061_017, Some(2.8e6), None, 1_481);
+        assert_eq!(est.choice, WarmChoice::WarmUnmeasured);
+        assert_eq!(est.cold_est_ms, 0);
+        assert_eq!(
+            choose_warm_or_cold(1, None, None, 1).choice,
+            WarmChoice::WarmUnmeasured
+        );
+        assert_eq!(WarmChoice::Warm.as_str(), "warm");
+        assert_eq!(WarmChoice::Cold.as_str(), "cold");
+        assert_eq!(WarmChoice::WarmUnmeasured.as_str(), "warm_unmeasured");
+    }
+
+    #[cfg(feature = "kv_coord")]
+    #[test]
+    fn ewma_first_sample_sets_then_blends_by_half() {
+        let mut e = Ewma::default();
+        assert_eq!(e.value(), None);
+        e.update(100.0);
+        assert_eq!(e.value(), Some(100.0));
+        e.update(200.0);
+        assert_eq!(e.value(), Some(150.0));
+        e.update(50.0);
+        assert_eq!(e.value(), Some(100.0));
+        // Bad samples are ignored.
+        e.update(0.0);
+        e.update(-5.0);
+        e.update(f64::NAN);
+        e.update(f64::INFINITY);
+        assert_eq!(e.value(), Some(100.0));
+    }
+
+    #[cfg(feature = "kv_coord")]
+    #[test]
+    fn link_rate_sample_ignores_small_frames() {
+        let one_s = Duration::from_secs(1);
+        assert_eq!(link_rate_sample(LINK_RATE_MIN_FRAME_BYTES - 1, one_s), None);
+        assert_eq!(link_rate_sample(0, one_s), None);
+        assert_eq!(
+            link_rate_sample(LINK_RATE_MIN_FRAME_BYTES, Duration::ZERO),
+            None
+        );
+        assert_eq!(
+            link_rate_sample(97_061_017, Duration::from_millis(34_800)).map(f64::round),
+            Some(2_789_110.0)
+        );
+    }
+
+    #[cfg(feature = "kv_coord")]
+    #[test]
+    fn cold_cost_sample_ignores_warm_turns_short_prompts_and_owed_acks() {
+        let prefill = Duration::from_millis(5_480);
+        assert_eq!(
+            cold_cost_sample(0, 1_481, prefill, false),
+            Some(5_480.0 / 1_481.0)
+        );
+        assert_eq!(
+            cold_cost_sample(1, 1_481, prefill, false),
+            None,
+            "warm turn"
+        );
+        assert_eq!(
+            cold_cost_sample(0, COLD_COST_MIN_PROMPT_TOKENS - 1, prefill, false),
+            None,
+            "short prompt"
+        );
+        assert!(cold_cost_sample(0, COLD_COST_MIN_PROMPT_TOKENS, prefill, false).is_some());
+        assert_eq!(
+            cold_cost_sample(0, 1_481, prefill, true),
+            None,
+            "a turn that started with a control ack owed"
+        );
+    }
+
+    /// The link-rate reading expires after `LINK_RATE_MAX_AGE`; a sample after that starts anew.
+    #[cfg(feature = "kv_coord")]
+    #[test]
+    fn link_reading_expires_after_max_age() {
+        let t0 = std::time::Instant::now();
+        let mut r = LinkReading::default();
+        assert_eq!(r.fresh(t0), None);
+        r.record(1e6, t0);
+        assert_eq!(r.fresh(t0), Some(1e6));
+        assert_eq!(
+            r.fresh(t0 + LINK_RATE_MAX_AGE),
+            Some(1e6),
+            "fresh at the limit"
+        );
+        let stale = t0 + LINK_RATE_MAX_AGE + Duration::from_secs(1);
+        assert_eq!(r.fresh(stale), None, "stale past the limit");
+        // A bad sample neither refreshes nor changes it.
+        r.record(0.0, t0 + Duration::from_secs(1));
+        assert_eq!(r.fresh(stale), None);
+        // A sample after expiry starts a new average, not a blend with the stale one.
+        r.record(8e6, stale);
+        assert_eq!(r.fresh(stale), Some(8e6));
+        // A sample within the age blends.
+        r.record(4e6, stale + Duration::from_secs(1));
+        assert_eq!(r.fresh(stale + Duration::from_secs(1)), Some(6e6));
+    }
+
+    /// The cold estimate is used only for a prefix within [half, double] the sample's prompt length.
+    #[cfg(feature = "kv_coord")]
+    #[test]
+    fn cold_cost_applies_only_to_a_comparable_prefix() {
+        let mut c = ColdCost::default();
+        assert_eq!(c.for_prefix(1_000), None);
+        c.record(3.7, 1_000);
+        assert_eq!(c.for_prefix(1_000), Some(3.7));
+        assert_eq!(c.for_prefix(500), Some(3.7), "sample at double the prefix");
+        assert_eq!(c.for_prefix(2_000), Some(3.7), "sample at half the prefix");
+        assert_eq!(
+            c.for_prefix(499),
+            None,
+            "sample more than double the prefix"
+        );
+        assert_eq!(
+            c.for_prefix(2_001),
+            None,
+            "sample less than half the prefix"
+        );
+        // The averaged length is the reference: (1,000 + 4,000) / 2 = 2,500, cost 4.35.
+        c.record(5.0, 4_000);
+        assert_eq!(c.for_prefix(1_249), None, "2,500 > 2 x 1,249");
+        assert!((c.for_prefix(1_250).unwrap() - 4.35).abs() < 1e-9);
+        assert!(c.for_prefix(5_000).is_some(), "2 x 2,500 >= 5,000");
+        assert_eq!(c.for_prefix(5_001), None);
+    }
+
+    /// One short cold turn does not switch the estimate off for long prefixes; a run of them does.
+    #[cfg(feature = "kv_coord")]
+    #[test]
+    fn one_short_cold_turn_keeps_the_estimate_for_long_prefixes() {
+        let mut c = ColdCost::default();
+        c.record(3.7, 1_480);
+        // One 70-token turn: length 1,480 + 0.5 x (70 - 1,480) = 775; 2 x 775 = 1,550 >= 1,481.
+        c.record(3.7, 70);
+        assert_eq!(c.for_prefix(1_481), Some(3.7));
+        // A second: 775 + 0.5 x (70 - 775) = 422.5; 2 x 422.5 = 845 < 1,481.
+        c.record(3.7, 70);
+        assert_eq!(c.for_prefix(1_481), None);
+        // A zero length is never recorded.
+        let mut z = ColdCost::default();
+        z.record(3.7, 0);
+        assert_eq!(z, ColdCost::default());
+    }
+
+    /// A cache with one downstream slice of `bytes` stashed for `epoch` (rank 1).
+    #[cfg(feature = "kv_coord")]
+    fn cache_with_slice(epoch: u64, bytes: usize) -> crate::kv_coordination::OvKvCache {
+        let mut kv = crate::kv_coordination::OvKvCache::default();
+        kv.stash_downstream(epoch, HEAD_DOWN_RANK, vec![0u8; bytes]);
+        kv
+    }
+
+    /// The head's per-turn step: a cold choice drops the stash; warm, warm_unmeasured and
+    /// warm_plane leave it; no carried slice decides nothing.
+    #[cfg(feature = "kv_coord")]
+    #[test]
+    fn decide_carried_restore_drops_the_slice_only_on_a_cold_choice() {
+        let now = std::time::Instant::now();
+        let mut slow = LinkReading::default();
+        slow.record(2.8e6, now);
+        let mut fast = LinkReading::default();
+        fast.record(100e6, now);
+        let mut cold = ColdCost::default();
+        cold.record(3.7, 1_481);
+        let bytes = 8 << 20; // 8 MiB
+
+        // Cold: 8 MiB at 2.8 MB/s (~3.0 s) vs 3.7 ms x 750 tokens (~2.8 s).
+        let mut kv = cache_with_slice(7, bytes);
+        let est = decide_carried_restore(&mut kv, 7, 750, false, &slow, &cold, now).unwrap();
+        assert_eq!(est.choice, WarmChoice::Cold);
+        assert_eq!(kv.downstream_len(), 0, "a cold choice drops the slice");
+
+        // Warm: the same slice on a fast link (~84 ms).
+        let mut kv = cache_with_slice(7, bytes);
+        let est = decide_carried_restore(&mut kv, 7, 750, false, &fast, &cold, now).unwrap();
+        assert_eq!(est.choice, WarmChoice::Warm);
+        assert_eq!(kv.peek_downstream_len(7, HEAD_DOWN_RANK), Some(bytes));
+
+        // Unmeasured link.
+        let mut kv = cache_with_slice(7, bytes);
+        let est =
+            decide_carried_restore(&mut kv, 7, 750, false, &LinkReading::default(), &cold, now)
+                .unwrap();
+        assert_eq!(est.choice, WarmChoice::WarmUnmeasured);
+        assert_eq!(kv.downstream_len(), 1);
+
+        // Expired link reading: unmeasured, so warm and the move re-measures.
+        let later = now + LINK_RATE_MAX_AGE + Duration::from_secs(1);
+        let mut kv = cache_with_slice(7, bytes);
+        let est = decide_carried_restore(&mut kv, 7, 750, false, &slow, &cold, later).unwrap();
+        assert_eq!(est.choice, WarmChoice::WarmUnmeasured);
+        assert_eq!(est.transfer_est_ms, 0);
+        assert_eq!(kv.downstream_len(), 1);
+
+        // Cold sample from a prompt outside [prefix/2, 2 x prefix]: unmeasured.
+        let mut kv = cache_with_slice(7, bytes);
+        let est = decide_carried_restore(&mut kv, 7, 100, false, &slow, &cold, now).unwrap();
+        assert_eq!(est.choice, WarmChoice::WarmUnmeasured);
+        assert_eq!(est.cold_est_ms, 0);
+        assert_eq!(kv.downstream_len(), 1);
+
+        // Plane mode: no choice, nothing dropped, even where chain mode would go cold.
+        let mut kv = cache_with_slice(7, bytes);
+        let est = decide_carried_restore(&mut kv, 7, 750, true, &slow, &cold, now).unwrap();
+        assert_eq!(est.choice, WarmChoice::WarmPlane);
+        assert_eq!(est.choice.as_str(), "warm_plane");
+        assert_eq!(kv.downstream_len(), 1);
+
+        // No carried slice (same-chain bare RESTORE): nothing decided, nothing touched.
+        let mut kv = cache_with_slice(8, bytes);
+        kv.stash_downstream(9, HEAD_DOWN_RANK, vec![0u8; bytes]);
+        assert_eq!(
+            decide_carried_restore(&mut kv, 7, 750, false, &slow, &cold, now),
+            None
+        );
+        assert_eq!(kv.downstream_len(), 2);
+    }
+
+    /// A RESTORE frame carrying `blob_bytes` past the opcode and epoch.
+    #[cfg(feature = "kv_coord")]
+    fn carried_restore_frame(epoch: u64, blob_bytes: usize) -> WireTensor {
+        let mut data = vec![OPCODE_RESTORE];
+        data.extend_from_slice(&epoch.to_le_bytes());
+        data.resize(data.len() + blob_bytes, 0xAB);
+        WireTensor::new(WireDType::I8, [1, 1, data.len() as u32], data)
+    }
+
+    /// The head's link-rate seam: a completed carried RESTORE round records a rate, a small
+    /// (bare) RESTORE does not, and a timed-out ack wait records bytes / elapsed.
+    #[cfg(feature = "kv_coord")]
+    #[tokio::test]
+    async fn a_carried_restore_round_records_the_link_rate() {
+        let (client, mut tail) = loopback().await;
+        let downstream = Arc::new(tokio::sync::Mutex::new(client));
+        let owed = OwedAcks::default();
+        let rate = LinkRate::default();
+        let (hold, held) = tokio::sync::oneshot::channel::<()>();
+        let tail = tokio::spawn(async move {
+            // 1: a bare RESTORE, acked; 2: a carried one, acked; 3: a carried one never acked.
+            for _ in 0..2 {
+                let (f, _) = tail.recv().await.unwrap();
+                assert_eq!(f.data.first(), Some(&OPCODE_RESTORE));
+                let ack = WireTensor::new(WireDType::I8, [1, 1, 2], vec![OPCODE_RESTORE_ACK, 1]);
+                tail.send(&ack).await.unwrap();
+            }
+            let (f, _) = tail.recv().await.unwrap();
+            assert_eq!(f.data.first(), Some(&OPCODE_RESTORE));
+            let _ = held.await;
+        });
+        let budget = Duration::from_secs(5);
+
+        let ok =
+            timed_restore_exchange(&downstream, &restore_frame(7), budget, budget, &owed, &rate)
+                .await
+                .unwrap();
+        assert!(ok);
+        assert_eq!(
+            lock_link_rate(&rate),
+            None,
+            "a bare RESTORE records nothing"
+        );
+
+        let frame = carried_restore_frame(7, LINK_RATE_MIN_FRAME_BYTES);
+        let ok = timed_restore_exchange(&downstream, &frame, budget, budget, &owed, &rate)
+            .await
+            .unwrap();
+        assert!(ok);
+        assert!(lock_link_rate(&rate).expect("a carried RESTORE records a rate") > 0.0);
+
+        // Timed out: the sample is bytes / elapsed, where budget <= elapsed <= the call's time.
+        // The tiny recv_timeout caps the budget at 50 ms.
+        let timeout_rate = LinkRate::default();
+        let short = Duration::from_millis(50);
+        let t0 = std::time::Instant::now();
+        let err =
+            timed_restore_exchange(&downstream, &frame, short, short / 10, &owed, &timeout_rate)
+                .await
+                .unwrap_err();
+        let outer = t0.elapsed();
+        assert!(err.to_string().contains("RESTORE ack timed out"), "{err}");
+        assert!(
+            outer < RESTORE_ACK_TIMEOUT,
+            "the wait ignored the 50 ms budget: {outer:?}"
+        );
+        let got = lock_link_rate(&timeout_rate).expect("a timed-out carried RESTORE records");
+        let bytes = frame.data.len() as f64;
+        let (lo, hi) = (bytes / outer.as_secs_f64(), bytes / short.as_secs_f64());
+        assert!(
+            got >= lo * 0.999 && got <= hi * 1.001,
+            "sample {got} not bytes / elapsed in [{lo}, {hi}]"
+        );
+        let _ = hold.send(());
+        tail.await.unwrap();
+    }
+
+    /// The ack wait grows with the frame: the ack of a 4 MiB frame comes long after the floor, but
+    /// within the +1 s per MiB, so the exchange must still read the verdict.
+    #[cfg(feature = "kv_coord")]
+    #[tokio::test]
+    async fn a_carried_restore_waits_longer_than_the_floor_for_its_ack() {
+        let (client, mut tail) = loopback().await;
+        let downstream = Arc::new(tokio::sync::Mutex::new(client));
+        let owed = OwedAcks::default();
+        let rate = LinkRate::default();
+        let floor = Duration::from_millis(50);
+        let tail = tokio::spawn(async move {
+            let (restore, _) = tail.recv().await.unwrap();
+            assert_eq!(restore.data.first(), Some(&OPCODE_RESTORE));
+            tokio::time::sleep(floor * 10).await;
+            let ack = WireTensor::new(WireDType::I8, [1, 1, 2], vec![OPCODE_RESTORE_ACK, 1]);
+            tail.send(&ack).await.unwrap();
+        });
+
+        let frame = carried_restore_frame(7, 4 << 20);
+        let base = Duration::from_secs(60);
+        let ok = timed_restore_exchange(&downstream, &frame, floor, base, &owed, &rate)
+            .await
+            .unwrap();
+        assert!(ok);
+        assert!(owed_now(&owed).is_empty());
+        tail.await.unwrap();
+    }
+
+    /// A slow link: the send alone takes longer than the budget, and the ack comes shortly after the
+    /// send. The ack wait must still get its floor and read the verdict.
+    #[cfg(feature = "kv_coord")]
+    #[tokio::test]
+    async fn a_restore_send_longer_than_the_budget_still_gets_its_ack() {
+        let (client, mut tail) = loopback().await;
+        let downstream = Arc::new(tokio::sync::Mutex::new(client));
+        let owed = OwedAcks::default();
+        let budget = Duration::from_millis(100);
+        let tail = tokio::spawn(async move {
+            // The frame does not fit in the socket buffers, so the send blocks until this read.
+            tokio::time::sleep(budget * 3).await;
+            let (restore, _) = tail.recv().await.unwrap();
+            assert_eq!(restore.data.first(), Some(&OPCODE_RESTORE));
+            tokio::time::sleep(budget).await;
+            let ack = WireTensor::new(WireDType::I8, [1, 1, 2], vec![OPCODE_RESTORE_ACK, 1]);
+            tail.send(&ack).await.unwrap();
+        });
+
+        let frame = carried_restore_frame(7, 32 << 20);
+        let floor = Duration::from_secs(5);
+        let ok = restore_exchange(&downstream, &frame, budget, floor, &owed)
+            .await
+            .unwrap();
+        assert!(ok);
+        assert!(owed_now(&owed).is_empty());
+        tail.await.unwrap();
+    }
+
+    #[cfg(feature = "kv_coord")]
+    fn lock_link_rate(rate: &LinkRate) -> Option<f64> {
+        rate.lock().unwrap().fresh(std::time::Instant::now())
     }
 }
