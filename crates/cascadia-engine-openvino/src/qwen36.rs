@@ -11142,8 +11142,11 @@ mod tests {
         e.runtime_handle = Some(rt.handle().clone());
         let fake = rt.spawn(async move {
             fake_expect(&mut peer, FRAME_RESET, 1).await;
-            // A TOKEN where the RESET_ACK belongs.
-            fake_token(&mut peer, 1, 7).await;
+            // A TOKEN where the RESET_ACK belongs. One write: the head closes its end after the
+            // header, so a write of the body could fail.
+            let mut token = frame_header(FRAME_TOKEN, 1, 0).to_vec();
+            token.extend_from_slice(&[0; 8]);
+            peer.send_raw(&token).await.unwrap();
             // The head closed its end: EOF, never another request.
             assert!(
                 peer.recv_raw(1).await.is_err(),
