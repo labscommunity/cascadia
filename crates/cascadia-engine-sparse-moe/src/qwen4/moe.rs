@@ -3,7 +3,9 @@
 //!
 //! Routed `MmapExpert` files stay memory-mapped on disk (~4.5 bits/param).
 //! Both single-token decode and batched prefill run through `qlinear::int4_gemv_raw`
-//! / `int4_gemm_raw` (AVX-512 / AVX2+FMA / scalar) so:
+//! / `int4_gemm_raw` (`u4 x s8` by default: AVX-VNNI / AVX-512-VNNI / AVX2 /
+//! scalar, all bit-identical; AVX-512 `u4 x f32` only with
+//! `CASCADIA_QWEN4_Q8_ACT=0`) so:
 //! - Batched prefill groups tokens by expert id and runs tiled multi-token GEMM
 //!   directly over each active expert's mmap bytes (reading each expert ONCE for
 //!   the whole batch instead of once per token hit).

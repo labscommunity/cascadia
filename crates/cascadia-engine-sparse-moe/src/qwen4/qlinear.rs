@@ -413,11 +413,14 @@ fn use_q8_activations() -> bool {
 
 /// The kernels that run the `u4 x s8` arithmetic on this host. Every
 /// variant gives the same bits for every (row, token): AVX-VNNI where the
-/// CPU has it (AVX-512 hosts included), else AVX2+FMA, else portable scalar.
+/// CPU has it (AVX-512 hosts included), else 256-bit AVX-512-VNNI (e.g. AMD
+/// Zen 4), else AVX2+FMA, else portable scalar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Q8Isa {
     #[cfg(target_arch = "x86_64")]
     AvxVnni,
+    #[cfg(target_arch = "x86_64")]
+    Avx512Vnni,
     #[cfg(target_arch = "x86_64")]
     Avx2,
     Scalar,
@@ -429,6 +432,9 @@ fn detect_q8_isa() -> Q8Isa {
     if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
         if is_x86_feature_detected!("avxvnni") {
             return Q8Isa::AvxVnni;
+        }
+        if is_x86_feature_detected!("avx512vnni") && is_x86_feature_detected!("avx512vl") {
+            return Q8Isa::Avx512Vnni;
         }
         return Q8Isa::Avx2;
     }
@@ -1017,7 +1023,9 @@ fn q8_dot_scalar(p_row: &[u8], s_row: &[u8], q8: &Q8Act, k: usize) -> f32 {
 /// The `u4 x s8` single-token rows: `out[r] = dot(W[r], token 0 of q8)` for
 /// the `out.len()` row-major rows in `p_rows` / `s_rows`, bf16-rounded if
 /// asked. Full 8-row blocks run the SIMD GEMV kernel (when `isa` has one),
-/// which reads the 8 rows in place; the rest run [`q8_dot_scalar`] (same bits).
+/// which reads the 8 rows in place, and a final partial block runs it on a
+/// zero-padded copy (as [`q8_gemm`] pads it), so SIMD hosts never use scalar
+/// FMA; hosts without SIMD kernels run [`q8_dot_scalar`] (same bits).
 fn q8_gemv_rows(
     isa: Q8Isa,
     p_rows: &[u8],
@@ -1049,6 +1057,18 @@ fn q8_gemv_rows(
                 *slot = round(v);
             }
             done += Q8_BLOCK_ROWS;
+        }
+        let rest = out.len() - done;
+        if rest > 0 {
+            let mut p8 = vec![0u8; Q8_BLOCK_ROWS * ps];
+            let mut s8 = vec![0u8; Q8_BLOCK_ROWS * ss];
+            p8[..rest * ps].copy_from_slice(&p_rows[done * ps..]);
+            s8[..rest * ss].copy_from_slice(&s_rows[done * ss..]);
+            q8_gemv_block(isa, &p8, &s8, q8, &mut o);
+            for (slot, &v) in out[done..].iter_mut().zip(&o) {
+                *slot = round(v);
+            }
+            done = out.len();
         }
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -1204,6 +1224,19 @@ unsafe fn q8_step_vnni(
 #[inline]
 unsafe fn q8_finish_vnni(acc: core::arch::x86_64::__m256i) -> core::arch::x86_64::__m256i {
     acc
+}
+
+/// AVX-512-VNNI step (256-bit, EVEX `vpdpbusd`): the same exact sums as
+/// [`q8_step_vnni`].
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avx512vnni,avx512vl")]
+#[inline]
+unsafe fn q8_step_vnni512(
+    acc: core::arch::x86_64::__m256i,
+    w: core::arch::x86_64::__m256i,
+    q: core::arch::x86_64::__m256i,
+) -> core::arch::x86_64::__m256i {
+    core::arch::x86_64::_mm256_dpbusd_epi32(acc, w, q)
 }
 
 /// AVX2 step: `vpmaddubsw` pairs (`|u0 q0 + u1 q1| <= 2 * 15 * 127`) summed
@@ -1510,6 +1543,13 @@ q8_kernels!(
     q8_finish_vnni
 );
 q8_kernels!(
+    q8_gemm_pass_avx512vnni_k,
+    q8_gemv_block_avx512vnni_k,
+    "avx2,fma,avx512vnni,avx512vl",
+    q8_step_vnni512,
+    q8_finish_vnni
+);
+q8_kernels!(
     q8_gemm_pass_avx2_k,
     q8_gemv_block_avx2_k,
     "avx2,fma",
@@ -1555,6 +1595,8 @@ fn q8_gemm_pass(
     match isa {
         // SAFETY: AVX2+FMA+AVX-VNNI verified by `detect_q8_isa`; bounds asserted above.
         Q8Isa::AvxVnni => unsafe { by_b!(q8_gemm_pass_avxvnni_k) },
+        // SAFETY: AVX2+FMA+AVX-512-VNNI/VL verified by `detect_q8_isa`; bounds asserted above.
+        Q8Isa::Avx512Vnni => unsafe { by_b!(q8_gemm_pass_avx512vnni_k) },
         // SAFETY: AVX2+FMA verified by `detect_q8_isa`; bounds asserted above.
         Q8Isa::Avx2 => unsafe { by_b!(q8_gemm_pass_avx2_k) },
         Q8Isa::Scalar => unreachable!("q8_gemm_pass: no scalar pass kernel"),
@@ -1578,6 +1620,8 @@ fn q8_gemv_block(isa: Q8Isa, p8: &[u8], s8: &[u8], q8: &Q8Act, out: &mut [f32; Q
     match isa {
         // SAFETY: AVX2+FMA+AVX-VNNI verified by `detect_q8_isa`; bounds asserted above.
         Q8Isa::AvxVnni => unsafe { q8_gemv_block_avxvnni_k(p8, s8, q8, out) },
+        // SAFETY: AVX2+FMA+AVX-512-VNNI/VL verified by `detect_q8_isa`; bounds asserted above.
+        Q8Isa::Avx512Vnni => unsafe { q8_gemv_block_avx512vnni_k(p8, s8, q8, out) },
         // SAFETY: AVX2+FMA verified by `detect_q8_isa`; bounds asserted above.
         Q8Isa::Avx2 => unsafe { q8_gemv_block_avx2_k(p8, s8, q8, out) },
         Q8Isa::Scalar => unreachable!("q8_gemv_block: no scalar block kernel"),
@@ -2384,6 +2428,9 @@ mod tests {
             if is_x86_feature_detected!("avxvnni") {
                 v.push(Q8Isa::AvxVnni);
             }
+            if is_x86_feature_detected!("avx512vnni") && is_x86_feature_detected!("avx512vl") {
+                v.push(Q8Isa::Avx512Vnni);
+            }
         }
         v
     }
@@ -2624,7 +2671,8 @@ mod tests {
     /// on the detected kernels when `CASCADIA_QWEN4_Q8_ACT` is on,
     /// `int4_gemv_raw`, `int4_gemm_raw`, `int4_gemm_raw_q8rows` and
     /// `QLinear`'s row-slice paths. `out_dim` is never a multiple of 8, so
-    /// every shape ends in a zero-padded 8-row block.
+    /// every shape ends in a zero-padded 8-row block; each kernel set's
+    /// single-token rows are also compared with its own GEMM rows directly.
     #[test]
     fn kernels_match_frozen_q8_bitwise() {
         const MAX_ROWS: usize = 33;
@@ -2677,11 +2725,32 @@ mod tests {
                         frozen_q8(&packed, &scales, out_dim, in_dim, &xs, MAX_ROWS, round_bf16);
                     let want_of = |t: usize| &want[t * out_dim..(t + 1) * out_dim];
                     for &isa in &isas {
+                        // The same kernel set's GEMM over all tokens: each
+                        // decoded token must equal its batch row directly
+                        // (the padded last block included), not only via
+                        // the frozen model.
+                        let tiles = token_tiles(MAX_ROWS, Q8_TILE_TOKENS);
+                        let acts: Vec<Q8Act> = tiles
+                            .iter()
+                            .map(|&(t0, b)| {
+                                Q8Act::quantize(&xs[t0 * in_dim..(t0 + b) * in_dim], in_dim, b)
+                            })
+                            .collect();
+                        let mut batch = vec![f32::NAN; MAX_ROWS * out_dim];
+                        q8_gemm(
+                            isa, &packed, &scales, out_dim, in_dim, MAX_ROWS, &tiles, &acts,
+                            &mut batch, round_bf16,
+                        );
                         for &t in &tokens {
                             let act =
                                 Int4Act::with_isa(x_of(t), in_dim, Int4Isa::Scalar, Some(isa));
                             let mut got = vec![f32::NAN; out_dim];
                             act.rows(&packed, &scales, round_bf16, &mut got);
+                            assert_eq!(
+                                bits_of(&got),
+                                bits_of(&batch[t * out_dim..(t + 1) * out_dim]),
+                                "gemv vs gemm {isa:?} t={t}: {ctx}"
+                            );
                             assert_eq!(
                                 bits_of(&got),
                                 bits_of(want_of(t)),
