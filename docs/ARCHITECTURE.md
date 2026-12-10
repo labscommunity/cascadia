@@ -124,8 +124,9 @@ re-attach all of them. A worker whose **upstream died** (EOF, a dead-link
 error, the idle ceiling) closes nothing: its healthy downstream stays open,
 so the outage does not cascade toward the tail and a re-attach that replaces
 only its upstream is accepted. TCP/UDS links are never closed this way. An
-ov-runtime middle stage whose injected downstream died closes its injected
-upstream as well, after it NACKs the request in flight; re-attach both.
+ov-runtime middle stage whose injected downstream died, or left three token
+waits in a row unanswered, closes both of its injected links, after it NACKs
+the request in flight; re-attach both.
 
 **Re-attach.** Close your own end of every stream being replaced first: a step
 blocked on the dead link holds the engine lock that the re-attach needs, and

@@ -4353,7 +4353,8 @@ impl OvRuntimeEngine {
     /// more, so the previous stage would wait its whole token budget on every
     /// request. Close each injected link this stage holds, so that both
     /// neighbours see EOF at once. Called after the NACK for the request in
-    /// flight went out.
+    /// flight went out. A downstream that is still open but used up its
+    /// token-wait timeouts (`escalate_if_downstream_is_gone`) counts as dead.
     ///
     /// A fatal step whose downstream is still good (only the upstream died)
     /// closes nothing: a static stage may keep that downstream on re-attach.
@@ -4368,10 +4369,11 @@ impl OvRuntimeEngine {
         let Some(down) = self.downstream.clone() else {
             return res;
         };
+        let stalled = self.consecutive_token_timeouts >= RELAY_TOKEN_TIMEOUTS_BEFORE_EXIT;
         let mut closed = 0;
         let downstream_gone = self.block_on(async {
             let mut d = down.lock().await;
-            let gone = !d.is_connected();
+            let gone = stalled || !d.is_connected();
             if gone && d.is_injected() && d.holds_stream() {
                 d.close().await;
                 closed += 1;
@@ -4402,7 +4404,8 @@ impl OvRuntimeEngine {
     }
 
     /// A middle rank whose downstream has stopped answering must eventually
-    /// exit so the supervisor rebuilds the stage.
+    /// exit so the supervisor rebuilds the stage (on injected streams: park
+    /// with its links closed, see `close_injected_links_if_downstream_is_gone`).
     ///
     /// Bounding the token wait made its failure NON-fatal, which is right for
     /// the head — it has no relay loop, it is driven by stream polls, and it
@@ -4430,15 +4433,16 @@ impl OvRuntimeEngine {
             error!(
                 timeouts = self.consecutive_token_timeouts,
                 "downstream has not answered a token in {} consecutive attempts; this stage \
-                 cannot re-dial it in-process, so it is exiting for the supervisor to rebuild \
-                 the pipeline connection",
+                 cannot re-dial it in-process, so it gives up on the link (over TCP/UDS it exits \
+                 for the supervisor to rebuild the pipeline connection; on injected streams it \
+                 waits for a re-attach)",
                 self.consecutive_token_timeouts
             );
             return Err(EngineError::Io(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 format!(
                     "downstream stage stopped answering ({} consecutive token-wait timeouts); \
-                     rebuilding this stage",
+                     giving up on the link",
                     self.consecutive_token_timeouts
                 ),
             )));
@@ -9522,6 +9526,57 @@ mod tests {
         assert!(reads_eof(&mut up_far).await, "the previous stage sees EOF");
     }
 
+    /// A downstream that stopped answering but kept its stream open: at the
+    /// timeout limit the stage gives up on it, and both neighbours see EOF.
+    #[cfg(not(feature = "openvino"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stalled_injected_downstream_closes_both_links_at_the_limit() {
+        let (mut e, mut up_far, mut down_far) = middle_with_far_ends();
+        let timed_out = || Err(EngineError::Io(std::io::ErrorKind::TimedOut.into()));
+        e.consecutive_token_timeouts = RELAY_TOKEN_TIMEOUTS_BEFORE_EXIT - 1;
+        assert!(e
+            .close_injected_links_if_downstream_is_gone(timed_out())
+            .is_err());
+        assert!(!reads_eof(&mut up_far).await, "below the limit");
+        assert!(!reads_eof(&mut down_far).await, "below the limit");
+
+        e.consecutive_token_timeouts = RELAY_TOKEN_TIMEOUTS_BEFORE_EXIT;
+        assert!(e
+            .close_injected_links_if_downstream_is_gone(timed_out())
+            .is_err());
+        assert!(reads_eof(&mut up_far).await, "the previous stage sees EOF");
+        assert!(reads_eof(&mut down_far).await, "the next stage sees EOF");
+    }
+
+    /// The same through `step_middle`, with the streak already at the limit
+    /// (the stub runtime fails before the token wait that would count it): the
+    /// request in flight still gets its NACK, and only then do the links close.
+    #[cfg(not(feature = "openvino"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn step_middle_nacks_then_closes_the_links_of_a_stalled_downstream() {
+        let (mut e, up_far, mut down_far) = middle_with_far_ends();
+        e.consecutive_token_timeouts = RELAY_TOKEN_TIMEOUTS_BEFORE_EXIT;
+        let prev = Arc::new(tokio::sync::Mutex::new(ActivationClient::from_stream(
+            Box::new(up_far),
+        )));
+        let hidden = WireTensor::new(WireDType::F16, [1, 1, 4], vec![0; 8]);
+        send_hidden_frames(&prev, 7, Some(0), hidden).await.unwrap();
+
+        let err = e.step_middle().unwrap_err();
+        assert!(
+            matches!(&err, EngineError::Io(io) if io.kind() == std::io::ErrorKind::TimedOut),
+            "got {err:?}"
+        );
+        let mut prev = prev.lock().await;
+        let (nack, _) = prev.recv().await.expect("the NACK comes first");
+        assert_eq!(nack.data, encode_token_with_seq(NACK_TOKEN, 7).data);
+        assert!(tokio::time::timeout(Duration::from_secs(5), prev.recv())
+            .await
+            .expect("the previous stage sees EOF")
+            .is_err());
+        assert!(reads_eof(&mut down_far).await, "the next stage sees EOF");
+    }
+
     /// A dead upstream must not cost a healthy downstream (a static stage may
     /// keep it on re-attach), and a batch abort closes nothing.
     #[cfg(not(feature = "openvino"))]
@@ -9547,15 +9602,23 @@ mod tests {
     /// TCP links are left to the process exit, as before.
     #[cfg(not(feature = "openvino"))]
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_dead_downstream_leaves_tcp_links_open() {
+    async fn a_dead_or_stalled_downstream_leaves_tcp_links_open() {
         let (mut e, _up_far, _down_far) = middle_with_far_ends();
         let (_up_peer, up) = loopback().await;
         let up = Arc::new(tokio::sync::Mutex::new(up));
         e.upstream = Some(Arc::clone(&up));
-        let (mut down, _down_peer) = loopback().await;
-        down.close().await;
-        e.downstream = Some(Arc::new(tokio::sync::Mutex::new(down)));
+        let (down, _down_peer) = loopback().await;
+        let down = Arc::new(tokio::sync::Mutex::new(down));
+        e.downstream = Some(Arc::clone(&down));
 
+        e.consecutive_token_timeouts = RELAY_TOKEN_TIMEOUTS_BEFORE_EXIT;
+        let res = e.close_injected_links_if_downstream_is_gone(Err(broken_pipe()));
+        assert!(res.is_err());
+        assert!(up.lock().await.is_connected());
+        assert!(down.lock().await.is_connected());
+
+        e.consecutive_token_timeouts = 0;
+        down.lock().await.close().await;
         let res = e.close_injected_links_if_downstream_is_gone(Err(broken_pipe()));
         assert!(res.is_err());
         assert!(up.lock().await.is_connected());
