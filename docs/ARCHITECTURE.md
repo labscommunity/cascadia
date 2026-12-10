@@ -126,7 +126,8 @@ so the outage does not cascade toward the tail and a re-attach that replaces
 only its upstream is accepted. TCP/UDS links are never closed this way. An
 ov-runtime middle stage whose injected downstream died, or left three token
 waits in a row unanswered, closes both of its injected links, after it NACKs
-the request in flight; re-attach both.
+the request in flight; re-attach both. A gemma4 middle stage whose injected
+downstream died does the same, but sends no NACK (its token frame has none).
 
 **Re-attach.** Close your own end of every stream being replaced first: a step
 blocked on the dead link holds the engine lock that the re-attach needs, and

@@ -1968,6 +1968,49 @@ impl Gemma4Engine {
         self.send_token_to_upstream(token)?;
         Ok(())
     }
+
+    /// Issue #76: a relay on injected streams parks with its links still open
+    /// (over TCP/UDS the process exit closes them). After a failed step whose
+    /// injected downstream is dead, nothing answers the upstream any more, so
+    /// the previous stage would wait its whole reply budget. Close each
+    /// injected link this stage holds, so that it sees EOF at once. There is no
+    /// NACK to send first: every value of a gemma4 token frame is a real token.
+    ///
+    /// Keyed on the link state, not on the step error: a send timeout or a
+    /// malformed reply drops the link, but its error text is not
+    /// connection-fatal. The next step then fails with `NotConnected` on the
+    /// upstream, which parks the relay. No-op while the downstream is good
+    /// (only the upstream died) and on TCP/UDS links.
+    fn close_injected_links_if_downstream_is_gone(&self) {
+        let (Some(down), Some(up)) = (self.downstream.clone(), self.upstream.clone()) else {
+            return;
+        };
+        let closed = self.block_on(async move {
+            let mut closed = 0;
+            let mut d = down.lock().await;
+            if !d.is_injected() || d.is_connected() {
+                return closed;
+            }
+            if d.holds_stream() {
+                d.close().await;
+                closed += 1;
+            }
+            let mut u = up.lock().await;
+            if u.is_injected() && u.holds_stream() {
+                u.close().await;
+                closed += 1;
+            }
+            closed
+        });
+        // A repeated step finds nothing left to close and stays quiet.
+        if closed > 0 {
+            warn!(
+                closed,
+                "gemma4 relay lost its downstream; closed its injected links so peers see EOF \
+                 (re-attach all of them)"
+            );
+        }
+    }
 }
 
 impl Engine for Gemma4Engine {
@@ -2120,7 +2163,11 @@ impl Engine for Gemma4Engine {
         } else if self.spec.is_last_stage {
             self.step_last().map(|_| Vec::new())
         } else {
-            self.step_middle().map(|_| Vec::new())
+            let res = self.step_middle();
+            if res.is_err() {
+                self.close_injected_links_if_downstream_is_gone();
+            }
+            res.map(|_| Vec::new())
         };
         if result.is_err() && !self.spec.is_first_stage {
             // A failed relay step may have half-applied a frame; the next task
@@ -4590,5 +4637,94 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(got, b"pong");
+    }
+
+    /// Send the frames of one decode step to a relay. Position 5 continues a
+    /// sequence, so the relay scrubs nothing and reaches its (stub) inference.
+    #[cfg(not(feature = "openvino"))]
+    async fn send_decode_frames(prev: &mut ActivationClient) {
+        let hidden = WireTensor::new(WireDType::F32, [1, 1, 4], vec![0; 16]);
+        prev.send(&encode_wire_position(5)).await.unwrap();
+        prev.send(&hidden).await.unwrap();
+        prev.send(&encode_cross_kv_header(1, &[])).await.unwrap();
+    }
+
+    /// A relay whose injected downstream died must not leave the previous stage
+    /// waiting for a token. The stub runtime fails before the downstream hop,
+    /// so the test marks the downstream dead first, and the step error is one
+    /// that is not connection-fatal. The next step must be, to park the relay.
+    #[cfg(not(feature = "openvino"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dead_injected_downstream_closes_the_upstream_too() {
+        let mut e = stub_gemma4(false, false);
+        let (up_near, up_far) = tokio::io::duplex(1 << 16);
+        e.upstream = Some(Arc::new(tokio::sync::Mutex::new(
+            ActivationServer::from_stream(Box::new(up_near)),
+        )));
+        let mut prev = ActivationClient::from_stream(Box::new(up_far));
+        // The far end of the stub's downstream is already dropped.
+        let down = e.downstream.clone().unwrap();
+        assert!(down.lock().await.recv().await.is_err());
+        assert!(!down.lock().await.is_connected());
+        assert!(down.lock().await.holds_stream());
+
+        send_decode_frames(&mut prev).await;
+        let err = e.step().unwrap_err();
+        assert!(!err.is_connection_fatal(), "got {err:?}");
+        let eof = tokio::time::timeout(Duration::from_secs(5), prev.recv())
+            .await
+            .expect("the previous stage sees EOF at once");
+        assert!(
+            matches!(eof, Err(cascadia_transport::TransportError::SocketClosed)),
+            "no frame expected, got {eof:?}"
+        );
+        assert!(!down.lock().await.holds_stream());
+
+        let err = e.step().unwrap_err();
+        assert!(err.is_connection_fatal(), "the relay parks, got {err:?}");
+    }
+
+    /// A dead upstream must not cost a healthy downstream: a re-attach may keep it.
+    #[cfg(not(feature = "openvino"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dead_injected_upstream_keeps_the_downstream_open() {
+        // The far end of the stub's upstream is already dropped.
+        let mut e = stub_gemma4(false, false);
+        let (down_near, down_far) = tokio::io::duplex(1 << 16);
+        e.downstream = Some(Arc::new(tokio::sync::Mutex::new(
+            ActivationClient::from_stream(Box::new(down_near)),
+        )));
+        let mut next = ActivationServer::from_stream(Box::new(down_far));
+
+        let err = e.step().unwrap_err();
+        assert!(err.is_connection_fatal(), "got {err:?}");
+        assert!(e.downstream.as_ref().unwrap().lock().await.is_connected());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), next.recv())
+                .await
+                .is_err(),
+            "the next stage sees neither a frame nor EOF"
+        );
+    }
+
+    /// TCP links are left to the process exit, as before.
+    #[cfg(not(feature = "openvino"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dead_tcp_downstream_leaves_the_tcp_upstream_open() {
+        let mut e = stub_gemma4(false, false);
+        let mut server = ActivationServer::new("127.0.0.1", 0);
+        server.start().await.unwrap();
+        let mut prev = ActivationClient::new("127.0.0.1", server.port());
+        let (accepted, connected) = tokio::join!(server.accept(), prev.connect());
+        accepted.unwrap();
+        connected.unwrap();
+        e.upstream = Some(Arc::new(tokio::sync::Mutex::new(server)));
+        let (mut down, _peer) = connected_pair().await;
+        down.close().await;
+        e.downstream = Some(Arc::new(tokio::sync::Mutex::new(down)));
+
+        send_decode_frames(&mut prev).await;
+        assert!(e.step().is_err());
+        assert!(e.upstream.as_ref().unwrap().lock().await.is_connected());
     }
 }
