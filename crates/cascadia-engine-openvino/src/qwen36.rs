@@ -2062,8 +2062,9 @@ pub struct Qwen36Engine {
     engine_failed: Option<String>,
     /// Rank 0 / single box marks this with the `engine_failed` reason
     /// ([`Self::fail_engine`]) so the server exits for a supervisor restart. Handed out by
-    /// `failure()`, read without the engine lock. A relay rank exits through
-    /// [`Self::relay_engine_failed`] instead and never marks it.
+    /// `failure()`, read without the engine lock. A relay rank on TCP/UDS links exits through
+    /// [`Self::relay_engine_failed`] instead and never marks it; one on injected links (#76)
+    /// parks, so it marks it for the embedder.
     failure: cascadia_engine::EngineFailure,
     /// [`STAGE_IDLE_TIMEOUT`]; shorter in tests.
     stage_idle_timeout: Duration,
@@ -2738,12 +2739,18 @@ impl Qwen36Engine {
 
     /// Fail the engine (`engine_failed`) with `why`. Rank 0 / single box also marks `failure`, so
     /// the server exits and the supervisor restarts it; a relay rank already exits
-    /// through [`Self::relay_engine_failed`].
+    /// through [`Self::relay_engine_failed`]. A relay rank on injected links (#76) parks instead
+    /// of exiting, so it marks `failure` for the embedder, then closes those links: the
+    /// neighbours see EOF, as they do when a TCP relay exits.
     fn fail_engine(&mut self, why: String) {
-        if self.rank == 0 {
+        let parks = self.rank != 0 && self.upstream_is_injected();
+        if self.rank == 0 || parks {
             self.failure.set(why.clone());
         }
         self.engine_failed = Some(why);
+        if parks {
+            self.close_injected_links();
+        }
     }
 
     /// The refusal every task gets once the engine has failed (`engine_failed`): at once, as a
@@ -2761,7 +2768,8 @@ impl Qwen36Engine {
     }
 
     /// A relay rank's engine failed (`engine_failed`): the connection-fatal error that makes
-    /// `run_relay_loop` exit for a supervisor rebuild, which also closes the link to the head.
+    /// `run_relay_loop` exit for a supervisor rebuild, which also closes the link to the head. On
+    /// injected links (#76) the loop parks instead; [`Self::fail_engine`] closed them.
     fn relay_engine_failed(&self) -> Option<EngineError> {
         let why = self.engine_failed.as_ref()?;
         Some(EngineError::Io(std::io::Error::new(
@@ -3307,28 +3315,42 @@ impl Qwen36Engine {
         self.fail_engine(msg);
     }
 
-    /// Issue #76: if the downstream is an injected stream, close it and, on a relay rank, an
-    /// injected upstream too, and return true. False (nothing closed) for a TCP/UDS downstream,
-    /// or with no downstream or runtime handle. Called after an exchange ended, so no lock is held.
-    fn close_injected_links(&mut self) -> bool {
-        let (Some(down), Ok(h)) = (self.downstream.clone(), self.handle()) else {
+    /// Whether this rank's upstream is an injected stream (#76). Called between frames, so no
+    /// lock is held.
+    fn upstream_is_injected(&self) -> bool {
+        let (Some(up), Ok(h)) = (self.upstream.clone(), self.handle()) else {
             return false;
         };
-        let up = self.upstream.clone();
+        run_async(&h, async move { up.lock().await.is_injected() })
+    }
+
+    /// Issue #76: if the downstream is an injected stream, close it and, on a relay rank, an
+    /// injected upstream too, and return true. The last rank has only the upstream to close.
+    /// False (nothing closed) for a TCP/UDS downstream, or with no injected link or no runtime
+    /// handle. Called between exchanges, so no lock is held.
+    fn close_injected_links(&mut self) -> bool {
+        let Ok(h) = self.handle() else {
+            return false;
+        };
+        let (down, up) = (self.downstream.clone(), self.upstream.clone());
         run_async(&h, async move {
-            let mut d = down.lock().await;
-            if !d.is_injected() {
-                return false;
+            let mut closed = false;
+            if let Some(down) = down {
+                let mut d = down.lock().await;
+                if !d.is_injected() {
+                    return false;
+                }
+                d.close().await;
+                closed = true;
             }
-            d.close().await;
-            drop(d);
             if let Some(up) = up {
                 let mut u = up.lock().await;
                 if u.is_injected() {
                     u.close().await;
+                    closed = true;
                 }
             }
-            true
+            closed
         })
     }
 
@@ -5304,7 +5326,8 @@ impl Engine for Qwen36Engine {
         // the link open, acking RESETs and dropping FORWARDs: the head would wait out its reply
         // bound on every task. It returns a connection-fatal error instead, before and after
         // any frame, so `run_relay_loop` exits for a supervisor rebuild and the head sees the
-        // socket close at once. No new frame: any peer build handles a closed socket.
+        // socket close at once. No new frame: any peer build handles a closed socket. On injected
+        // links (#76) the loop parks; `fail_engine` closed them, and a re-attach is refused.
         //
         // A dead injected downstream (#76, `DownLink::Dead`) parks the relay the same way, without
         // failing the engine: this rank closed its injected links, and a re-attach recovers it.
@@ -5354,6 +5377,12 @@ impl Engine for Qwen36Engine {
     }
 
     fn reattach_streams(&mut self, links: cascadia_engine::StreamLinks) -> EngineResult<()> {
+        // Fresh links do not bring a failed engine back; only a restart does.
+        if let Some(why) = &self.engine_failed {
+            return Err(EngineError::PeerRejected(format!(
+                "qwen36 engine failed: {why}; a re-attach cannot recover it, restart the engine"
+            )));
+        }
         // Validate first: PeerRejected ⇒ engine untouched, runner does not fence.
         // Pipeline-only, so the stage LinkShape has ep_driver=false, ep_workers=0
         // and any EP link is rejected here.
@@ -5414,9 +5443,8 @@ impl Engine for Qwen36Engine {
             run_async(&h, cascadia_transport::attach_client(&client, s));
         }
         // Clean between-requests state. `attach` and these writes cannot fail and
-        // `reset_all` swallows its own errors into `stages_dirty`, so every
-        // reachable error is a pre-swap PeerRejected above: a qwen36 re-attach
-        // never leaves the runner fenced, short of a panic mid-swap.
+        // `reset_all` swallows its own errors into `stages_dirty`, except one that
+        // fails the engine: that is the only error after the swap (returned below).
         self.active = None;
         // Scrubs stage KV; clears primed / state_restored / stages_dirty.
         self.reset_all();
@@ -5434,7 +5462,13 @@ impl Engine for Qwen36Engine {
         // epoch / peer_epoch left untouched: RESET/RESTORE resync them at admission.
         #[cfg(feature = "kv_coord")]
         self.kv_handoff.discard_any(); // a parked slice from the dead session must not apply later
-        Ok(())
+        match &self.engine_failed {
+            // Not PeerRejected: the streams were swapped, so the runner must fence.
+            Some(why) => Err(EngineError::Backend(format!(
+                "qwen36 engine failed during the re-attach: {why}; restart the engine"
+            ))),
+            None => Ok(()),
+        }
     }
 
     #[cfg(feature = "kv_coord")]
@@ -11407,6 +11441,118 @@ mod tests {
         e.forward_reset_downstream(2)
             .expect("RESET on an aligned link");
         rt.block_on(fake).unwrap();
+        cascadia_transport::set_activation_timeout_secs(0);
+    }
+
+    /// Leave `e`'s stage request busy for good with no recompile left: its next reset fails the
+    /// engine.
+    fn stick_stage(e: &mut Qwen36Engine) {
+        let mut st = MockStage::new(&LAST_STAGE_INPUTS, MOCK_VOCAB, Some(1));
+        st.busy = u32::MAX;
+        e.stages = vec![OvStage::Mock(st)];
+        e.stage_idle_timeout = Duration::from_millis(200);
+        e.infer_failed = true;
+        e.rebuild.cap = 0;
+    }
+
+    /// The re-attach of a failed engine: refused, nothing swapped.
+    fn assert_reattach_refused(e: &mut Qwen36Engine, links: cascadia_engine::StreamLinks) {
+        let err = e.reattach_streams(links).expect_err("the engine is failed");
+        let msg = err.to_string();
+        assert!(matches!(err, EngineError::PeerRejected(_)), "{msg}");
+        assert!(
+            msg.contains("engine failed") && msg.contains("restart"),
+            "{msg}"
+        );
+    }
+
+    /// A relay on injected links whose engine fails for good: no process exit closes its links,
+    /// so it closes them itself (the last rank its only one, the upstream), marks the failure
+    /// handle, and refuses a re-attach, which cannot bring the engine back.
+    #[test]
+    fn a_relay_whose_engine_failed_closes_its_injected_links_and_refuses_a_reattach() {
+        let _knob = crate::timeout_knob_lock();
+        cascadia_transport::set_activation_timeout_secs(5);
+        let rt = pipe_rt();
+        for is_last in [false, true] {
+            let (mut e, mut head, mut last) = injected_relay(&rt);
+            if is_last {
+                e.total = 2;
+                e.downstream = None;
+            }
+            stick_stage(&mut e);
+            rt.block_on(head.send_raw(&frame_header(FRAME_RESET, 1, 0)))
+                .unwrap();
+            let err = e.step().expect_err("the failed engine ends the step");
+            assert!(err.is_connection_fatal(), "{err}");
+            assert!(e.engine_failed.is_some(), "the engine failed");
+            assert_eq!(e.failure().reason(), e.engine_failed, "last {is_last}");
+            let eof = |r: Result<TransportResult<Vec<u8>>, _>| matches!(r, Ok(Err(_)));
+            let bound = Duration::from_secs(2);
+            let up = rt.block_on(async { tokio::time::timeout(bound, head.recv_raw(1)).await });
+            assert!(eof(up), "last {is_last}: the upstream stayed open");
+            let down = rt.block_on(async { tokio::time::timeout(bound, last.recv_raw(1)).await });
+            assert!(eof(down), "last {is_last}: the downstream stayed open");
+
+            let (_h, u) = tokio::io::duplex(1 << 16);
+            let (_l, d) = tokio::io::duplex(1 << 16);
+            let d: Option<Box<dyn cascadia_transport::InjectedStream>> =
+                if is_last { None } else { Some(Box::new(d)) };
+            assert_reattach_refused(
+                &mut e,
+                cascadia_engine::StreamLinks::pipeline(Some(Box::new(u)), d),
+            );
+        }
+        cascadia_transport::set_activation_timeout_secs(0);
+    }
+
+    /// A head whose engine failed refuses a re-attach too, and keeps its stream.
+    #[test]
+    fn a_head_whose_engine_failed_refuses_a_reattach() {
+        let rt = pipe_rt();
+        let (client, _peer) = rt.block_on(async { injected_down_pair() });
+        let mut e = bare_engine(2, "{}");
+        e.rank = 0;
+        e.downstream = Some(Arc::new(tokio::sync::Mutex::new(client)));
+        e.runtime_handle = Some(rt.handle().clone());
+        e.fail_engine("stage0 is stuck".into());
+        let (_far, near) = tokio::io::duplex(1 << 16);
+        assert_reattach_refused(
+            &mut e,
+            cascadia_engine::StreamLinks::pipeline(None, Some(Box::new(near))),
+        );
+    }
+
+    /// The re-attach's own reset can fail the engine, after the swap: an error, but not
+    /// `PeerRejected` (streams were swapped), and the fresh links are closed again.
+    #[test]
+    fn a_reattach_whose_reset_fails_the_engine_is_an_error_after_the_swap() {
+        let _knob = crate::timeout_knob_lock();
+        cascadia_transport::set_activation_timeout_secs(5);
+        let rt = pipe_rt();
+        let (mut e, head, _last) = injected_relay(&rt);
+        drop(head);
+        stick_stage(&mut e);
+        let (h, u) = tokio::io::duplex(1 << 16);
+        let err = e
+            .reattach_streams(cascadia_engine::StreamLinks::pipeline(
+                Some(Box::new(u)),
+                None,
+            ))
+            .expect_err("the reset failed the engine");
+        let msg = err.to_string();
+        assert!(!matches!(err, EngineError::PeerRejected(_)), "{msg}");
+        assert!(
+            msg.contains("engine failed") && msg.contains("restart"),
+            "{msg}"
+        );
+        assert!(e.engine_failed.is_some());
+        assert_eq!(e.failure().reason(), e.engine_failed);
+        let mut head = rt.block_on(async { ActivationClient::from_stream(Box::new(h)) });
+        let up = rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(2), head.recv_raw(1)).await
+        });
+        assert!(matches!(up, Ok(Err(_))), "the fresh upstream stayed open");
         cascadia_transport::set_activation_timeout_secs(0);
     }
 }

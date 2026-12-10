@@ -110,7 +110,11 @@ together with an injected upstream and leaves `engine_failure()` unset. The
 task that hit it fails with that exchange's own error (e.g. "qwen36 pipeline
 RESET not acked: <transport error>"); every later task fails at once with a
 "not connected ... waiting for re-attach" error, and a relay parks, until
-re-attached. Over TCP/UDS that desync still fails the engine. A sparse-moe, OvMoe or pipeline worker that latches on a
+re-attached. Over TCP/UDS that desync still fails the engine. A dead engine is
+not a dead link: a qwen36 relay whose engine fails for good (a stage request
+that cannot be recovered) also closes its injected links and parks, but it
+sets `engine_failure()`, and every later re-attach is `PeerRejected` ("qwen36
+engine failed ..."). Close that runner and start a new one. A sparse-moe, OvMoe or pipeline worker that latches on a
 **protocol** failure while its upstream is still live (a failed prefill
 frame, a prefix-restore miss, a bad hidden width, a downstream failure
 mid-frame) also closes every injected link it holds (`warn` "worker latched
