@@ -108,7 +108,7 @@ fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
 }
 
 /// Max abs logit difference allowed between the engine and the PyTorch BF16
-/// reference (and between eager and mmap experts on x86_64).
+/// reference (and between eager and mmap experts with INT8 activations).
 const LOGIT_TOL: f32 = 2e-2;
 
 /// Compares greedy tokens `got` (engine) with `want` (PyTorch reference),
@@ -632,11 +632,17 @@ fn qwen4_batched_prefill_matches_per_token_prefill_bit_exact() {
     }
     let h_eager = r_eager.forward_layers_batch_with_tokens(ebatch, 0, prompt.len(), Some(prompt));
     let logits_eager = r_eager.head_logits(&h_eager[(prompt.len() - 1) * hs..]);
-    // On x86_64 the mmap int4 experts also quantize their activations to INT8
+    // The mmap int4 experts quantize their activations to INT8 on every host
     // (`CASCADIA_QWEN4_Q8_ACT`, default on) while eager experts run in f32, so
-    // the two agree only to quantization error there; elsewhere both run the
+    // the two agree only to quantization error then; with it off both run the
     // same f32 math and must be bit-identical.
-    if cfg!(target_arch = "x86_64") {
+    let q8_act = !matches!(
+        std::env::var("CASCADIA_QWEN4_Q8_ACT")
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref(),
+        Ok("0" | "false" | "off" | "no")
+    );
+    if q8_act {
         let max_diff = logits_eager
             .iter()
             .zip(&logits_bat)
