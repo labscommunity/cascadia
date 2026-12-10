@@ -9082,7 +9082,7 @@ impl<R: StagedRunner> Engine for PipelineEngine<R> {
         // `enable_streams`), and its open streams and in-flight frames are
         // not part of the clean state restored below.
         if self.stream_cap > 0 {
-            return Err(EngineError::InvalidConfig(
+            return Err(EngineError::PeerRejected(
                 "reattach_streams: not supported with multi-stream decode (CASCADIA_STREAMS)"
                     .into(),
             ));
@@ -10797,7 +10797,7 @@ mod tests {
                 Some(Box::new(fresh)),
                 None,
             )),
-            Err(EngineError::InvalidConfig(_))
+            Err(EngineError::PeerRejected(_))
         ));
         assert!(eng.peer_disconnected);
         assert!(
