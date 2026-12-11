@@ -83,6 +83,7 @@ fn record_stream_tokens(
     }
 }
 
+pub mod errors;
 mod media;
 pub use media::{
     check_request_pixels, image_url_bytes, is_remote, source_size, FetchPolicy, MediaConfig, Remote,
@@ -92,6 +93,7 @@ mod video;
 pub use media_setup::{attach_ffmpeg, media_setup, MediaEngine, MediaSetup};
 pub use video::{video_url_bytes, Ffmpeg};
 mod responses;
+pub mod validate;
 pub use responses::{ReasoningParam, ResponsesRequest};
 
 /// Tokens a chunk contributes to the cumulative counter. The convention
@@ -150,23 +152,30 @@ fn api_error_for(
     param: Option<&str>,
     code: Option<&str>,
 ) -> Response {
-    let kind = if status.is_client_error() {
-        "invalid_request_error"
-    } else {
-        "server_error"
-    };
-    (
-        status,
-        Json(serde_json::json!({
-            "error": {
-                "message": message.into(),
-                "type": kind,
-                "param": param,
-                "code": code,
-            }
-        })),
+    let body = errors::error_body(status, &message.into(), param, code);
+    (status, Json(body)).into_response()
+}
+
+/// A non-streamed chat or completion that ended without finishing: its task
+/// was cancelled (`/v1/cancel`, which ends the stream with no final chunk,
+/// or the engine's own `Cancelled` end). Its partial text is not an answer,
+/// so it is not sent as a 200 with `finish_reason: "stop"`; a 400 is not
+/// retried by the OpenAI SDKs (408, 409, 429 and 5xx are) and says nothing
+/// about the pipeline's readiness. `/v1/responses` answers the same end as
+/// `status: "cancelled"`.
+fn cancelled_response() -> Response {
+    api_error_for(
+        StatusCode::BAD_REQUEST,
+        "The request was cancelled before it finished.",
+        None,
+        Some("request_cancelled"),
     )
-        .into_response()
+}
+
+/// The task ended without finishing (see [`cancelled_response`]): no final
+/// chunk, or a final chunk that ends `Cancelled`.
+fn ended_cancelled(end: Option<cascadia_types::FinishReason>) -> bool {
+    matches!(end, None | Some(cascadia_types::FinishReason::Cancelled))
 }
 
 /// `Json<T>` whose rejections (bad JSON, wrong field types, unsupported
@@ -303,6 +312,8 @@ pub struct AppState {
     /// with a 5xx (e.g. the distributed pipeline dropped a peer link) flips it
     /// `false`, a success flips it back `true` — so `/health` reflects the real
     /// state of the chain instead of always returning 200 while requests 503.
+    /// It publishes the `readiness` cause and is written only while that
+    /// cause's lock is held.
     pub ready: Arc<std::sync::atomic::AtomicBool>,
     /// Decision models (`decision.json` next to the weights): serves `/v1/systemone`. `None` for a
     /// plain chat model, which answers decision routes with 501.
@@ -324,6 +335,13 @@ pub struct AppState {
     /// full-size source image, so this bounds the API's decode memory to
     /// about this many times the largest accepted image.
     pub decode_permits: Arc<Semaphore>,
+    /// See [`Config::stall_after`].
+    pub stall_after: std::time::Duration,
+    /// See [`Config::in_call_bound`].
+    pub in_call_bound: Option<std::time::Duration>,
+    /// Why the server is unready, if it is; `ready` publishes it. See
+    /// [`ReadinessState`].
+    pub(crate) readiness: Arc<std::sync::Mutex<ReadinessState>>,
 }
 
 /// Where the dump's bytes go: the opened file, or a test double.
@@ -490,6 +508,19 @@ pub struct Config {
     /// the request answered `408`. 30 s carries the largest allowed body
     /// (about 69 MB) at under 20 Mbit/s.
     pub media_body_timeout: std::time::Duration,
+    /// How long the engine may step without real output, with requests in
+    /// flight, before a capacity 503 marks the server unready; it also sets
+    /// the floor of [`Config::in_call_bound`] (see [`STALL_SECS`] and
+    /// [`track_pipeline_health`]).
+    /// [`STALL_SECS`] by default.
+    pub stall_after: std::time::Duration,
+    /// How long one engine call on a pipeline stage may go with no bytes from
+    /// another stage, counted from its start or its last bytes (whichever is
+    /// later), before it counts as stuck. `None` (the default): the longer of
+    /// [`IN_CALL_FACTOR`] ×
+    /// `stall_after` and the transport's wait for a prefill's reply
+    /// ([`cascadia_runner::prefill_reply_wait`]), read at each check.
+    pub in_call_bound: Option<std::time::Duration>,
 }
 
 impl Default for Config {
@@ -510,6 +541,8 @@ impl Default for Config {
             media: None,
             no_media_reason: None,
             media_body_timeout: std::time::Duration::from_secs(30),
+            stall_after: std::time::Duration::from_secs(STALL_SECS),
+            in_call_bound: None,
         }
     }
 }
@@ -914,6 +947,9 @@ fn make_router_inner(
         no_media_reason: cfg.no_media_reason.as_deref().map(Arc::from),
         max_text_bytes: cfg.media.as_ref().map(|_| cfg.max_body_bytes),
         decode_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_DECODES)),
+        stall_after: cfg.stall_after,
+        in_call_bound: cfg.in_call_bound,
+        readiness: Arc::new(std::sync::Mutex::new(ReadinessState::Ready)),
     };
     let state = AppState {
         effort_words: state
@@ -981,7 +1017,9 @@ fn make_router_inner(
         .with_state(state)
         // Flip `ready` from each completion's final status so /health tracks the
         // pipeline (a peer-link drop fails generation with a 5xx before streaming
-        // starts, so the response status is authoritative for that case).
+        // starts, so the response status is authoritative for that case). A
+        // stream's 200 is not a success here: the stream notes its own outcome
+        // when it finishes or fails (`note_stream_chunk`).
         .layer(axum::middleware::from_fn_with_state(
             mw_state,
             track_pipeline_health,
@@ -991,9 +1029,13 @@ fn make_router_inner(
         // every route; the image routes' own layer (inner, so it wins)
         // raises theirs.
         .layer(DefaultBodyLimit::max(cfg.max_body_bytes))
-        // Outermost: request count + latency per matched route (#16), so it
-        // observes rejections from the inner layers too.
+        // Request count + latency per matched route (#16), so it observes
+        // rejections from the inner layers too.
         .layer(axum::middleware::from_fn(track_http_metrics))
+        // Outermost: unknown routes, wrong methods and plain-text rejections
+        // under /v1/ answer in the OpenAI error shape. A server that merges
+        // this router with another must apply it again after the merge.
+        .layer(axum::middleware::from_fn(errors::openai_error_bodies))
 }
 
 /// See [`gate_media_body`].
@@ -1032,13 +1074,7 @@ async fn gate_media_body(
     };
     let Ok(permit) = gate.slots.try_acquire_owned() else {
         count_rejected("capacity");
-        let mut resp = api_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "engine at capacity; retry after current requests complete",
-            None,
-        );
-        resp.extensions_mut().insert(PreEngineFailure);
-        return resp;
+        return capacity_refusal();
     };
     let (parts, body) = req.into_parts();
     let read = async {
@@ -1127,17 +1163,321 @@ async fn metrics() -> impl IntoResponse {
 #[derive(Clone, Copy)]
 struct PreEngineFailure;
 
+/// Marks a 503 that refused a request for want of capacity (the in-flight
+/// gate, or the engine's full queue). Also tagged [`PreEngineFailure`]; this
+/// marker lets [`track_pipeline_health`] still mark a stalled server unready
+/// (see [`STALL_SECS`]).
+#[derive(Clone, Copy)]
+struct CapacityRefusal;
+
+/// Default [`Config::stall_after`]. With requests in flight on a multi-stage
+/// pipeline, the pipeline is stalled, and a capacity 503 marks the server
+/// unready, when the engine keeps stepping (calls shorter than
+/// [`cascadia_runner::STEP_GAP`]) but has produced no real output (a token or
+/// a final, not a progress marker or an error) for longer than this, or when
+/// one engine call (a step, or a task's submit) has had no bytes from another
+/// stage for the in-call bound ([`in_call_bound_ms`]: at least
+/// [`IN_CALL_FACTOR`] × this) since its start or its last bytes. A busy
+/// server returns from its steps with output; a wedged pipeline (a peer that
+/// stopped answering) sits in one call, or fails every step, while it holds
+/// every slot; a failed step's error also reaches its stream, which marks the
+/// server unready on its own. The engine steps only while a stream is read, so clients that open
+/// streams and never read them leave it idle, never stalled.
+pub const STALL_SECS: u64 = 60;
+/// How many stall bounds one engine call on a stage of a pipeline may take,
+/// at least, before it counts as stalled. The transport waits up to ten
+/// receive timeouts for a prefill's reply (`cascadia_transport::PREFILL_REPLY_TIMEOUT_FACTOR`),
+/// and a first stage's own prefill of a long prompt can take minutes, so a
+/// call shorter than this is the pipeline working, not a wedged one. When the
+/// transport's wait is longer (a raised `CASCADIA_ACTIVATION_TIMEOUT_SECS`),
+/// that wait is the bound instead ([`in_call_bound_ms`]).
+pub const IN_CALL_FACTOR: u32 = 10;
+
+/// How long one engine call on a pipeline stage may go without bytes from
+/// another stage before it counts as stuck, in ms: the longer of
+/// [`IN_CALL_FACTOR`] × `stall_after` and `prefill_wait`, the transport's own
+/// wait for one prefill reply. It bounds one reply's wait, so it is measured
+/// from the call's start or the last bytes that arrived during it, whichever
+/// is later ([`stall_evidence`]): a call that chains many bounded waits (a
+/// chunked prefill) stays busy as long as each reply arrives.
+fn in_call_bound_ms(stall_after: std::time::Duration, prefill_wait: std::time::Duration) -> u64 {
+    let ms = |d: std::time::Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+    ms(stall_after)
+        .saturating_mul(u64::from(IN_CALL_FACTOR))
+        .max(ms(prefill_wait))
+}
+
+/// The 503 for a request past the in-flight cap: `Retry-After` tells the
+/// client when to come back, and [`PreEngineFailure`] keeps it out of
+/// readiness. A busy node is not a broken one, and since a streamed request's
+/// 200 goes out when its stream starts, a capacity 503 that latched `/health`
+/// might never see the 2xx that clears it.
+fn capacity_refusal() -> Response {
+    let mut resp = api_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "engine at capacity; retry after current requests complete",
+        None,
+    );
+    resp.extensions_mut().insert(PreEngineFailure);
+    resp.extensions_mut().insert(CapacityRefusal);
+    errors::with_retry_after(resp, errors::RETRY_AFTER_SECS)
+}
+
+/// Whether the engine counts as stepping, and since when it has stepped
+/// without real output, are judged on this window: a call that ended within
+/// it (or one still running) means a stream is driving the engine.
+fn stepping_window_ms(bound_ms: u64) -> u64 {
+    u64::try_from(cascadia_runner::STEP_GAP.as_millis())
+        .unwrap_or(u64::MAX)
+        .min(bound_ms / 2)
+}
+
+/// The stall rule on one reading of the engine's activity (all in
+/// [`cascadia_runner::monotonic_ms`]): `Some(evidence)` when the pipeline is
+/// stalled, where `evidence` is the time the stall is measured from (the
+/// stuck call's start or the last bytes it heard from another stage, or the
+/// start of the output-less stretch); `None`
+/// otherwise. A stretch without output starts at the later of the last real
+/// output and the start of the current run of steps, so time spent idle
+/// before a burst never counts.
+///
+/// A stage is stuck when it has been in one engine call with no bytes from
+/// another stage for `in_call_ms` ([`in_call_bound_ms`]), the longest a single
+/// reply may take: measured from the later of the call's start and
+/// [`cascadia_runner::EngineActivity::last_link_progress_ms`]. A long call that
+/// keeps hearing from another stage (a chunked prefill gets one reply per
+/// chunk, sparse-moe syncs every 256 prompt tokens) is slow, not stuck; one
+/// whose peer went silent is caught one full bound after the last byte. While
+/// a call runs longer than a step's gap the stretch-without-output rule
+/// doesn't count it either.
+///
+/// Only a stage of a multi-stage pipeline can stall this way: its calls wait
+/// on peers. On a single-stage server ([`cascadia_runner::EngineActivity::pipelined`]
+/// false) a long call is the engine's own work (a whole answer in one call,
+/// as stateful `ov-genai` and single-stage `sparse-moe` run it, or a long
+/// prefill), so a capacity 503 there is a busy server, never a stalled one.
+fn stall_evidence(
+    a: &cascadia_runner::EngineActivity,
+    now: u64,
+    bound_ms: u64,
+    in_call_ms: u64,
+) -> Option<u64> {
+    if !a.pipelined {
+        return None;
+    }
+    if let Some(since) = a.busy_since_ms {
+        let in_call = now.saturating_sub(since);
+        // Bytes from another stage during the call show it is still
+        // answering; bytes from before the call say nothing about it.
+        let heard = since.max(a.last_link_progress_ms);
+        if now.saturating_sub(heard) > in_call_ms {
+            return Some(heard);
+        }
+        // One call longer than a step's gap is the stage working on one
+        // thing (a prefill, or a wait the transport still bounds), not a run
+        // of steps that keep returning without output.
+        if in_call > stepping_window_ms(bound_ms) {
+            return None;
+        }
+    }
+    let stepping = a.busy_since_ms.is_some()
+        || (a.last_step_end_ms != 0
+            && now.saturating_sub(a.last_step_end_ms) <= stepping_window_ms(bound_ms));
+    if !stepping {
+        return None;
+    }
+    let quiet_since = a.last_output_ms.max(a.stepping_since_ms);
+    (now.saturating_sub(quiet_since) > bound_ms).then_some(quiet_since)
+}
+
+/// Requests are in flight and the engine is stalled ([`stall_evidence`]).
+fn pipeline_stalled(state: &AppState) -> Option<u64> {
+    if state.stats.requests_in_flight.load(Ordering::Relaxed) == 0 {
+        return None;
+    }
+    let bound = u64::try_from(state.stall_after.as_millis()).unwrap_or(u64::MAX);
+    let in_call = match state.in_call_bound {
+        Some(d) => u64::try_from(d.as_millis()).unwrap_or(u64::MAX),
+        None => in_call_bound_ms(state.stall_after, cascadia_runner::prefill_reply_wait()),
+    };
+    stall_evidence(
+        &state.runner.activity(),
+        cascadia_runner::monotonic_ms(),
+        bound,
+        in_call,
+    )
+}
+
+/// Why the server is unready, if it is. Every change to it, and to
+/// [`AppState::ready`] which publishes it, happens under one lock
+/// ([`Health`]), so readiness changes form a sequence: no interleaving of a
+/// pipeline 5xx, a success, a stall and a `/health` heal can leave `ready`
+/// disagreeing with the cause, or let a heal undo a 5xx before its time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ReadinessState {
+    /// Ready.
+    #[default]
+    Ready,
+    /// A completion failed with a 5xx that points at the pipeline, most
+    /// recently at `since_ms` ([`cascadia_runner::monotonic_ms`]). A success
+    /// clears it; so does `/health` once nothing is in flight and
+    /// [`Config::stall_after`] has passed since the failure
+    /// ([`heal_unready`]), as no request is left to report the pipeline
+    /// either way.
+    Pipeline { since_ms: u64 },
+    /// A capacity 503 met a stalled pipeline ([`pipeline_stalled`]);
+    /// `evidence_ms` is the time the stall is measured from
+    /// ([`cascadia_runner::monotonic_ms`]). `/health` clears it once the
+    /// engine has produced real output after it or no request is in flight,
+    /// and a success clears it too.
+    Stall { evidence_ms: u64 },
+}
+
+/// The readiness of [`AppState`], borrowed together: the cause
+/// ([`AppState::readiness`]) and the published `ready` flag, written only
+/// while the cause's lock is held.
+struct Health<'a> {
+    ready: &'a std::sync::atomic::AtomicBool,
+    cause: &'a std::sync::Mutex<ReadinessState>,
+}
+
+impl<'a> Health<'a> {
+    fn of(state: &'a AppState) -> Self {
+        Self {
+            ready: &state.ready,
+            cause: &state.readiness,
+        }
+    }
+
+    /// Runs `change` on the cause under its lock and publishes the result
+    /// to `ready` before the lock is released. A lock poisoned by a panic
+    /// elsewhere still holds a valid cause, so it is used as it is.
+    fn transition(&self, change: impl FnOnce(ReadinessState) -> ReadinessState) {
+        let mut cause = self
+            .cause
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *cause = change(*cause);
+        self.ready
+            .store(*cause == ReadinessState::Ready, Ordering::SeqCst);
+    }
+}
+
+/// A capacity 503 met a stalled pipeline: unready from a stall measured
+/// from `evidence`. A pipeline 5xx's unready state stays that kind, with its
+/// own heal ([`heal_unready`]). An existing stall keeps the
+/// newer evidence: requests measure it before taking the lock, so an older
+/// reading can arrive last, and output older than the newer reading must
+/// not clear the mark.
+fn note_stall(h: &Health, evidence: u64) {
+    h.transition(|cause| match cause {
+        ReadinessState::Pipeline { .. } => cause,
+        ReadinessState::Ready => ReadinessState::Stall {
+            evidence_ms: evidence,
+        },
+        ReadinessState::Stall { evidence_ms } => ReadinessState::Stall {
+            evidence_ms: evidence_ms.max(evidence),
+        },
+    });
+}
+
+/// A completion returned 2xx: ready, whatever the cause was.
+fn note_success(h: &Health) {
+    h.transition(|_| ReadinessState::Ready);
+}
+
+/// A completion failed with a 5xx that points at the pipeline, at `now_ms`
+/// ([`cascadia_runner::monotonic_ms`]): unready, whatever the cause was,
+/// until a success or [`heal_unready`].
+fn note_failure(h: &Health, now_ms: u64) {
+    h.transition(|_| ReadinessState::Pipeline { since_ms: now_ms });
+}
+
+/// Readiness from one chunk of a streamed completion. Its 200 went out when
+/// the stream started, so [`track_pipeline_health`] cannot read the outcome
+/// from the status: the stream notes it here. An engine error that
+/// [`classify_chunk_error`] puts on the pipeline (a 5xx) is a failure, as it
+/// is for a non-streamed answer; a real final chunk is the success. A
+/// client-fault error, a final chunk that ends `Cancelled` (the stream did
+/// not finish, as the usage frame and the Responses end read it), and every
+/// other chunk change nothing, so a stream the client abandons before its
+/// end leaves readiness as it was.
+fn note_stream_chunk(state: &AppState, chunk: &cascadia_types::Chunk) {
+    match &chunk.error {
+        Some(reason) => {
+            if classify_chunk_error(reason, "").0.is_server_error() {
+                note_failure(&Health::of(state), cascadia_runner::monotonic_ms());
+            }
+        }
+        None if chunk.is_final
+            && chunk.finish_reason != Some(cascadia_types::FinishReason::Cancelled) =>
+        {
+            note_success(&Health::of(state))
+        }
+        None => {}
+    }
+}
+
+/// `/health`'s heal, at `now_ms` with the stall bound `bound_ms` (both in
+/// [`cascadia_runner::monotonic_ms`]).
+///
+/// Unready from a stall, and either the engine has produced real output
+/// after the stall's evidence time (the pipeline is moving again) or nothing
+/// is in flight (the stall rule needs work in flight to see a stall; if the
+/// pipeline is still broken, the next capacity 503 under load marks it
+/// again). A drained server whose clients have given up their streams would
+/// otherwise stay unready with nothing left to step.
+///
+/// Unready from a pipeline 5xx (a non-streamed failure, or a stream that
+/// ended with the pipeline's own failure), nothing in flight, and more than
+/// `bound_ms` since the last such failure: ready again. A load balancer or a
+/// readiness probe that gates traffic on `/health` would otherwise never send
+/// the success that clears it, so one peer blip would drain the node for
+/// good. If the pipeline is still broken, the next request fails and marks
+/// it again; while requests are in flight they report it themselves.
+///
+/// `observe` reads the last real output time and the requests in flight; it
+/// runs under the lock, so both are read after any mark it could clear was
+/// noted.
+fn heal_unready(h: &Health, now_ms: u64, bound_ms: u64, observe: impl FnOnce() -> (u64, u64)) {
+    h.transition(|cause| match cause {
+        ReadinessState::Stall { evidence_ms } => {
+            let (last_output_ms, in_flight) = observe();
+            if last_output_ms > evidence_ms || in_flight == 0 {
+                ReadinessState::Ready
+            } else {
+                cause
+            }
+        }
+        ReadinessState::Pipeline { since_ms } => {
+            let (_, in_flight) = observe();
+            if in_flight == 0 && now_ms.saturating_sub(since_ms) > bound_ms {
+                ReadinessState::Ready
+            } else {
+                cause
+            }
+        }
+        ReadinessState::Ready => cause,
+    });
+}
+
 /// Response middleware: for completion routes, flip `AppState.ready` from the
 /// response status (5xx → not ready, 2xx → ready) so `/health` reflects whether
 /// the pipeline is actually serving. Non-completion routes don't touch it.
+/// A stream's 200 is sent before generation runs, so it is not a success
+/// here: the stream notes its own outcome ([`note_stream_chunk`]).
 /// 5xx responses tagged [`PreEngineFailure`] are excluded — they say nothing
-/// about the pipeline.
+/// about the pipeline — except a [`CapacityRefusal`] while the pipeline is
+/// stalled ([`pipeline_stalled`]): a wedged step holds every slot, so every
+/// new request is a capacity 503 and nothing else would ever mark it unready.
+/// Such a mark is noted as [`ReadinessState::Stall`] so `/health` can
+/// clear it when the engine moves again or nothing is left in flight, with
+/// no completion to send a 2xx.
 async fn track_pipeline_health(
     axum::extract::State(state): axum::extract::State<AppState>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    use std::sync::atomic::Ordering;
     let is_completion = matches!(
         req.uri().path(),
         "/v1/chat/completions" | "/v1/completions" | "/v1/responses"
@@ -1145,13 +1485,25 @@ async fn track_pipeline_health(
     let resp = next.run(req).await;
     if is_completion {
         let s = resp.status();
-        if s.is_server_error() && resp.extensions().get::<PreEngineFailure>().is_none() {
-            state.ready.store(false, Ordering::Relaxed);
-        } else if s.is_success() {
-            state.ready.store(true, Ordering::Relaxed);
+        let ext = resp.extensions();
+        if s.is_server_error() && ext.get::<PreEngineFailure>().is_none() {
+            note_failure(&Health::of(&state), cascadia_runner::monotonic_ms());
+        } else if s.is_server_error() && ext.get::<CapacityRefusal>().is_some() {
+            if let Some(evidence) = pipeline_stalled(&state) {
+                note_stall(&Health::of(&state), evidence);
+            }
+        } else if s.is_success() && !is_event_stream(&resp) {
+            note_success(&Health::of(&state));
         }
     }
     resp
+}
+
+/// The response is an SSE stream (`Content-Type: text/event-stream`).
+fn is_event_stream(resp: &axum::response::Response) -> bool {
+    resp.headers()
+        .get(header::CONTENT_TYPE)
+        .is_some_and(|v| v.as_bytes().starts_with(b"text/event-stream"))
 }
 
 #[derive(Serialize)]
@@ -1163,6 +1515,21 @@ async fn health(
     axum::extract::State(state): axum::extract::State<AppState>,
 ) -> (StatusCode, Json<HealthResponse>) {
     use std::sync::atomic::Ordering;
+    // Unready from a stall, and the engine has produced output since or
+    // nothing is in flight any more; or from a pipeline 5xx, with nothing in
+    // flight for longer than the stall bound since.
+    let bound = u64::try_from(state.stall_after.as_millis()).unwrap_or(u64::MAX);
+    heal_unready(
+        &Health::of(&state),
+        cascadia_runner::monotonic_ms(),
+        bound,
+        || {
+            (
+                state.runner.last_output_ms(),
+                state.stats.requests_in_flight.load(Ordering::Relaxed),
+            )
+        },
+    );
     if state.ready.load(Ordering::Relaxed) {
         (StatusCode::OK, Json(HealthResponse { status: "ok" }))
     } else {
@@ -1337,9 +1704,13 @@ impl ChatMessage {
 
 /// OpenAI tool spec (request input). `function` is opaque JSON (name,
 /// description, parameters schema) forwarded verbatim to the chat template.
+/// Absent `function` reads as `null` so a tool of another `type` (OpenAI's
+/// `custom` has none) reaches the refusal that names `tools`; a `function`
+/// tool without one is refused there too.
 #[derive(Deserialize, Serialize, Debug, Clone)]
 pub struct Tool {
     pub r#type: String,
+    #[serde(default)]
     pub function: serde_json::Value,
 }
 
@@ -1543,6 +1914,21 @@ pub struct ChatCompletionRequest {
     pub tools: Option<Vec<Tool>>,
     #[serde(default)]
     pub tool_choice: Option<serde_json::Value>,
+    /// OpenAI `n`: only absent or 1; one choice is returned.
+    #[serde(default)]
+    pub n: Option<u32>,
+    /// Only `null` or `{}`: the engines take no per-token bias.
+    #[serde(default)]
+    pub logit_bias: Option<serde_json::Value>,
+    /// Only text: `["text"]`, `[]` or absent.
+    #[serde(default)]
+    pub modalities: Option<serde_json::Value>,
+    /// Only `null`: no audio output.
+    #[serde(default)]
+    pub audio: Option<serde_json::Value>,
+    /// Only `null`: no web search.
+    #[serde(default)]
+    pub web_search_options: Option<serde_json::Value>,
 }
 
 /// `chat_template_kwargs` as sent by vLLM/SGLang-shaped clients. Only
@@ -1763,6 +2149,12 @@ pub struct CompletionRequest {
     /// Prepend the prompt to the returned text (OpenAI `echo`).
     #[serde(default)]
     pub echo: bool,
+    /// OpenAI `n`: only absent or 1; one choice is returned.
+    #[serde(default)]
+    pub n: Option<u32>,
+    /// Only `null` or `{}`: the engines take no per-token bias.
+    #[serde(default)]
+    pub logit_bias: Option<serde_json::Value>,
 }
 
 impl CompletionRequest {
@@ -2981,10 +3373,8 @@ fn media_error_response(err: MediaError) -> Response {
         MediaError::Busy(msg) => {
             count_rejected("capacity");
             let mut resp = api_error(StatusCode::SERVICE_UNAVAILABLE, msg, None);
-            resp.headers_mut()
-                .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
             resp.extensions_mut().insert(PreEngineFailure);
-            resp
+            errors::with_retry_after(resp, errors::RETRY_AFTER_SECS)
         }
         MediaError::Internal(msg) => {
             let mut resp = api_error(StatusCode::INTERNAL_SERVER_ERROR, msg, None);
@@ -4373,6 +4763,17 @@ async fn admit_chat(
     task_id: String,
     empty_hint: &str,
 ) -> Result<AdmittedChat, Response> {
+    // Ranges and refused fields first, so a streaming request gets its 400
+    // as JSON rather than a 200 stream.
+    if let Err(e) = validate::check_chat(req) {
+        count_rejected("invalid_request");
+        return Err(api_error_for(
+            StatusCode::BAD_REQUEST,
+            e.message,
+            Some(&e.param),
+            None,
+        ));
+    }
     // First, before any scan or render: the body limit was raised for
     // images, so the text alone is held to the text limit here.
     if let Some(max) = state.max_text_bytes {
@@ -4389,13 +4790,58 @@ async fn admit_chat(
             ));
         }
     }
+    // The tools themselves before the choice that names one of them, so a
+    // malformed tool is reported as `tools`.
+    // Only function tools exist; any other `type` is text the template
+    // would print as is.
+    let bad_call = req.messages.iter().position(|m| {
+        m.tool_calls
+            .iter()
+            .flatten()
+            .any(|c| c.r#type != "function")
+    });
+    let bad_param = if req.tools.iter().flatten().any(|t| t.r#type != "function") {
+        Some("tools".to_owned())
+    } else {
+        bad_call.map(|i| format!("messages[{i}].tool_calls"))
+    };
+    if let Some(param) = bad_param {
+        count_rejected("malformed_body");
+        return Err(api_error_for(
+            StatusCode::BAD_REQUEST,
+            "only `function` tools and tool calls are supported (`type` must be `function`)",
+            Some(&param),
+            None,
+        ));
+    }
+    if let Some((i, t)) = req
+        .tools
+        .iter()
+        .flatten()
+        .enumerate()
+        .find(|(_, t)| !t.function.is_object())
+    {
+        count_rejected("malformed_body");
+        let message = if t.function.is_null() {
+            format!("tools[{i}]: missing field `function`")
+        } else {
+            format!("tools[{i}]: `function` must be an object")
+        };
+        return Err(api_error_for(
+            StatusCode::BAD_REQUEST,
+            message,
+            Some("tools"),
+            None,
+        ));
+    }
     if let Err(e) = req.validate_tool_choice() {
         count_rejected("invalid_request");
-        return Err((
+        return Err(api_error_for(
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": e })),
-        )
-            .into_response());
+            e,
+            Some("tool_choice"),
+            None,
+        ));
     }
     let enable_thinking = req.effective_enable_thinking();
     // effective_reasoning_effort() hardcodes GLM's high/max vocabulary and is
@@ -4414,32 +4860,12 @@ async fn admit_chat(
             Ok(p) => Some(p),
             Err(_) => {
                 count_rejected("capacity");
-                return Err(api_error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "engine at capacity; retry after current requests complete",
-                    None,
-                ));
+                return Err(capacity_refusal());
             }
         }
     } else {
         None
     };
-    // Only function tools exist; any other `type` is text the template
-    // would print as is.
-    let mut calls = req
-        .messages
-        .iter()
-        .flat_map(|m| m.tool_calls.iter().flatten());
-    if req.tools.iter().flatten().any(|t| t.r#type != "function")
-        || calls.any(|c| c.r#type != "function")
-    {
-        count_rejected("malformed_body");
-        return Err(api_error(
-            StatusCode::BAD_REQUEST,
-            "only `function` tools and tool calls are supported (`type` must be `function`)",
-            None,
-        ));
-    }
     if let Some(resp) = refuse_reserved_text(
         state,
         "message text",
@@ -4535,17 +4961,16 @@ async fn admit_chat(
         .sum();
     if messages_bytes > state.max_prompt_bytes {
         count_rejected("prompt_too_large");
-        return Err((
+        return Err(api_error_for(
             StatusCode::PAYLOAD_TOO_LARGE,
-            Json(serde_json::json!({
-                "error": format!(
-                    "messages are {messages_bytes} bytes (content + tool fields); \
-                     max allowed is {} (max_prompt_bytes)",
-                    state.max_prompt_bytes,
-                )
-            })),
-        )
-            .into_response());
+            format!(
+                "messages are {messages_bytes} bytes (content + tool fields); \
+                 max allowed is {} (max_prompt_bytes)",
+                state.max_prompt_bytes,
+            ),
+            Some("messages"),
+            None,
+        ));
     }
     if let Some(m) = &media {
         if let Err(msg) = m.check_placeholders(&prompt) {
@@ -4617,11 +5042,7 @@ async fn admit_chat(
             Ok(p) => p,
             Err(_) => {
                 count_rejected("capacity");
-                return Err(api_error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "engine at capacity; retry after current requests complete",
-                    None,
-                ));
+                return Err(capacity_refusal());
             }
         },
     };
@@ -4685,15 +5106,13 @@ async fn collect_generation(
         // A failed task carries `error` on its final chunk. Without this
         // branch the empty text below would build a normal 200 with empty
         // content — indistinguishable from "the model said nothing". Fail
-        // loud with a 5xx instead (e.g. a sharded chain poisoned by a
+        // loud instead: a 400 when the request is at fault (a prompt over the
+        // window), else a 5xx (e.g. a sharded chain poisoned by a
         // handshake/manifest mismatch).
         if let Some(reason) = &chunk.error {
-            warn!(task = %task_id, reason = %reason, "engine failed task; returning 503");
-            return Err(api_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                reason.clone(),
-                None,
-            ));
+            let (status, message, param, code) = classify_chunk_error(reason, prompt_param);
+            warn!(task = %task_id, reason = %reason, status = status.as_u16(), "engine failed task");
+            return Err(api_error_for(status, message, param, code));
         }
         // Count every chunk, but replace the running sum when the final
         // carries authoritative usage (including hidden thinking/tools).
@@ -4799,11 +5218,14 @@ async fn chat_completions(
         completion_tokens,
         mut finish_reason,
         logprobs: logprobs_content,
-        ..
+        end,
     } = match collect_generation(&state, admitted, &req.sampling_params().stop, "messages").await {
         Ok(c) => c,
         Err(resp) => return resp,
     };
+    if ended_cancelled(end) {
+        return cancelled_response();
+    }
     let (message, choice_finish) = build_choice(
         buf,
         &req.tool_choice,
@@ -4850,6 +5272,10 @@ async fn completions(
     State(state): State<AppState>,
     OpenAiJson(req): OpenAiJson<CompletionRequest>,
 ) -> axum::response::Response {
+    if let Err(e) = validate::check_completion(&req) {
+        count_rejected("invalid_request");
+        return api_error_for(StatusCode::BAD_REQUEST, e.message, Some(&e.param), None);
+    }
     // The raw prompt reaches the engine as is, so an image tag in it is
     // refused here exactly as in chat text (both forms, before the array
     // form's own 400).
@@ -4922,11 +5348,7 @@ async fn completions(
         Ok(p) => p,
         Err(_) => {
             count_rejected("capacity");
-            return api_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "engine at capacity; retry after current requests complete",
-                None,
-            );
+            return capacity_refusal();
         }
     };
     state.stats.requests_total.fetch_add(1, Ordering::Relaxed);
@@ -4964,10 +5386,12 @@ async fn completions(
     let mut prompt_tokens: u32 = 0;
     let mut finish_reason: &'static str = "stop";
     let mut logprobs_content: Vec<cascadia_types::TokenLogprobs> = Vec::new();
+    let mut end = None;
     while let Some(chunk) = chunk_stream.next().await {
         if let Some(reason) = &chunk.error {
-            warn!(task = %task_id, reason = %reason, "engine failed task; returning 503");
-            return api_error(StatusCode::SERVICE_UNAVAILABLE, reason.clone(), None);
+            let (status, message, param, code) = classify_chunk_error(reason, "prompt");
+            warn!(task = %task_id, reason = %reason, status = status.as_u16(), "engine failed task");
+            return api_error_for(status, message, param, code);
         }
         match marker.as_mut() {
             Some(f) => {
@@ -4987,12 +5411,20 @@ async fn completions(
             if let Some(fr) = chunk.finish_reason {
                 finish_reason = fr.as_openai_str();
             }
+            end = Some(
+                chunk
+                    .finish_reason
+                    .unwrap_or(cascadia_types::FinishReason::Stop),
+            );
         }
     }
     state
         .stats
         .tokens_total
         .fetch_add(completion_tokens as u64, Ordering::Relaxed);
+    if ended_cancelled(end) {
+        return cancelled_response();
+    }
 
     // Stop-sequence truncation (same as the chat path).
     let stops = req.sampling_params().stop;
@@ -5077,8 +5509,10 @@ async fn stream_text_completion(
         _permit: permit,
         _inflight: inflight,
     };
+    let health = state.clone();
     let body_stream = permit_carrier
         .then(move |chunk| {
+            note_stream_chunk(&health, &chunk);
             let model = model.clone();
             let task_id = task_id.clone();
             let stats = stats.clone();
@@ -5102,13 +5536,9 @@ async fn stream_text_completion(
                 }
                 if let Some(reason) = &chunk.error {
                     warn!(task = %task_id, reason = %reason, "engine failed task mid-stream; emitting SSE error");
-                    let payload = serde_json::json!({
-                        "id": task_id,
-                        "object": "error",
-                        "error": { "message": reason, "type": "engine_error" },
-                    });
+                    let frame = sse_error_frame(&task_id, reason, "prompt");
                     tokio::task::yield_now().await;
-                    return Ok::<Bytes, std::convert::Infallible>(Bytes::from(format!("data: {payload}\n\n")));
+                    return Ok::<Bytes, std::convert::Infallible>(frame);
                 }
                 // Prepend the echo prefix to the first content frame, once.
                 let mut text = chunk.text.clone();
@@ -5219,6 +5649,7 @@ async fn stream_completion(
             task_id,
             model,
             include_usage,
+            health: state.clone(),
         };
         let body = stream::unfold(tool_stream, |mut s| async move {
             let frame = s.next_frame().await?;
@@ -5272,8 +5703,10 @@ async fn stream_completion(
     let marker: Arc<std::sync::Mutex<Option<MarkerFilter>>> = Arc::new(std::sync::Mutex::new(
         state.marker_dialect.clone().map(MarkerFilter::new),
     ));
+    let health = state.clone();
     let body_stream = permit_carrier
         .then(move |chunk| {
+            note_stream_chunk(&health, &chunk);
             let model = model.clone();
             let task_id = task_id.clone();
             let stats = stats.clone();
@@ -5302,13 +5735,9 @@ async fn stream_completion(
                 // SSE error event instead of a silent empty delta + [DONE].
                 if let Some(reason) = &chunk.error {
                     warn!(task = %task_id, reason = %reason, "engine failed task mid-stream; emitting SSE error");
-                    let payload = serde_json::json!({
-                        "id": task_id,
-                        "object": "error",
-                        "error": { "message": reason, "type": "engine_error" },
-                    });
+                    let frame = sse_error_frame(&task_id, reason, "messages");
                     tokio::task::yield_now().await;
-                    return Ok::<Bytes, std::convert::Infallible>(Bytes::from(format!("data: {payload}\n\n")));
+                    return Ok::<Bytes, std::convert::Infallible>(frame);
                 }
                 // Custom (non-OpenAI) `n_tokens` field: how many model
                 // tokens this chunk carries. Spec-decode emits 1..=K+1
@@ -5443,6 +5872,8 @@ struct ToolStream {
     task_id: String,
     model: String,
     include_usage: bool,
+    /// For readiness: the stream notes how it ended ([`note_stream_chunk`]).
+    health: AppState,
 }
 
 enum ToolStreamPhase {
@@ -5474,18 +5905,15 @@ impl ToolStream {
             if chunk.is_progress() {
                 continue;
             }
+            note_stream_chunk(&self.health, &chunk);
             // The 200 headers are already on the wire: surface the failure
             // as an SSE error event. No tool_calls or usage follow it.
             if let Some(reason) = &chunk.error {
                 warn!(task = %self.task_id, reason = %reason, "engine failed tool task mid-stream; SSE error");
                 self.phase = ToolStreamPhase::Tail;
-                let payload = serde_json::json!({
-                    "id": self.task_id,
-                    "object": "error",
-                    "error": { "message": reason, "type": "engine_error" },
-                });
+                let frame = sse_error_frame(&self.task_id, reason, "messages");
                 tokio::task::yield_now().await;
-                return Some(Bytes::from(format!("data: {payload}\n\n")));
+                return Some(frame);
             }
             record_stream_tokens(&chunk, &self.stats, &self.completion);
             self.held_tokens += chunk.token_count();
@@ -5664,16 +6092,97 @@ fn engine_error_response(
         StatusCode::from_u16(err.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     // OpenAI's shape for a prompt over the model's window: 400,
     // `invalid_request_error`, `context_length_exceeded`, and `param` naming
-    // the prompt field. SDKs and agents key truncate-and-retry off the code.
-    if matches!(err, EngineError::PromptTooLong(_)) {
+    // the prompt field. SDKs and agents key truncate-and-retry off the code,
+    // and client libraries off OpenAI's wording of the message, so the
+    // engine's text follows that wording in parentheses.
+    if let EngineError::PromptTooLong(detail) = &err {
+        let (tokens, window) = errors::prompt_counts(detail);
         return api_error_for(
             status,
-            err.to_string(),
+            errors::context_length_message(prompt_param, window, tokens, detail),
             Some(prompt_param),
             Some("context_length_exceeded"),
         );
     }
-    api_error(status, err.to_string(), None)
+    let mut resp = api_error(status, err.to_string(), None);
+    // A full queue is the engine at capacity, like the in-flight gate: keep it
+    // out of readiness. Not loaded or not connected means the pipeline really
+    // is down, so those 503s still flip `/health`.
+    if matches!(err, EngineError::QueueFull { .. }) {
+        resp.extensions_mut().insert(PreEngineFailure);
+        resp.extensions_mut().insert(CapacityRefusal);
+    }
+    // The 503s here (queue full, engine not loaded or not connected) are all
+    // "come back shortly"; `with_retry_after` leaves every other status bare.
+    errors::with_retry_after(resp, errors::RETRY_AFTER_SECS)
+}
+
+/// The SSE event for an engine error that arrives once a stream's 200 is on
+/// the wire: `{"id","object":"error","error":{...}}`, the error object
+/// classified as [`classify_chunk_error`] does for a non-streamed answer.
+/// `prompt_param` is the request field that carries the prompt.
+fn sse_error_frame(task_id: &str, reason: &str, prompt_param: &str) -> Bytes {
+    let (status, message, param, code) = classify_chunk_error(reason, prompt_param);
+    let mut payload = errors::error_body(status, &message, param, code);
+    payload["id"] = serde_json::Value::from(task_id);
+    payload["object"] = serde_json::Value::from("error");
+    Bytes::from(format!("data: {payload}\n\n"))
+}
+
+/// How an engine error that arrives mid-generation (a chunk's `error` text)
+/// is answered: `(status, message, param, code)`.
+///
+/// The text may carry a `task <id>: ` attribution and then a
+/// `backend error: ` wrapper (as `cascadia_engine::is_client_error_reason`
+/// reads it); behind them, a prompt over the window is a 400
+/// `context_length_exceeded` naming `prompt_param` and worded as
+/// [`engine_error_response`] words the typed refusal (OpenVINO GenAI's own
+/// NPU prompt cap, [`errors::genai_npu_prompt_cap`], is one too), and the other
+/// client-fault refusals (`unsupported input: `, `invalid_request: `,
+/// `invalid configuration: `) are a 400 with the text as it came, the status
+/// `EngineError::http_status` gives those variants. Anything else is the
+/// pipeline's failure: a 503 with the text.
+fn classify_chunk_error<'p>(
+    reason: &str,
+    prompt_param: &'p str,
+) -> (StatusCode, String, Option<&'p str>, Option<&'static str>) {
+    let mut r = reason;
+    if let Some(rest) = r.strip_prefix("task ") {
+        r = rest.split_once(": ").map_or(r, |(_, after)| after);
+    }
+    if let Some(rest) = r.strip_prefix("backend error: ") {
+        r = rest;
+    }
+    if let Some(detail) = r.strip_prefix("prompt too long: ") {
+        let (tokens, window) = errors::prompt_counts(detail);
+        return (
+            StatusCode::BAD_REQUEST,
+            errors::context_length_message(prompt_param, window, tokens, detail),
+            Some(prompt_param),
+            Some("context_length_exceeded"),
+        );
+    }
+    if let Some((tokens, window)) = errors::genai_npu_prompt_cap(r) {
+        return (
+            StatusCode::BAD_REQUEST,
+            errors::context_length_message(prompt_param, window, tokens, r),
+            Some(prompt_param),
+            Some("context_length_exceeded"),
+        );
+    }
+    let client_fault = [
+        "unsupported input: ",
+        cascadia_engine::CLIENT_ERROR_PREFIX,
+        "invalid configuration: ",
+    ]
+    .iter()
+    .any(|p| r.starts_with(p));
+    let status = if client_fault {
+        StatusCode::BAD_REQUEST
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (status, reason.to_owned(), None, None)
 }
 
 async fn cancel(State(state): State<AppState>, Path(task_id): Path<String>) -> impl IntoResponse {
@@ -5744,6 +6253,43 @@ mod tests {
         assert_eq!(r.status(), StatusCode::BAD_REQUEST);
     }
 
+    /// An engine that is not up yet is a "come back later" 503 like a full
+    /// queue, so it carries `Retry-After`; a 500 or a 400 does not.
+    #[test]
+    fn engine_not_loaded_503_carries_retry_after() {
+        use cascadia_engine::EngineError;
+        for err in [EngineError::NotLoaded, EngineError::NotConnected] {
+            let r = engine_error_response(err, "messages");
+            assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(r.headers()[header::RETRY_AFTER], "1");
+            // The pipeline really is down: readiness must flip.
+            assert!(r.extensions().get::<PreEngineFailure>().is_none());
+            assert!(r.extensions().get::<CapacityRefusal>().is_none());
+        }
+        // A full queue is a capacity refusal, like the in-flight gate's 503.
+        for r in [
+            engine_error_response(EngineError::QueueFull { queued: 8, cap: 8 }, "messages"),
+            capacity_refusal(),
+        ] {
+            assert!(r.extensions().get::<PreEngineFailure>().is_some());
+            assert!(r.extensions().get::<CapacityRefusal>().is_some());
+        }
+        for (err, status) in [
+            (
+                EngineError::Backend("x".into()),
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+            (
+                EngineError::PromptTooLong("x".into()),
+                StatusCode::BAD_REQUEST,
+            ),
+        ] {
+            let r = engine_error_response(err, "messages");
+            assert_eq!(r.status(), status);
+            assert!(r.headers().get(header::RETRY_AFTER).is_none(), "{status}");
+        }
+    }
+
     /// Over-window is OpenAI's `context_length_exceeded`, with `param`
     /// naming the prompt field; clients key truncate-and-retry off that
     /// code, not off the message text.
@@ -5758,10 +6304,68 @@ mod tests {
         assert_eq!(v["error"]["type"], "invalid_request_error");
         assert_eq!(v["error"]["code"], "context_length_exceeded");
         assert_eq!(v["error"]["param"], "messages");
-        assert!(v["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("prompt too long"));
+        // No window in the engine's text: OpenAI's no-window form, with the
+        // engine's own text after it.
+        assert_eq!(
+            v["error"]["message"],
+            "This model's maximum context length is exceeded: your messages exceeded the \
+             available context size. Please reduce the length of the messages. (x)"
+        );
+    }
+
+    /// Client libraries spot context overflow by these: LiteLLM matches
+    /// "this model's maximum context length is", crewAI and pydantic-ai
+    /// "maximum context length", Cline a 400 with `context_length_exceeded`.
+    #[tokio::test]
+    async fn over_window_message_matches_client_detectors() {
+        // One engine text per message form: over the window, at it, no
+        // count, no window, neither.
+        for detail in [
+            "prompt is 9000 tokens; the model's window is 8192",
+            "prompt is 8192 tokens; the model's window is 8192",
+            "the model's window is 8192",
+            "prompt is at least 5875 tokens",
+            "3 images do not fit the context",
+        ] {
+            let r = engine_error_response(
+                cascadia_engine::EngineError::PromptTooLong(detail.into()),
+                "messages",
+            );
+            assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+            let body = to_bytes(r.into_body(), 4096).await.unwrap();
+            let v: Value = serde_json::from_slice(&body).unwrap();
+            let m = v["error"]["message"].as_str().unwrap().to_lowercase();
+            assert!(m.contains("this model's maximum context length is"), "{m}");
+            assert!(m.contains("maximum context length"), "{m}");
+            assert_eq!(v["error"]["code"], "context_length_exceeded");
+        }
+    }
+
+    /// The engines that word their window "accepts at most" (ov-genai's
+    /// batch cap, a pipeline stage's model window) and "context budget is"
+    /// (sparse-moe) get the 400 that states the window and the prompt's
+    /// tokens, not the unknown-window form.
+    #[tokio::test]
+    async fn every_window_wording_states_the_window_in_the_400() {
+        for detail in [
+            "prompt is 9000 tokens but this model accepts at most 8192",
+            "prompt is 9000 tokens but this model's context budget is 8192",
+        ] {
+            let r = engine_error_response(
+                cascadia_engine::EngineError::PromptTooLong(detail.into()),
+                "messages",
+            );
+            assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+            let v: Value =
+                serde_json::from_slice(&to_bytes(r.into_body(), 4096).await.unwrap()).unwrap();
+            assert_eq!(
+                v["error"]["message"],
+                format!(
+                    "This model's maximum context length is 8192 tokens. However, your messages \
+                     resulted in 9000 tokens. Please reduce the length of the messages. ({detail})"
+                ),
+            );
+        }
     }
 
     /// Only the window refusal carries `param` and a code; every other
@@ -9272,6 +9876,229 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
+    /// A value outside OpenAI's range, or a field OpenAI defines that this
+    /// server cannot honour, is a 400 naming the field in `param` — on a
+    /// streaming request too, before any 200 stream starts. The in-range
+    /// and no-op forms are served.
+    #[tokio::test]
+    async fn out_of_range_and_unsupported_fields_name_their_param() {
+        let app = make_tool_app().await;
+        let refused = [
+            (serde_json::json!({"temperature": -0.1}), "temperature"),
+            (serde_json::json!({"temperature": 2.5}), "temperature"),
+            (serde_json::json!({"top_p": 1.5}), "top_p"),
+            (
+                serde_json::json!({"frequency_penalty": 3}),
+                "frequency_penalty",
+            ),
+            (
+                serde_json::json!({"presence_penalty": -3}),
+                "presence_penalty",
+            ),
+            (serde_json::json!({"n": 0}), "n"),
+            (serde_json::json!({"n": 2}), "n"),
+            (
+                serde_json::json!({"logprobs": true, "top_logprobs": 21}),
+                "top_logprobs",
+            ),
+            (
+                serde_json::json!({"reasoning_effort": "turbo"}),
+                "reasoning_effort",
+            ),
+            (
+                serde_json::json!({"logit_bias": {"50256": -100}}),
+                "logit_bias",
+            ),
+            (
+                serde_json::json!({"modalities": ["text", "audio"]}),
+                "modalities",
+            ),
+            (serde_json::json!({"modalities": "text"}), "modalities"),
+            (serde_json::json!({"modalities": [1]}), "modalities"),
+            (serde_json::json!({"modalities": {}}), "modalities"),
+            (
+                serde_json::json!({"audio": {"voice": "alloy", "format": "wav"}}),
+                "audio",
+            ),
+            (
+                serde_json::json!({"web_search_options": {}}),
+                "web_search_options",
+            ),
+            (
+                serde_json::json!({"tools": [{"type": "custom",
+                    "custom": {"name": "f"}}]}),
+                "tools",
+            ),
+            (
+                serde_json::json!({"tools": [{"type": "function"}]}),
+                "tools",
+            ),
+            // The tool's own fault, not the choice naming it.
+            (
+                serde_json::json!({"tools": [{"type": "custom", "custom": {"name": "f"}}],
+                    "tool_choice": {"type": "function", "function": {"name": "f"}}}),
+                "tools",
+            ),
+            (
+                serde_json::json!({"tools": [{"type": "function", "function": null}],
+                    "tool_choice": {"type": "function", "function": {"name": "f"}}}),
+                "tools",
+            ),
+            (
+                serde_json::json!({"tools": [{"type": "function", "function": "f"}]}),
+                "tools",
+            ),
+            (
+                serde_json::json!({"tools": [{"type": "function", "function": ["f"]}]}),
+                "tools",
+            ),
+            (
+                serde_json::json!({"tools": [{"type": "function", "function": 3}]}),
+                "tools",
+            ),
+        ];
+        for (extra, param) in refused {
+            for stream in [false, true] {
+                let mut body = serde_json::json!({"model": "mock-model", "stream": stream,
+                    "messages": [{"role": "user", "content": "hi"}]});
+                body.as_object_mut()
+                    .unwrap()
+                    .extend(extra.as_object().unwrap().clone());
+                let (status, v) = post_chat(app.clone(), body).await;
+                assert_eq!(
+                    status,
+                    StatusCode::BAD_REQUEST,
+                    "{extra} stream={stream}: {v}"
+                );
+                assert_eq!(v["error"]["type"], "invalid_request_error", "{v}");
+                assert_eq!(v["error"]["param"], param, "{extra}: {v}");
+                assert!(!v["error"]["message"].as_str().unwrap().is_empty());
+            }
+        }
+
+        let nine: Vec<String> = (0..9).map(|i| format!("s{i}")).collect();
+        let mut accepted = vec![
+            serde_json::json!({"temperature": 0}),
+            serde_json::json!({"temperature": 2}),
+            serde_json::json!({"top_p": 0}),
+            serde_json::json!({"top_p": 1}),
+            serde_json::json!({"frequency_penalty": 2, "presence_penalty": -2}),
+            serde_json::json!({"frequency_penalty": -2, "presence_penalty": 2}),
+            serde_json::json!({"n": 1}),
+            serde_json::json!({"n": null}),
+            serde_json::json!({"logprobs": true, "top_logprobs": 20}),
+            serde_json::json!({"top_logprobs": null}),
+            serde_json::json!({"stop": nine}),
+            serde_json::json!({"stop": []}),
+            serde_json::json!({"logit_bias": {}}),
+            serde_json::json!({"logit_bias": null}),
+            serde_json::json!({"modalities": ["text"]}),
+            serde_json::json!({"modalities": []}),
+            serde_json::json!({"modalities": null}),
+            serde_json::json!({"audio": null}),
+            serde_json::json!({"web_search_options": null}),
+            serde_json::json!({"response_format": {"type": "json_object"}}),
+            serde_json::json!({"stream_options": {"include_usage": true}}),
+        ];
+        accepted.extend(
+            validate::REASONING_EFFORTS
+                .iter()
+                .map(|e| serde_json::json!({ "reasoning_effort": e })),
+        );
+        for extra in accepted {
+            let mut body = serde_json::json!({"model": "mock-model", "max_tokens": 4,
+                "messages": [{"role": "user", "content": "hi"}]});
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let (status, v) = post_chat(app.clone(), body).await;
+            assert_eq!(status, StatusCode::OK, "{extra}: {v}");
+        }
+    }
+
+    /// `/v1/completions` holds its sampling fields to the same ranges.
+    #[tokio::test]
+    async fn completions_out_of_range_fields_name_their_param() {
+        let cases = [
+            (serde_json::json!({"temperature": 3}), "temperature"),
+            (serde_json::json!({"n": 2}), "n"),
+            (
+                serde_json::json!({"logit_bias": {"50256": -100}}),
+                "logit_bias",
+            ),
+        ];
+        for (extra, param) in cases {
+            for stream in [false, true] {
+                let mut body = serde_json::json!({"model": "mock-model", "prompt": "hi",
+                    "stream": stream});
+                body.as_object_mut()
+                    .unwrap()
+                    .extend(extra.as_object().unwrap().clone());
+                let (status, v) = post_completions(make_app().await, body).await;
+                assert_eq!(
+                    status,
+                    StatusCode::BAD_REQUEST,
+                    "{extra} stream={stream}: {v}"
+                );
+                assert_eq!(v["error"]["param"], param, "{extra}: {v}");
+            }
+        }
+        let (status, v) = post_completions(
+            make_app().await,
+            serde_json::json!({"model": "mock-model", "prompt": "hi", "max_tokens": 4,
+                "temperature": 2, "n": 1, "logit_bias": {}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let (status, v) = post_completions(
+            make_app().await,
+            serde_json::json!({"model": "mock-model", "max_tokens": 64, "stop": "charlie",
+                "prompt": "alpha bravo charlie delta"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(
+            v["choices"][0]["text"].as_str().unwrap().trim(),
+            "alpha bravo"
+        );
+    }
+
+    /// Nine stop strings, more than OpenAI documents, are served: clients
+    /// such as editor autocompletes send that many. Every one reaches the
+    /// stop list the API trims at, so the ninth still cuts the output.
+    #[tokio::test]
+    async fn any_number_of_stop_sequences_all_trim_the_output() {
+        let mut nine: Vec<String> = (0..8).map(|i| format!("zz{i}")).collect();
+        nine.push("charlie".to_owned());
+
+        let (status, v) = post_chat(
+            make_app().await,
+            serde_json::json!({"model": "mock-model", "max_tokens": 64, "stop": nine,
+                "messages": [{"role": "user", "content": "alpha bravo charlie delta"}]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let content = v["choices"][0]["message"]["content"].as_str().unwrap();
+        assert_eq!(content.trim(), "alpha bravo", "{v}");
+        assert_eq!(v["choices"][0]["finish_reason"], "stop");
+
+        let (status, v) = post_completions(
+            make_app().await,
+            serde_json::json!({"model": "mock-model", "max_tokens": 64, "stop": nine,
+                "prompt": "alpha bravo charlie delta"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let text = v["choices"][0]["text"].as_str().unwrap();
+        assert_eq!(text.trim(), "alpha bravo", "{v}");
+        assert_eq!(v["choices"][0]["finish_reason"], "stop");
+
+        let req: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "m", "messages": [], "stop": nine}))
+        .unwrap();
+        assert_eq!(req.sampling_params().stop, nine);
+    }
+
     /// End to end: an array-content request is served like the string form.
     #[tokio::test]
     async fn chat_accepts_content_part_array() {
@@ -9760,12 +10587,13 @@ mod tests {
                 assert_eq!(v["error"]["type"], "invalid_request_error", "{ctx}: {v}");
                 assert_eq!(v["error"]["code"], "context_length_exceeded", "{ctx}: {v}");
                 assert_eq!(v["error"]["param"], param, "{ctx}: {v}");
-                assert!(
-                    v["error"]["message"]
-                        .as_str()
-                        .is_some_and(|m| m.contains("window")),
-                    "{ctx}: {v}"
+                let m = v["error"]["message"].as_str().unwrap_or_default();
+                let want = format!(
+                    "This model's maximum context length is 8192 tokens. However, your \
+                     {param} resulted in 9000 tokens."
                 );
+                assert!(m.starts_with(&want), "{ctx}: {v}");
+                assert!(m.contains("window"), "{ctx}: {v}");
             }
         }
     }
@@ -10292,6 +11120,1424 @@ mod tests {
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "body: {v}");
     }
 
+    /// Every capacity refusal tells the client when to come back: the
+    /// in-flight gates on chat, completions and responses, and the image
+    /// gate, all answer 503 with `Retry-After: 1`.
+    #[tokio::test]
+    async fn capacity_gate_503_carries_retry_after() {
+        let app = |media: bool| async move {
+            let runner = Runner::new(Box::new(MockBuilder::new()));
+            runner
+                .start(
+                    PeerLayout::single_stage(),
+                    ShardSpec::single_stage("mock-model", "CPU"),
+                )
+                .await
+                .unwrap();
+            let cfg = Config {
+                media: media.then(|| MediaConfig::ov_genai(None)),
+                max_concurrent_requests: 0,
+                ..Config::default()
+            };
+            make_router_with_config(Arc::new(runner), "mock-model", cfg)
+        };
+        let text = serde_json::json!({"model": "mock-model",
+            "messages": [{"role": "user", "content": "hi"}]});
+        let image = serde_json::json!({"model": "mock-model",
+            "messages": [image_msg("x", "data:image/png;base64,aGVsbG8=")]});
+        let cases = [
+            (false, "/v1/chat/completions", text.clone()),
+            (
+                false,
+                "/v1/completions",
+                serde_json::json!({"model": "mock-model", "prompt": "hi"}),
+            ),
+            (
+                false,
+                "/v1/responses",
+                serde_json::json!({"model": "mock-model", "input": "hi"}),
+            ),
+            (true, "/v1/chat/completions", image),
+            (true, "/v1/chat/completions", text),
+        ];
+        for (media, uri, payload) in cases {
+            let resp = app(media)
+                .await
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header("content-type", "application/json")
+                        .body(Body::from(payload.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{uri} media={media}"
+            );
+            assert_eq!(
+                resp.headers()[header::RETRY_AFTER],
+                "1",
+                "{uri} media={media}"
+            );
+        }
+    }
+
+    /// A capacity 503 says nothing about the pipeline, so it must not mark
+    /// the server unready: a streamed request's 200 goes out when its stream
+    /// starts, so a busy node would never see the 2xx that heals the flag,
+    /// and a load balancer gating on `/health` would drain it for good.
+    #[tokio::test]
+    async fn capacity_503s_keep_the_server_ready() {
+        let runner = Runner::new(Box::new(MockBuilder::new()));
+        runner
+            .start(
+                PeerLayout::single_stage(),
+                ShardSpec::single_stage("mock-model", "CPU"),
+            )
+            .await
+            .unwrap();
+        let cfg = Config {
+            max_concurrent_requests: 0,
+            ..Config::default()
+        };
+        let app = make_router_with_config(Arc::new(runner), "mock-model", cfg);
+        let cases = [
+            (
+                "/v1/chat/completions",
+                serde_json::json!({"model": "mock-model",
+                    "messages": [{"role": "user", "content": "hi"}]}),
+            ),
+            (
+                "/v1/completions",
+                serde_json::json!({"model": "mock-model", "prompt": "hi"}),
+            ),
+            (
+                "/v1/responses",
+                serde_json::json!({"model": "mock-model", "input": "hi"}),
+            ),
+        ];
+        for (uri, payload) in cases {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header("content-type", "application/json")
+                        .body(Body::from(payload.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{uri}");
+            let health = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/health")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(health.status(), StatusCode::OK, "{uri}");
+        }
+    }
+
+    /// Emits a token per step, except that while `stuck` is set its `step`
+    /// blocks, as one waiting on a peer that stopped answering does.
+    struct StuckEngine {
+        stuck: Arc<std::sync::atomic::AtomicBool>,
+        pending: Option<(cascadia_types::TaskId, usize)>,
+        /// Once unstuck, fail the task for the server's fault (a peer's
+        /// token wait timing out) instead of answering.
+        fail_after: Arc<std::sync::atomic::AtomicBool>,
+        /// The id of the last task submitted, as `/v1/cancel` needs it.
+        seen: Arc<std::sync::Mutex<Option<cascadia_types::TaskId>>>,
+    }
+
+    impl cascadia_engine::Engine for StuckEngine {
+        fn warmup(&mut self) {}
+        fn submit(&mut self, task: GenerationTask) -> cascadia_engine::EngineResult<()> {
+            *self.seen.lock().unwrap() = Some(task.task_id.clone());
+            self.pending = Some((task.task_id, 0));
+            Ok(())
+        }
+        fn step(&mut self) -> cascadia_engine::EngineResult<Vec<(cascadia_types::TaskId, Chunk)>> {
+            while self.stuck.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let Some((id, i)) = self.pending.take() else {
+                return Ok(Vec::new());
+            };
+            if self.fail_after.load(Ordering::SeqCst) {
+                return Err(cascadia_engine::EngineError::Backend(
+                    "timed out after 60s waiting for the downstream token".into(),
+                )
+                .for_task(id));
+            }
+            if i < 3 {
+                self.pending = Some((id.clone(), i + 1));
+                return Ok(vec![(id.clone(), Chunk::token(&id, i as i64, "tok "))]);
+            }
+            Ok(vec![(
+                id.clone(),
+                Chunk::final_marker(&id, "").with_finish_reason(cascadia_types::FinishReason::Stop),
+            )])
+        }
+    }
+
+    struct StuckBuilder(Option<StuckEngine>);
+
+    #[::async_trait::async_trait]
+    impl cascadia_engine::Builder for StuckBuilder {
+        async fn connect(&mut self, _peers: PeerLayout) -> cascadia_engine::EngineResult<()> {
+            Ok(())
+        }
+        async fn load(
+            &mut self,
+            _shard: ShardSpec,
+        ) -> cascadia_engine::EngineResult<cascadia_engine::LoadStream> {
+            Ok(Box::pin(stream::empty()))
+        }
+        fn build(
+            mut self: Box<Self>,
+        ) -> cascadia_engine::EngineResult<Box<dyn cascadia_engine::Engine>> {
+            Ok(Box::new(self.0.take().unwrap()))
+        }
+    }
+
+    /// The first stage of a two-stage pipeline (the test builders ignore the
+    /// peer): the stall rule applies only to a pipeline with peers.
+    fn first_of_two() -> PeerLayout {
+        PeerLayout::first_of(cascadia_types::PeerEndpoint::new("127.0.0.1", 9))
+    }
+
+    /// A one-slot router over a [`StuckEngine`] whose stall bound is short
+    /// enough to pass in a test, as the first stage of a pipeline. Returns
+    /// the `stuck` switch (initially off).
+    async fn stall_app() -> (Router, Arc<std::sync::atomic::AtomicBool>) {
+        stall_app_on(first_of_two()).await
+    }
+
+    /// [`stall_app`] on `layout`.
+    async fn stall_app_on(layout: PeerLayout) -> (Router, Arc<std::sync::atomic::AtomicBool>) {
+        stall_app_with(layout, Some(STALL_TEST_BOUND * IN_CALL_FACTOR)).await
+    }
+
+    /// [`stall_app_on`] with `in_call_bound` as given (`None`: the default,
+    /// which follows the transport's prefill wait).
+    async fn stall_app_with(
+        layout: PeerLayout,
+        in_call_bound: Option<std::time::Duration>,
+    ) -> (Router, Arc<std::sync::atomic::AtomicBool>) {
+        stall_app_heard(layout, in_call_bound, || None).await
+    }
+
+    /// [`stall_app_with`] whose engine hears from the next stage when `link`
+    /// says (the default hears nothing, so the transport's process-global
+    /// stamp, moved by other tests' reads, can't reach these tests).
+    async fn stall_app_heard(
+        layout: PeerLayout,
+        in_call_bound: Option<std::time::Duration>,
+        link: fn() -> Option<std::time::Instant>,
+    ) -> (Router, Arc<std::sync::atomic::AtomicBool>) {
+        let stuck = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let runner = Runner::new(Box::new(StuckBuilder(Some(StuckEngine {
+            stuck: stuck.clone(),
+            pending: None,
+            fail_after: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            seen: Arc::default(),
+        }))))
+        .with_link_progress(link);
+        runner
+            .start(layout, ShardSpec::single_stage("mock-model", "CPU"))
+            .await
+            .unwrap();
+        let cfg = Config {
+            max_concurrent_requests: 1,
+            stall_after: STALL_TEST_BOUND,
+            in_call_bound,
+            ..Config::default()
+        };
+        (
+            make_router_with_config(Arc::new(runner), "mock-model", cfg),
+            stuck,
+        )
+    }
+
+    const STALL_TEST_BOUND: std::time::Duration = std::time::Duration::from_millis(50);
+
+    fn stall_chat(stream: bool) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({"model": "mock-model", "max_tokens": 8, "stream": stream,
+                    "messages": [{"role": "user", "content": "hi"}]})
+                .to_string(),
+            ))
+            .unwrap()
+    }
+
+    async fn stall_health(app: &Router) -> StatusCode {
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+    }
+
+    /// A client that opens a stream and never reads it holds the only slot
+    /// for as long as it likes, but the engine only steps while a stream is
+    /// read, so it is idle, not stalled: capacity 503s past the stall bound
+    /// leave the server ready. With nothing in flight they never flip it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn unread_streams_do_not_look_stalled() {
+        let (app, _stuck) = stall_app().await;
+        let resp = app.clone().oneshot(stall_chat(false)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "nothing in flight");
+        let held = app.clone().oneshot(stall_chat(true)).await.unwrap();
+        assert_eq!(held.status(), StatusCode::OK);
+        tokio::time::sleep(STALL_TEST_BOUND * 4).await;
+        let resp = app.clone().oneshot(stall_chat(false)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(stall_health(&app).await, StatusCode::OK, "unread stream");
+        drop(held);
+
+        let empty = make_router_with_config(
+            Arc::new({
+                let r = Runner::new(Box::new(MockBuilder::new()));
+                r.start(
+                    PeerLayout::single_stage(),
+                    ShardSpec::single_stage("mock-model", "CPU"),
+                )
+                .await
+                .unwrap();
+                r
+            }),
+            "mock-model",
+            Config {
+                max_concurrent_requests: 0,
+                stall_after: std::time::Duration::ZERO,
+                ..Config::default()
+            },
+        );
+        let resp = empty.clone().oneshot(stall_chat(false)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            stall_health(&empty).await,
+            StatusCode::OK,
+            "nothing in flight"
+        );
+    }
+
+    /// An engine stuck inside a step past [`IN_CALL_FACTOR`] × the stall
+    /// bound (longer than any healthy cross-stage wait), holding the only
+    /// slot: the next capacity 503 marks the server unready. Once the engine
+    /// produces again `/health` is ready with no new request; and a stall
+    /// mark is also healed by the next 2xx.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stuck_engine_marks_the_server_unready_until_it_moves() {
+        let (app, stuck) = stall_app().await;
+        let read_tokens = || {
+            let app = app.clone();
+            tokio::spawn(async move {
+                let resp = app.oneshot(stall_chat(true)).await.unwrap();
+                to_bytes(resp.into_body(), 1 << 20).await.unwrap()
+            })
+        };
+        // The reader's stream drives a step that blocks.
+        stuck.store(true, Ordering::SeqCst);
+        let reader = read_tokens();
+        tokio::time::sleep(STALL_TEST_BOUND * (IN_CALL_FACTOR + 2)).await;
+        let resp = app.clone().oneshot(stall_chat(false)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            stall_health(&app).await,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "stuck in a step past the bound"
+        );
+        // The engine moves again: ready, though no completion has returned.
+        stuck.store(false, Ordering::SeqCst);
+        let body = reader.await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("tok"));
+        assert_eq!(stall_health(&app).await, StatusCode::OK, "engine moved");
+
+        // Stuck again; this time a 2xx heals the mark.
+        stuck.store(true, Ordering::SeqCst);
+        let reader = read_tokens();
+        tokio::time::sleep(STALL_TEST_BOUND * (IN_CALL_FACTOR + 2)).await;
+        let resp = app.clone().oneshot(stall_chat(false)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(stall_health(&app).await, StatusCode::SERVICE_UNAVAILABLE);
+        stuck.store(false, Ordering::SeqCst);
+        reader.await.unwrap();
+        let resp = app.clone().oneshot(stall_chat(false)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(stall_health(&app).await, StatusCode::OK, "healed by a 2xx");
+    }
+
+    /// A stage in one engine call past the in-call bound that keeps hearing
+    /// from the next stage (a long chunked prefill: one reply per chunk) is
+    /// busy: a capacity 503 leaves `/health` ready. Once the next stage goes
+    /// quiet for the bound, the next capacity 503 marks it unready.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stage_that_keeps_hearing_from_the_next_stage_is_busy_until_it_goes_quiet() {
+        static HEARD: parking_lot::Mutex<Option<std::time::Instant>> =
+            parking_lot::Mutex::new(None);
+        let (app, stuck) = stall_app_heard(
+            first_of_two(),
+            Some(STALL_TEST_BOUND * IN_CALL_FACTOR),
+            || *HEARD.lock(),
+        )
+        .await;
+        stuck.store(true, Ordering::SeqCst);
+        let reader = {
+            let app = app.clone();
+            tokio::spawn(async move {
+                let resp = app.oneshot(stall_chat(true)).await.unwrap();
+                to_bytes(resp.into_body(), 1 << 20).await.unwrap()
+            })
+        };
+        // The next stage replies every bound, for twice the in-call bound.
+        let replying = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let replies = {
+            let replying = replying.clone();
+            tokio::spawn(async move {
+                while replying.load(Ordering::SeqCst) {
+                    *HEARD.lock() = Some(std::time::Instant::now());
+                    tokio::time::sleep(STALL_TEST_BOUND).await;
+                }
+            })
+        };
+        tokio::time::sleep(STALL_TEST_BOUND * (2 * IN_CALL_FACTOR)).await;
+        let hearing = app.clone().oneshot(stall_chat(false)).await.unwrap();
+        let hearing_health = stall_health(&app).await;
+
+        // The next stage goes quiet past the bound.
+        replying.store(false, Ordering::SeqCst);
+        replies.await.unwrap();
+        tokio::time::sleep(STALL_TEST_BOUND * (IN_CALL_FACTOR + 2)).await;
+        let quiet = app.clone().oneshot(stall_chat(false)).await.unwrap();
+        let quiet_health = stall_health(&app).await;
+        // Unstick before asserting, so a failure can't leave the engine
+        // blocked and the test hung.
+        stuck.store(false, Ordering::SeqCst);
+        let body = reader.await.unwrap();
+        assert_eq!(hearing.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(hearing_health, StatusCode::OK, "still hearing");
+        assert_eq!(quiet.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            quiet_health,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "quiet past the bound"
+        );
+        assert!(String::from_utf8_lossy(&body).contains("tok"));
+    }
+
+    /// A stage of a pipeline inside one long call (a first stage's prefill
+    /// can take minutes, and the transport waits up to ten receive timeouts
+    /// for its reply) is busy, not stalled: a capacity 503 past the stall
+    /// bound, but well inside that wait, leaves `/health` ready.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_pipeline_stage_in_one_long_call_is_busy_not_stalled() {
+        let (app, stuck) = stall_app().await;
+        stuck.store(true, Ordering::SeqCst);
+        let reader = {
+            let app = app.clone();
+            tokio::spawn(async move {
+                let resp = app.oneshot(stall_chat(true)).await.unwrap();
+                to_bytes(resp.into_body(), 1 << 20).await.unwrap()
+            })
+        };
+        tokio::time::sleep(STALL_TEST_BOUND * 4).await;
+        let resp = app.clone().oneshot(stall_chat(false)).await.unwrap();
+        let health = stall_health(&app).await;
+        stuck.store(false, Ordering::SeqCst);
+        let body = reader.await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(health, StatusCode::OK, "a long call is not a stall");
+        assert!(String::from_utf8_lossy(&body).contains("tok"));
+    }
+
+    /// With the default in-call bound, one call on a pipeline stage counts as
+    /// stuck only past the transport's own wait for a prefill's reply, not
+    /// past IN_CALL_FACTOR × a short stall bound: a call 12 bounds in, every
+    /// slot full, is busy. The wait is pinned through the transport's override,
+    /// which takes precedence over `CASCADIA_ACTIVATION_TIMEOUT_SECS`, so the
+    /// test doesn't depend on the environment. 600 s is the value the default
+    /// timeout gives, so other tests in this process see no change.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn by_default_a_call_inside_the_transports_prefill_wait_is_busy() {
+        cascadia_transport::set_prefill_reply_timeout_secs(600);
+        assert_eq!(
+            cascadia_runner::prefill_reply_wait(),
+            std::time::Duration::from_secs(600)
+        );
+        let (app, stuck) = stall_app_with(first_of_two(), None).await;
+        stuck.store(true, Ordering::SeqCst);
+        let reader = {
+            let app = app.clone();
+            tokio::spawn(async move {
+                let resp = app.oneshot(stall_chat(true)).await.unwrap();
+                to_bytes(resp.into_body(), 1 << 20).await.unwrap()
+            })
+        };
+        tokio::time::sleep(STALL_TEST_BOUND * (IN_CALL_FACTOR + 2)).await;
+        let resp = app.clone().oneshot(stall_chat(false)).await.unwrap();
+        let health = stall_health(&app).await;
+        stuck.store(false, Ordering::SeqCst);
+        let body = reader.await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(health, StatusCode::OK, "inside the transport's wait");
+        assert!(String::from_utf8_lossy(&body).contains("tok"));
+    }
+
+    /// A single-stage server has no peer that could hold an engine call:
+    /// one call that runs past the bound is the engine's own work (a whole
+    /// answer in one call, as stateful `ov-genai` and single-stage
+    /// `sparse-moe` run it, or a long prefill), so a capacity 503 meanwhile
+    /// leaves the server ready, and the answer still arrives.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_single_stage_engine_in_one_long_call_is_busy_not_stalled() {
+        let (app, stuck) = stall_app_on(PeerLayout::single_stage()).await;
+        stuck.store(true, Ordering::SeqCst);
+        let reader = {
+            let app = app.clone();
+            tokio::spawn(async move {
+                let resp = app.oneshot(stall_chat(true)).await.unwrap();
+                to_bytes(resp.into_body(), 1 << 20).await.unwrap()
+            })
+        };
+        tokio::time::sleep(STALL_TEST_BOUND * 4).await;
+        let resp = app.clone().oneshot(stall_chat(false)).await.unwrap();
+        let health = stall_health(&app).await;
+        stuck.store(false, Ordering::SeqCst);
+        let body = reader.await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(health, StatusCode::OK, "busy, not stalled");
+        assert!(String::from_utf8_lossy(&body).contains("tok"));
+        assert_eq!(stall_health(&app).await, StatusCode::OK);
+    }
+
+    /// A client that gives up while the engine is inside its step (here
+    /// before a peer's token wait times out) does not hide the failure: the
+    /// step runs inside the stream's own poll, so the failed step's error
+    /// chunk still reaches the readiness note before the stream is dropped,
+    /// and `/health` is unready. (Moving engine polling to a separate task
+    /// would change that; see the readiness note's call sites.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_client_that_gives_up_mid_step_does_not_hide_the_failure() {
+        let stuck = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fail_after = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let runner = Runner::new(Box::new(StuckBuilder(Some(StuckEngine {
+            stuck: stuck.clone(),
+            pending: None,
+            fail_after: fail_after.clone(),
+            seen: Arc::default(),
+        }))));
+        runner
+            .start(first_of_two(), ShardSpec::single_stage("mock-model", "CPU"))
+            .await
+            .unwrap();
+        let app = make_router_with_config(Arc::new(runner), "mock-model", Config::default());
+        stuck.store(true, Ordering::SeqCst);
+        fail_after.store(true, Ordering::SeqCst);
+        let reader = {
+            let app = app.clone();
+            tokio::spawn(async move {
+                let resp = app.oneshot(stall_chat(true)).await.unwrap();
+                to_bytes(resp.into_body(), 1 << 20).await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        // The client gives up while the step is blocked on its peer.
+        reader.abort();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        // The peer wait then times out and fails the step.
+        stuck.store(false, Ordering::SeqCst);
+        let _ = reader.await;
+        assert_eq!(
+            stall_health(&app).await,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the failed step must reach readiness"
+        );
+    }
+
+    /// `/v1/cancel/<id>` on a running non-streamed chat: the runner
+    /// tombstones the task, its chunk stream ends with no final chunk, and
+    /// the waiting request answers the 400 `request_cancelled`, not a 200
+    /// with the text so far. Readiness is untouched.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cancel_by_id_ends_a_running_non_streamed_chat_with_a_400() {
+        let stuck = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen: Arc<std::sync::Mutex<Option<cascadia_types::TaskId>>> = Arc::default();
+        let runner = Runner::new(Box::new(StuckBuilder(Some(StuckEngine {
+            stuck: stuck.clone(),
+            pending: None,
+            fail_after: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            seen: seen.clone(),
+        }))));
+        runner
+            .start(
+                PeerLayout::single_stage(),
+                ShardSpec::single_stage("mock-model", "CPU"),
+            )
+            .await
+            .unwrap();
+        let app = make_router_with_config(Arc::new(runner), "mock-model", Config::default());
+        stuck.store(true, Ordering::SeqCst);
+        let waiting = {
+            let app = app.clone();
+            tokio::spawn(async move { app.oneshot(stall_chat(false)).await.unwrap() })
+        };
+        let id = loop {
+            if let Some(id) = seen.lock().unwrap().clone() {
+                break id;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        };
+        let cancelled = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/cancel/{id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cancelled.status(), StatusCode::OK);
+        stuck.store(false, Ordering::SeqCst);
+        let resp = waiting.await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 65536).await.unwrap()).unwrap();
+        assert_eq!(body["error"]["code"], "request_cancelled", "{body}");
+        assert_eq!(stall_health(&app).await, StatusCode::OK);
+    }
+
+    /// How a [`PhaseEngine`] answers a step.
+    const PHASE_TOKENS: u8 = 0;
+    /// Every step fails for a task nobody reads, as the steps of a pipeline
+    /// whose peer went silent mid-decode do when each token wait times out.
+    const PHASE_ERRORS: u8 = 1;
+    /// Every step returns only a progress marker.
+    const PHASE_PROGRESS: u8 = 2;
+    /// Every step refuses a task nobody reads for its own fault (a typed
+    /// `PromptTooLong`), as an engine refusing a stream of over-window
+    /// requests does.
+    const PHASE_REFUSALS: u8 = 3;
+    /// Every step ends a task nobody reads with an over-window error chunk.
+    const PHASE_REFUSAL_CHUNKS: u8 = 4;
+    /// Every step ends a task nobody reads with OpenVINO GenAI's NPU prompt
+    /// cap, raised mid-generation.
+    const PHASE_NPU_CAP_CHUNKS: u8 = 5;
+    /// Every step ends a task nobody reads with a server-fault error chunk.
+    const PHASE_SERVER_CHUNKS: u8 = 6;
+    /// The next step fails the stream's own task for the server's fault.
+    const PHASE_FAIL_OWN: u8 = 7;
+
+    /// Emits three tokens and a final for its task, except that in the
+    /// error or progress phase every step (a few ms long) returns no real
+    /// output.
+    struct PhaseEngine {
+        phase: Arc<std::sync::atomic::AtomicU8>,
+        pending: Option<(cascadia_types::TaskId, usize)>,
+        failures: u64,
+    }
+
+    impl cascadia_engine::Engine for PhaseEngine {
+        fn warmup(&mut self) {}
+        fn submit(&mut self, task: GenerationTask) -> cascadia_engine::EngineResult<()> {
+            self.pending = Some((task.task_id, 0));
+            Ok(())
+        }
+        fn step(&mut self) -> cascadia_engine::EngineResult<Vec<(cascadia_types::TaskId, Chunk)>> {
+            let Some((id, i)) = self.pending.take() else {
+                return Ok(Vec::new());
+            };
+            match self.phase.load(Ordering::SeqCst) {
+                PHASE_ERRORS => {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    self.pending = Some((id, i));
+                    self.failures += 1;
+                    // A distinct task each time, so the stream being read
+                    // keeps stepping rather than closing on a repeat.
+                    return Err(
+                        cascadia_engine::EngineError::Backend("peer timed out".into()).for_task(
+                            cascadia_types::TaskId::from(format!("gone-{}", self.failures)),
+                        ),
+                    );
+                }
+                PHASE_PROGRESS => {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    self.pending = Some((id.clone(), i));
+                    return Ok(vec![(id.clone(), Chunk::progress(id))]);
+                }
+                PHASE_FAIL_OWN => {
+                    return Err(
+                        cascadia_engine::EngineError::Backend("peer timeout".into()).for_task(id)
+                    );
+                }
+                PHASE_REFUSALS => {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    self.pending = Some((id, i));
+                    self.failures += 1;
+                    return Err(cascadia_engine::EngineError::PromptTooLong(
+                        "prompt is 9000 tokens; the model's window is 4096".into(),
+                    )
+                    .for_task(cascadia_types::TaskId::from(format!(
+                        "gone-{}",
+                        self.failures
+                    ))));
+                }
+                PHASE_REFUSAL_CHUNKS | PHASE_NPU_CAP_CHUNKS | PHASE_SERVER_CHUNKS => {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    let phase = self.phase.load(Ordering::SeqCst);
+                    self.pending = Some((id, i));
+                    self.failures += 1;
+                    let gone = cascadia_types::TaskId::from(format!("gone-{}", self.failures));
+                    let reason = match phase {
+                        PHASE_REFUSAL_CHUNKS => {
+                            "prompt too long: prompt is 9000 tokens; the model's window is 4096"
+                        }
+                        PHASE_NPU_CAP_CHUNKS => {
+                            "backend error: Stateful LLM pipeline on NPU may only process \
+                             prompts or generated texts up to 1024 tokens. 6393 is passed."
+                        }
+                        _ => "backend error: peer timeout",
+                    };
+                    return Ok(vec![(gone.clone(), Chunk::error(gone, reason))]);
+                }
+                _ => {}
+            }
+            if i < 3 {
+                self.pending = Some((id.clone(), i + 1));
+                return Ok(vec![(id.clone(), Chunk::token(&id, i as i64, "tok "))]);
+            }
+            Ok(vec![(
+                id.clone(),
+                Chunk::final_marker(&id, "").with_finish_reason(cascadia_types::FinishReason::Stop),
+            )])
+        }
+    }
+
+    struct PhaseBuilder(Option<PhaseEngine>);
+
+    #[::async_trait::async_trait]
+    impl cascadia_engine::Builder for PhaseBuilder {
+        async fn connect(&mut self, _peers: PeerLayout) -> cascadia_engine::EngineResult<()> {
+            Ok(())
+        }
+        async fn load(
+            &mut self,
+            _shard: ShardSpec,
+        ) -> cascadia_engine::EngineResult<cascadia_engine::LoadStream> {
+            Ok(Box::pin(stream::empty()))
+        }
+        fn build(
+            mut self: Box<Self>,
+        ) -> cascadia_engine::EngineResult<Box<dyn cascadia_engine::Engine>> {
+            Ok(Box::new(self.0.take().unwrap()))
+        }
+    }
+
+    /// A one-slot router over a [`PhaseEngine`] in `phase`, with the short
+    /// test stall bound.
+    async fn phase_app(phase: u8) -> (Router, Arc<std::sync::atomic::AtomicU8>) {
+        let phase = Arc::new(std::sync::atomic::AtomicU8::new(phase));
+        let runner = Runner::new(Box::new(PhaseBuilder(Some(PhaseEngine {
+            phase: phase.clone(),
+            pending: None,
+            failures: 0,
+        }))));
+        runner
+            .start(first_of_two(), ShardSpec::single_stage("mock-model", "CPU"))
+            .await
+            .unwrap();
+        let cfg = Config {
+            max_concurrent_requests: 1,
+            stall_after: STALL_TEST_BOUND,
+            in_call_bound: Some(STALL_TEST_BOUND * IN_CALL_FACTOR),
+            ..Config::default()
+        };
+        (
+            make_router_with_config(Arc::new(runner), "mock-model", cfg),
+            phase,
+        )
+    }
+
+    /// The engine keeps stepping in `phase` past the stall bound while a
+    /// stream is read; returns the capacity 503's status and `/health` then
+    /// (after which real output resumes and the reader's body is returned).
+    async fn step_in_phase_past_the_bound(phase: u8) -> (Router, StatusCode, StatusCode, Bytes) {
+        let (app, phase_switch) = phase_app(phase).await;
+        let reader = {
+            let app = app.clone();
+            tokio::spawn(async move {
+                let resp = app.oneshot(stall_chat(true)).await.unwrap();
+                to_bytes(resp.into_body(), 1 << 20).await.unwrap()
+            })
+        };
+        tokio::time::sleep(STALL_TEST_BOUND * 4).await;
+        let refused = app
+            .clone()
+            .oneshot(stall_chat(false))
+            .await
+            .unwrap()
+            .status();
+        let health = stall_health(&app).await;
+        // Let the reader finish before asserting: a stream left stepping
+        // pins a worker, and a failed assertion would hang, not fail.
+        phase_switch.store(PHASE_TOKENS, Ordering::SeqCst);
+        let body = reader.await.unwrap();
+        (app, refused, health, body)
+    }
+
+    /// The engine keeps stepping, each step short, but none produces real
+    /// output: past the bound a capacity 503 marks the server unready, and
+    /// once real output resumes `/health` is ready with no new request.
+    async fn stepping_without_output_marks_unready(phase: u8) {
+        let (app, refused, health, body) = step_in_phase_past_the_bound(phase).await;
+        assert_eq!(refused, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            health,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "stepping without output past the bound"
+        );
+        assert!(String::from_utf8_lossy(&body).contains("tok"));
+        assert_eq!(stall_health(&app).await, StatusCode::OK, "output resumed");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_pipeline_whose_steps_fail_without_output_marks_unready() {
+        stepping_without_output_marks_unready(PHASE_ERRORS).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_progress_only_engine_counts_as_no_output() {
+        stepping_without_output_marks_unready(PHASE_PROGRESS).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_pipeline_whose_steps_end_in_server_error_chunks_marks_unready() {
+        stepping_without_output_marks_unready(PHASE_SERVER_CHUNKS).await;
+    }
+
+    /// An engine refusing every request for the client's own fault is
+    /// answering, not stalled: a capacity 503 past the bound leaves the
+    /// server ready, whether the refusal is a step's typed error or an
+    /// error chunk (an over-window text, or GenAI's NPU prompt cap).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_engine_refusing_client_faults_is_not_stalled() {
+        for phase in [PHASE_REFUSALS, PHASE_REFUSAL_CHUNKS, PHASE_NPU_CAP_CHUNKS] {
+            let (_app, refused, health, _body) = step_in_phase_past_the_bound(phase).await;
+            assert_eq!(refused, StatusCode::SERVICE_UNAVAILABLE, "phase {phase}");
+            assert_eq!(
+                health,
+                StatusCode::OK,
+                "phase {phase}: refusals are answers"
+            );
+        }
+    }
+
+    fn activity(
+        busy_since_ms: Option<u64>,
+        last_step_end_ms: u64,
+        stepping_since_ms: u64,
+        last_output_ms: u64,
+    ) -> cascadia_runner::EngineActivity {
+        cascadia_runner::EngineActivity {
+            busy_since_ms,
+            last_step_end_ms,
+            stepping_since_ms,
+            last_output_ms,
+            pipelined: true,
+            last_link_progress_ms: 0,
+        }
+    }
+
+    /// A stage that is in one engine call and keeps hearing from the next
+    /// stage is slow, not stuck: the in-call bound counts from the later of
+    /// the call's start and the last bytes on a link (bound 1000 ms, in-call
+    /// 10 000 ms).
+    #[test]
+    fn link_progress_inside_a_call_keeps_it_from_counting_as_stuck() {
+        let b = 1000;
+        let heard = |a: cascadia_runner::EngineActivity, at| cascadia_runner::EngineActivity {
+            last_link_progress_ms: at,
+            ..a
+        };
+        let call = activity(Some(500), 400, 100, 400);
+        let now = 500 + 30 * b;
+        // 30 s into the call, the next stage's last reply 5 s ago: busy.
+        assert_eq!(
+            stall_evidence(&heard(call, now - 5 * b), now, b, 10 * b),
+            None
+        );
+        // Its last reply 10 s + 1 ms ago: stuck, measured from that reply.
+        assert_eq!(
+            stall_evidence(&heard(call, now - 10 * b - 1), now, b, 10 * b),
+            Some(now - 10 * b - 1)
+        );
+        // Bytes from before the call began don't extend it: the call's start
+        // is the evidence.
+        assert_eq!(
+            stall_evidence(&heard(call, 300), 500 + 10 * b + 1, b, 10 * b),
+            Some(500)
+        );
+        // A single-stage server never counts, whatever its links say.
+        let single = cascadia_runner::EngineActivity {
+            pipelined: false,
+            ..heard(call, 0)
+        };
+        assert_eq!(stall_evidence(&single, now, b, 10 * b), None);
+    }
+
+    /// One call on a stage counts as stuck only past the longer of
+    /// IN_CALL_FACTOR × the stall bound and the transport's own wait for a
+    /// prefill's reply, which grows with `CASCADIA_ACTIVATION_TIMEOUT_SECS`
+    /// (ten 120 s receive timeouts on a rig set to 120 s).
+    #[test]
+    fn the_in_call_bound_follows_the_transports_prefill_wait() {
+        let stall = std::time::Duration::from_secs(60);
+        let at = |secs| std::time::Duration::from_secs(secs);
+        // The default receive timeout (60 s): ten of them, the same 600 s.
+        assert_eq!(in_call_bound_ms(stall, at(600)), 600_000);
+        // A rig at 120 s waits up to 1200 s for a prefill's reply.
+        assert_eq!(in_call_bound_ms(stall, at(1200)), 1_200_000);
+        // A caller's shorter first-token budget never lowers it below
+        // IN_CALL_FACTOR × the stall bound.
+        assert_eq!(in_call_bound_ms(stall, at(120)), 600_000);
+        // A call 11 minutes in, on a stage whose transport waits 20: busy.
+        let b = 60_000;
+        let call = activity(Some(1000), 900, 100, 900);
+        assert_eq!(
+            stall_evidence(&call, 1000 + 11 * b, b, in_call_bound_ms(stall, at(1200))),
+            None
+        );
+        // ...and past the transport's wait: stuck since the call began.
+        assert_eq!(
+            stall_evidence(
+                &call,
+                1000 + 20 * b + 1,
+                b,
+                in_call_bound_ms(stall, at(1200))
+            ),
+            Some(1000)
+        );
+    }
+
+    /// The rule itself, on a fixed clock (bound 1000 ms).
+    #[test]
+    fn stall_evidence_follows_the_rule() {
+        let b = 1000;
+        // One call busy past the bound but not past the longest healthy
+        // cross-stage wait (a prefill's reply, IN_CALL_FACTOR × the bound):
+        // the stage is computing or waiting on a peer that may still answer.
+        assert_eq!(
+            stall_evidence(&activity(Some(500), 400, 100, 400), 2000, b, 10 * b),
+            None
+        );
+        // ...and a long call that follows a run of output-less steps is not
+        // counted as part of that quiet stretch either.
+        assert_eq!(
+            stall_evidence(&activity(Some(1000), 900, 100, 100), 2500, b, 10 * b),
+            None
+        );
+        // One call busy past IN_CALL_FACTOR × the bound: evidence is its start.
+        assert_eq!(
+            stall_evidence(
+                &activity(Some(500), 400, 100, 400),
+                500 + 10 * b + 1,
+                b,
+                10 * b
+            ),
+            Some(500)
+        );
+        // Busy, but not for long, with output just now: not stalled.
+        assert_eq!(
+            stall_evidence(&activity(Some(1900), 1890, 100, 1890), 2000, b, 10 * b),
+            None
+        );
+        // Stepping (a step just ended), no output past the bound: evidence
+        // is the last output.
+        assert_eq!(
+            stall_evidence(&activity(None, 1999, 100, 600), 2000, b, 10 * b),
+            Some(600)
+        );
+        // Inside a short call after a run of output-less steps: stalled too.
+        assert_eq!(
+            stall_evidence(&activity(Some(1990), 1990, 100, 600), 2000, b, 10 * b),
+            Some(600)
+        );
+        // Not stepping (the last call ended long ago, nobody reads): never.
+        assert_eq!(
+            stall_evidence(&activity(None, 600, 100, 600), 9000, b, 10 * b),
+            None
+        );
+        // Never stepped at all.
+        assert_eq!(
+            stall_evidence(&activity(None, 0, 0, 0), 9000, b, 10 * b),
+            None
+        );
+        // A single-stage server: neither a call past the bound nor steps
+        // without output count, as no peer can hold the engine.
+        let single = |a: cascadia_runner::EngineActivity| cascadia_runner::EngineActivity {
+            pipelined: false,
+            ..a
+        };
+        assert_eq!(
+            stall_evidence(&single(activity(Some(500), 400, 100, 400)), 2000, b, 10 * b),
+            None
+        );
+        assert_eq!(
+            stall_evidence(&single(activity(None, 1999, 100, 600)), 2000, b, 10 * b),
+            None
+        );
+        // Idle for long, then a fresh run of steps that has not yet gone a
+        // bound without output: the idle time does not count.
+        assert_eq!(
+            stall_evidence(&activity(None, 9990, 9500, 600), 10_000, b, 10 * b),
+            None
+        );
+        // ...but a fresh run that does go past the bound counts from its start.
+        assert_eq!(
+            stall_evidence(&activity(None, 10_990, 9500, 600), 11_000, b, 10 * b),
+            Some(9500)
+        );
+    }
+
+    /// A fresh, ready pair of readiness words for the transition tests.
+    fn readiness_words() -> (
+        std::sync::atomic::AtomicBool,
+        std::sync::Mutex<ReadinessState>,
+    ) {
+        (
+            std::sync::atomic::AtomicBool::new(true),
+            std::sync::Mutex::new(ReadinessState::Ready),
+        )
+    }
+
+    /// The cause behind `h`, read under its lock, after checking that the
+    /// published `ready` agrees with it.
+    fn cause_of(h: &Health) -> ReadinessState {
+        let cause = *h.cause.lock().unwrap();
+        assert_eq!(
+            h.ready.load(Ordering::SeqCst),
+            cause == ReadinessState::Ready,
+            "`ready` disagrees with {cause:?}"
+        );
+        cause
+    }
+
+    /// `/health`'s heal at time 0 with a bound of 1000 ms: a pipeline 5xx
+    /// noted at time 0 is never past the bound here, so only a stall can
+    /// clear.
+    fn heal_within_bound(h: &Health, observe: impl FnOnce() -> (u64, u64)) {
+        heal_unready(h, 0, 1000, observe);
+    }
+
+    /// A pipeline 5xx heals through `/health` once nothing is in flight and
+    /// more than the bound has passed since the last failure: a node behind
+    /// a load balancer that gates on `/health` is not drained for good by
+    /// one blip. Not with a request in flight (it reports the pipeline
+    /// itself), not at the bound, and a newer failure restarts the wait.
+    #[test]
+    fn a_pipeline_mark_heals_with_no_traffic_after_the_bound() {
+        let (ready, cause) = readiness_words();
+        let h = Health {
+            ready: &ready,
+            cause: &cause,
+        };
+        let bound = 1000;
+        note_failure(&h, 5000);
+        heal_unready(&h, 9000, bound, || (0, 1));
+        assert_eq!(
+            cause_of(&h),
+            ReadinessState::Pipeline { since_ms: 5000 },
+            "a request in flight"
+        );
+        heal_unready(&h, 6000, bound, || (0, 0));
+        assert_eq!(
+            cause_of(&h),
+            ReadinessState::Pipeline { since_ms: 5000 },
+            "exactly the bound"
+        );
+        note_failure(&h, 5800);
+        heal_unready(&h, 6001, bound, || (0, 0));
+        assert_eq!(
+            cause_of(&h),
+            ReadinessState::Pipeline { since_ms: 5800 },
+            "a newer failure restarts the wait"
+        );
+        heal_unready(&h, 6801, bound, || (0, 0));
+        assert_eq!(cause_of(&h), ReadinessState::Ready, "idle past the bound");
+        // A stall noted over a pipeline mark keeps the mark and its time.
+        note_failure(&h, 7000);
+        note_stall(&h, 7500);
+        assert_eq!(cause_of(&h), ReadinessState::Pipeline { since_ms: 7000 });
+    }
+
+    /// One readiness change, as the middleware and `/health` make them.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Change {
+        Failure,
+        Stall,
+        Success,
+        /// `/health` with output long after any stall and nothing in flight:
+        /// it clears any stall.
+        Heal,
+    }
+
+    fn apply(h: &Health, change: Change) {
+        match change {
+            Change::Failure => note_failure(h, 0),
+            Change::Stall => note_stall(h, 1000),
+            Change::Success => note_success(h),
+            Change::Heal => heal_within_bound(h, || (u64::MAX, 0)),
+        }
+    }
+
+    /// Every ordering of `changes` (repeats included).
+    fn orderings(changes: &[Change]) -> Vec<Vec<Change>> {
+        if changes.is_empty() {
+            return vec![Vec::new()];
+        }
+        let mut all = Vec::new();
+        for i in 0..changes.len() {
+            let mut rest = changes.to_vec();
+            let first = rest.remove(i);
+            for mut tail in orderings(&rest) {
+                tail.insert(0, first);
+                all.push(tail);
+            }
+        }
+        all
+    }
+
+    /// The mark is stamped with the evidence, not "now", so output in the
+    /// very millisecond the mark was made still clears it.
+    #[test]
+    fn output_in_the_marking_millisecond_clears_the_mark() {
+        let (ready, cause) = readiness_words();
+        let h = Health {
+            ready: &ready,
+            cause: &cause,
+        };
+        let now = 5000;
+        let evidence =
+            stall_evidence(&activity(None, now - 1, 100, 1000), now, 1000, 10_000).unwrap();
+        note_stall(&h, evidence);
+        assert_eq!(cause_of(&h), ReadinessState::Stall { evidence_ms: 1000 });
+        heal_within_bound(&h, || (now, 1));
+        assert_eq!(
+            cause_of(&h),
+            ReadinessState::Ready,
+            "output at {now} must clear the mark"
+        );
+    }
+
+    /// Two capacity 503s that measured the stall at different times can note
+    /// it out of order; the mark keeps the newer evidence, so output that
+    /// predates it doesn't clear the mark.
+    #[test]
+    fn an_older_stall_reading_never_lowers_the_mark() {
+        let (ready, cause) = readiness_words();
+        let h = Health {
+            ready: &ready,
+            cause: &cause,
+        };
+        note_stall(&h, 2000);
+        note_stall(&h, 1000);
+        assert_eq!(cause_of(&h), ReadinessState::Stall { evidence_ms: 2000 });
+        heal_within_bound(&h, || (1500, 1));
+        assert_eq!(
+            cause_of(&h),
+            ReadinessState::Stall { evidence_ms: 2000 },
+            "output at 1500 predates the newer stall evidence at 2000"
+        );
+        heal_within_bound(&h, || (2001, 1));
+        assert_eq!(cause_of(&h), ReadinessState::Ready);
+    }
+
+    /// Pipeline 5xxs and stall marks in every order: after the first 5xx,
+    /// `/health` is 503 at every step, however often it tries to heal within
+    /// the bound, until a success.
+    #[test]
+    fn a_stall_never_turns_a_5xx_into_one_health_heals() {
+        use Change::{Failure, Heal, Stall, Success};
+        for changes in [
+            &[Failure, Stall][..],
+            &[Failure, Stall, Stall],
+            &[Failure, Failure, Stall],
+            &[Failure, Stall, Heal],
+            &[Failure, Stall, Stall, Heal],
+        ] {
+            for order in orderings(changes) {
+                let (ready, cause) = readiness_words();
+                let h = Health {
+                    ready: &ready,
+                    cause: &cause,
+                };
+                let mut failed = false;
+                for &change in &order {
+                    apply(&h, change);
+                    failed |= change == Failure;
+                    heal_within_bound(&h, || (u64::MAX, 0));
+                    if failed {
+                        assert_eq!(
+                            cause_of(&h),
+                            ReadinessState::Pipeline { since_ms: 0 },
+                            "{order:?}"
+                        );
+                    }
+                }
+                apply(&h, Success);
+                assert_eq!(cause_of(&h), ReadinessState::Ready, "{order:?}");
+            }
+        }
+    }
+
+    /// A heal, a pipeline 5xx and a success in every order, from a stall:
+    /// the server ends ready exactly when the success came after the 5xx,
+    /// and is never ready between the 5xx and the success.
+    #[test]
+    fn a_heal_racing_a_5xx_and_a_success_ends_on_the_last_completion() {
+        use Change::{Failure, Heal, Success};
+        for order in orderings(&[Heal, Failure, Success]) {
+            let (ready, cause) = readiness_words();
+            let h = Health {
+                ready: &ready,
+                cause: &cause,
+            };
+            note_stall(&h, 1000);
+            let mut failed = false;
+            for &change in &order {
+                apply(&h, change);
+                match change {
+                    Failure => failed = true,
+                    Success => failed = false,
+                    Heal | Change::Stall => {}
+                }
+                if failed {
+                    assert_eq!(
+                        cause_of(&h),
+                        ReadinessState::Pipeline { since_ms: 0 },
+                        "{order:?}"
+                    );
+                }
+            }
+            let success_last = order.iter().rposition(|&c| c == Success)
+                > order.iter().rposition(|&c| c == Failure);
+            assert_eq!(
+                cause_of(&h) == ReadinessState::Ready,
+                success_last,
+                "{order:?}"
+            );
+        }
+    }
+
+    /// A success clears a stall mark, and a stall after a success marks the
+    /// server unready in a way `/health` can heal: neither order strands it
+    /// unready with nothing to clear it.
+    #[test]
+    fn a_stall_mark_racing_a_2xx_is_not_stranded() {
+        use Change::{Stall, Success};
+        for order in orderings(&[Stall, Success]) {
+            let (ready, cause) = readiness_words();
+            let h = Health {
+                ready: &ready,
+                cause: &cause,
+            };
+            for &change in &order {
+                apply(&h, change);
+            }
+            heal_within_bound(&h, || (u64::MAX, 0));
+            assert_eq!(cause_of(&h), ReadinessState::Ready, "{order:?}");
+        }
+    }
+
+    /// Transitions racing on real threads: whatever the interleaving, a
+    /// round of 5xxs and stalls with no success ends unready (within the
+    /// bound), and
+    /// `ready` always agrees with the cause once the threads are done.
+    #[test]
+    fn racing_readiness_changes_stay_consistent() {
+        let (ready, cause) = readiness_words();
+        let h = Health {
+            ready: &ready,
+            cause: &cause,
+        };
+        for round in 0..500 {
+            note_success(&h);
+            let go = std::sync::Barrier::new(3);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    go.wait();
+                    note_failure(&h, 0);
+                });
+                s.spawn(|| {
+                    go.wait();
+                    note_stall(&h, 1000);
+                });
+                s.spawn(|| {
+                    go.wait();
+                    heal_within_bound(&h, || (u64::MAX, 0));
+                });
+            });
+            heal_within_bound(&h, || (u64::MAX, 0));
+            assert_eq!(
+                cause_of(&h),
+                ReadinessState::Pipeline { since_ms: 0 },
+                "round {round}"
+            );
+        }
+    }
+
+    /// A panic while the readiness lock is held does not take readiness
+    /// down with it: the next transitions use the cause as it was left.
+    #[test]
+    fn a_poisoned_readiness_lock_still_changes_state() {
+        let (ready, cause) = readiness_words();
+        let h = Health {
+            ready: &ready,
+            cause: &cause,
+        };
+        note_failure(&h, 0);
+        let _ = std::thread::scope(|s| {
+            s.spawn(|| {
+                let _held = cause.lock().unwrap();
+                panic!("poison the readiness lock");
+            })
+            .join()
+        });
+        assert!(cause.is_poisoned());
+        heal_within_bound(&h, || (u64::MAX, 0));
+        assert!(
+            !ready.load(Ordering::SeqCst),
+            "a 5xx waits (within the bound)"
+        );
+        note_success(&h);
+        assert!(ready.load(Ordering::SeqCst));
+    }
+
+    /// A stall mark with requests still in flight and no output since waits
+    /// for output; with nothing left in flight it clears, as no stall can be
+    /// observed then. An unready state from a 5xx does not, within the bound.
+    #[test]
+    fn a_stall_mark_clears_once_nothing_is_in_flight() {
+        let (ready, cause) = readiness_words();
+        let h = Health {
+            ready: &ready,
+            cause: &cause,
+        };
+        note_stall(&h, 1000);
+        heal_within_bound(&h, || (500, 1));
+        assert!(!ready.load(Ordering::SeqCst), "in flight, no output since");
+        heal_within_bound(&h, || (500, 0));
+        assert_eq!(cause_of(&h), ReadinessState::Ready, "nothing in flight");
+        note_failure(&h, 0);
+        heal_within_bound(&h, || (500, 0));
+        assert_eq!(
+            cause_of(&h),
+            ReadinessState::Pipeline { since_ms: 0 },
+            "a 5xx waits (within the bound)"
+        );
+    }
+
+    /// A peer that times out makes every stream fail without output. Once
+    /// the streams behind a stall mark have ended and nothing is in flight,
+    /// `/health` is ready again with no new request (the next capacity 503
+    /// under load marks it again if the pipeline is still broken), when the
+    /// client gave them up. A stream that ends with the pipeline's own
+    /// failure is a failed completion: it marks the server unready, as a
+    /// non-streamed 5xx does, until a success or, with nothing in flight,
+    /// until the bound has passed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stall_mark_clears_when_the_failed_streams_end() {
+        for abandoned in [true, false] {
+            let (app, phase_switch) = phase_app(PHASE_ERRORS).await;
+            let reader = {
+                let app = app.clone();
+                tokio::spawn(async move {
+                    let resp = app.oneshot(stall_chat(true)).await.unwrap();
+                    to_bytes(resp.into_body(), 1 << 20).await.unwrap()
+                })
+            };
+            tokio::time::sleep(STALL_TEST_BOUND * 4).await;
+            let refused = app
+                .clone()
+                .oneshot(stall_chat(false))
+                .await
+                .unwrap()
+                .status();
+            let health = stall_health(&app).await;
+            assert_eq!(refused, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(health, StatusCode::SERVICE_UNAVAILABLE, "stalled");
+            if abandoned {
+                // The client gives up its stream.
+                reader.abort();
+                assert!(reader.await.unwrap_err().is_cancelled());
+                assert_eq!(
+                    stall_health(&app).await,
+                    StatusCode::OK,
+                    "nothing in flight"
+                );
+            } else {
+                // The reader's own task now fails too, with no output.
+                phase_switch.store(PHASE_FAIL_OWN, Ordering::SeqCst);
+                let body = reader.await.unwrap();
+                assert!(
+                    String::from_utf8_lossy(&body).contains("peer timeout"),
+                    "{body:?}"
+                );
+                assert_eq!(
+                    stall_health(&app).await,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "the stream failed in the pipeline"
+                );
+                // No traffic: past the bound with nothing in flight,
+                // `/health` is ready again on its own.
+                tokio::time::sleep(STALL_TEST_BOUND * 3).await;
+                assert_eq!(
+                    stall_health(&app).await,
+                    StatusCode::OK,
+                    "nothing in flight past the bound"
+                );
+            }
+        }
+    }
+
+    /// A short step that returns keeps a busy server ready: the 503 that
+    /// meets a slot held by a stream being read, its steps returning, does
+    /// not flip `/health`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_busy_server_whose_steps_return_stays_ready() {
+        let (app, _stuck) = stall_app().await;
+        let held = app.clone().oneshot(stall_chat(true)).await.unwrap();
+        let mut body = held.into_body().into_data_stream();
+        // Read one frame: the engine stepped and returned.
+        assert!(body.next().await.is_some());
+        tokio::time::sleep(STALL_TEST_BOUND * 4).await;
+        let resp = app.clone().oneshot(stall_chat(false)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(stall_health(&app).await, StatusCode::OK, "busy but moving");
+    }
+
     /// On a server that takes images, the request past the in-flight cap
     /// on a media route is refused before its body is read: a slow upload
     /// holding the only slot leaves the next one a 503 whose body was never
@@ -10361,7 +12607,21 @@ mod tests {
             .expect("refused without reading its body")
             .unwrap();
             assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{uri}");
+            assert_eq!(resp.headers()[header::RETRY_AFTER], "1", "{uri}");
             assert!(!second_read.load(Ordering::SeqCst), "{uri}: body was read");
+            // A capacity refusal says nothing about the pipeline: `/health`
+            // stays ready after it.
+            let health = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/health")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(health.status(), StatusCode::OK, "{uri}");
             let body = to_bytes(resp.into_body(), 4096).await.unwrap();
             let v: Value = serde_json::from_slice(&body).unwrap();
             assert!(v["error"]["message"]
@@ -10655,6 +12915,7 @@ mod tests {
                 .contains("mock injected"),
             "5xx body should carry the engine's failure reason, got {v}"
         );
+        assert_eq!(v["error"]["type"], "server_error", "{v}");
     }
 
     #[test]
@@ -11993,7 +14254,10 @@ mod tests {
         let (status, body) = post_chat(app, payload).await;
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
         assert!(
-            body["error"].as_str().unwrap_or("").contains("messages"),
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("messages"),
             "error must name the messages payload: {body}"
         );
     }
@@ -12750,8 +15014,141 @@ level={{ effort_map[eff] }}";
                 )
                 .await
                 .unwrap();
-            assert_eq!(resp.status(), want, "{choice}");
+            let status = resp.status();
+            assert_eq!(status, want, "{choice}");
+            if status == StatusCode::BAD_REQUEST {
+                let body = to_bytes(resp.into_body(), 16384).await.unwrap();
+                let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                assert_eq!(v["error"]["type"], "invalid_request_error", "{choice}: {v}");
+                assert_eq!(v["error"]["param"], "tool_choice", "{choice}: {v}");
+                assert!(v["error"]["message"].is_string(), "{choice}: {v}");
+            }
         }
+    }
+
+    #[tokio::test]
+    async fn tool_choice_errors_use_the_envelope() {
+        let tools = serde_json::json!([{"type": "function", "function": {"name": "get_weather"}}]);
+        let (status, body) = post_chat(
+            make_tool_app().await,
+            serde_json::json!({
+                "model": "mock-model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": tools,
+                "tool_choice": "sometimes",
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["type"], "invalid_request_error", "{body}");
+        assert_eq!(body["error"]["param"], "tool_choice", "{body}");
+        assert!(body["error"]["code"].is_null(), "{body}");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("sometimes"),
+            "{body}"
+        );
+
+        // a named function that is not among the declared tools
+        let (status, body) = post_chat(
+            make_tool_app().await,
+            serde_json::json!({
+                "model": "mock-model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": tools,
+                "tool_choice": {"type": "function", "function": {"name": "get_time"}},
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["type"], "invalid_request_error", "{body}");
+        assert_eq!(body["error"]["param"], "tool_choice", "{body}");
+        assert!(body["error"]["code"].is_null(), "{body}");
+    }
+
+    #[tokio::test]
+    async fn structured_message_bytes_over_limit_use_the_envelope() {
+        let runner = Runner::new(Box::new(MockBuilder::new()));
+        runner
+            .start(
+                PeerLayout::single_stage(),
+                ShardSpec::single_stage("mock-model", "CPU"),
+            )
+            .await
+            .unwrap();
+        let cfg = Config {
+            max_prompt_bytes: 128,
+            // roles-only template keeps the rendered prompt under the limit,
+            // so the messages-bytes check is the one that refuses
+            chat_template: ChatTemplateConfig {
+                template: Some(
+                    "{% if tools %}{{ tools | tojson }}{% endif %}\
+                     {% for m in messages %}{{ m.role }}\n{% endfor %}"
+                        .into(),
+                ),
+                bos_token: None,
+                eos_token: None,
+            },
+            ..Config::default()
+        };
+        let app = make_router_with_config(Arc::new(runner), "mock-model", cfg);
+        let (status, body) = post_chat(
+            app,
+            serde_json::json!({
+                "model": "mock-model",
+                "tools": [{"type":"function","function":{"name":"f"}}],
+                "messages": [
+                    {"role":"user","content":"hi"},
+                    {"role":"tool","tool_call_id":"c1","content": "x".repeat(4096)},
+                ],
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
+        assert_eq!(body["error"]["type"], "invalid_request_error", "{body}");
+        assert_eq!(body["error"]["param"], "messages", "{body}");
+        assert!(body["error"]["code"].is_null(), "{body}");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("max_prompt_bytes"),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_content_type_uses_the_envelope() {
+        let payload = serde_json::json!({
+            "model": "mock-model",
+            "messages": [{"role": "user", "content": "hi"}],
+        });
+        let resp = make_app()
+            .await
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = to_bytes(resp.into_body(), 16384).await.unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        assert_eq!(v["error"]["type"], "invalid_request_error", "{v}");
+        assert!(v["error"]["param"].is_null(), "{v}");
+        assert!(v["error"]["code"].is_null(), "{v}");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Content-Type: application/json"),
+            "{v}"
+        );
     }
 
     #[test]
@@ -13033,6 +15430,18 @@ level={{ effort_map[eff] }}";
             "expected SSE error event: {body}"
         );
         assert!(!body.contains("tool_calls"), "{body}");
+        let events = sse_events(&body);
+        let err = &events.last().unwrap()["error"];
+        assert_eq!(
+            err,
+            &serde_json::json!({
+                "message": "mock injected engine failure",
+                "type": "server_error",
+                "param": null,
+                "code": null,
+            }),
+            "{body}"
+        );
     }
 
     /// Feed every piece but the last, finish with the last. Returns each
@@ -13207,12 +15616,12 @@ level={{ effort_map[eff] }}";
     }
 
     /// Emits `parts[0]`, then nothing until `release` is set, then the rest
-    /// and a final chunk (an error chunk when `fail`), so a test can read
-    /// frames while generation is provably still running.
+    /// and a final chunk (an error chunk carrying `fail` when set), so a test
+    /// can read frames while generation is provably still running.
     struct GatedEngine {
         parts: Vec<String>,
         release: Arc<std::sync::atomic::AtomicBool>,
-        fail: bool,
+        fail: Option<String>,
         pending: Option<(cascadia_types::TaskId, usize)>,
     }
 
@@ -13235,8 +15644,8 @@ level={{ effort_map[eff] }}";
                 self.pending = Some((id.clone(), i + 1));
                 return Ok(vec![(id, chunk)]);
             }
-            let last = if self.fail {
-                Chunk::error(&id, "gated engine failure")
+            let last = if let Some(reason) = &self.fail {
+                Chunk::error(&id, reason.clone())
             } else {
                 Chunk::final_marker(&id, "")
                     .with_finish_reason(cascadia_types::FinishReason::Stop)
@@ -13270,11 +15679,20 @@ level={{ effort_map[eff] }}";
     /// Router over a [`GatedEngine`] with a template that renders tools, so
     /// tool requests are accepted. Returns the gate.
     async fn gated_app(parts: &[&str], fail: bool) -> (Router, Arc<std::sync::atomic::AtomicBool>) {
+        gated_app_failing(parts, fail.then_some("gated engine failure")).await
+    }
+
+    /// [`gated_app`] whose final chunk, when `fail` is set, is an error chunk
+    /// carrying that reason.
+    async fn gated_app_failing(
+        parts: &[&str],
+        fail: Option<&str>,
+    ) -> (Router, Arc<std::sync::atomic::AtomicBool>) {
         let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let runner = Runner::new(Box::new(GatedBuilder(GatedEngine {
             parts: parts.iter().map(|p| (*p).to_owned()).collect(),
             release: release.clone(),
-            fail,
+            fail: fail.map(str::to_owned),
             pending: None,
         })));
         runner
@@ -13481,8 +15899,415 @@ level={{ effort_map[eff] }}";
         let events = sse_events(&body);
         assert_eq!(streamed_content(&events), "Checking more ");
         assert_eq!(events.last().unwrap()["object"], "error", "{body}");
+        assert_eq!(
+            events.last().unwrap()["error"],
+            serde_json::json!({
+                "message": "gated engine failure",
+                "type": "server_error",
+                "param": null,
+                "code": null,
+            }),
+            "{body}"
+        );
         assert!(!body.contains("tool_calls"), "{body}");
         assert!(!body.contains("\"usage\""), "{body}");
+    }
+
+    /// An over-window refusal the engine raises mid-generation, as a step
+    /// path reports it: attributed to the task and wrapped as a backend error.
+    const MID_GENERATION_TOO_LONG: &str =
+        "task t-9: backend error: prompt too long: prompt is 900 \
+         tokens; the model's window is 512";
+
+    fn chat_http_request(content: &str, stream: bool) -> Request<Body> {
+        let payload = serde_json::json!({"model":"mock-model",
+            "messages":[{"role":"user","content":content}],"stream":stream});
+        Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header("content-type", "application/json")
+            .body(Body::from(payload.to_string()))
+            .unwrap()
+    }
+
+    async fn health_status(app: Router) -> StatusCode {
+        app.oneshot(
+            Request::builder()
+                .uri("/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .status()
+    }
+
+    #[tokio::test]
+    async fn mid_generation_prompt_too_long_is_context_length_exceeded() {
+        let (app, _release) = gated_app_failing(&[], Some(MID_GENERATION_TOO_LONG)).await;
+        let resp = app
+            .clone()
+            .oneshot(chat_http_request("hi", false))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let v: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 65536).await.unwrap()).unwrap();
+        assert_eq!(v["error"]["type"], "invalid_request_error", "{v}");
+        assert_eq!(v["error"]["code"], "context_length_exceeded", "{v}");
+        assert_eq!(v["error"]["param"], "messages", "{v}");
+        let msg = v["error"]["message"].as_str().unwrap();
+        assert!(
+            msg.starts_with(
+                "This model's maximum context length is 512 tokens. However, your messages \
+                 resulted in 900 tokens."
+            ),
+            "{msg}"
+        );
+        assert!(
+            msg.ends_with("(prompt is 900 tokens; the model's window is 512)"),
+            "{msg}"
+        );
+        // The caller's fault says nothing about the pipeline.
+        assert_eq!(health_status(app).await, StatusCode::OK);
+    }
+
+    /// OpenVINO GenAI's NPU prompt cap, raised mid-generation and reported
+    /// the way the ov-genai engine's step reports it.
+    const MID_GENERATION_NPU_CAP: &str = "task t-9: backend error: Stateful LLM pipeline on NPU \
+         may only process prompts or generated texts up to 1024 tokens. 6393 is passed. Set the \
+         \"MAX_PROMPT_LEN\" config option to increase the limit.";
+
+    const NPU_CAP_SENTENCE: &str = "This model's maximum context length is 1024 tokens. \
+         However, your messages resulted in 6393 tokens.";
+
+    #[test]
+    fn classify_reads_the_genai_npu_cap_with_or_without_prefixes() {
+        let bare = MID_GENERATION_NPU_CAP
+            .strip_prefix("task t-9: backend error: ")
+            .unwrap();
+        for reason in [
+            MID_GENERATION_NPU_CAP,
+            bare,
+            &format!("backend error: {bare}"),
+        ] {
+            let (s, m, p, c) = classify_chunk_error(reason, "messages");
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{reason}");
+            assert_eq!((p, c), (Some("messages"), Some("context_length_exceeded")));
+            assert!(m.starts_with(NPU_CAP_SENTENCE), "{m}");
+        }
+    }
+
+    #[tokio::test]
+    async fn mid_generation_genai_npu_cap_is_context_length_exceeded() {
+        let (app, _release) = gated_app_failing(&[], Some(MID_GENERATION_NPU_CAP)).await;
+        let resp = app
+            .clone()
+            .oneshot(chat_http_request("hi", false))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let v: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 65536).await.unwrap()).unwrap();
+        assert_eq!(v["error"]["type"], "invalid_request_error", "{v}");
+        assert_eq!(v["error"]["code"], "context_length_exceeded", "{v}");
+        assert_eq!(v["error"]["param"], "messages", "{v}");
+        let msg = v["error"]["message"].as_str().unwrap();
+        assert!(msg.starts_with(NPU_CAP_SENTENCE), "{msg}");
+        assert_eq!(health_status(app).await, StatusCode::OK);
+
+        // Streamed chat: the error frame.
+        let (app, release) = gated_app_failing(&["Hi "], Some(MID_GENERATION_NPU_CAP)).await;
+        release.store(true, Ordering::SeqCst);
+        let resp = app
+            .clone()
+            .oneshot(chat_http_request("hi", true))
+            .await
+            .unwrap();
+        let body =
+            String::from_utf8(to_bytes(resp.into_body(), 65536).await.unwrap().to_vec()).unwrap();
+        let events = sse_events(&body);
+        let last = events.last().unwrap();
+        assert_eq!(last["object"], "error", "{body}");
+        assert_eq!(last["error"]["code"], "context_length_exceeded", "{body}");
+        assert_eq!(last["error"]["type"], "invalid_request_error", "{body}");
+        assert_eq!(last["error"]["param"], "messages", "{body}");
+        assert_eq!(health_status(app).await, StatusCode::OK);
+
+        // Streamed Responses: response.failed.
+        let (app, release) = gated_app_failing(&["Hi "], Some(MID_GENERATION_NPU_CAP)).await;
+        release.store(true, Ordering::SeqCst);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/responses")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({"model": "mock-model", "input": "hi", "stream": true})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body =
+            String::from_utf8(to_bytes(resp.into_body(), 65536).await.unwrap().to_vec()).unwrap();
+        let data = body
+            .split("\n\n")
+            .find_map(|f| f.strip_prefix("event: response.failed\ndata: "))
+            .unwrap_or_else(|| panic!("no response.failed: {body}"));
+        let v: Value = serde_json::from_str(data).unwrap();
+        assert_eq!(
+            v["response"]["error"]["code"], "context_length_exceeded",
+            "{v}"
+        );
+        let msg = v["response"]["error"]["message"].as_str().unwrap();
+        assert!(
+            msg.starts_with(
+                "This model's maximum context length is 1024 tokens. However, your input \
+                 resulted in 6393 tokens."
+            ),
+            "{msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn mid_generation_prompt_too_long_on_responses_names_input() {
+        let (app, _release) = gated_app_failing(&[], Some(MID_GENERATION_TOO_LONG)).await;
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/responses")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({"model": "mock-model", "input": "hi"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let v: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 65536).await.unwrap()).unwrap();
+        assert_eq!(v["error"]["param"], "input", "{v}");
+        assert_eq!(v["error"]["code"], "context_length_exceeded", "{v}");
+    }
+
+    #[tokio::test]
+    async fn mid_generation_prompt_too_long_on_completions_names_prompt() {
+        let (app, _release) = gated_app_failing(&[], Some(MID_GENERATION_TOO_LONG)).await;
+        let (status, v) = post_completions(
+            app,
+            serde_json::json!({"model": "mock-model", "prompt": "hi", "max_tokens": 8}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(v["error"]["code"], "context_length_exceeded", "{v}");
+        assert_eq!(v["error"]["param"], "prompt", "{v}");
+    }
+
+    #[tokio::test]
+    async fn streamed_mid_generation_prompt_too_long_frame_is_context_length_exceeded() {
+        let (app, release) = gated_app_failing(&["Hi "], Some(MID_GENERATION_TOO_LONG)).await;
+        release.store(true, Ordering::SeqCst);
+        let resp = app
+            .clone()
+            .oneshot(chat_http_request("hi", true))
+            .await
+            .unwrap();
+        let body =
+            String::from_utf8(to_bytes(resp.into_body(), 65536).await.unwrap().to_vec()).unwrap();
+        assert!(body.trim_end().ends_with("data: [DONE]"), "{body}");
+        let events = sse_events(&body);
+        let last = events.last().unwrap();
+        assert_eq!(last["object"], "error", "{body}");
+        assert!(last["id"].is_string(), "{body}");
+        assert_eq!(last["error"]["code"], "context_length_exceeded", "{body}");
+        assert_eq!(last["error"]["type"], "invalid_request_error", "{body}");
+        assert_eq!(last["error"]["param"], "messages", "{body}");
+        assert_eq!(health_status(app).await, StatusCode::OK);
+    }
+
+    /// A streamed `/v1/responses` failure keeps the spec's `{code, message}`
+    /// error, classified as chat's error frame is: an over-window refusal is
+    /// `context_length_exceeded` with OpenAI's sentence, another client fault
+    /// `invalid_prompt`, anything else `server_error`.
+    #[tokio::test]
+    async fn streamed_responses_failure_carries_the_classified_code() {
+        let cases = [
+            (
+                "prompt too long: prompt is 900 tokens; the model's window is 512",
+                "context_length_exceeded",
+                "This model's maximum context length is 512 tokens. However, your input \
+                 resulted in 900 tokens.",
+            ),
+            (
+                "unsupported input: a resumed turn cannot carry images",
+                "invalid_prompt",
+                "unsupported input: a resumed turn cannot carry images",
+            ),
+            ("peer link dropped", "server_error", "peer link dropped"),
+        ];
+        for (reason, code, message_start) in cases {
+            let (app, release) = gated_app_failing(&["Hi "], Some(reason)).await;
+            release.store(true, Ordering::SeqCst);
+            let resp = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/responses")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::json!({"model": "mock-model", "input": "hi",
+                                "stream": true})
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = String::from_utf8(to_bytes(resp.into_body(), 65536).await.unwrap().to_vec())
+                .unwrap();
+            let data = body
+                .split("\n\n")
+                .find_map(|f| f.strip_prefix("event: response.failed\ndata: "))
+                .unwrap_or_else(|| panic!("no response.failed: {body}"));
+            let v: Value = serde_json::from_str(data).unwrap();
+            let err = v["response"]["error"].as_object().unwrap();
+            assert_eq!(err.len(), 2, "{reason}: {err:?}");
+            assert_eq!(err["code"], code, "{reason}");
+            let msg = err["message"].as_str().unwrap();
+            assert!(msg.starts_with(message_start), "{reason}: {msg}");
+        }
+    }
+
+    #[tokio::test]
+    async fn streamed_engine_failure_frame_is_server_error() {
+        let resp = make_app()
+            .await
+            .oneshot(chat_http_request("__engine_error__", true))
+            .await
+            .unwrap();
+        let body =
+            String::from_utf8(to_bytes(resp.into_body(), 65536).await.unwrap().to_vec()).unwrap();
+        assert!(body.trim_end().ends_with("data: [DONE]"), "{body}");
+        let events = sse_events(&body);
+        let err = events.last().unwrap()["error"].as_object().unwrap().clone();
+        assert_eq!(err["type"], "server_error", "{body}");
+        assert!(err["param"].is_null() && err["code"].is_null(), "{body}");
+        assert!(
+            err.contains_key("param") && err.contains_key("code"),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn streamed_completions_engine_failure_frame_is_server_error() {
+        let payload = serde_json::json!({"model":"mock-model",
+            "prompt":"__engine_error__","max_tokens":8,"stream":true});
+        let resp = make_app()
+            .await
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body =
+            String::from_utf8(to_bytes(resp.into_body(), 65536).await.unwrap().to_vec()).unwrap();
+        assert!(body.trim_end().ends_with("data: [DONE]"), "{body}");
+        let events = sse_events(&body);
+        let last = events.last().unwrap();
+        assert_eq!(last["object"], "error", "{body}");
+        // The frame carries the stream's id, as its text frames do.
+        let id = last["id"].as_str().unwrap();
+        assert!(id.starts_with("cmpl-"), "{body}");
+        assert!(
+            events[..events.len() - 1].iter().all(|e| e["id"] == id),
+            "{body}"
+        );
+        assert_eq!(last["error"]["type"], "server_error", "{body}");
+        let err = last["error"].as_object().unwrap();
+        assert!(
+            err.contains_key("param") && err.contains_key("code"),
+            "{body}"
+        );
+    }
+
+    /// The wording the llama.cpp engine gives a child's over-window refusal
+    /// reaches the client as `context_length_exceeded`, with the counts when
+    /// the child sent them and the no-window form when it did not.
+    #[test]
+    fn llama_server_over_window_wording_is_a_context_length_400() {
+        let (s, m, p, c) = classify_chunk_error(
+            "prompt too long: prompt is 4100 tokens; the model's window is 4096",
+            "messages",
+        );
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert_eq!((p, c), (Some("messages"), Some("context_length_exceeded")));
+        assert!(
+            m.starts_with("This model's maximum context length is 4096 tokens. However, your messages resulted in 4100 tokens."),
+            "{m}"
+        );
+        let detail = "the prompt exceeds the model's window";
+        assert_eq!(errors::prompt_counts(detail), (None, None));
+        let (s, m, _, c) = classify_chunk_error(&format!("prompt too long: {detail}"), "messages");
+        assert_eq!(
+            (s, c),
+            (StatusCode::BAD_REQUEST, Some("context_length_exceeded"))
+        );
+        assert!(
+            m.starts_with(
+                "This model's maximum context length is exceeded: your messages exceeded"
+            ),
+            "{m}"
+        );
+    }
+
+    #[test]
+    fn classify_chunk_error_splits_client_and_server_faults() {
+        let (s, m, p, c) = classify_chunk_error(MID_GENERATION_TOO_LONG, "input");
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert_eq!((p, c), (Some("input"), Some("context_length_exceeded")));
+        assert!(m.contains("your input resulted in 900 tokens"), "{m}");
+        for reason in [
+            "unsupported input: a resumed turn cannot carry images",
+            "invalid_request: empty prompt after tokenize",
+            "task t-1: invalid configuration: bad knob",
+            "backend error: invalid_request: empty prompt",
+        ] {
+            assert_eq!(
+                classify_chunk_error(reason, "messages"),
+                (StatusCode::BAD_REQUEST, reason.to_owned(), None, None),
+                "{reason}"
+            );
+        }
+        for reason in [
+            "mock injected engine failure",
+            "model not found at /x",
+            "peer layout rejected: mismatch",
+            "shard rejected: bad",
+            "resume_unsupported: no",
+            "task t-1: backend error: stage 2 hung up",
+        ] {
+            assert_eq!(
+                classify_chunk_error(reason, "messages"),
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    reason.to_owned(),
+                    None,
+                    None
+                ),
+                "{reason}"
+            );
+        }
     }
 
     // Helper: GET /metrics, return the exposition text.
@@ -13634,6 +16459,53 @@ level={{ effort_map[eff] }}";
         }
     }
 
+    /// A burst that the engine's queue refuses (64 concurrent requests, each
+    /// a `QueueFull` 503 with `Retry-After`) never flips `/health`: during the
+    /// burst and after it, the node stays ready, so a load spike doesn't pull
+    /// plain traffic away from it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_queue_full_burst_keeps_the_server_ready() {
+        let runner = Runner::new(Box::new(QueueFullBuilder));
+        runner
+            .start(
+                PeerLayout::single_stage(),
+                ShardSpec::single_stage("queuefull-model", "CPU"),
+            )
+            .await
+            .unwrap();
+        let app = make_router(Arc::new(runner), "queuefull-model");
+        let burst: Vec<_> = (0..64)
+            .map(|i| {
+                let app = app.clone();
+                tokio::spawn(async move {
+                    let stream = i % 2 == 0;
+                    app.oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/v1/chat/completions")
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                serde_json::json!({"model": "queuefull-model", "stream": stream,
+                                    "messages": [{"role": "user", "content": "hi"}]})
+                                .to_string(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                })
+            })
+            .collect();
+        let during = stall_health(&app).await;
+        for r in burst {
+            let resp = r.await.unwrap();
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(resp.headers()[header::RETRY_AFTER], "1");
+        }
+        assert_eq!(during, StatusCode::OK, "during the burst");
+        assert_eq!(stall_health(&app).await, StatusCode::OK, "after the burst");
+    }
+
     // An engine-queue-full 503 must count toward the same capacity-rejection
     // reason as the permit-gate 503 — engines cap pending tasks below the
     // default permit count, so this path is reachable at default config.
@@ -13651,15 +16523,38 @@ level={{ effort_map[eff] }}";
             .await
             .unwrap();
         let app = make_router(Arc::new(runner), "queuefull-model");
-        let (status, _) = post_chat(
-            app,
-            serde_json::json!({
-                "model": "queuefull-model",
-                "messages": [{"role": "user", "content": "hi"}],
-            }),
-        )
-        .await;
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "model": "queuefull-model",
+                            "messages": [{"role": "user", "content": "hi"}],
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(resp.headers()[header::RETRY_AFTER], "1");
+        // A full queue is the engine at capacity, not down: `/health` stays
+        // ready.
+        let health = app
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(health.status(), StatusCode::OK);
         let capacity_after = cascadia_metrics::API_REJECTED_TOTAL
             .with_label_values(&["capacity"])
             .get();
@@ -14160,5 +17055,519 @@ level={{ effort_map[eff] }}";
         let text = echo(v.clone());
         // The echo splits on whitespace: "[ a b ]" comes back as its words.
         assert!(text.contains("[ a b ]"), "{text:?}");
+    }
+
+    async fn send(app: Router, method: &str, uri: &str) -> Response {
+        app.oneshot(
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+    }
+
+    /// The response's envelope, after checking it is served as JSON.
+    async fn envelope(resp: Response) -> Value {
+        assert_eq!(
+            resp.headers()[header::CONTENT_TYPE],
+            "application/json",
+            "{:?}",
+            resp.headers()
+        );
+        let body = to_bytes(resp.into_body(), 65536).await.unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert!(v["error"]["param"].is_null(), "{v}");
+        assert!(v["error"]["code"].is_null(), "{v}");
+        v
+    }
+
+    fn with_error_bodies(app: Router) -> Router {
+        app.layer(axum::middleware::from_fn(errors::openai_error_bodies))
+    }
+
+    #[tokio::test]
+    async fn unknown_v1_route_is_an_openai_404() {
+        let resp = send(make_app().await, "POST", "/v1/embeddings").await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let v = envelope(resp).await;
+        assert_eq!(v["error"]["message"], "Invalid URL (POST /v1/embeddings)");
+        assert_eq!(v["error"]["type"], "invalid_request_error");
+    }
+
+    #[tokio::test]
+    async fn wrong_method_is_an_openai_405() {
+        let resp = send(make_app().await, "GET", "/v1/chat/completions").await;
+        assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+        let allow = resp.headers()[header::ALLOW].to_str().unwrap().to_owned();
+        assert!(allow.contains("POST"), "{allow}");
+        let v = envelope(resp).await;
+        assert_eq!(
+            v["error"]["message"],
+            "Method GET is not allowed for /v1/chat/completions"
+        );
+        assert_eq!(v["error"]["type"], "invalid_request_error");
+    }
+
+    #[tokio::test]
+    async fn default_fallback_merge_is_rewritten() {
+        // Merging keeps the second router's (default) fallback, so only a
+        // layer applied after the merge covers unknown routes.
+        let app = with_error_bodies(
+            make_app()
+                .await
+                .merge(Router::new().route("/api/x", get(|| async { "x" }))),
+        );
+        let resp = send(app, "GET", "/v1/nope").await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let v = envelope(resp).await;
+        assert_eq!(v["error"]["message"], "Invalid URL (GET /v1/nope)");
+    }
+
+    #[tokio::test]
+    async fn spa_style_fallback_is_rewritten_under_v1() {
+        let app = with_error_bodies(
+            make_app()
+                .await
+                .merge(Router::new().fallback(|| async { (StatusCode::NOT_FOUND, "not found") })),
+        );
+        let resp = send(app.clone(), "GET", "/v1/nope").await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let v = envelope(resp).await;
+        assert_eq!(v["error"]["message"], "Invalid URL (GET /v1/nope)");
+
+        let resp = send(app, "GET", "/some/page").await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let body = to_bytes(resp.into_body(), 65536).await.unwrap();
+        assert_eq!(&body[..], b"not found");
+    }
+
+    /// Any other non-JSON error keeps its body text as the message, or the
+    /// status's reason when it has none, and is served as JSON whose length
+    /// is the new body's.
+    #[tokio::test]
+    async fn other_text_errors_keep_their_text() {
+        let app = with_error_bodies(
+            Router::new()
+                .route(
+                    "/v1/big",
+                    get(|| async { (StatusCode::PAYLOAD_TOO_LARGE, "too big") }),
+                )
+                .route(
+                    "/v1/media",
+                    get(|| async { StatusCode::UNSUPPORTED_MEDIA_TYPE }),
+                ),
+        );
+        for (path, status, message) in [
+            ("/v1/big", StatusCode::PAYLOAD_TOO_LARGE, "too big"),
+            (
+                "/v1/media",
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "Unsupported Media Type",
+            ),
+        ] {
+            let resp = send(app.clone(), "GET", path).await;
+            assert_eq!(resp.status(), status);
+            assert_eq!(resp.headers()[header::CONTENT_TYPE], "application/json");
+            let declared = resp
+                .headers()
+                .get(header::CONTENT_LENGTH)
+                .map(|v| v.to_str().unwrap().parse::<u64>().unwrap());
+            let hinted = axum::body::HttpBody::size_hint(resp.body()).exact();
+            let body = to_bytes(resp.into_body(), 65536).await.unwrap();
+            let len = body.len() as u64;
+            assert!(
+                declared.is_none_or(|n| n == len),
+                "{path}: {declared:?} vs {len}"
+            );
+            assert_eq!(hinted, Some(len), "{path}");
+            let v: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(v["error"]["message"], message, "{path}");
+            assert_eq!(v["error"]["type"], "invalid_request_error", "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn non_v1_and_success_responses_are_untouched() {
+        let resp = send(make_app().await, "GET", "/health").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = to_bytes(resp.into_body(), 1024).await.unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["status"], "ok");
+        assert!(v.get("error").is_none(), "{v}");
+
+        let resp = send(make_app().await, "GET", "/metrics").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp.headers()[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .starts_with("text/plain"));
+
+        let resp = make_app()
+            .await
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "model": "mock-model",
+                            "messages": [{"role": "user", "content": "alpha bravo"}],
+                            "max_tokens": 4,
+                            "stream": true,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()[header::CONTENT_TYPE], "text/event-stream");
+        let body = to_bytes(resp.into_body(), 65536).await.unwrap();
+        assert!(String::from_utf8_lossy(&body)
+            .trim_end()
+            .ends_with("data: [DONE]"));
+    }
+
+    /// A pipeline failure as rank 0 reports it when its downstream stage goes
+    /// silent: the transport's token wait times out.
+    const DOWNSTREAM_TIMEOUT: &str =
+        "task t-1: backend error: timed out after 60s waiting for the downstream token";
+
+    /// One task at a time. A prompt carrying `__fail__` streams "Hi " and then
+    /// an error chunk with `DOWNSTREAM_TIMEOUT`; one carrying `__refuse__`
+    /// streams "Hi " and then an error chunk with a client-fault reason (a
+    /// prompt over the window). One carrying `__cancel__` streams "Hi " and
+    /// then a final chunk that ends `Cancelled`. Any other prompt streams "Hi "
+    /// and then, once `release` is set, a real final chunk.
+    struct ReadinessEngine {
+        release: Arc<std::sync::atomic::AtomicBool>,
+        pending: Option<(cascadia_types::TaskId, Option<&'static str>, usize)>,
+    }
+
+    /// The `fail` mark of a `__cancel__` task in [`ReadinessEngine`].
+    const CANCELLED_MARK: &str = "__cancelled__";
+
+    impl cascadia_engine::Engine for ReadinessEngine {
+        fn warmup(&mut self) {}
+        fn submit(&mut self, task: GenerationTask) -> cascadia_engine::EngineResult<()> {
+            let fail = if task.prompt.contains("__fail__") {
+                Some(DOWNSTREAM_TIMEOUT)
+            } else if task.prompt.contains("__refuse__") {
+                Some(MID_GENERATION_TOO_LONG)
+            } else if task.prompt.contains("__cancel__") {
+                Some(CANCELLED_MARK)
+            } else {
+                None
+            };
+            self.pending = Some((task.task_id, fail, 0));
+            Ok(())
+        }
+        fn step(&mut self) -> cascadia_engine::EngineResult<Vec<(cascadia_types::TaskId, Chunk)>> {
+            let Some((id, fail, i)) = self.pending.take() else {
+                return Ok(Vec::new());
+            };
+            if i == 0 {
+                self.pending = Some((id.clone(), fail, 1));
+                return Ok(vec![(id.clone(), Chunk::token(&id, 0, "Hi ".to_owned()))]);
+            }
+            if fail == Some(CANCELLED_MARK) {
+                let last = Chunk::final_marker(&id, "")
+                    .with_finish_reason(cascadia_types::FinishReason::Cancelled);
+                return Ok(vec![(id, last)]);
+            }
+            if let Some(reason) = fail {
+                return Ok(vec![(id.clone(), Chunk::error(&id, reason))]);
+            }
+            if !self.release.load(Ordering::SeqCst) {
+                self.pending = Some((id, fail, i));
+                return Ok(Vec::new());
+            }
+            let last = Chunk::final_marker(&id, "")
+                .with_finish_reason(cascadia_types::FinishReason::Stop)
+                .with_prompt_tokens(5)
+                .with_completion_tokens(1);
+            Ok(vec![(id, last)])
+        }
+    }
+
+    struct ReadinessBuilder(ReadinessEngine);
+
+    #[::async_trait::async_trait]
+    impl cascadia_engine::Builder for ReadinessBuilder {
+        async fn connect(&mut self, _peers: PeerLayout) -> cascadia_engine::EngineResult<()> {
+            Ok(())
+        }
+        async fn load(
+            &mut self,
+            _shard: ShardSpec,
+        ) -> cascadia_engine::EngineResult<cascadia_engine::LoadStream> {
+            Ok(Box::pin(stream::empty()))
+        }
+        fn build(
+            self: Box<Self>,
+        ) -> cascadia_engine::EngineResult<Box<dyn cascadia_engine::Engine>> {
+            Ok(Box::new(self.0))
+        }
+    }
+
+    /// Router over a [`ReadinessEngine`]; returns its gate.
+    async fn readiness_app() -> (Router, Arc<std::sync::atomic::AtomicBool>) {
+        let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let runner = Runner::new(Box::new(ReadinessBuilder(ReadinessEngine {
+            release: release.clone(),
+            pending: None,
+        })));
+        runner
+            .start(
+                PeerLayout::single_stage(),
+                ShardSpec::single_stage("mock-model", "CPU"),
+            )
+            .await
+            .unwrap();
+        let cfg = Config {
+            chat_template: ChatTemplateConfig {
+                template: Some("{% for m in messages %}{{ m.content }}{% endfor %}".into()),
+                bos_token: None,
+                eos_token: None,
+            },
+            ..Config::default()
+        };
+        (
+            make_router_with_config(Arc::new(runner), "mock-model", cfg),
+            release,
+        )
+    }
+
+    /// Every streamed completion route: chat, chat with tools (its own
+    /// stream), completions and responses.
+    const STREAM_ROUTES: [&str; 4] = ["chat", "chat+tools", "completions", "responses"];
+
+    fn stream_request(route: &str, content: &str) -> Request<Body> {
+        let (uri, payload) = match route {
+            "chat" => (
+                "/v1/chat/completions",
+                serde_json::json!({"model": "mock-model", "stream": true,
+                    "messages": [{"role": "user", "content": content}]}),
+            ),
+            "chat+tools" => (
+                "/v1/chat/completions",
+                serde_json::json!({"model": "mock-model", "stream": true,
+                    "messages": [{"role": "user", "content": content}],
+                    "tools": [{"type": "function", "function": {"name": "get_weather"}}]}),
+            ),
+            "completions" => (
+                "/v1/completions",
+                serde_json::json!({"model": "mock-model", "stream": true, "prompt": content}),
+            ),
+            "responses" => (
+                "/v1/responses",
+                serde_json::json!({"model": "mock-model", "stream": true, "input": content}),
+            ),
+            other => panic!("unknown route {other}"),
+        };
+        Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(Body::from(payload.to_string()))
+            .unwrap()
+    }
+
+    /// Sends a streamed request and reads its body to the end.
+    async fn drain_stream(app: Router, route: &str, content: &str) -> String {
+        let resp = app.oneshot(stream_request(route, content)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{route}");
+        String::from_utf8(to_bytes(resp.into_body(), 65536).await.unwrap().to_vec()).unwrap()
+    }
+
+    /// A stream whose engine fails in the pipeline after the 200 went out
+    /// marks the server unready, on every streamed route.
+    #[tokio::test]
+    async fn streamed_pipeline_failure_marks_unready() {
+        for route in STREAM_ROUTES {
+            let (app, _release) = readiness_app().await;
+            let body = drain_stream(app.clone(), route, "__fail__").await;
+            assert!(body.contains("timed out after 60s"), "{route}: {body}");
+            assert_eq!(
+                health_status(app).await,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{route}: a stream that failed in the pipeline must mark the server unready"
+            );
+        }
+    }
+
+    /// A stream that ends with the caller's fault (a prompt over the window)
+    /// says nothing about the pipeline: readiness is untouched, whether it
+    /// was ready or already marked by a pipeline failure.
+    #[tokio::test]
+    async fn streamed_client_fault_leaves_readiness_alone() {
+        for route in STREAM_ROUTES {
+            let (app, _release) = readiness_app().await;
+            let body = drain_stream(app.clone(), route, "__refuse__").await;
+            assert!(body.contains("context_length_exceeded"), "{route}: {body}");
+            assert_eq!(health_status(app.clone()).await, StatusCode::OK, "{route}");
+            drain_stream(app.clone(), route, "__fail__").await;
+            drain_stream(app.clone(), route, "__refuse__").await;
+            assert_eq!(
+                health_status(app).await,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{route}: a client-fault stream must not clear a pipeline failure"
+            );
+        }
+    }
+
+    /// After a pipeline failure, a stream's 200 headers do not clear the
+    /// mark while it runs, nor does a stream the client abandons; one that
+    /// finishes with a real final chunk does.
+    #[tokio::test]
+    async fn finished_stream_clears_a_pipeline_failure_open_one_does_not() {
+        for route in STREAM_ROUTES {
+            let (app, release) = readiness_app().await;
+            drain_stream(app.clone(), route, "__fail__").await;
+            assert_eq!(
+                health_status(app.clone()).await,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{route}"
+            );
+
+            // Open, first frame read, not finished: still unready.
+            let resp = app
+                .clone()
+                .oneshot(stream_request(route, "hello"))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{route}");
+            let mut body = resp.into_body().into_data_stream();
+            loop {
+                let frame = tokio::time::timeout(std::time::Duration::from_secs(10), body.next())
+                    .await
+                    .expect("a frame while generation is gated")
+                    .expect("body still open")
+                    .unwrap();
+                if !frame.is_empty() {
+                    break;
+                }
+            }
+            assert_eq!(
+                health_status(app.clone()).await,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{route}: an open stream's 200 must not clear a pipeline failure"
+            );
+
+            // Abandoned before its final chunk: still unready.
+            drop(body);
+            assert_eq!(
+                health_status(app.clone()).await,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{route}: an abandoned stream must not clear a pipeline failure"
+            );
+
+            // A stream that finishes: ready again.
+            release.store(true, Ordering::SeqCst);
+            let body = drain_stream(app.clone(), route, "hello").await;
+            assert!(!body.contains("timed out after"), "{route}: {body}");
+            assert_eq!(
+                health_status(app).await,
+                StatusCode::OK,
+                "{route}: a finished stream must mark the server ready"
+            );
+        }
+    }
+
+    /// A stream that ends `Cancelled` did not finish: it says nothing about
+    /// the pipeline, so it neither clears a pipeline failure nor marks one.
+    #[tokio::test]
+    async fn cancelled_stream_leaves_readiness_alone() {
+        for route in STREAM_ROUTES {
+            let (app, _release) = readiness_app().await;
+            drain_stream(app.clone(), route, "__cancel__").await;
+            assert_eq!(health_status(app.clone()).await, StatusCode::OK, "{route}");
+            drain_stream(app.clone(), route, "__fail__").await;
+            drain_stream(app.clone(), route, "__cancel__").await;
+            assert_eq!(
+                health_status(app).await,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{route}: a cancelled stream must not clear a pipeline failure"
+            );
+        }
+    }
+
+    /// A non-streamed chat or completion whose task is cancelled before it
+    /// finishes (`/v1/cancel`, or the engine's own `Cancelled` end) is not
+    /// an answer: a 400 `request_cancelled` (not retried by the SDKs), never
+    /// a 200 whose empty content reads as the model's reply. Readiness is
+    /// untouched either way.
+    #[tokio::test]
+    async fn a_cancelled_non_streamed_request_is_not_an_empty_answer() {
+        for (uri, payload) in [
+            (
+                "/v1/chat/completions",
+                serde_json::json!({"model": "mock-model",
+                    "messages": [{"role": "user", "content": "__cancel__"}]}),
+            ),
+            (
+                "/v1/completions",
+                serde_json::json!({"model": "mock-model", "prompt": "__cancel__"}),
+            ),
+        ] {
+            let (app, _release) = readiness_app().await;
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header("content-type", "application/json")
+                        .body(Body::from(payload.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{uri}");
+            let body: serde_json::Value =
+                serde_json::from_slice(&to_bytes(resp.into_body(), 65536).await.unwrap()).unwrap();
+            assert_eq!(body["error"]["code"], "request_cancelled", "{uri}: {body}");
+            assert_eq!(body["error"]["type"], "invalid_request_error", "{uri}");
+            assert_eq!(health_status(app).await, StatusCode::OK, "{uri}");
+        }
+    }
+
+    /// A stall mark is not cleared by a new stream's 200 headers: with the
+    /// pipeline still producing nothing and that stream open, `/health`
+    /// stays unready.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_open_stream_does_not_clear_a_stall_mark() {
+        let (app, _phase) = phase_app(PHASE_ERRORS).await;
+        let reader = {
+            let app = app.clone();
+            tokio::spawn(async move {
+                let resp = app.oneshot(stall_chat(true)).await.unwrap();
+                to_bytes(resp.into_body(), 1 << 20).await.unwrap()
+            })
+        };
+        tokio::time::sleep(STALL_TEST_BOUND * 4).await;
+        let refused = app
+            .clone()
+            .oneshot(stall_chat(false))
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(refused, StatusCode::SERVICE_UNAVAILABLE);
+        // The first client gives up; a new stream takes the freed slot.
+        reader.abort();
+        assert!(reader.await.unwrap_err().is_cancelled());
+        let held = app.clone().oneshot(stall_chat(true)).await.unwrap();
+        assert_eq!(held.status(), StatusCode::OK);
+        assert_eq!(
+            stall_health(&app).await,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "an open stream's 200 must not clear a stall mark"
+        );
+        drop(held);
     }
 }

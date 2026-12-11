@@ -1181,6 +1181,7 @@ async fn recv_exact_frame_start<R: AsyncRead + Unpin>(
     if n == 0 {
         return Err(TransportError::SocketClosed);
     }
+    note_recv_progress();
     if n < buf.len() {
         recv_exact(sock, &mut buf[n..]).await?;
     }
@@ -1220,10 +1221,45 @@ async fn recv_exact_frame_start_strict(
     if n == 0 {
         return Err(TransportError::SocketClosed);
     }
+    note_recv_progress();
     if n < buf.len() {
         recv_exact_within(sock, &mut buf[n..], remaining_with_grace(deadline_at)).await?;
     }
     Ok(())
+}
+
+/// When bytes last arrived on an activation link, in nanoseconds after
+/// [`recv_progress_epoch`], plus one; `0` until the first byte. One atomic
+/// store per successful read, so the receive path takes no lock.
+static LAST_RECV_PROGRESS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The instant [`LAST_RECV_PROGRESS`] counts from: the first read's.
+fn recv_progress_epoch(now: Instant) -> Instant {
+    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    *EPOCH.get_or_init(|| now)
+}
+
+/// Record that a read on an activation link just returned bytes.
+fn note_recv_progress() {
+    let now = Instant::now();
+    let nanos = u64::try_from(
+        now.saturating_duration_since(recv_progress_epoch(now))
+            .as_nanos(),
+    )
+    .unwrap_or(u64::MAX - 1);
+    LAST_RECV_PROGRESS.fetch_max(nanos + 1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// When bytes last arrived on any activation link of this process (`None`
+/// before the first). Every receive path stamps it on each read that returns
+/// bytes, a partial frame included; a read that times out or fails does not.
+/// It tells a stage waiting on a slow but live next stage from one waiting on
+/// a peer that has gone silent. Process-global, like the receive timeouts.
+pub fn last_recv_progress() -> Option<Instant> {
+    match LAST_RECV_PROGRESS.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => None,
+        n => Some(recv_progress_epoch(Instant::now()) + Duration::from_nanos(n - 1)),
+    }
 }
 
 async fn recv_exact<R: AsyncRead + Unpin>(sock: &mut R, buf: &mut [u8]) -> TransportResult<()> {
@@ -1250,7 +1286,10 @@ async fn recv_exact_progress<R: AsyncRead + Unpin>(
     while read < buf.len() {
         match tokio::time::timeout(deadline.next_wait(), sock.read(&mut buf[read..])).await {
             Ok(Ok(0)) => return Err(TransportError::SocketClosed),
-            Ok(Ok(n)) => read += n,
+            Ok(Ok(n)) => {
+                note_recv_progress();
+                read += n;
+            }
             Ok(Err(e)) => return Err(e.into()),
             Err(_) => return Err(deadline.timed_out("recv_exact", read)),
         }
@@ -1270,6 +1309,7 @@ async fn recv_exact_within<R: AsyncRead + Unpin>(
             if n == 0 {
                 return Err(TransportError::SocketClosed);
             }
+            note_recv_progress();
             read += n;
         }
         Ok(())

@@ -14,7 +14,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -180,6 +180,131 @@ struct EngineSlot {
     /// failed `try_lock` rather than block a tokio worker here (#122).
     engine: Mutex<Option<Box<dyn Engine>>>,
     buffers: Mutex<Buffers>,
+    /// [`monotonic_ms`] at which the engine call now running (a `step` or a
+    /// `submit` for a stream) began; `0` while none is. See
+    /// [`EngineActivity::busy_since_ms`].
+    busy_since_ms: AtomicU64,
+    /// [`monotonic_ms`] at which the last engine call returned, `Ok` or
+    /// `Err`; `0` before the first. See [`EngineActivity::last_step_end_ms`].
+    last_step_end_ms: AtomicU64,
+    /// [`monotonic_ms`] at which the current run of engine calls began. See
+    /// [`EngineActivity::stepping_since_ms`].
+    stepping_since_ms: AtomicU64,
+    /// [`monotonic_ms`] of the last engine call that produced real output
+    /// or refused a request for its own fault; `0` before the first. See
+    /// [`EngineActivity::last_output_ms`].
+    last_output_ms: AtomicU64,
+    /// An engine call that starts more than this many milliseconds after the
+    /// last one returned starts a new run ([`STEP_GAP`]; a field so tests can
+    /// shorten it).
+    step_gap_ms: AtomicU64,
+    /// The engine was started with an upstream or downstream peer. See
+    /// [`EngineActivity::pipelined`].
+    pipelined: std::sync::atomic::AtomicBool,
+}
+
+/// Engine calls closer together than this belong to one run of stepping
+/// (see [`EngineActivity::stepping_since_ms`]); a stream being read steps
+/// back to back, so a longer gap means nobody was driving the engine.
+pub const STEP_GAP: Duration = Duration::from_secs(5);
+
+/// The longest the transport waits for one prefill reply from the next stage:
+/// a caller's first-token budget when one is set (shorter or longer), else
+/// ten receive timeouts (`CASCADIA_ACTIVATION_TIMEOUT_SECS`, or 60 s). One
+/// wait of an engine call on a stage can legitimately run this long. Read
+/// live, as both inputs can change at run time.
+pub fn prefill_reply_wait() -> Duration {
+    cascadia_transport::prefill_reply_timeout()
+}
+
+/// Milliseconds since this process first read the clock, from a monotonic
+/// [`Instant`], so wall-clock jumps (NTP, suspend) can neither fake nor hide
+/// a stall. Starts at 1: `0` is kept for "never" in the stamps that use it.
+pub fn monotonic_ms() -> u64 {
+    monotonic_ms_at(Instant::now())
+}
+
+/// `t` in [`monotonic_ms`]; an instant before the clock's start reads as `1`,
+/// the earliest time there is (never `0`, which means "never").
+pub fn monotonic_ms_at(t: Instant) -> u64 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let start = *START.get_or_init(Instant::now);
+    u64::try_from(t.saturating_duration_since(start).as_millis())
+        .unwrap_or(u64::MAX - 1)
+        .saturating_add(1)
+}
+
+/// What the engine has been doing, in [`monotonic_ms`]; read by the API's
+/// readiness rule. The engine-call fields are `0` / `None` before the first
+/// engine call; [`EngineActivity::pipelined`] is set at start, and
+/// [`EngineActivity::last_link_progress_ms`] follows the links, which can
+/// carry bytes before any call.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EngineActivity {
+    /// When the engine call now running for a stream (a `step`, or a task's
+    /// `submit`) began; `None` while the engine is not inside one. The engine
+    /// steps only while some stream is read, so an idle server, or one whose
+    /// clients are not reading, is never inside a call.
+    pub busy_since_ms: Option<u64>,
+    /// When the last engine call returned, `Ok` or `Err`.
+    pub last_step_end_ms: u64,
+    /// When the current run of engine calls began: the start of the first
+    /// call that followed an idle gap longer than [`STEP_GAP`].
+    pub stepping_since_ms: u64,
+    /// When the engine last answered a task: a `step` produced real output
+    /// (a chunk that is neither a progress marker ([`Chunk::is_progress`])
+    /// nor a server-fault error), or a `step` or `submit` refused a request
+    /// for its own fault (a client-fault error or error chunk, as
+    /// [`cascadia_engine::is_client_error_reason`] reads it).
+    pub last_output_ms: u64,
+    /// The engine was started with an upstream or downstream peer (a stage of
+    /// a multi-stage pipeline). Only then can an engine call wait on
+    /// something other than its own work; a single-stage engine's call,
+    /// however long, is that work (a whole answer in one call, a long
+    /// prefill).
+    pub pipelined: bool,
+    /// When bytes last arrived from another stage on an activation link
+    /// ([`cascadia_transport::last_recv_progress`]); `0` if never, and always
+    /// `0` on a single-stage engine, which has no link. A call that waits on
+    /// the next stage hears from it once per reply, so a long call that keeps
+    /// hearing from it is slow, not stuck.
+    pub last_link_progress_ms: u64,
+}
+
+/// Whether an engine call's error refuses the request for its own fault (a
+/// 4xx [`EngineError::http_status`], or a text that
+/// [`cascadia_engine::is_client_error_reason`] reads as one): the engine
+/// answering, which the stall rule counts as output.
+fn is_client_refusal(e: &EngineError) -> bool {
+    e.is_client_error() || cascadia_engine::is_client_error_reason(&e.to_string())
+}
+
+/// Marks an engine call: stamps [`EngineSlot::busy_since_ms`] (and, after an
+/// idle gap, [`EngineSlot::stepping_since_ms`]) when it begins, and clears the
+/// busy stamp and records [`EngineSlot::last_step_end_ms`] when it returns (or
+/// unwinds).
+struct BusyStamp<'a>(&'a EngineSlot);
+
+impl<'a> BusyStamp<'a> {
+    fn start(slot: &'a EngineSlot) -> Self {
+        let now = monotonic_ms();
+        let last_end = slot.last_step_end_ms.load(Ordering::Relaxed);
+        let gap = slot.step_gap_ms.load(Ordering::Relaxed);
+        if last_end == 0 || now.saturating_sub(last_end) > gap {
+            slot.stepping_since_ms.store(now, Ordering::Relaxed);
+        }
+        slot.busy_since_ms.store(now, Ordering::Relaxed);
+        Self(slot)
+    }
+}
+
+impl Drop for BusyStamp<'_> {
+    fn drop(&mut self) {
+        self.0
+            .last_step_end_ms
+            .store(monotonic_ms(), Ordering::Relaxed);
+        self.0.busy_since_ms.store(0, Ordering::Relaxed);
+    }
 }
 
 /// An engine lock that cannot be released without paying what the release
@@ -255,10 +380,21 @@ impl Drop for EngineGuard<'_> {
 }
 
 impl EngineSlot {
+    /// Stamps [`EngineSlot::last_output_ms`] with now.
+    fn note_output(&self) {
+        self.last_output_ms.store(monotonic_ms(), Ordering::Relaxed);
+    }
+
     fn new(engine: Option<Box<dyn Engine>>) -> Self {
         Self {
             engine: Mutex::new(engine),
             buffers: Mutex::new(Buffers::default()),
+            busy_since_ms: AtomicU64::new(0),
+            last_step_end_ms: AtomicU64::new(0),
+            stepping_since_ms: AtomicU64::new(0),
+            last_output_ms: AtomicU64::new(0),
+            step_gap_ms: AtomicU64::new(u64::try_from(STEP_GAP.as_millis()).unwrap_or(u64::MAX)),
+            pipelined: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -364,6 +500,10 @@ pub struct Runner {
     /// The engine's [`Engine::failure`] handle, grabbed once at `start()` so the server
     /// can watch it without the engine lock. A handle nothing sets until then.
     failure: Mutex<EngineFailure>,
+    /// Where [`EngineActivity::last_link_progress_ms`] comes from:
+    /// [`cascadia_transport::last_recv_progress`] unless replaced with
+    /// [`Runner::with_link_progress`].
+    link_progress: fn() -> Option<Instant>,
 }
 
 impl Runner {
@@ -374,7 +514,18 @@ impl Runner {
             model: Mutex::new(None),
             closing: Arc::new(AtomicBool::new(false)),
             failure: Mutex::new(EngineFailure::default()),
+            link_progress: cascadia_transport::last_recv_progress,
         }
+    }
+
+    /// Test hook: swaps the link-progress source. Reads
+    /// [`EngineActivity::last_link_progress_ms`] from `source` instead of the
+    /// transport's process-global stamp, so a test can drive it without other
+    /// tests' reads moving it.
+    #[doc(hidden)]
+    pub fn with_link_progress(mut self, source: fn() -> Option<Instant>) -> Self {
+        self.link_progress = source;
+        self
     }
 
     /// The engine's failure handle (see [`Engine::failure`]). Never takes the engine
@@ -409,6 +560,10 @@ impl Runner {
             upstream = ?peers.upstream,
             downstream = ?peers.downstream,
             "runner connect"
+        );
+        self.slot.pipelined.store(
+            peers.upstream.is_some() || peers.downstream.is_some(),
+            Ordering::Relaxed,
         );
         builder.connect(peers).await?;
 
@@ -510,10 +665,42 @@ impl Runner {
         } else {
             // ==== END; the branch below is the original submit path ====
             match guard.engine() {
-                Some(engine) => engine.submit(task),
+                Some(engine) => {
+                    let _busy = BusyStamp::start(&self.slot);
+                    let out = engine.submit(task);
+                    if out.as_ref().is_err_and(is_client_refusal) {
+                        self.slot.note_output();
+                    }
+                    out
+                }
                 None => Err(EngineError::NotLoaded),
             }
         }
+    }
+
+    /// What the engine has been doing; see [`EngineActivity`].
+    pub fn activity(&self) -> EngineActivity {
+        let slot = &self.slot;
+        let pipelined = slot.pipelined.load(Ordering::Relaxed);
+        EngineActivity {
+            busy_since_ms: match slot.busy_since_ms.load(Ordering::Relaxed) {
+                0 => None,
+                t => Some(t),
+            },
+            last_step_end_ms: slot.last_step_end_ms.load(Ordering::Relaxed),
+            stepping_since_ms: slot.stepping_since_ms.load(Ordering::Relaxed),
+            last_output_ms: slot.last_output_ms.load(Ordering::Relaxed),
+            pipelined,
+            last_link_progress_ms: match (self.link_progress)() {
+                Some(t) if pipelined => monotonic_ms_at(t),
+                _ => 0,
+            },
+        }
+    }
+
+    /// [`EngineActivity::last_output_ms`].
+    pub fn last_output_ms(&self) -> u64 {
+        self.slot.last_output_ms.load(Ordering::Relaxed)
     }
 
     /// Cooperatively cancel a task.
@@ -1076,21 +1263,47 @@ impl Stream for ChunkStream {
                     // `fail_teardown` needs `&mut *this` and this guard still
                     // borrows `this.slot`.
                     None => None,
-                    Some(engine) => Some(match engine.step() {
-                        Ok(produced) => {
-                            // A step that did real work without a chunk (qwen36's retry)
-                            // is progress for every stream, not an empty step.
-                            let empty = produced.is_empty() && !engine.progressed_without_chunks();
-                            let mut bufs = this.slot.buffers.lock();
-                            for (tid, chunk) in produced {
-                                if bufs.cancelled.contains(&tid) {
-                                    continue;
+                    Some(engine) => Some({
+                        let out = {
+                            let _busy = BusyStamp::start(&this.slot);
+                            engine.step()
+                        };
+                        match out {
+                            Ok(produced) => {
+                                // A step that did real work without a chunk (qwen36's retry)
+                                // is progress for every stream, not an empty step.
+                                let empty =
+                                    produced.is_empty() && !engine.progressed_without_chunks();
+                                // Progress markers and server-fault error
+                                // chunks are not output: an engine stepping
+                                // through them is not serving anyone. A
+                                // refusal for the request's own fault is the
+                                // engine answering, so it counts.
+                                if produced.iter().any(|(_, c)| {
+                                    !c.is_progress()
+                                        && match &c.error {
+                                            None => true,
+                                            Some(r) => cascadia_engine::is_client_error_reason(r),
+                                        }
+                                }) {
+                                    this.slot.note_output();
                                 }
-                                bufs.chunks.entry(tid).or_default().push_back(chunk);
+                                let mut bufs = this.slot.buffers.lock();
+                                for (tid, chunk) in produced {
+                                    if bufs.cancelled.contains(&tid) {
+                                        continue;
+                                    }
+                                    bufs.chunks.entry(tid).or_default().push_back(chunk);
+                                }
+                                Ok(empty)
                             }
-                            Ok(empty)
+                            Err(e) => {
+                                if is_client_refusal(&e) {
+                                    this.slot.note_output();
+                                }
+                                Err(e)
+                            }
                         }
-                        Err(e) => Err(e),
                     }),
                 };
                 // Releasing the guard is what drains + wakes every stream
@@ -1485,6 +1698,7 @@ mod tests {
             model: Mutex::new(None),
             closing: Arc::new(AtomicBool::new(false)),
             failure: Mutex::new(EngineFailure::default()),
+            link_progress: cascadia_transport::last_recv_progress,
         });
 
         // Drive the relay loop on a worker thread, let it run for a window
@@ -1537,6 +1751,7 @@ mod tests {
             model: Mutex::new(None),
             closing: Arc::new(AtomicBool::new(false)),
             failure: Mutex::new(EngineFailure::default()),
+            link_progress: cascadia_transport::last_recv_progress,
         });
 
         // No external stop: the loop must terminate on its own. A timed join
@@ -1586,6 +1801,7 @@ mod tests {
                 model: Mutex::new(None),
                 closing: Arc::new(AtomicBool::new(false)),
                 failure: Mutex::new(EngineFailure::default()),
+                link_progress: cascadia_transport::last_recv_progress,
             });
             let driver = runner.clone();
             let handle = std::thread::spawn(move || driver.run_relay_loop());
@@ -2876,6 +3092,7 @@ mod tests {
             model: Mutex::new(Some(Arc::from(model))),
             closing: Arc::new(AtomicBool::new(false)),
             failure: Mutex::new(EngineFailure::default()),
+            link_progress: cascadia_transport::last_recv_progress,
         }
     }
 
@@ -3760,5 +3977,194 @@ mod tests {
             .await
             .expect("the lock holder never finished after teardown")
             .unwrap();
+    }
+
+    /// The stall clock is monotonic, starts at 1 (0 means "never"), and
+    /// never goes backwards.
+    #[test]
+    fn monotonic_ms_is_nonzero_and_ordered() {
+        let a = monotonic_ms();
+        let b = monotonic_ms();
+        assert!(a >= 1);
+        assert!(b >= a);
+    }
+
+    /// An instant converts onto the stall clock: now reads as now, and an
+    /// instant from before the clock started reads as its start, never `0`.
+    #[test]
+    fn monotonic_ms_at_converts_an_instant_onto_the_stall_clock() {
+        let before = monotonic_ms();
+        let now = monotonic_ms_at(Instant::now());
+        let after = monotonic_ms();
+        assert!(before <= now && now <= after, "{before} {now} {after}");
+        let later = Instant::now() + Duration::from_secs(5);
+        let at = monotonic_ms_at(later);
+        assert!(at >= after + 5000 && at <= monotonic_ms() + 5000, "{at}");
+        // Further back than the clock has run (plus a second), so before its
+        // start whenever it was. An `Instant` can't predate the platform's
+        // own epoch (boot, on Windows); skip only if that is this recent.
+        let ran = Duration::from_millis(monotonic_ms()) + Duration::from_secs(1);
+        if let Some(before_start) = Instant::now().checked_sub(ran) {
+            assert_eq!(monotonic_ms_at(before_start), 1);
+        }
+    }
+
+    /// A stage of a pipeline reports when bytes last arrived on its links,
+    /// from the transport, on the stall clock; a single-stage engine has no
+    /// link and reports `0`.
+    #[tokio::test]
+    async fn activity_reports_the_transports_link_progress_on_the_stall_clock() {
+        let start = |layout| async move {
+            let runner = Runner::new(Box::new(MockBuilder::new()));
+            runner
+                .start(layout, ShardSpec::single_stage("m", "CPU"))
+                .await
+                .unwrap();
+            runner
+        };
+        let staged = start(PeerLayout::first_of(cascadia_types::PeerEndpoint::new(
+            "127.0.0.1",
+            9,
+        )))
+        .await;
+        let single = start(PeerLayout::single_stage()).await;
+
+        let (mut near, mut far) = tokio::io::duplex(1 << 12);
+        let sent =
+            cascadia_transport::Tensor::new(cascadia_transport::DType::I8, [1, 1, 2], vec![1, 2]);
+        let before = monotonic_ms();
+        cascadia_transport::send_tensor(&mut far, &sent)
+            .await
+            .unwrap();
+        cascadia_transport::recv_tensor(&mut near).await.unwrap();
+        let heard = staged.activity().last_link_progress_ms;
+        assert!(
+            before <= heard && heard <= monotonic_ms(),
+            "{before} <= {heard}"
+        );
+        assert_eq!(single.activity().last_link_progress_ms, 0);
+    }
+
+    /// A progress marker is engine work, not output: steps that produce only
+    /// progress advance `last_step_end_ms` but not `last_output_ms`; the
+    /// first real chunk advances both.
+    #[tokio::test]
+    async fn progress_markers_are_steps_not_output() {
+        let runner = Runner::new(Box::new(SlowPrefillBuilder { prefill_steps: 3 }));
+        runner
+            .start(
+                PeerLayout::single_stage(),
+                ShardSpec::single_stage("m", "CPU"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(runner.activity(), EngineActivity::default());
+        let mut stream = runner
+            .generate(GenerationTask::new("t1", "a long prompt").with_max_tokens(8))
+            .unwrap();
+        let first = stream.next().await.unwrap();
+        assert!(first.is_progress(), "{first:?}");
+        let a = runner.activity();
+        assert_ne!(a.last_step_end_ms, 0, "a step returned");
+        assert_ne!(a.stepping_since_ms, 0, "the engine started stepping");
+        assert_eq!(a.last_output_ms, 0, "progress is not output");
+        while stream.next().await.is_some() {}
+        let a = runner.activity();
+        assert_ne!(a.last_output_ms, 0, "the final chunk is output");
+        assert!(a.busy_since_ms.is_none());
+    }
+
+    /// A step that fails is still a step that ended, and is not output.
+    #[tokio::test]
+    async fn failed_steps_count_as_steps_not_output() {
+        let runner = Runner::new(Box::new(FailingBuilder));
+        runner
+            .start(
+                PeerLayout::single_stage(),
+                ShardSpec::single_stage("m", "CPU"),
+            )
+            .await
+            .unwrap();
+        let mut stream = runner
+            .generate(GenerationTask::new("t1", "x").with_max_tokens(4))
+            .unwrap();
+        let c = stream.next().await.unwrap();
+        assert!(c.error.is_some(), "{c:?}");
+        let a = runner.activity();
+        assert_ne!(a.last_step_end_ms, 0);
+        assert_eq!(a.last_output_ms, 0, "an error is not output");
+    }
+
+    /// An engine that refuses every submit with the error its function makes.
+    struct RefusingEngine(fn() -> EngineError);
+
+    impl Engine for RefusingEngine {
+        fn warmup(&mut self) {}
+        fn submit(&mut self, _task: GenerationTask) -> Result<(), EngineError> {
+            Err((self.0)())
+        }
+        fn step(&mut self) -> Result<Vec<(TaskId, Chunk)>, EngineError> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// A submit refused for the request's own fault is the engine
+    /// answering, so it stamps `last_output_ms`; a server-fault refusal
+    /// does not.
+    #[test]
+    fn a_client_fault_submit_refusal_counts_as_output() {
+        let runner = |refusal: fn() -> EngineError| {
+            let engine: Box<dyn Engine> = Box::new(RefusingEngine(refusal));
+            Runner {
+                builder: Mutex::new(None),
+                slot: Arc::new(EngineSlot::new(Some(engine))),
+                model: Mutex::new(None),
+                closing: Arc::new(AtomicBool::new(false)),
+                failure: Mutex::new(EngineFailure::default()),
+                link_progress: cascadia_transport::last_recv_progress,
+            }
+        };
+        let client = runner(|| EngineError::PromptTooLong("prompt is 9 tokens".into()));
+        assert!(client.submit(GenerationTask::new("t1", "x")).is_err());
+        assert_ne!(
+            client.activity().last_output_ms,
+            0,
+            "a refusal is an answer"
+        );
+        let server = runner(|| EngineError::Backend("peer timeout".into()));
+        assert!(server.submit(GenerationTask::new("t1", "x")).is_err());
+        assert_eq!(server.activity().last_output_ms, 0, "a failure is not");
+    }
+
+    /// `stepping_since_ms` marks the start of the current run of engine
+    /// calls: calls that follow each other within the gap keep it, a call
+    /// after an idle gap restarts it, so a node idle for long does not look
+    /// like one that has stepped without output all that time.
+    #[tokio::test]
+    async fn stepping_since_restarts_after_an_idle_gap() {
+        let runner = make_runner().await;
+        runner.slot.step_gap_ms.store(30, Ordering::Relaxed);
+        let run = |id: &'static str| {
+            let mut s = runner
+                .generate(GenerationTask::new(id, "a b c").with_max_tokens(2))
+                .unwrap();
+            async move { while s.next().await.is_some() {} }
+        };
+        run("t1").await;
+        let first = runner.activity();
+        assert_ne!(first.stepping_since_ms, 0);
+        run("t2").await;
+        assert_eq!(
+            runner.activity().stepping_since_ms,
+            first.stepping_since_ms,
+            "back-to-back calls are one run"
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        run("t3").await;
+        let after = runner.activity();
+        assert!(
+            after.stepping_since_ms > first.last_output_ms,
+            "a call after an idle gap starts a new run: {first:?} -> {after:?}"
+        );
     }
 }

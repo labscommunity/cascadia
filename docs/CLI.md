@@ -201,7 +201,7 @@ a few each. MiniMax-M2 `sparse-moe` only.
 | `--ov-allow-auto-batching` | off | Allow GPU-plugin internal auto-batching. |
 | `--ov-execution-mode <MODE>` | — | `ACCURACY` / `PERFORMANCE`. |
 | `--prefix-cache-gb <GB>` | min(16, RAM/4) | `qwen35` only, single-process (`--total 1`): byte budget of the chain-state prefix cache; a Qwen3.8-27B snapshot is ~130 KB per context token as serialised (1.2 GB at 8 K, 4.45 GB at 32 K). `0` disables. See [qwen3.8.md](architectures/qwen3.8.md). |
-| `--api-max-body-mb <MB>` | `1` | Largest request body on every API route, `/v1/responses`, `/v1/decisions` and `/v1/systemone` included (MiB); the rendered prompt is capped alike. Was a fixed 64 KiB / 32 KiB (~8K tokens) before. `qwen35` additionally rejects prompts at or past `max_position_embeddings`, and `ov-genai`, `ov-runtime`, `gemma4`, `ov-dist-spec` and the staged sparse-MoE arches reject prompts past their window, each with a 400 `context_length_exceeded` (as OpenAI does), not a 413. A chat request is measured across **every** turn of `messages` plus the tool fields, for every engine (not just the last turn), so a long history can 413 where a last-turn-only check would have passed. |
+| `--api-max-body-mb <MB>` | `1` | Largest request body on every API route, `/v1/responses`, `/v1/decisions` and `/v1/systemone` included (MiB); the rendered prompt is capped alike. Was a fixed 64 KiB / 32 KiB (~8K tokens) before. A prompt that fits this cap but not the model's window is a 400 `context_length_exceeded` (as OpenAI does), not a 413, on every engine that checks the window (`qwen35`, `gemma4`, `ov-genai`, `ov-runtime`, `ov-dist-spec`, the staged sparse-MoE arches); the other `sparse-moe` paths instead drop the prompt's newest tokens past their context budget (with a warning in the log), and `sycl-llama` answers `llama-server`'s own over-window refusal as the same 400 `context_length_exceeded`. See [API errors](#api-errors). A chat request is measured across **every** turn of `messages` plus the tool fields, for every engine (not just the last turn), so a long history can 413 where a last-turn-only check would have passed. |
 | `--decision-dump <FILE>` | — | Append every decision pass (`/v1/decisions` and `/v1/systemone`; codec token ids + head layout) as JSONL to FILE, mode 0600; FILE must be absent or a regular file with one link, owned by the server user. Parity checks only: the file holds request-derived data. See [DECISIONS.md](DECISIONS.md). |
 | `--decision-dump-max-bytes <BYTES>` | unlimited | Close `--decision-dump` for good once a request's lines would take the file past BYTES: neither that request nor any later one is written, so the file stays a prefix of the run, in whole lines. A failed write closes it too. |
 | `--max-decision-requests <N>` | `16` | Decision requests (`/v1/decisions` and `/v1/systemone`) admitted at once, in a pool separate from chat's: they never take each other's permits, so up to 16 chat + N decision requests are admitted in all. One more decision is a 503 `engine at capacity`. Sets queue depth, not parallelism: the engine still runs one pass at a time. More admitted Kev requests, and chat, evict more prefix-cache snapshots. 1 to 240, so that chat's 16 plus N fits the engine's 256-task pending queue; other values are refused at startup. See [DECISIONS.md](DECISIONS.md#limits). |
@@ -523,6 +523,151 @@ goes to stdout.
 cascadia completions zsh  > ~/.zfunc/_cascadia
 cascadia completions bash > /etc/bash_completion.d/cascadia
 ```
+
+---
+
+## API errors
+
+Every error from the OpenAI-compatible API (`run` and `worker --api`) is
+OpenAI's envelope, on every `/v1/` route but `/v1/systemone`, whose body
+rejections stay SystemOne's `text/plain` (see
+[DECISIONS.md](DECISIONS.md)). `type` is `invalid_request_error` for
+a 4xx and `server_error` for a 5xx; `param` names the request field at fault
+and `code` a machine-readable reason, both `null` when unset:
+
+```json
+{"error": {"message": "temperature 2.5 is out of range; it must be between 0 and 2",
+           "type": "invalid_request_error", "param": "temperature", "code": null}}
+```
+
+| Status | When |
+|---|---|
+| 400 | Body is not valid JSON (`request body is not valid JSON: …`), a field has the wrong type (serde's message with its JSON path), or `Content-Type` is not JSON (``request must have `Content-Type: application/json` ``). |
+| 400 | A field out of range or one this server refuses (table below); `param` is that field. |
+| 400 `context_length_exceeded` | The prompt does not fit the model's window; `param` is `messages`, `prompt` or `input` (the route's prompt field). On NPU, `ov-genai`'s own prompt cap (`MAX_PROMPT_LEN`, default 1024 tokens) counts as the window and is quoted. |
+| 404 | Unknown `/v1/` path: `Invalid URL (POST /v1/foo)`. Also the engine not finding the model it was asked for. |
+| 405 | Wrong method: `Method GET is not allowed for /v1/chat/completions`, with an `Allow` header. |
+| 413 | Body over `--api-max-body-mb`, or the prompt over its byte cap (`prompt is N bytes; max allowed is M (max_prompt_bytes)`). A chat request's turns are capped too: `messages are N bytes (content + tool fields); max allowed is M (max_prompt_bytes)`, with `param: messages`. On a model that takes images, `/v1/chat/completions` and `/v1/responses` accept a larger body (the image allowance, plus the video allowance when videos are on, see [VLM.md](VLM.md)), but a chat request's text alone is still held to `--api-max-body-mb` (`request text (everything but image URLs) is N bytes; …`). |
+| 503 + `Retry-After: 1` | At capacity (`engine at capacity; retry after current requests complete`), engine queue full, or engine not loaded / not connected. |
+| 500 / 503 `server_error` | The engine failed the request (500), or failed it mid-generation (503). An engine refusal of the input itself (`unsupported input: …`, `invalid_request: …`, `invalid configuration: …`) is a 400 instead. |
+
+An over-window message is OpenAI's sentence, which client libraries match to
+detect context overflow, followed by the engine's own text in parentheses (on
+one line, without a native source location, and cut at 300 characters):
+
+```
+This model's maximum context length is 4096 tokens. However, your messages resulted in 5000 tokens. Please reduce the length of the messages. (prompt is 5000 tokens but the model's context is 4096; send a shorter prompt)
+```
+
+Its forms, by what the engine reported (`messages` is the route's prompt field):
+
+| Engine reported | Message |
+|---|---|
+| window N, prompt M > N | `This model's maximum context length is N tokens. However, your messages resulted in M tokens. Please reduce the length of the messages.` |
+| window N, prompt M ≤ N | `This model's maximum context length is N tokens. However, your messages resulted in M tokens, which leaves no room for the completion. Please reduce the length of the messages.` |
+| window N only | `This model's maximum context length is N tokens. However, your messages exceeded this limit. Please reduce the length of the messages.` |
+| prompt M only | `This model's maximum context length is exceeded: your messages resulted in M tokens, which exceeds the available context size. Please reduce the length of the messages.` |
+| neither | `This model's maximum context length is exceeded: your messages exceeded the available context size. Please reduce the length of the messages.` |
+
+`sparse-moe` outside the staged sparse-MoE arches truncates an over-window
+prompt instead. `sycl-llama` sends this
+code when `llama-server` refuses the prompt as over its window (with the counts
+when `llama-server` reports them, the "neither" form otherwise); any other
+request `llama-server` refuses is a plain 400 with its message.
+
+**Validated fields.** Ranges are inclusive; a value outside them, or a refused
+field in any form but its no-op one, is a 400 naming the field in `param`.
+Unknown fields are ignored.
+
+| Field (`param`) | Allowed | Routes |
+|---|---|---|
+| `temperature` | 0 to 2 | chat, completions, responses |
+| `top_p` | 0 to 1 | chat, completions, responses |
+| `frequency_penalty`, `presence_penalty` | -2 to 2 | chat, completions |
+| `n` | absent or 1 (this server returns one choice) | chat, completions |
+| `top_logprobs` | 0 to 20 | chat |
+| `reasoning_effort` (`reasoning.effort` on responses) | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` | chat, responses |
+| `logit_bias` | `null` or `{}` | chat, completions |
+| `modalities` | an array of strings without `"audio"` (`["text"]`, `[]`) or `null` | chat |
+| `audio` | `null` | chat |
+| `web_search_options` | `null` | chat |
+
+Chat also refuses a tool or tool call whose `type` is not `function`, and a
+`function` tool whose `function` is missing or not an object, with `param`
+`tools` or `messages[i].tool_calls`; these are checked before `tool_choice`.
+Any number of `stop` sequences is taken, and the output is cut at every one. `/v1/responses` refuses more
+fields it cannot serve (`store: true`, `previous_response_id`, `tools`, `stop`,
+…), each a 400 naming the field in `param`; [VLM.md](VLM.md#the-request) lists
+them.
+
+**Errors inside a stream.** A refusal before generation starts is the JSON
+error above, even with `"stream": true`. Once a chat or completions stream's 200
+is sent, an engine failure arrives as one SSE event with the same `error`
+object, classified as for a non-streamed request (an over-window prompt is
+`invalid_request_error` / `context_length_exceeded`, a pipeline failure
+`server_error`), then `data: [DONE]`:
+
+```
+data: {"error":{"message":"…","type":"server_error","param":null,"code":null},"id":"chatcmpl-…","object":"error"}
+```
+
+A `/v1/responses` stream ends with a `response.failed` event instead, whose
+`response.error` is that API's `{"code": "…", "message": "…"}`, classified the
+same way: `code` is `context_length_exceeded` for an over-window prompt (with
+the message above), `invalid_prompt` for another refusal of the input, and
+`server_error` otherwise.
+
+**Cancelled requests.** A non-streamed chat or completion whose task is
+cancelled before it finishes (`POST /v1/cancel/<id>`) is a 400 with `code`
+`request_cancelled` and `param` `null`, not a 200 whose partial or empty text
+would read as the model's answer. `/v1/responses` answers it with `status`
+`"cancelled"`, and a cancelled stream simply ends.
+
+**Readiness.** `GET /health` answers 503 `{"status": "degraded"}` once a
+completion fails with a 5xx that points at the pipeline (a peer link dropped,
+the engine not loaded), or a stream ends with such an engine error (its 200
+was already sent, so the error arrives as an event in the stream: the error
+event, followed by `data: [DONE]`, on chat and completions; `response.failed`
+on responses). It is 200 again after the next completion that succeeds (for a
+stream, one that finishes), or, at a `/health` poll, once no request is in
+flight and more than 60 s have passed since the last such failure, so a load balancer or readiness probe that stopped
+sending traffic gets the node back; if the pipeline is still broken, the next
+request fails and marks it unready again. A stream that is still running, that is cancelled,
+or that the client closes before its end, does not count. Errors that are the client's fault never mark it unready, streamed
+or not. A peer that stops answering makes the step waiting on it time out
+(after 60 s) and fail, which marks the server unready. Capacity 503s do not
+mark it, unless requests are in flight and a multi-stage pipeline is stalled: the engine has
+been inside one call (a step, or a request's submit) with no bytes from another
+stage for longer than the transport waits for one prefill reply (ten activation
+timeouts: 10 minutes at the default 60 s, 20 minutes with
+`CASCADIA_ACTIVATION_TIMEOUT_SECS=120`; never less than 10 minutes), measured
+from the call's start or the last bytes that arrived during it, whichever is
+later, or it
+keeps stepping (calls shorter than 5 s each) but has produced no real output (a token, a final answer, or a
+refusal of a request for its own fault, such as a prompt over the window; a
+progress marker or a step that fails for the server's fault does not count) for
+more than 60 s. This covers a step that hangs without failing while its
+requests hold every slot, so every new request is a capacity 503. A stage is
+stuck when it has been in one engine call with no bytes from another stage for
+the longest a single reply may take: a long call that keeps hearing from
+another stage (a chunked prefill gets one reply per chunk, `sparse-moe` syncs
+with the next stage every 256 prompt tokens) is busy, however long the prompt, while one whose
+peer has gone silent is caught one full bound after the last bytes. The stage's
+own compute before a reply counts toward that bound too. The server
+is then ready again as soon as the engine produces real output, or once no
+request is left in flight (a load balancer that drained the node lets its
+clients give up their streams), with no new request needed; if the pipeline is
+still broken, the next capacity 503 under load marks it unready again. Clients
+that open streams and leave them unread never count as a stall: the engine only steps while a stream is
+read, and time it spent idle before a burst of requests is not counted. A
+single-stage server (no `--rank`/`--total` pipeline, or `--total 1`) is never
+counted as stalled: it has no peer that could hold an engine call, so a long
+call is its own work, such as an answer that runs as one call (`ov-genai`
+without `--cb`, single-stage `sparse-moe`) or a long prompt's prefill, and a
+capacity 503 meanwhile leaves it ready. On a multi-stage pipeline, a first
+stage whose own part of a prefill runs as one step counts only past that
+wait; one that runs as short steps that only report progress counts after
+60 s while every slot is full.
 
 ---
 

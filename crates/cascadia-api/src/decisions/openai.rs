@@ -474,7 +474,8 @@ pub fn to_openai(
 }
 
 /// OpenAI's error envelope, which its SDKs parse into typed errors: `status` and
-/// `{"error": {"message", "type", "code": null}}`. `kind` is `invalid_request_error` for the
+/// `{"error": {"message", "type", "param": null, "code": null}}`, the body every `/v1/` error
+/// has ([`crate::errors::error_body_typed`]). `kind` is `invalid_request_error` for the
 /// caller's fault, `server_error` otherwise. For errors that are not a [`DecisionError`] (the
 /// OSS route wraps the framework's body rejections in it); a `DecisionError` is [`openai_error`].
 pub fn openai_envelope(
@@ -484,7 +485,7 @@ pub fn openai_envelope(
 ) -> (StatusCode, serde_json::Value) {
     (
         status,
-        serde_json::json!({"error": {"message": message, "type": kind, "code": null}}),
+        crate::errors::error_body_typed(kind, &message, None, None),
     )
 }
 
@@ -1001,6 +1002,56 @@ mod tests {
         assert_eq!(
             e.to_string(),
             r#"internal error: no answer for question "urgent""#
+        );
+    }
+
+    /// Every `/v1/decisions` error is OpenAI's full body, as every other `/v1/` error is:
+    /// `param` and `code` present as null, with each variant's documented status and type.
+    #[test]
+    fn decision_errors_carry_openais_full_error_body() {
+        let rows = [
+            (
+                DecisionError::BadRequest("bad".into()),
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+            ),
+            (
+                DecisionError::TooLong("long".into()),
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "invalid_request_error",
+            ),
+            (
+                DecisionError::NotServed,
+                StatusCode::NOT_IMPLEMENTED,
+                "server_error",
+            ),
+            (
+                DecisionError::Engine("down".into()),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "server_error",
+            ),
+        ];
+        for (e, status, kind) in rows {
+            let message = e.to_string();
+            assert_eq!(
+                openai_error(&e),
+                (
+                    status,
+                    serde_json::json!({"error": {
+                        "message": message, "type": kind, "param": null, "code": null,
+                    }})
+                ),
+            );
+        }
+        // A body the extractor rejected gets the same shape.
+        let (status, v) = openai_parse(b"{").unwrap_err();
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let mut keys: Vec<_> = v["error"].as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(keys, ["code", "message", "param", "type"], "{v}");
+        assert!(
+            v["error"]["param"].is_null() && v["error"]["code"].is_null(),
+            "{v}"
         );
     }
 }

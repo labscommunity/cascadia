@@ -113,7 +113,7 @@ but unusable`, never passes for a plain chat model.
 Errors use OpenAI's envelope, which the OpenAI SDKs parse into typed exceptions:
 
 ```json
-{"error": {"message": "between 1 and 32 questions are allowed, got 0", "type": "invalid_request_error", "code": null}}
+{"error": {"message": "between 1 and 32 questions are allowed, got 0", "type": "invalid_request_error", "param": null, "code": null}}
 ```
 
 `type` is `invalid_request_error` for 400, 413 and 415, and `server_error` for 501 and 503. A body that
