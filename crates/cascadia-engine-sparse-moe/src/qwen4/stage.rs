@@ -185,9 +185,12 @@ pub(crate) fn known_max_seq(
     (!ram_sized).then_some(max_seq)
 }
 
-/// Prefix-cache depth (saved states per rank) when neither the engine's
+/// Prefix-cache depth on one machine (`total == 1`) when neither the engine's
 /// `prefix_cache_depth` nor `CASCADIA_QWEN4_PREFIX_CACHE` is set: two chats'
-/// follow-ups stay fast (each request saves up to 2 states).
+/// follow-ups stay fast (each request saves up to 2 states). A pipeline split
+/// across machines (`total > 1`) defaults to 0 (off): every rank would have to
+/// run a build with this default, and schedulers that budget a pipeline's
+/// memory may assume the cache is off when unset.
 pub const QWEN4_DEFAULT_PREFIX_CACHE_DEPTH: usize = 4;
 
 /// Longest prefix-cache key (in tokens) rank 0 saves. A saved state costs about
@@ -196,18 +199,27 @@ pub const QWEN4_DEFAULT_PREFIX_CACHE_DEPTH: usize = 4;
 pub const QWEN4_MAX_PREFIX_TOKENS: usize = 65_536;
 
 /// The prefix-cache depth: `configured` (the engine's `prefix_cache_depth`),
-/// then `env` (`CASCADIA_QWEN4_PREFIX_CACHE`), then
-/// [`QWEN4_DEFAULT_PREFIX_CACHE_DEPTH`]. `0` turns the cache off. An empty
+/// then `env` (`CASCADIA_QWEN4_PREFIX_CACHE`), then the default:
+/// [`QWEN4_DEFAULT_PREFIX_CACHE_DEPTH`] when `total` (the pipeline's rank
+/// count) is 1, else 0. `0` turns the cache off. An empty
 /// `env` counts as unset; one that is not a whole number (`off`, `false`)
 /// turns the cache off, with a warning: failing open would share saved states
 /// on a node whose operator meant to keep callers apart. Rank 0's index and
 /// every rank's slice cache must resolve the same value.
-pub fn resolve_prefix_cache_depth(configured: Option<u32>, env: Option<String>) -> usize {
+pub fn resolve_prefix_cache_depth(
+    configured: Option<u32>,
+    env: Option<String>,
+    total: u32,
+) -> usize {
     if let Some(d) = configured {
         return d as usize;
     }
     let Some(raw) = env.filter(|s| !s.trim().is_empty()) else {
-        return QWEN4_DEFAULT_PREFIX_CACHE_DEPTH;
+        return if total <= 1 {
+            QWEN4_DEFAULT_PREFIX_CACHE_DEPTH
+        } else {
+            0
+        };
     };
     raw.trim().parse::<usize>().unwrap_or_else(|_| {
         warn!(
@@ -367,6 +379,7 @@ impl Qwen4Runner {
         let cache_depth = resolve_prefix_cache_depth(
             prefix_cache_depth,
             std::env::var("CASCADIA_QWEN4_PREFIX_CACHE").ok(),
+            total,
         );
 
         let model = load_stage_model_with_quant(
@@ -930,21 +943,27 @@ impl StagedRunner for Qwen4Runner {
 mod tests {
     use super::*;
 
-    /// Unset or empty: on with depth 4. The variable still sets it (`0` turns
-    /// it off) and anything that is not a whole number turns it off (fail
-    /// closed); the engine's `prefix_cache_depth` wins over it.
+    /// Unset or empty: on with depth 4 on one machine, off in a pipeline split
+    /// across machines. The variable still sets it (`0` turns it off) and
+    /// anything that is not a whole number turns it off (fail closed); the
+    /// engine's `prefix_cache_depth` wins over it.
     #[test]
     fn prefix_cache_depth_defaults_to_4_and_env_or_config_override() {
-        assert_eq!(resolve_prefix_cache_depth(None, None), 4);
-        assert_eq!(resolve_prefix_cache_depth(None, Some("0".into())), 0);
-        assert_eq!(resolve_prefix_cache_depth(None, Some(" 2 ".into())), 2);
-        assert_eq!(resolve_prefix_cache_depth(None, Some("on".into())), 0);
-        assert_eq!(resolve_prefix_cache_depth(None, Some("off".into())), 0);
-        assert_eq!(resolve_prefix_cache_depth(None, Some("4x".into())), 0);
-        assert_eq!(resolve_prefix_cache_depth(None, Some("".into())), 4);
-        assert_eq!(resolve_prefix_cache_depth(None, Some("  ".into())), 4);
-        assert_eq!(resolve_prefix_cache_depth(Some(6), Some("2".into())), 6);
-        assert_eq!(resolve_prefix_cache_depth(Some(0), None), 0);
+        let s = |v: &str| Some(v.to_string());
+        assert_eq!(resolve_prefix_cache_depth(None, None, 1), 4);
+        assert_eq!(resolve_prefix_cache_depth(None, None, 2), 0, "split: off");
+        assert_eq!(resolve_prefix_cache_depth(None, s(""), 2), 0, "split: off");
+        assert_eq!(resolve_prefix_cache_depth(None, s("3"), 2), 3);
+        assert_eq!(resolve_prefix_cache_depth(Some(5), None, 2), 5);
+        assert_eq!(resolve_prefix_cache_depth(None, s("0"), 1), 0);
+        assert_eq!(resolve_prefix_cache_depth(None, s(" 2 "), 1), 2);
+        assert_eq!(resolve_prefix_cache_depth(None, s("on"), 1), 0);
+        assert_eq!(resolve_prefix_cache_depth(None, s("off"), 1), 0);
+        assert_eq!(resolve_prefix_cache_depth(None, s("4x"), 1), 0);
+        assert_eq!(resolve_prefix_cache_depth(None, s(""), 1), 4);
+        assert_eq!(resolve_prefix_cache_depth(None, s("  "), 1), 4);
+        assert_eq!(resolve_prefix_cache_depth(Some(6), s("2"), 1), 6);
+        assert_eq!(resolve_prefix_cache_depth(Some(0), None, 1), 0);
     }
 
     fn qwen4_35b_manifest() -> Qwen4Manifest {

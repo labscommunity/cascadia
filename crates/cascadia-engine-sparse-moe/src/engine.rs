@@ -77,7 +77,8 @@ pub struct SparseMoEBuilderConfig {
     /// leaves of this window.
     pub context_window: Option<u32>,
     /// KV-prefix-cache depth. `None` → `CASCADIA_GLM5_PREFIX_CACHE` (0 = off) for
-    /// glm5, `CASCADIA_QWEN4_PREFIX_CACHE` (default 4, 0 = off) for qwen4_moe.
+    /// glm5, `CASCADIA_QWEN4_PREFIX_CACHE` for qwen4_moe (default 4 on one
+    /// machine, 0 when split across machines; 0 = off).
     pub prefix_cache_depth: Option<u32>,
     /// bf16 MLA latent / k_pe KV cache. `None` → `CASCADIA_GLM5_BF16_KV` (off).
     pub bf16_kv: Option<bool>,
@@ -1096,13 +1097,14 @@ impl Builder for SparseMoEBuilder {
             let runtime_handle = tokio::runtime::Handle::try_current()
                 .map_err(|_| EngineError::Backend("Builder::build outside tokio context".into()))?;
             info!(rank, total, "built qwen4_moe engine");
-            // The same resolver the per-rank slice cache used at load, so the
-            // rank-0 index and the slice caches keep the same depth. Always
-            // `Some` so PipelineEngine::new does not fall back to
-            // `CASCADIA_GLM5_PREFIX_CACHE`.
+            // The same resolver (and the same `total`) the per-rank slice cache
+            // used at load, so the rank-0 index and the slice caches keep the
+            // same depth. Always `Some` so PipelineEngine::new does not fall
+            // back to `CASCADIA_GLM5_PREFIX_CACHE`.
             let cache_depth = crate::qwen4::stage::resolve_prefix_cache_depth(
                 self.config.prefix_cache_depth,
                 std::env::var("CASCADIA_QWEN4_PREFIX_CACHE").ok(),
+                total,
             );
             return Ok(Box::new(PipelineEngine::new(
                 runner,
@@ -7417,13 +7419,13 @@ impl<R: StagedRunner> PipelineEngine<R> {
         // half-finished turn left behind, and fail THIS task instead of the
         // process. The panic message carries the worker/layer diagnostics.
         //
-        // KV-prefix cache (on by default for qwen4, opt-in for glm5), the same
-        // one the multi-rank path uses: on a hit the runner restores the
-        // longest cached strict prefix and only the suffix is prefilled; the
-        // prompt-end state (runners that ask for it) and the prompt+answer
-        // state are saved under keys `prefix_remember` hands out, keeping this
-        // index and the runner's slice cache in lockstep. A state whose key is
-        // longer than `max_prefix_tokens` is not saved. Off
+        // KV-prefix cache (on by default for single-machine qwen4, opt-in
+        // otherwise), the same one the multi-rank path uses: on a hit the
+        // runner restores the longest cached strict prefix and only the suffix
+        // is prefilled; the prompt-end state (runners that ask for it) and the
+        // prompt+answer state are saved under keys `prefix_remember` hands out,
+        // keeping this index and the runner's slice cache in lockstep. A state
+        // whose key is longer than `max_prefix_tokens` is not saved. Off
         // (`prefix_cache_enabled() == false`): base 0 and no snapshot, the
         // original full-prefill path.
         let n_prefill = prompt_ids.len().min(max_seq);
@@ -7760,9 +7762,9 @@ impl<R: StagedRunner> PipelineEngine<R> {
             );
         }
         if self.runner.supports_batched_prefill() && n_prefill > 0 {
-            // KV-prefix cache (on by default for qwen4, opt-in for glm5): restore
-            // the longest cached prefix on every rank, then batch-prefill only
-            // the suffix (base = reused length).
+            // KV-prefix cache (opt-in here: qwen4 turns it on by default only
+            // on one machine): restore the longest cached prefix on every rank,
+            // then batch-prefill only the suffix (base = reused length).
             // Skipping the shared prefix skips re-streaming its experts — ~78% of
             // decode time on this NVMe-bound workload. `reuse == 0` (disabled or a
             // miss) is the original full-prefill behaviour.

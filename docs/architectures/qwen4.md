@@ -83,20 +83,23 @@ serving via Cascadia's `sparse-moe` engine (`--engine sparse-moe`).
 - `CASCADIA_QWEN4_PREFIX_CACHE=<n>`: how many hybrid stage states each rank's
   `SliceHybridCache` keeps for prefix reuse (the oldest saved state is evicted
   first; restoring one does not refresh it, so rank 0's index and every rank
-  evict the same one). On by default with `4` saved states (two chats whose
-  follow-ups stay fast); `CASCADIA_QWEN4_PREFIX_CACHE=0` turns it off. An
-  empty value counts as unset (`4`); any other value that is not a whole
-  number (`off`, `false`) turns the cache off and logs a warning. The
-  engine's `prefix_cache_depth` setting, when given, wins over the variable.
-  In a pipeline, set the same value on every rank, and upgrade every rank
-  together (or set `CASCADIA_QWEN4_PREFIX_CACHE=0` on every rank until all of
-  them run a build with this default): a downstream rank that lacks a state
-  rank 0 asks it to restore drops its links ("kv-prefix cache diverged from
-  rank 0") and that request fails.
+  evict the same one). On one machine (`--total 1`) it is on by default with
+  `4` saved states (two chats whose follow-ups stay fast); in a pipeline
+  (`--total` above 1, even with every rank on one machine) it is off by
+  default.
+  `CASCADIA_QWEN4_PREFIX_CACHE=0` turns it off. An empty value counts as
+  unset (the default above); any other value that is not a whole number
+  (`off`, `false`) turns the cache off and logs a warning. The engine's
+  `prefix_cache_depth` setting, when given, wins over the variable.
+  To use it in a pipeline, set the same value on every rank and upgrade
+  every rank together: a downstream rank that lacks a state rank 0 asks it
+  to restore drops its links ("kv-prefix cache diverged from rank 0") and
+  that request fails.
   States whose chat (the saved prompt, or prompt plus answer) is longer than
   65,536 tokens are not saved, on any rank: a saved state costs about 63 MB
   plus 21,120 bytes per token (about 1.35 GiB at 64k tokens, about 5.4 GiB for
-  4), and the cache limits how many it keeps, not their size: 4 states of
+  4, and briefly 5 while a new state is added before the oldest is dropped,
+  about 6.7 GiB), and the cache limits how many it keeps, not their size: 4 states of
   128k tokens (about 10.6 GiB) would take nearly all of the ~12 GB a test
   box has free with the model loaded. These figures are for the whole model:
   on one machine (`--total 1`) that machine holds all of it; in a pipeline it
@@ -126,7 +129,8 @@ serving via Cascadia's `sparse-moe` engine (`--engine sparse-moe`).
   callers of a node share saved states, and a caller can tell from response
   time whether another caller recently sent the same prompt. Nodes shared by
   callers who must not learn each other's prompts should set
-  `CASCADIA_QWEN4_PREFIX_CACHE=0`, since the cache is on by default.
+  `CASCADIA_QWEN4_PREFIX_CACHE=0`, since the cache is on by default on one
+  machine (and on a pipeline where it was turned on).
 - `CASCADIA_QWEN4_PROFILE=1`: per-token decode profiler (measurement only; off
   by default, and off for `0`/`false`/`no`/`off`). Each rank prints one
   `QWEN4_PROF` line on stderr every 64 decoded tokens and at the next request's
