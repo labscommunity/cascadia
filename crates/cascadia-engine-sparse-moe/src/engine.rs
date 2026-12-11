@@ -76,7 +76,8 @@ pub struct SparseMoEBuilderConfig {
     /// that make the whole answer in one step cut its limit to what the prompt
     /// leaves of this window.
     pub context_window: Option<u32>,
-    /// KV-prefix-cache depth. `None` → `CASCADIA_GLM5_PREFIX_CACHE` (0 = off).
+    /// KV-prefix-cache depth. `None` → `CASCADIA_GLM5_PREFIX_CACHE` (0 = off) for
+    /// glm5, `CASCADIA_QWEN4_PREFIX_CACHE` (default 4, 0 = off) for qwen4_moe.
     pub prefix_cache_depth: Option<u32>,
     /// bf16 MLA latent / k_pe KV cache. `None` → `CASCADIA_GLM5_BF16_KV` (off).
     pub bf16_kv: Option<bool>,
@@ -1095,17 +1096,14 @@ impl Builder for SparseMoEBuilder {
             let runtime_handle = tokio::runtime::Handle::try_current()
                 .map_err(|_| EngineError::Backend("Builder::build outside tokio context".into()))?;
             info!(rank, total, "built qwen4_moe engine");
-            let cache_depth = self
-                .config
-                .prefix_cache_depth
-                .map(|d| d as usize)
-                .or_else(|| {
-                    std::env::var("CASCADIA_QWEN4_PREFIX_CACHE")
-                        .ok()
-                        .and_then(|s| s.trim().parse::<usize>().ok())
-                });
-            // Pass `Some(0)` rather than `None` when unset so PipelineEngine::new
-            // does not fall back to `CASCADIA_GLM5_PREFIX_CACHE`.
+            // The same resolver the per-rank slice cache used at load, so the
+            // rank-0 index and the slice caches keep the same depth. Always
+            // `Some` so PipelineEngine::new does not fall back to
+            // `CASCADIA_GLM5_PREFIX_CACHE`.
+            let cache_depth = crate::qwen4::stage::resolve_prefix_cache_depth(
+                self.config.prefix_cache_depth,
+                std::env::var("CASCADIA_QWEN4_PREFIX_CACHE").ok(),
+            );
             return Ok(Box::new(PipelineEngine::new(
                 runner,
                 self.tokenizer,
@@ -1113,7 +1111,7 @@ impl Builder for SparseMoEBuilder {
                 runtime_handle,
                 rank,
                 total,
-                Some(cache_depth.unwrap_or(0)),
+                Some(cache_depth),
             )));
         }
         if let Some(ov) = self.ov_runner {
@@ -7315,6 +7313,26 @@ impl<R: StagedRunner> PipelineEngine<R> {
         key
     }
 
+    /// Whether rank 0 saves a prefix state whose key is `len` tokens long: no
+    /// when it exceeds the runner's `max_prefix_tokens`. Called before
+    /// `prefix_remember`, so a skipped save touches neither the index, the
+    /// local slice cache nor the downstream ranks (all stay in lockstep). The
+    /// key length is the same on every rank, so only rank 0 needs to decide.
+    fn prefix_save_fits(&self, task: &TaskId, len: usize) -> bool {
+        match self.runner.max_prefix_tokens() {
+            Some(cap) if len > cap => {
+                info!(
+                    task = %task,
+                    key_tokens = len,
+                    max_prefix_tokens = cap,
+                    "kv-prefix cache save skipped: key longer than the cap"
+                );
+                false
+            }
+            _ => true,
+        }
+    }
+
     /// Forget every indexed prefix after a prefix-cache frame may not have
     /// reached every rank: a failed `send_cache_prefix`, or a failure after a
     /// hit (`send_restore_prefix` or the suffix prefill). Left in place, a key
@@ -7399,13 +7417,15 @@ impl<R: StagedRunner> PipelineEngine<R> {
         // half-finished turn left behind, and fail THIS task instead of the
         // process. The panic message carries the worker/layer diagnostics.
         //
-        // KV-prefix cache (opt-in), the same one the multi-rank path uses: on a
-        // hit the runner restores the longest cached strict prefix and only the
-        // suffix is prefilled; the prompt-end state (runners that ask for it)
-        // and the prompt+answer state are saved under keys `prefix_remember`
-        // hands out, keeping this index and the runner's slice cache in
-        // lockstep. Off (`prefix_cache_enabled() == false`): base 0 and no
-        // snapshot, the original full-prefill path.
+        // KV-prefix cache (on by default for qwen4, opt-in for glm5), the same
+        // one the multi-rank path uses: on a hit the runner restores the
+        // longest cached strict prefix and only the suffix is prefilled; the
+        // prompt-end state (runners that ask for it) and the prompt+answer
+        // state are saved under keys `prefix_remember` hands out, keeping this
+        // index and the runner's slice cache in lockstep. A state whose key is
+        // longer than `max_prefix_tokens` is not saved. Off
+        // (`prefix_cache_enabled() == false`): base 0 and no snapshot, the
+        // original full-prefill path.
         let n_prefill = prompt_ids.len().min(max_seq);
         let use_cache = self.runner.prefix_cache_enabled();
         let mut base = 0usize;
@@ -7439,8 +7459,10 @@ impl<R: StagedRunner> PipelineEngine<R> {
         }
         // Indexed before the forward, cached by the runner right after the
         // prefill; a panic in between is handled by forgetting the index below.
-        let prompt_end_key = (use_cache && self.runner.save_prompt_end_prefix())
-            .then(|| self.prefix_remember(&task.tenant, &prompt_ids[..n_prefill]));
+        let prompt_end_key = (use_cache
+            && self.runner.save_prompt_end_prefix()
+            && self.prefix_save_fits(&task.task_id, n_prefill))
+        .then(|| self.prefix_remember(&task.tenant, &prompt_ids[..n_prefill]));
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.runner.generate_reason_timed_from(
                 &prompt_ids,
@@ -7476,10 +7498,12 @@ impl<R: StagedRunner> PipelineEngine<R> {
         // decode_steps) — the last sampled token is never forwarded.
         if use_cache {
             let gen_cached = timing.decode_steps.min(generated.len());
-            let mut key_tokens = prompt_ids[..n_prefill].to_vec();
-            key_tokens.extend_from_slice(&generated[..gen_cached]);
-            let key = self.prefix_remember(&task.tenant, &key_tokens);
-            self.runner.cache_prefix(key);
+            if self.prefix_save_fits(&task.task_id, n_prefill + gen_cached) {
+                let mut key_tokens = prompt_ids[..n_prefill].to_vec();
+                key_tokens.extend_from_slice(&generated[..gen_cached]);
+                let key = self.prefix_remember(&task.tenant, &key_tokens);
+                self.runner.cache_prefix(key);
+            }
         }
         let n_tokens = generated.len() as u32;
         let elapsed = started.elapsed().as_secs_f64();
@@ -7736,8 +7760,9 @@ impl<R: StagedRunner> PipelineEngine<R> {
             );
         }
         if self.runner.supports_batched_prefill() && n_prefill > 0 {
-            // KV-prefix cache (opt-in): restore the longest cached prefix on every
-            // rank, then batch-prefill only the suffix (base = reused length).
+            // KV-prefix cache (on by default for qwen4, opt-in for glm5): restore
+            // the longest cached prefix on every rank, then batch-prefill only
+            // the suffix (base = reused length).
             // Skipping the shared prefix skips re-streaming its experts — ~78% of
             // decode time on this NVMe-bound workload. `reuse == 0` (disabled or a
             // miss) is the original full-prefill behaviour.
@@ -7860,6 +7885,7 @@ impl<R: StagedRunner> PipelineEngine<R> {
         if self.runner.prefix_cache_enabled()
             && self.runner.save_prompt_end_prefix()
             && n_prefill > 0
+            && self.prefix_save_fits(&id, n_prefill)
         {
             let key = self.prefix_remember(&task.tenant, &prompt_ids[..n_prefill]);
             self.runner.cache_prefix(key);
@@ -7998,7 +8024,8 @@ impl<R: StagedRunner> PipelineEngine<R> {
     }
 
     /// Finish the in-flight task: log throughput, cache the full
-    /// [prompt + response] KV prefix (opt-in, and only when `cache`), and emit
+    /// [prompt + response] KV prefix (when the cache is on, only when `cache`,
+    /// and only when the key fits `max_prefix_tokens`), and emit
     /// the final marker with the OpenAI finish_reason. Consumes `self.active`.
     /// The final marker carries no text — every visible byte already streamed
     /// as a token delta.
@@ -8030,8 +8057,11 @@ impl<R: StagedRunner> PipelineEngine<R> {
         // message — reuses the whole conversation (prompt AND response), not just
         // the prompt. The key is exactly the tokens whose KV is now cached (pos
         // covers the prompt plus every forwarded generated token).
-        if cache && self.runner.prefix_cache_enabled() {
-            let gen_cached = a.pos.saturating_sub(a.n_prefill).min(a.generated.len());
+        let gen_cached = a.pos.saturating_sub(a.n_prefill).min(a.generated.len());
+        if cache
+            && self.runner.prefix_cache_enabled()
+            && self.prefix_save_fits(&a.id, a.prompt_ids.len() + gen_cached)
+        {
             let mut key_tokens = a.prompt_ids.clone();
             key_tokens.extend_from_slice(&a.generated[..gen_cached]);
             let key = self.prefix_remember(&a.tenant, &key_tokens);
@@ -9789,12 +9819,15 @@ mod tests {
         /// Rank 1 ignores the `CachePrefix` for this key, as if the frame was
         /// lost on the wire.
         lose_key: Option<u64>,
+        /// The `max_prefix_tokens` hook (qwen4: 65,536, glm5: none).
+        max_prefix: Option<usize>,
     }
 
     const QWEN_LIKE: HashOpts = HashOpts {
         prompt_end: true,
         refresh_on_restore: false,
         lose_key: None,
+        max_prefix: None,
     };
 
     const HASH_VOCAB: usize = 16;
@@ -9866,6 +9899,9 @@ mod tests {
         }
         fn save_prompt_end_prefix(&self) -> bool {
             self.opts.prompt_end
+        }
+        fn max_prefix_tokens(&self) -> Option<usize> {
+            self.opts.max_prefix
         }
         fn restore_prefix(&mut self, key: u64) -> Option<usize> {
             let mut cache = self.cache.lock().unwrap();
@@ -10485,6 +10521,87 @@ mod tests {
         assert_eq!(run.index_keys, vec![0, 1, 2, 3, 4, 5, 6, 7]);
         assert_eq!(run.index_tenants, ["a", "a", "b", "b", "a", "a", "b", "b"]);
         assert_eq!(run.rank_keys[0], run.index_keys, "slice cache vs index");
+        assert_eq!(
+            run.outputs, off.outputs,
+            "cache on must not change the tokens"
+        );
+    }
+
+    /// A runner with a key-length cap (qwen4: 65,536; 8 here) saves no state
+    /// whose key is longer. A 9-token chat saves nothing, so its follow-up
+    /// prefills in full and the index stays empty. A 5-token chat still saves
+    /// its prompt (5) and prompt+answer (8, at the cap), and its follow-up
+    /// hits; that follow-up's prompt (8) is saved, its prompt+answer (11) not.
+    /// The tokens equal a cache-off run.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn single_stage_prefix_cache_skips_saves_longer_than_the_cap() {
+        let capped = HashOpts {
+            max_prefix: Some(8),
+            ..QWEN_LIKE
+        };
+        let long = "w1 w2 w3 w4 w5 w6 w7 w8 w9";
+        let over = run_turns_single(3, capped, long, rewritten_history, 2).await;
+        let over_off = run_turns_single(0, capped, long, rewritten_history, 2).await;
+        assert_eq!(
+            over.batches[1],
+            vec![(0, 12)],
+            "nothing saved: full prefill"
+        );
+        assert!(over.index_keys.is_empty() && over.rank_keys[0].is_empty());
+        assert_eq!(over.outputs, over_off.outputs);
+
+        let short = "w1 w2 w3 w4 w5";
+        let under = run_turns_single(3, capped, short, rewritten_history, 2).await;
+        let under_off = run_turns_single(0, capped, short, rewritten_history, 2).await;
+        assert_eq!(
+            under.batches[1],
+            vec![(5, 3)],
+            "turn 2 must reuse turn 1's prompt"
+        );
+        assert_eq!(under.index_keys, vec![0, 1, 2], "P1, P1A1, P2; not P2A2");
+        assert_eq!(under.rank_keys[0], under.index_keys, "slice cache vs index");
+        assert_eq!(under.outputs, under_off.outputs);
+    }
+
+    /// [`single_stage_prefix_cache_skips_saves_longer_than_the_cap`] across 2
+    /// ranks: a 9-token turn sends no `cache_prefix` (no key is handed out),
+    /// then a new 5-token chat and its follow-up hit as usual. Keys: P=0,
+    /// PA=1, P2=2 (P2A2, 11 tokens, skipped); rank 0's index and both ranks'
+    /// slice caches hold exactly those.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn prefix_cache_skips_saves_longer_than_the_cap() {
+        let capped = HashOpts {
+            max_prefix: Some(8),
+            ..QWEN_LIKE
+        };
+        let new_chat_then_rewritten = |prev: &str, answer: &[i64]| {
+            if prev.split_whitespace().count() > 8 {
+                "w1 w2 w3 w4 w5".to_string()
+            } else {
+                rewritten_history(prev, answer)
+            }
+        };
+        let long = "w1 w2 w3 w4 w5 w6 w7 w8 w9";
+        let tenants = ["", "", ""];
+        let run = run_turns_as(3, capped, long, new_chat_then_rewritten, &tenants).await;
+        let off = run_turns_as(0, capped, long, new_chat_then_rewritten, &tenants).await;
+        assert!(run.errors.iter().chain(&off.errors).all(Option::is_none));
+        assert_eq!(run.batches[0], vec![(0, 9)]);
+        assert_eq!(run.batches[1], vec![(0, 5)], "new chat: nothing to reuse");
+        assert_eq!(run.batches[2], vec![(5, 3)], "follow-up reuses its prompt");
+        assert_eq!(
+            run.index_keys,
+            vec![0, 1, 2],
+            "the 9-token turn saved nothing"
+        );
+        assert_eq!(
+            run.rank_keys[0], run.index_keys,
+            "rank 0 slice cache vs index"
+        );
+        assert_eq!(
+            run.rank_keys[1], run.index_keys,
+            "rank 1 slice cache vs index"
+        );
         assert_eq!(
             run.outputs, off.outputs,
             "cache on must not change the tokens"

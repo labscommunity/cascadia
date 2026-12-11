@@ -231,6 +231,13 @@ pub trait StagedRunner: Send + 'static {
     fn save_prompt_end_prefix(&self) -> bool {
         false
     }
+    /// Longest prefix-cache key (in tokens) rank 0 saves; a longer one is
+    /// skipped on every rank (rank 0 decides, so the index and the slice
+    /// caches stay in lockstep). `None`: no limit. qwen4 caps it because
+    /// a saved state grows with its length and the cache caps by count only.
+    fn max_prefix_tokens(&self) -> Option<usize> {
+        None
+    }
     fn restore_prefix(&mut self, _key: u64) -> Option<usize> {
         None
     }
