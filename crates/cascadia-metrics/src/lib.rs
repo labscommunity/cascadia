@@ -158,7 +158,9 @@ pub enum UnenforcedReason {
     UnsupportedRef,
     /// No grammar factory: the model has no usable tokenizer here.
     NoTokenizer,
-    /// A later pipeline stage can't apply the constraint.
+    /// A later pipeline stage can't apply the constraint now: it runs an
+    /// older build, or (`ov-runtime`, `gemma4`) it still owes a stalled
+    /// step's reply.
     StageUnsupported,
 }
 

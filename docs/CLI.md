@@ -1034,7 +1034,7 @@ the process and at debug after; the counter counts every request. Reasons:
 | `busy` | The llguidance engines' schema check had no free slot. A tool constraint does not wait for one, so it never delays a `response_format` request queued for a slot. |
 | `unsupported_ref` | A tool schema (or the `response_format` schema beside it) has a `$ref` that can't be kept once nested: anything other than `#` or `#/$defs/…` / `#/definitions/…` naming its own definitions, or a `$ref` beside a nested `$id`. On `sycl-llama`, where schemas are inlined instead (see above), only a `response_format` schema beside callable tools whose refs can't be inlined (it is not sent on its own, so it is not a 400); a tool's are a 400. |
 | `no_tokenizer` | A llguidance engine could not build its grammar factory from the model's tokenizer. |
-| `stage_unsupported` | A later pipeline stage can't apply token masks (see below). |
+| `stage_unsupported` | A later pipeline stage can't apply token masks now: it runs an older build, or (`ov-runtime`, `gemma4`) it still owes the reply to an earlier step that stalled (see below). |
 
 **`sycl-llama`: tools too costly for llama-server are a 400.** llama-server
 builds a grammar from every forwarded tool's `parameters` itself (a lazy
@@ -1065,7 +1065,11 @@ With an older later stage, the first enforced request on a link waits for
 the first stage's mask check (about 10 s on `ov-runtime`, `gemma4` and
 `sparse-moe`; `qwen35` knows from its handshake) and then runs
 unconstrained; later enforced requests on that link run unconstrained at
-once (`stage_unsupported`) until the check runs again. A link that fails
+once (`stage_unsupported`) until the check runs again. On `ov-runtime`
+and `gemma4`, an enforced request that arrives while a later stage still
+owes the reply to an earlier masked step that stalled (where a JSON request
+gets the `still answering` 503) also runs unconstrained at once
+(`stage_unsupported`), until that reply is read. A link that fails
 outright, or a masked step that fails mid-generation, still fails that
 request (5xx) as for a JSON request.
 
