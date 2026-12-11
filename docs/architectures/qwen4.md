@@ -84,16 +84,24 @@ serving via Cascadia's `sparse-moe` engine (`--engine sparse-moe`).
   `SliceHybridCache` keeps for prefix reuse (the oldest saved state is evicted
   first; restoring one does not refresh it, so rank 0's index and every rank
   evict the same one). On by default with `4` saved states (two chats whose
-  follow-ups stay fast); `CASCADIA_QWEN4_PREFIX_CACHE=0` turns it off, and a
-  value that is not a whole number is ignored (the default `4` applies). The
+  follow-ups stay fast); `CASCADIA_QWEN4_PREFIX_CACHE=0` turns it off. An
+  empty value counts as unset (`4`); any other value that is not a whole
+  number (`off`, `false`) turns the cache off and logs a warning. The
   engine's `prefix_cache_depth` setting, when given, wins over the variable.
+  In a pipeline, set the same value on every rank, and upgrade every rank
+  together (or set `CASCADIA_QWEN4_PREFIX_CACHE=0` on every rank until all of
+  them run a build with this default): a downstream rank that lacks a state
+  rank 0 asks it to restore drops its links ("kv-prefix cache diverged from
+  rank 0") and that request fails.
   States whose chat (the saved prompt, or prompt plus answer) is longer than
   65,536 tokens are not saved, on any rank: a saved state costs about 63 MB
   plus 21,120 bytes per token (about 1.35 GiB at 64k tokens, about 5.4 GiB for
   4), and the cache limits how many it keeps, not their size: 4 states of
   128k tokens (about 10.6 GiB) would take nearly all of the ~12 GB a test
-  box has free with the model loaded. Shorter chats are saved and reused as
-  usual.
+  box has free with the model loaded. These figures are for the whole model:
+  on one machine (`--total 1`) that machine holds all of it; in a pipeline it
+  is split across the ranks, each holding its own layers' share. Shorter
+  chats are saved and reused as usual.
   It works the same on one machine (`--total 1`) and across several: a reused
   turn logs `kv-prefix cache HIT: prefilling suffix only` with the reused,
   prompt and suffix token counts.

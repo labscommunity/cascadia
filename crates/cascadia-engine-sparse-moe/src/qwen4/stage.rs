@@ -21,7 +21,7 @@
 use std::path::Path;
 
 use half::bf16;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::dsv4::loader::{ExpertsMode, LoadError};
 use crate::staged::StagedRunner;
@@ -196,14 +196,26 @@ pub const QWEN4_DEFAULT_PREFIX_CACHE_DEPTH: usize = 4;
 pub const QWEN4_MAX_PREFIX_TOKENS: usize = 65_536;
 
 /// The prefix-cache depth: `configured` (the engine's `prefix_cache_depth`),
-/// then `env` (`CASCADIA_QWEN4_PREFIX_CACHE`) when it parses, then
-/// [`QWEN4_DEFAULT_PREFIX_CACHE_DEPTH`]. `0` turns the cache off. Rank 0's
-/// index and every rank's slice cache must resolve the same value.
+/// then `env` (`CASCADIA_QWEN4_PREFIX_CACHE`), then
+/// [`QWEN4_DEFAULT_PREFIX_CACHE_DEPTH`]. `0` turns the cache off. An empty
+/// `env` counts as unset; one that is not a whole number (`off`, `false`)
+/// turns the cache off, with a warning: failing open would share saved states
+/// on a node whose operator meant to keep callers apart. Rank 0's index and
+/// every rank's slice cache must resolve the same value.
 pub fn resolve_prefix_cache_depth(configured: Option<u32>, env: Option<String>) -> usize {
-    configured
-        .map(|d| d as usize)
-        .or_else(|| env.and_then(|s| s.trim().parse::<usize>().ok()))
-        .unwrap_or(QWEN4_DEFAULT_PREFIX_CACHE_DEPTH)
+    if let Some(d) = configured {
+        return d as usize;
+    }
+    let Some(raw) = env.filter(|s| !s.trim().is_empty()) else {
+        return QWEN4_DEFAULT_PREFIX_CACHE_DEPTH;
+    };
+    raw.trim().parse::<usize>().unwrap_or_else(|_| {
+        warn!(
+            value = %raw,
+            "CASCADIA_QWEN4_PREFIX_CACHE is not a whole number; the prefix cache is off"
+        );
+        0
+    })
 }
 
 /// Compute a generous, max-fitting context window up to the model's native
@@ -918,14 +930,19 @@ impl StagedRunner for Qwen4Runner {
 mod tests {
     use super::*;
 
-    /// Unset: on with depth 4. The variable still sets it (`0` turns it off,
-    /// junk is ignored), and the engine's `prefix_cache_depth` wins over it.
+    /// Unset or empty: on with depth 4. The variable still sets it (`0` turns
+    /// it off) and anything that is not a whole number turns it off (fail
+    /// closed); the engine's `prefix_cache_depth` wins over it.
     #[test]
     fn prefix_cache_depth_defaults_to_4_and_env_or_config_override() {
         assert_eq!(resolve_prefix_cache_depth(None, None), 4);
         assert_eq!(resolve_prefix_cache_depth(None, Some("0".into())), 0);
         assert_eq!(resolve_prefix_cache_depth(None, Some(" 2 ".into())), 2);
-        assert_eq!(resolve_prefix_cache_depth(None, Some("on".into())), 4);
+        assert_eq!(resolve_prefix_cache_depth(None, Some("on".into())), 0);
+        assert_eq!(resolve_prefix_cache_depth(None, Some("off".into())), 0);
+        assert_eq!(resolve_prefix_cache_depth(None, Some("4x".into())), 0);
+        assert_eq!(resolve_prefix_cache_depth(None, Some("".into())), 4);
+        assert_eq!(resolve_prefix_cache_depth(None, Some("  ".into())), 4);
         assert_eq!(resolve_prefix_cache_depth(Some(6), Some("2".into())), 6);
         assert_eq!(resolve_prefix_cache_depth(Some(0), None), 0);
     }
