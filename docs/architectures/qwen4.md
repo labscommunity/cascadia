@@ -83,9 +83,17 @@ serving via Cascadia's `sparse-moe` engine (`--engine sparse-moe`).
 - `CASCADIA_QWEN4_PREFIX_CACHE=<n>`: how many hybrid stage states each rank's
   `SliceHybridCache` keeps for prefix reuse (the oldest saved state is evicted
   first; restoring one does not refresh it, so rank 0's index and every rank
-  evict the same one). Default `0`, which turns the prefix cache off; a value
-  that is not a whole number is ignored (also `0`). The engine's
-  `prefix_cache_depth` setting, when given, wins over the variable.
+  evict the same one). On by default with `4` saved states (two chats whose
+  follow-ups stay fast); `CASCADIA_QWEN4_PREFIX_CACHE=0` turns it off, and a
+  value that is not a whole number is ignored (the default `4` applies). The
+  engine's `prefix_cache_depth` setting, when given, wins over the variable.
+  States whose chat (the saved prompt, or prompt plus answer) is longer than
+  65,536 tokens are not saved, on any rank: a saved state costs about 63 MB
+  plus 21,120 bytes per token (about 1.35 GiB at 64k tokens, about 5.4 GiB for
+  4), and the cache limits how many it keeps, not their size: 4 states of
+  128k tokens (about 10.6 GiB) would take nearly all of the ~12 GB a test
+  box has free with the model loaded. Shorter chats are saved and reused as
+  usual.
   It works the same on one machine (`--total 1`) and across several: a reused
   turn logs `kv-prefix cache HIT: prefilling suffix only` with the reused,
   prompt and suffix token counts.
@@ -108,8 +116,9 @@ serving via Cascadia's `sparse-moe` engine (`--engine sparse-moe`).
   `tenant`); the `n` slots are shared by all tenants. The API sends every
   request with the empty tenant today, so until it sets a real one all
   callers of a node share saved states, and a caller can tell from response
-  time whether another caller recently sent the same prompt. Keep the cache
-  off on nodes shared by callers who must not learn each other's prompts.
+  time whether another caller recently sent the same prompt. Nodes shared by
+  callers who must not learn each other's prompts should set
+  `CASCADIA_QWEN4_PREFIX_CACHE=0`, since the cache is on by default.
 - `CASCADIA_QWEN4_PROFILE=1`: per-token decode profiler (measurement only; off
   by default, and off for `0`/`false`/`no`/`off`). Each rank prints one
   `QWEN4_PROF` line on stderr every 64 decoded tokens and at the next request's
