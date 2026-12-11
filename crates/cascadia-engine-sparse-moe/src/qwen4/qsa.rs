@@ -198,19 +198,20 @@ fn top_groups(mut scored: Vec<(usize, f32)>, max_groups: usize) -> Vec<(usize, f
     scored
 }
 
-/// Query heads per attention task: the largest divisor `k` of the query heads
-/// sharing one KV head (`hq / hkv`) that still leaves at least one task per
-/// thread (`hq / k >= threads`). Grouping lets a task load each K/V row once
-/// for all its heads; it falls back to one head per task when no grouping
-/// keeps every thread busy or the shape is not evenly grouped.
+/// Query heads per attention task: the divisor `k` of the query heads sharing
+/// one KV head (`hq / hkv`) that minimises the busiest thread's work,
+/// `k * ceil((hq / k) / threads)` heads, taking the larger `k` on a tie since
+/// grouping lets a task load each K/V row once for all its heads. Shapes that
+/// are not evenly grouped keep one head per task.
 fn heads_per_task(hq: usize, hkv: usize, threads: usize) -> usize {
     if hkv == 0 || hq == 0 || !hq.is_multiple_of(hkv) {
         return 1;
     }
     let groups_per_kv = hq / hkv;
+    let threads = threads.max(1);
     (1..=groups_per_kv)
-        .rev()
-        .find(|&k| groups_per_kv.is_multiple_of(k) && hq / k >= threads.max(1))
+        .filter(|&k| groups_per_kv.is_multiple_of(k))
+        .min_by_key(|&k| (k * (hq / k).div_ceil(threads), std::cmp::Reverse(k)))
         .unwrap_or(1)
 }
 
@@ -850,42 +851,72 @@ mod tests {
     }
 
     #[test]
-    fn heads_per_task_keeps_a_task_per_thread() {
-        // Qwen4: 16 query heads on 2 KV heads (8 per KV head).
-        for (threads, want) in [
-            (0usize, 8usize),
+    fn heads_per_task_balances_the_threads() {
+        // Qwen4: 16 query heads on 2 KV heads, so k in {1, 2, 4, 8}; the
+        // busiest thread does k * ceil((16 / k) / threads) heads.
+        let want: [(usize, usize); 19] = [
+            (0, 8), // as 1 thread: 16 heads whatever k, larger k wins
             (1, 8),
-            (2, 8),
-            (3, 4),
-            (4, 4),
-            (5, 2),
-            (8, 2),
-            (9, 1),
-            (16, 1),
+            (2, 8), // 8 = 8 = 8 = 8
+            (3, 2), // k=1: 6, k=2: 6, k=4: 8, k=8: 8
+            (4, 4), // 4, 4, 4, 8
+            (5, 4), // 4, 4, 4, 8
+            (6, 1), // 3, 4, 4, 8
+            (7, 1), // 3, 4, 4, 8
+            (8, 2), // 2, 2, 4, 8
+            (9, 2), // 2, 2, 4, 8 (likewise up to 15)
+            (10, 2),
+            (11, 2),
+            (12, 2),
+            (13, 2),
+            (14, 2),
+            (15, 2),
+            (16, 1), // 1, 2, 4, 8
+            (17, 1),
             (32, 1),
-        ] {
-            assert_eq!(heads_per_task(16, 2, threads), want, "threads={threads}");
+        ];
+        for (threads, k) in want {
+            assert_eq!(heads_per_task(16, 2, threads), k, "threads={threads}");
+        }
+        // Brute force: the pick has the least busiest-thread work of every
+        // divisor and is the largest divisor with that work.
+        for (hq, hkv) in [(16usize, 2usize), (12, 1), (32, 2), (8, 8)] {
+            let per_kv = hq / hkv;
+            for threads in 0..=40usize {
+                let t = threads.max(1);
+                let cost = |k: usize| k * (hq / k).div_ceil(t);
+                let got = heads_per_task(hq, hkv, threads);
+                assert!(per_kv % got == 0, "hq={hq} hkv={hkv} threads={threads}");
+                for k in (1..=per_kv).filter(|k| per_kv % k == 0) {
+                    assert!(
+                        cost(got) < cost(k) || (cost(got) == cost(k) && got >= k),
+                        "hq={hq} hkv={hkv} threads={threads}: picked {got}, {k} is better"
+                    );
+                }
+            }
         }
         // Uneven or degenerate shapes keep one head per task.
         assert_eq!(heads_per_task(15, 2, 4), 1);
         assert_eq!(heads_per_task(16, 0, 4), 1);
         assert_eq!(heads_per_task(0, 2, 4), 1);
-        // Only divisors of the per-KV group: 12 per KV head on 4 threads.
-        assert_eq!(heads_per_task(12, 1, 4), 3);
-        assert_eq!(heads_per_task(12, 1, 5), 2);
     }
 
     #[test]
     fn grouped_attention_heads_match_original_per_head_attention_bitwise() {
-        let (hq, hkv) = (16usize, 2usize);
         let mut rng = AttnRng(0x51a5_0bad_cafe_f00d);
-        // (head_dim, history, sparse): odd short dense at both head dims, and
-        // sparse past the 512-group budget with a 3-token tail at both.
-        for (d, q_count, sparse) in [
-            (64usize, 37usize, false),
-            (256, 300, false),
-            (64, 2_603, true),
-            (256, 2_603, true),
+        // (query heads, KV heads, head_dim, history, sparse): odd short dense
+        // at both head dims, sparse past the 512-group budget with a 3-token
+        // tail at both, then the heap fallback: head_dim 320 > 256, and 16
+        // query heads per KV head so heads_per_task=16 > 8.
+        for (hq, hkv, d, q_count, sparse) in [
+            (16usize, 2usize, 64usize, 37usize, false),
+            (16, 2, 256, 300, false),
+            (16, 2, 64, 2_603, true),
+            (16, 2, 256, 2_603, true),
+            (16, 2, 320, 37, false),
+            (16, 2, 320, 2_603, true),
+            (32, 2, 64, 37, false),
+            (32, 2, 64, 2_603, true),
         ] {
             let kv_len = q_count * hkv * d;
             let k = rng.bf16s(kv_len, 1.0);
@@ -906,7 +937,10 @@ mod tests {
                 d,
                 &mut want,
             );
-            for n in [1usize, 2, 4, 8] {
+            for n in [1usize, 2, 4, 8, 16]
+                .into_iter()
+                .filter(|n| (hq / hkv) % n == 0)
+            {
                 let mut got = vec![f32::NAN; hq * d];
                 attend_head_groups(
                     &q,
@@ -924,7 +958,7 @@ mod tests {
                 assert_eq!(
                     f32_bits(&got),
                     f32_bits(&want),
-                    "d={d} q_count={q_count} sparse={sparse} heads_per_task={n}"
+                    "hq={hq} d={d} q_count={q_count} sparse={sparse} heads_per_task={n}"
                 );
             }
             let mut got = vec![f32::NAN; hq * d];
@@ -943,7 +977,7 @@ mod tests {
             assert_eq!(
                 f32_bits(&got),
                 f32_bits(&want),
-                "d={d} q_count={q_count} sparse={sparse} auto heads_per_task"
+                "hq={hq} d={d} q_count={q_count} sparse={sparse} auto heads_per_task"
             );
         }
     }
