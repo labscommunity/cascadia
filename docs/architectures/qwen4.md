@@ -137,12 +137,15 @@ serving via Cascadia's `sparse-moe` engine (`--engine sparse-moe`).
   reset (a prefix-cache hit restores instead of resetting, so that request
   prints no boundary line and its first window includes the previous
   request's last tokens), with ms per token and % of the layer loop (`WALL`) for PLE, HC mixes,
-  GDN, QSA, inject/residual, MoE (router, expert prefetch hints, routed
+  GDN, QSA (projections; indexer scoring `qsa_score`; top-k group selection
+  `qsa_select`; the rest of attention `qsa_sdpa`; o_proj), inject/residual,
+  MoE (router, expert prefetch hints, routed
   experts, shared expert), the head (final mixer, OV head, CPU `lm_head`, with
   call counts), `QLinear` GEMV calls and expert read-ahead hints per token, and
   the OV head's cumulative stats when one is attached.
-  Batched prefill is not timed, except its final head call (shown in the
-  head's call count).
+  Each batched prefill call prints one `QWEN4_PROF prefill` line with the same
+  layer sections in total ms; its final head call is counted in the decode
+  line (shown in the head's call count).
 
 ### The real-model default is lossy, and differs by CPU architecture
 
