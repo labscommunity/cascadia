@@ -69,8 +69,10 @@ fn leading_count(s: &str) -> Option<u32> {
 ///
 /// The tokens are the digits right after the first `prompt is ` (an
 /// `at least ` there is skipped). The window is the digits right after
-/// whichever of `context is `, `window is ` or `holds ` comes first in the
-/// text: the packed runtime's text names its region with `holds ` and later
+/// whichever of `context is `, `window is `, `holds `, `accepts at most `
+/// (ov-genai's batch cap, a pipeline stage's model window) or
+/// `context budget is ` (sparse-moe) comes first in the text: the packed
+/// runtime's text names its region with `holds ` and later
 /// explains it with `(per-slot context is (static_context - …`, so the
 /// earliest marker wins, not the first in the list. Either is `None` when its
 /// marker is missing or not followed by digits.
@@ -79,11 +81,17 @@ pub fn prompt_counts(detail: &str) -> (Option<u32>, Option<u32>) {
         let rest = &detail[i + "prompt is ".len()..];
         leading_count(rest.strip_prefix("at least ").unwrap_or(rest))
     });
-    let window = ["context is ", "window is ", "holds "]
-        .iter()
-        .filter_map(|m| detail.find(m).map(|i| i + m.len()))
-        .min()
-        .and_then(|at| leading_count(&detail[at..]));
+    let window = [
+        "context is ",
+        "window is ",
+        "holds ",
+        "accepts at most ",
+        "context budget is ",
+    ]
+    .iter()
+    .filter_map(|m| detail.find(m).map(|i| i + m.len()))
+    .min()
+    .and_then(|at| leading_count(&detail[at..]));
     (tokens, window)
 }
 
@@ -470,6 +478,16 @@ mod tests {
             ),
             (
                 "prompt is 900 tokens with its images; the model's window is 512",
+                (Some(900), Some(512)),
+            ),
+            // ov-genai's batch cap, and a pipeline stage's model window
+            (
+                "prompt is 900 tokens but this model accepts at most 512",
+                (Some(900), Some(512)),
+            ),
+            // sparse-moe
+            (
+                "prompt is 900 tokens but this model's context budget is 512",
                 (Some(900), Some(512)),
             ),
             // mock engine

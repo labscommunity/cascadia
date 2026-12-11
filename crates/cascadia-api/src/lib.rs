@@ -6331,6 +6331,33 @@ mod tests {
         }
     }
 
+    /// The engines that word their window "accepts at most" (ov-genai's
+    /// batch cap, a pipeline stage's model window) and "context budget is"
+    /// (sparse-moe) get the 400 that states the window and the prompt's
+    /// tokens, not the unknown-window form.
+    #[tokio::test]
+    async fn every_window_wording_states_the_window_in_the_400() {
+        for detail in [
+            "prompt is 9000 tokens but this model accepts at most 8192",
+            "prompt is 9000 tokens but this model's context budget is 8192",
+        ] {
+            let r = engine_error_response(
+                cascadia_engine::EngineError::PromptTooLong(detail.into()),
+                "messages",
+            );
+            assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+            let v: Value =
+                serde_json::from_slice(&to_bytes(r.into_body(), 4096).await.unwrap()).unwrap();
+            assert_eq!(
+                v["error"]["message"],
+                format!(
+                    "This model's maximum context length is 8192 tokens. However, your messages \
+                     resulted in 9000 tokens. Please reduce the length of the messages. ({detail})"
+                ),
+            );
+        }
+    }
+
     /// Only the window refusal carries `param` and a code; every other
     /// engine error keeps both null.
     #[tokio::test]
