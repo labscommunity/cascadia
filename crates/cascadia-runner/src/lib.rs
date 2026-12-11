@@ -4025,6 +4025,7 @@ mod tests {
                 slot: Arc::new(EngineSlot::new(Some(engine))),
                 model: Mutex::new(None),
                 closing: Arc::new(AtomicBool::new(false)),
+                failure: Mutex::new(EngineFailure::default()),
             }
         };
         let client = runner(|| EngineError::PromptTooLong("prompt is 9 tokens".into()));
