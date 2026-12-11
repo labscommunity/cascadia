@@ -198,6 +198,88 @@ fn top_groups(mut scored: Vec<(usize, f32)>, max_groups: usize) -> Vec<(usize, f
     scored
 }
 
+/// Causal attention of `hq` query heads over the bf16 K/V cache rows at
+/// `positions` (all of `0..q_count` when `None`), with the output sigmoid gate:
+/// one parallel task per query head, online softmax in position order.
+/// `out` is `[hq * d]`; cache rows are laid out `[pos, kv_head, d]`.
+#[allow(clippy::too_many_arguments)]
+fn attend_heads(
+    q: &[f32],
+    gate: &[f32],
+    k_cache: &[u16],
+    v_cache: &[u16],
+    positions: Option<&[usize]>,
+    q_count: usize,
+    hq: usize,
+    hkv: usize,
+    d: usize,
+    out: &mut [f32],
+) {
+    let scale = (d as f32).sqrt().recip();
+    let groups_per_kv = hq / hkv;
+    let kv_stride = hkv * d;
+    let pos_ref = positions;
+
+    // Parallel SDPA across the 16 query heads + output sigmoid gate.
+    out.par_chunks_exact_mut(d)
+        .enumerate()
+        .for_each(|(h, out_h)| {
+            let kvh = h / groups_per_kv;
+            let qh = &q[h * d..(h + 1) * d];
+            let gh = &gate[h * d..(h + 1) * d];
+
+            let mut m = f32::NEG_INFINITY;
+            let mut l = 0.0f32;
+            let mut acc_stack = [0.0f32; 256];
+            let mut acc_heap;
+            let acc = if d <= 256 {
+                &mut acc_stack[..d]
+            } else {
+                acc_heap = vec![0.0f32; d];
+                acc_heap.as_mut_slice()
+            };
+
+            let mut step_token = |t: usize| {
+                let kv_base = t * kv_stride + kvh * d;
+                let kt = &k_cache[kv_base..kv_base + d];
+                let vt = &v_cache[kv_base..kv_base + d];
+                let score = dot_bf16w(kt, qh) * scale;
+                if score > m {
+                    let corr = (m - score).exp();
+                    l = l * corr + 1.0;
+                    for i in 0..d {
+                        let vf = f32::from_bits((vt[i] as u32) << 16);
+                        acc[i] = acc[i] * corr + vf;
+                    }
+                    m = score;
+                } else {
+                    let p = (score - m).exp();
+                    l += p;
+                    for i in 0..d {
+                        let vf = f32::from_bits((vt[i] as u32) << 16);
+                        acc[i] += p * vf;
+                    }
+                }
+            };
+
+            if let Some(positions) = pos_ref {
+                for &t in positions {
+                    step_token(t);
+                }
+            } else {
+                for t in 0..q_count {
+                    step_token(t);
+                }
+            }
+
+            let inv_l = if l > 0.0 { 1.0 / l } else { 0.0 };
+            for i in 0..d {
+                let a = to_bf16(acc[i] * inv_l);
+                out_h[i] = to_bf16(a * sigmoid(gh[i]));
+            }
+        });
+}
+
 impl QsaLayer {
     pub fn new(w: QsaWeights) -> Self {
         let state = QsaState::new(&w);
@@ -317,71 +399,18 @@ impl QsaLayer {
             None
         };
 
-        let scale = (d as f32).sqrt().recip();
-        let groups_per_kv = hq / hkv;
-        let k_cache = &self.state.k_cache;
-        let v_cache = &self.state.v_cache;
-        let pos_ref = selected_positions.as_deref();
-
-        // Parallel SDPA across the 16 query heads + output sigmoid gate.
-        attn_gated
-            .par_chunks_exact_mut(d)
-            .enumerate()
-            .for_each(|(h, out_h)| {
-                let kvh = h / groups_per_kv;
-                let qh = &q[h * d..(h + 1) * d];
-                let gh = &gate[h * d..(h + 1) * d];
-
-                let mut m = f32::NEG_INFINITY;
-                let mut l = 0.0f32;
-                let mut acc_stack = [0.0f32; 256];
-                let mut acc_heap;
-                let acc = if d <= 256 {
-                    &mut acc_stack[..d]
-                } else {
-                    acc_heap = vec![0.0f32; d];
-                    acc_heap.as_mut_slice()
-                };
-
-                let mut step_token = |t: usize| {
-                    let kv_base = t * kv_stride + kvh * d;
-                    let kt = &k_cache[kv_base..kv_base + d];
-                    let vt = &v_cache[kv_base..kv_base + d];
-                    let score = dot_bf16w(kt, qh) * scale;
-                    if score > m {
-                        let corr = (m - score).exp();
-                        l = l * corr + 1.0;
-                        for i in 0..d {
-                            let vf = f32::from_bits((vt[i] as u32) << 16);
-                            acc[i] = acc[i] * corr + vf;
-                        }
-                        m = score;
-                    } else {
-                        let p = (score - m).exp();
-                        l += p;
-                        for i in 0..d {
-                            let vf = f32::from_bits((vt[i] as u32) << 16);
-                            acc[i] += p * vf;
-                        }
-                    }
-                };
-
-                if let Some(positions) = pos_ref {
-                    for &t in positions {
-                        step_token(t);
-                    }
-                } else {
-                    for t in 0..q_count {
-                        step_token(t);
-                    }
-                }
-
-                let inv_l = if l > 0.0 { 1.0 / l } else { 0.0 };
-                for i in 0..d {
-                    let a = to_bf16(acc[i] * inv_l);
-                    out_h[i] = to_bf16(a * sigmoid(gh[i]));
-                }
-            });
+        attend_heads(
+            &q,
+            &gate,
+            &self.state.k_cache,
+            &self.state.v_cache,
+            selected_positions.as_deref(),
+            q_count,
+            hq,
+            hkv,
+            d,
+            attn_gated,
+        );
         prof::lap(prof::QSA_SDPA, &mut timer);
     }
 
