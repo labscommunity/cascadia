@@ -185,6 +185,27 @@ pub(crate) fn known_max_seq(
     (!ram_sized).then_some(max_seq)
 }
 
+/// Prefix-cache depth (saved states per rank) when neither the engine's
+/// `prefix_cache_depth` nor `CASCADIA_QWEN4_PREFIX_CACHE` is set: two chats'
+/// follow-ups stay fast (each request saves up to 2 states).
+pub const QWEN4_DEFAULT_PREFIX_CACHE_DEPTH: usize = 4;
+
+/// Longest prefix-cache key (in tokens) rank 0 saves. A saved state costs about
+/// 63 MB plus 21,120 B per token (~1.35 GiB at 64k tokens), and the cache caps
+/// by count only, so longer chats are not saved.
+pub const QWEN4_MAX_PREFIX_TOKENS: usize = 65_536;
+
+/// The prefix-cache depth: `configured` (the engine's `prefix_cache_depth`),
+/// then `env` (`CASCADIA_QWEN4_PREFIX_CACHE`) when it parses, then
+/// [`QWEN4_DEFAULT_PREFIX_CACHE_DEPTH`]. `0` turns the cache off. Rank 0's
+/// index and every rank's slice cache must resolve the same value.
+pub fn resolve_prefix_cache_depth(configured: Option<u32>, env: Option<String>) -> usize {
+    configured
+        .map(|d| d as usize)
+        .or_else(|| env.and_then(|s| s.trim().parse::<usize>().ok()))
+        .unwrap_or(QWEN4_DEFAULT_PREFIX_CACHE_DEPTH)
+}
+
 /// Compute a generous, max-fitting context window up to the model's native
 /// `max_position_embeddings` (`1,048,576`) without artificially capping at 128K.
 ///
@@ -331,14 +352,10 @@ impl Qwen4Runner {
             _ => ExpertsMode::Eager,
         };
 
-        let cache_depth = prefix_cache_depth
-            .map(|d| d as usize)
-            .or_else(|| {
-                std::env::var("CASCADIA_QWEN4_PREFIX_CACHE")
-                    .ok()
-                    .and_then(|s| s.trim().parse::<usize>().ok())
-            })
-            .unwrap_or(0);
+        let cache_depth = resolve_prefix_cache_depth(
+            prefix_cache_depth,
+            std::env::var("CASCADIA_QWEN4_PREFIX_CACHE").ok(),
+        );
 
         let model = load_stage_model_with_quant(
             model_dir,
@@ -865,6 +882,10 @@ impl StagedRunner for Qwen4Runner {
         true
     }
 
+    fn max_prefix_tokens(&self) -> Option<usize> {
+        Some(QWEN4_MAX_PREFIX_TOKENS)
+    }
+
     fn restore_prefix(&mut self, key: u64) -> Option<usize> {
         // Read the snapshot in place: a hit must NOT move it to MRU. Rank 0's
         // token index and every rank's slice cache evict in lockstep only as a
@@ -896,6 +917,18 @@ impl StagedRunner for Qwen4Runner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Unset: on with depth 4. The variable still sets it (`0` turns it off,
+    /// junk is ignored), and the engine's `prefix_cache_depth` wins over it.
+    #[test]
+    fn prefix_cache_depth_defaults_to_4_and_env_or_config_override() {
+        assert_eq!(resolve_prefix_cache_depth(None, None), 4);
+        assert_eq!(resolve_prefix_cache_depth(None, Some("0".into())), 0);
+        assert_eq!(resolve_prefix_cache_depth(None, Some(" 2 ".into())), 2);
+        assert_eq!(resolve_prefix_cache_depth(None, Some("on".into())), 4);
+        assert_eq!(resolve_prefix_cache_depth(Some(6), Some("2".into())), 6);
+        assert_eq!(resolve_prefix_cache_depth(Some(0), None), 0);
+    }
 
     fn qwen4_35b_manifest() -> Qwen4Manifest {
         let mut layer_types = Vec::with_capacity(40);
