@@ -642,10 +642,14 @@ async fn send_tensor_within_capped<W: AsyncWrite + Unpin>(
         Some((code, bytes)) => (*code, bytes.as_slice()),
         None => (tensor.dtype as u32, tensor.data.as_slice()),
     };
-    // Refuse before writing anything: the receiver checks the same cap only
-    // after it has read the header, so an oversize frame would leave its body
-    // in the stream and misalign every later frame on the link (and past
-    // `u32::MAX` the length prefix itself would wrap).
+    // Refuse before writing anything. The receiver checks the same cap once
+    // it has read the header and then drops the connection, so without this
+    // check the link would be lost and the body (over the cap, so over
+    // 256 MiB on a real link) written into it for nothing. Refusing first
+    // writes nothing, so a bare-tensor message's link stays usable for the
+    // caller's fallback. (Past `u32::MAX` the length prefix would wrap; the
+    // receiver catches that as a malformed frame, since the length no
+    // longer matches the shape.)
     if wire_payload.len() > max_payload {
         return Err(TransportError::PayloadTooLarge(wire_payload.len() as u64));
     }
@@ -1856,9 +1860,12 @@ impl ActivationServer {
     /// tensor writes nothing. If a `send_raw` prefix of the same message is
     /// already out (`frame_open`), the peer would wait for the missing tensor
     /// for the frame-start idle ceiling, so the link is closed and it reads
-    /// EOF now. With nothing of the message written (a bare-tensor message,
-    /// e.g. the ov-runtime head's RESTORE) the link stays open and aligned and
-    /// the caller gets `PayloadTooLarge` to fall back on. A tensor sent
+    /// EOF now. With no `send_raw` prefix since the last recv (a bare-tensor
+    /// message, e.g. the ov-runtime head's RESTORE) the link stays open and
+    /// aligned and the caller gets `PayloadTooLarge` to fall back on. A
+    /// message that starts with a tensor and carries more after it relies on
+    /// its callers' size bounds instead (gemma4's `send_step`, the
+    /// ov-runtime lead + hidden), since the flag isn't set for it. A tensor sent
     /// after a prefix does not clear the flag: frames such as FORWARD carry
     /// several tensors after one header. Any other failed send closes the
     /// link (see [`send`](Self::send)).
@@ -2131,9 +2138,12 @@ impl ActivationClient {
     /// tensor writes nothing. If a `send_raw` prefix of the same message is
     /// already out (`frame_open`), the peer would wait for the missing tensor
     /// for the frame-start idle ceiling, so the link is closed and it reads
-    /// EOF now. With nothing of the message written (a bare-tensor message,
-    /// e.g. the ov-runtime head's RESTORE) the link stays open and aligned and
-    /// the caller gets `PayloadTooLarge` to fall back on. A tensor sent
+    /// EOF now. With no `send_raw` prefix since the last recv (a bare-tensor
+    /// message, e.g. the ov-runtime head's RESTORE) the link stays open and
+    /// aligned and the caller gets `PayloadTooLarge` to fall back on. A
+    /// message that starts with a tensor and carries more after it relies on
+    /// its callers' size bounds instead (gemma4's `send_step`, the
+    /// ov-runtime lead + hidden), since the flag isn't set for it. A tensor sent
     /// after a prefix does not clear the flag: frames such as FORWARD carry
     /// several tensors after one header. Any other failed send closes the
     /// link (see [`send`](Self::send)).
@@ -2291,8 +2301,8 @@ mod tests {
     use super::*;
 
     /// An oversize payload is refused before a single byte goes on the wire:
-    /// the receiver would reject its header and leave the body unread, which
-    /// misaligns every later frame on the link.
+    /// the receiver would reject its header and drop the connection, losing
+    /// the link after the whole body had been sent for nothing.
     #[tokio::test]
     async fn send_refuses_an_oversize_payload_before_writing() {
         let t = Tensor::from_2d(DType::F16, 1, 9, vec![0u8; 18]);
@@ -2310,8 +2320,10 @@ mod tests {
     }
 
     /// After a refused oversize send the link is still frame-aligned: the
-    /// next frame is read whole, as sent (the hardware failure kept reading
-    /// the unread body of a refused frame as later replies). This pins the
+    /// next frame is read whole, as sent, so a bare-tensor message's caller
+    /// can fall back on the same link. (Before f4cb32d67 the receiver kept
+    /// the connection after rejecting a header, and the hardware failure
+    /// read the unread body of an oversize frame as later replies.) This pins the
     /// frame function writing nothing; `ActivationServer`/`ActivationClient`
     /// additionally close the link when a `send_raw` prefix of the refused
     /// message is already out (see the tests below), so the peer reads EOF
@@ -2481,8 +2493,9 @@ mod tests {
         );
     }
 
-    /// A payload past `u32::MAX` would wrap the 4-byte length prefix and
-    /// desync the peer; the public sender's cap is far below that.
+    /// A payload past `u32::MAX` would wrap the 4-byte length prefix (the
+    /// receiver would drop the link on it as a malformed frame); the public
+    /// sender's cap is far below that.
     #[test]
     fn the_send_cap_fits_the_length_prefix() {
         assert!(MAX_TENSOR_BYTES <= u32::MAX as usize);
