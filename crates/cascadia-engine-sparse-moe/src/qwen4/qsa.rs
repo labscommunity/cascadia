@@ -198,9 +198,26 @@ fn top_groups(mut scored: Vec<(usize, f32)>, max_groups: usize) -> Vec<(usize, f
     scored
 }
 
+/// Query heads per attention task: the largest divisor `k` of the query heads
+/// sharing one KV head (`hq / hkv`) that still leaves at least one task per
+/// thread (`hq / k >= threads`). Grouping lets a task load each K/V row once
+/// for all its heads; it falls back to one head per task when no grouping
+/// keeps every thread busy or the shape is not evenly grouped.
+fn heads_per_task(hq: usize, hkv: usize, threads: usize) -> usize {
+    if hkv == 0 || hq == 0 || !hq.is_multiple_of(hkv) {
+        return 1;
+    }
+    let groups_per_kv = hq / hkv;
+    (1..=groups_per_kv)
+        .rev()
+        .find(|&k| groups_per_kv.is_multiple_of(k) && hq / k >= threads.max(1))
+        .unwrap_or(1)
+}
+
 /// Causal attention of `hq` query heads over the bf16 K/V cache rows at
-/// `positions` (all of `0..q_count` when `None`), with the output sigmoid gate:
-/// one parallel task per query head, online softmax in position order.
+/// `positions` (all of `0..q_count` when `None`), with the output sigmoid gate,
+/// on the current rayon pool. Heads that share a KV head are grouped per task
+/// by [`heads_per_task`]; see [`attend_head_groups`].
 /// `out` is `[hq * d]`; cache rows are laid out `[pos, kv_head, d]`.
 #[allow(clippy::too_many_arguments)]
 fn attend_heads(
@@ -215,54 +232,101 @@ fn attend_heads(
     d: usize,
     out: &mut [f32],
 ) {
+    let n = heads_per_task(hq, hkv, rayon::current_num_threads());
+    attend_head_groups(
+        q, gate, k_cache, v_cache, positions, q_count, hq, hkv, d, n, out,
+    );
+}
+
+/// Most heads per task, and the largest head dim, kept in stack storage.
+const STACK_HEADS: usize = 8;
+const STACK_HEAD_DIM: usize = 256;
+
+/// [`attend_heads`] with `heads_per_task` consecutive query heads (all on one
+/// KV head) per parallel task: the task walks the positions once in order,
+/// loads each K/V row once and updates each of its heads in turn with the
+/// online softmax, so every head sees the same arithmetic in the same order
+/// whatever `heads_per_task` is. `heads_per_task` must divide `hq / hkv`.
+#[allow(clippy::too_many_arguments)]
+fn attend_head_groups(
+    q: &[f32],
+    gate: &[f32],
+    k_cache: &[u16],
+    v_cache: &[u16],
+    positions: Option<&[usize]>,
+    q_count: usize,
+    hq: usize,
+    hkv: usize,
+    d: usize,
+    heads_per_task: usize,
+    out: &mut [f32],
+) {
     let scale = (d as f32).sqrt().recip();
     let groups_per_kv = hq / hkv;
+    let n = heads_per_task;
+    assert_eq!(
+        groups_per_kv % n,
+        0,
+        "heads_per_task {n} must divide {groups_per_kv} query heads per KV head"
+    );
     let kv_stride = hkv * d;
-    let pos_ref = positions;
 
-    // Parallel SDPA across the 16 query heads + output sigmoid gate.
-    out.par_chunks_exact_mut(d)
+    out.par_chunks_exact_mut(n * d)
         .enumerate()
-        .for_each(|(h, out_h)| {
-            let kvh = h / groups_per_kv;
-            let qh = &q[h * d..(h + 1) * d];
-            let gh = &gate[h * d..(h + 1) * d];
+        .for_each(|(task, out_t)| {
+            let h0 = task * n;
+            let kvh = h0 / groups_per_kv;
 
-            let mut m = f32::NEG_INFINITY;
-            let mut l = 0.0f32;
-            let mut acc_stack = [0.0f32; 256];
-            let mut acc_heap;
-            let acc = if d <= 256 {
-                &mut acc_stack[..d]
+            let mut m_stack = [f32::NEG_INFINITY; STACK_HEADS];
+            let mut l_stack = [0.0f32; STACK_HEADS];
+            let mut acc_stack = [0.0f32; STACK_HEADS * STACK_HEAD_DIM];
+            let (mut m_heap, mut l_heap, mut acc_heap);
+            let (m, l, acc) = if n <= STACK_HEADS && d <= STACK_HEAD_DIM {
+                (
+                    &mut m_stack[..n],
+                    &mut l_stack[..n],
+                    &mut acc_stack[..n * d],
+                )
             } else {
-                acc_heap = vec![0.0f32; d];
-                acc_heap.as_mut_slice()
+                m_heap = vec![f32::NEG_INFINITY; n];
+                l_heap = vec![0.0f32; n];
+                acc_heap = vec![0.0f32; n * d];
+                (
+                    m_heap.as_mut_slice(),
+                    l_heap.as_mut_slice(),
+                    acc_heap.as_mut_slice(),
+                )
             };
 
             let mut step_token = |t: usize| {
                 let kv_base = t * kv_stride + kvh * d;
                 let kt = &k_cache[kv_base..kv_base + d];
                 let vt = &v_cache[kv_base..kv_base + d];
-                let score = dot_bf16w(kt, qh) * scale;
-                if score > m {
-                    let corr = (m - score).exp();
-                    l = l * corr + 1.0;
-                    for i in 0..d {
-                        let vf = f32::from_bits((vt[i] as u32) << 16);
-                        acc[i] = acc[i] * corr + vf;
-                    }
-                    m = score;
-                } else {
-                    let p = (score - m).exp();
-                    l += p;
-                    for i in 0..d {
-                        let vf = f32::from_bits((vt[i] as u32) << 16);
-                        acc[i] += p * vf;
+                for j in 0..n {
+                    let h = h0 + j;
+                    let qh = &q[h * d..(h + 1) * d];
+                    let acc = &mut acc[j * d..(j + 1) * d];
+                    let score = dot_bf16w(kt, qh) * scale;
+                    if score > m[j] {
+                        let corr = (m[j] - score).exp();
+                        l[j] = l[j] * corr + 1.0;
+                        for i in 0..d {
+                            let vf = f32::from_bits((vt[i] as u32) << 16);
+                            acc[i] = acc[i] * corr + vf;
+                        }
+                        m[j] = score;
+                    } else {
+                        let p = (score - m[j]).exp();
+                        l[j] += p;
+                        for i in 0..d {
+                            let vf = f32::from_bits((vt[i] as u32) << 16);
+                            acc[i] += p * vf;
+                        }
                     }
                 }
             };
 
-            if let Some(positions) = pos_ref {
+            if let Some(positions) = positions {
                 for &t in positions {
                     step_token(t);
                 }
@@ -272,10 +336,16 @@ fn attend_heads(
                 }
             }
 
-            let inv_l = if l > 0.0 { 1.0 / l } else { 0.0 };
-            for i in 0..d {
-                let a = to_bf16(acc[i] * inv_l);
-                out_h[i] = to_bf16(a * sigmoid(gh[i]));
+            for j in 0..n {
+                let h = h0 + j;
+                let gh = &gate[h * d..(h + 1) * d];
+                let acc = &acc[j * d..(j + 1) * d];
+                let out_h = &mut out_t[j * d..(j + 1) * d];
+                let inv_l = if l[j] > 0.0 { 1.0 / l[j] } else { 0.0 };
+                for i in 0..d {
+                    let a = to_bf16(acc[i] * inv_l);
+                    out_h[i] = to_bf16(a * sigmoid(gh[i]));
+                }
             }
         });
 }
@@ -645,12 +715,10 @@ mod tests {
         }
     }
 
-    /// `attend_heads` with one task per (KV head, `heads_per_task` of its
-    /// query heads): the task walks the positions once, loads each K/V row
-    /// once and updates each of its heads with exactly `attend_heads`'
-    /// expressions, so every head sees the same arithmetic in the same order.
+    /// The per-head `attend_heads` as it was before heads were grouped per
+    /// task (one task per query head), kept verbatim as the bitwise reference.
     #[allow(clippy::too_many_arguments)]
-    fn attend_heads_grouped(
+    fn attend_heads_per_head_reference(
         q: &[f32],
         gate: &[f32],
         k_cache: &[u16],
@@ -660,53 +728,56 @@ mod tests {
         hq: usize,
         hkv: usize,
         d: usize,
-        heads_per_task: usize,
         out: &mut [f32],
     ) {
         let scale = (d as f32).sqrt().recip();
         let groups_per_kv = hq / hkv;
-        assert_eq!(groups_per_kv % heads_per_task, 0);
         let kv_stride = hkv * d;
-        let n = heads_per_task;
+        let pos_ref = positions;
 
-        out.par_chunks_exact_mut(n * d)
+        // Parallel SDPA across the 16 query heads + output sigmoid gate.
+        out.par_chunks_exact_mut(d)
             .enumerate()
-            .for_each(|(task, out_t)| {
-                let h0 = task * n;
-                let kvh = h0 / groups_per_kv;
-                let mut m = vec![f32::NEG_INFINITY; n];
-                let mut l = vec![0.0f32; n];
-                let mut acc = vec![0.0f32; n * d];
+            .for_each(|(h, out_h)| {
+                let kvh = h / groups_per_kv;
+                let qh = &q[h * d..(h + 1) * d];
+                let gh = &gate[h * d..(h + 1) * d];
+
+                let mut m = f32::NEG_INFINITY;
+                let mut l = 0.0f32;
+                let mut acc_stack = [0.0f32; 256];
+                let mut acc_heap;
+                let acc = if d <= 256 {
+                    &mut acc_stack[..d]
+                } else {
+                    acc_heap = vec![0.0f32; d];
+                    acc_heap.as_mut_slice()
+                };
 
                 let mut step_token = |t: usize| {
                     let kv_base = t * kv_stride + kvh * d;
                     let kt = &k_cache[kv_base..kv_base + d];
                     let vt = &v_cache[kv_base..kv_base + d];
-                    for j in 0..n {
-                        let h = h0 + j;
-                        let qh = &q[h * d..(h + 1) * d];
-                        let acc = &mut acc[j * d..(j + 1) * d];
-                        let score = dot_bf16w(kt, qh) * scale;
-                        if score > m[j] {
-                            let corr = (m[j] - score).exp();
-                            l[j] = l[j] * corr + 1.0;
-                            for i in 0..d {
-                                let vf = f32::from_bits((vt[i] as u32) << 16);
-                                acc[i] = acc[i] * corr + vf;
-                            }
-                            m[j] = score;
-                        } else {
-                            let p = (score - m[j]).exp();
-                            l[j] += p;
-                            for i in 0..d {
-                                let vf = f32::from_bits((vt[i] as u32) << 16);
-                                acc[i] += p * vf;
-                            }
+                    let score = dot_bf16w(kt, qh) * scale;
+                    if score > m {
+                        let corr = (m - score).exp();
+                        l = l * corr + 1.0;
+                        for i in 0..d {
+                            let vf = f32::from_bits((vt[i] as u32) << 16);
+                            acc[i] = acc[i] * corr + vf;
+                        }
+                        m = score;
+                    } else {
+                        let p = (score - m).exp();
+                        l += p;
+                        for i in 0..d {
+                            let vf = f32::from_bits((vt[i] as u32) << 16);
+                            acc[i] += p * vf;
                         }
                     }
                 };
 
-                if let Some(positions) = positions {
+                if let Some(positions) = pos_ref {
                     for &t in positions {
                         step_token(t);
                     }
@@ -716,16 +787,10 @@ mod tests {
                     }
                 }
 
-                for j in 0..n {
-                    let h = h0 + j;
-                    let gh = &gate[h * d..(h + 1) * d];
-                    let acc = &acc[j * d..(j + 1) * d];
-                    let out_h = &mut out_t[j * d..(j + 1) * d];
-                    let inv_l = if l[j] > 0.0 { 1.0 / l[j] } else { 0.0 };
-                    for i in 0..d {
-                        let a = to_bf16(acc[i] * inv_l);
-                        out_h[i] = to_bf16(a * sigmoid(gh[i]));
-                    }
+                let inv_l = if l > 0.0 { 1.0 / l } else { 0.0 };
+                for i in 0..d {
+                    let a = to_bf16(acc[i] * inv_l);
+                    out_h[i] = to_bf16(a * sigmoid(gh[i]));
                 }
             });
     }
@@ -785,14 +850,41 @@ mod tests {
     }
 
     #[test]
-    fn grouped_attention_heads_match_per_head_attention_bitwise() {
+    fn heads_per_task_keeps_a_task_per_thread() {
+        // Qwen4: 16 query heads on 2 KV heads (8 per KV head).
+        for (threads, want) in [
+            (0usize, 8usize),
+            (1, 8),
+            (2, 8),
+            (3, 4),
+            (4, 4),
+            (5, 2),
+            (8, 2),
+            (9, 1),
+            (16, 1),
+            (32, 1),
+        ] {
+            assert_eq!(heads_per_task(16, 2, threads), want, "threads={threads}");
+        }
+        // Uneven or degenerate shapes keep one head per task.
+        assert_eq!(heads_per_task(15, 2, 4), 1);
+        assert_eq!(heads_per_task(16, 0, 4), 1);
+        assert_eq!(heads_per_task(0, 2, 4), 1);
+        // Only divisors of the per-KV group: 12 per KV head on 4 threads.
+        assert_eq!(heads_per_task(12, 1, 4), 3);
+        assert_eq!(heads_per_task(12, 1, 5), 2);
+    }
+
+    #[test]
+    fn grouped_attention_heads_match_original_per_head_attention_bitwise() {
         let (hq, hkv) = (16usize, 2usize);
         let mut rng = AttnRng(0x51a5_0bad_cafe_f00d);
-        // (head_dim, history, sparse): odd short dense, production head_dim
-        // dense, and sparse past the 512-group budget with a 3-token tail.
+        // (head_dim, history, sparse): odd short dense at both head dims, and
+        // sparse past the 512-group budget with a 3-token tail at both.
         for (d, q_count, sparse) in [
             (64usize, 37usize, false),
             (256, 300, false),
+            (64, 2_603, true),
             (256, 2_603, true),
         ] {
             let kv_len = q_count * hkv * d;
@@ -802,7 +894,7 @@ mod tests {
             let gate = rng.f32s(hq * d, 4.0);
             let sel = sparse.then(|| rng.selection(q_count, 512, 4));
             let mut want = vec![0.0f32; hq * d];
-            attend_heads(
+            attend_heads_per_head_reference(
                 &q,
                 &gate,
                 &k,
@@ -814,9 +906,9 @@ mod tests {
                 d,
                 &mut want,
             );
-            for n in [2usize, 4, 8] {
+            for n in [1usize, 2, 4, 8] {
                 let mut got = vec![f32::NAN; hq * d];
-                attend_heads_grouped(
+                attend_head_groups(
                     &q,
                     &gate,
                     &k,
@@ -835,14 +927,34 @@ mod tests {
                     "d={d} q_count={q_count} sparse={sparse} heads_per_task={n}"
                 );
             }
+            let mut got = vec![f32::NAN; hq * d];
+            attend_heads(
+                &q,
+                &gate,
+                &k,
+                &v,
+                sel.as_deref(),
+                q_count,
+                hq,
+                hkv,
+                d,
+                &mut got,
+            );
+            assert_eq!(
+                f32_bits(&got),
+                f32_bits(&want),
+                "d={d} q_count={q_count} sparse={sparse} auto heads_per_task"
+            );
         }
     }
 
     /// Per-row cost of QSA's attention step (`attend_heads`, the profiler's
-    /// `qsa_sdpa`) against the grouped-heads loop, at Qwen4's shape on random
-    /// bf16 K/V, on the production rayon pool. Each of 64 rows runs 10 layers,
-    /// each with its own fresh production-shaped selection (512 groups of 4 +
-    /// tail); the time is the median of 3 timed passes after a warm-up pass:
+    /// `qsa_sdpa`) at each heads-per-task grouping and the one `attend_heads`
+    /// picks, against the original one-task-per-head loop, at Qwen4's shape on
+    /// random bf16 K/V, on the production rayon pool. Each of 64 rows runs 10
+    /// layers, each with its own fresh production-shaped selection (512 groups
+    /// of 4 + tail); the time is the median of 3 timed passes after a warm-up
+    /// pass:
     /// `cargo test --release -p cascadia-engine-sparse-moe --lib qsa_attend_heads_bench -- --ignored --nocapture`
     #[test]
     #[ignore]
@@ -853,9 +965,10 @@ mod tests {
         let (hq, hkv, d) = (16usize, 2usize, 256usize);
         crate::init_thread_pool();
         let (mask, why) = crate::qwen4::moe::tests::bench_pin_mask();
+        let threads = rayon::current_num_threads();
+        let auto = heads_per_task(hq, hkv, threads);
         println!(
-            "QSA_HEADS_BENCH threads={} pin_mask={} reason={why} RAYON_NUM_THREADS={}",
-            rayon::current_num_threads(),
+            "QSA_HEADS_BENCH threads={threads} auto_heads_per_task={auto} pin_mask={} reason={why} RAYON_NUM_THREADS={}",
             mask.map_or("none".to_string(), |m| format!("{m:#x}")),
             std::env::var("RAYON_NUM_THREADS").unwrap_or_else(|_| "unset".into()),
         );
@@ -870,30 +983,45 @@ mod tests {
             let sels: Vec<Option<Vec<usize>>> = (0..calls)
                 .map(|_| sparse.then(|| rng.selection(hist, 512, 4)))
                 .collect();
-            let mut want = vec![0.0f32; calls * hq * d];
-            let mut got = vec![0.0f32; calls * hq * d];
-            for n in [1usize, 2, 4, 8] {
+            let mut want = vec![f32::NAN; calls * hq * d];
+            let mut got = vec![f32::NAN; calls * hq * d];
+            // None: the original per-head reference; Some(0): `attend_heads`
+            // (auto); Some(n): forced n heads per task.
+            for variant in [None, Some(1usize), Some(2), Some(4), Some(8), Some(0)] {
                 let pass = |dst: &mut [f32]| -> f64 {
                     let t = Instant::now();
                     for (c, out) in dst.chunks_exact_mut(hq * d).enumerate() {
                         let sel = sels[c].as_deref();
-                        if n == 1 {
-                            attend_heads(&qs[c], &gates[c], &k, &v, sel, hist, hq, hkv, d, out);
-                        } else {
-                            attend_heads_grouped(
-                                &qs[c], &gates[c], &k, &v, sel, hist, hq, hkv, d, n, out,
-                            );
+                        let (q, g) = (&qs[c], &gates[c]);
+                        match variant {
+                            None => attend_heads_per_head_reference(
+                                q, g, &k, &v, sel, hist, hq, hkv, d, out,
+                            ),
+                            Some(0) => attend_heads(q, g, &k, &v, sel, hist, hq, hkv, d, out),
+                            Some(n) => {
+                                attend_head_groups(q, g, &k, &v, sel, hist, hq, hkv, d, n, out)
+                            }
                         }
                     }
                     t.elapsed().as_secs_f64() * 1e3 / ROWS as f64
                 };
-                let dst = if n == 1 { &mut want } else { &mut got };
+                let dst = if variant.is_none() {
+                    &mut want
+                } else {
+                    &mut got
+                };
+                dst.fill(f32::NAN);
                 pass(dst);
                 let mut ms: Vec<f64> = (0..3).map(|_| pass(dst)).collect();
                 ms.sort_by(f64::total_cmp);
-                let equal = n == 1 || f32_bits(&got) == f32_bits(&want);
+                let name = match variant {
+                    None => "original_per_head".to_string(),
+                    Some(0) => format!("auto({auto})"),
+                    Some(n) => n.to_string(),
+                };
+                let equal = variant.is_none() || f32_bits(&got) == f32_bits(&want);
                 println!(
-                    "QSA_HEADS_BENCH hist={hist} sparse={sparse} heads_per_task={n} ms_per_row={:.3} (10 layers; min {:.3} max {:.3}) bitwise_equal={equal}",
+                    "QSA_HEADS_BENCH hist={hist} sparse={sparse} heads_per_task={name} ms_per_row={:.3} (10 layers; min {:.3} max {:.3}) bitwise_equal={equal}",
                     ms[1], ms[0], ms[2]
                 );
             }
