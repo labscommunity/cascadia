@@ -7545,6 +7545,43 @@ mod tests {
         assert!(!admit_on_latch(&mut latch, true, &mut plain, false, now).unwrap());
     }
 
+    /// While a stalled step's reply is still owed (no latch set), the head's
+    /// admission drops a best-effort grammar like a latch does, counted as
+    /// `stage_unsupported`; a strict task gets the still-answering refusal.
+    #[test]
+    fn a_best_effort_task_is_stepped_unmasked_while_a_reply_is_owed() {
+        let reason = cascadia_metrics::UnenforcedReason::StageUnsupported;
+        let count = || {
+            cascadia_metrics::CONSTRAINT_UNENFORCED_TOTAL
+                .with_label_values(&[reason.as_str()])
+                .get()
+        };
+        let now = std::time::Instant::now();
+        let mut latch = MaskLatch {
+            reply_owed: true,
+            ..MaskLatch::default()
+        };
+        assert!(latch.since.is_none());
+        let before = count();
+        let mut t = GenerationTask::new("s", "p").with_grammar(
+            cascadia_types::GrammarSpec::best_effort_json_schema(OK_ENUM),
+        );
+        assert!(!admit_on_latch(&mut latch, true, &mut t, true, now).unwrap());
+        assert_eq!(t.grammar, None);
+        assert!(count() > before);
+
+        let mut t = GenerationTask::new("j", "p").with_grammar(json_spec(OK_ENUM));
+        match admit_on_latch(&mut latch, true, &mut t, true, now) {
+            Err(EngineError::Backend(m)) => assert_eq!(m, STAGE_STILL_ANSWERING_MESSAGE),
+            other => panic!("{other:?}"),
+        }
+        assert!(t.grammar.is_some());
+        assert!(matches!(
+            latch.refusal_kind(),
+            GrammarFailure::StillAnswering
+        ));
+    }
+
     #[cfg(feature = "kv_coord")]
     #[tokio::test]
     async fn a_control_ack_at_a_middle_settles_an_owed_reply() {

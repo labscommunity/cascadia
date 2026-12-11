@@ -10311,6 +10311,48 @@ mod tests {
         assert!(latched_link_check(&mut strict, &link, later).is_err());
     }
 
+    /// While a stalled step's reply is still owed (no latch set), a
+    /// best-effort grammar is dropped at submit, admission and packed
+    /// admission, counted as `stage_unsupported`; a strict task gets the
+    /// still-answering refusal.
+    #[test]
+    fn a_best_effort_task_runs_unmasked_while_a_reply_is_owed() {
+        let reason = cascadia_metrics::UnenforcedReason::StageUnsupported;
+        let count = || {
+            cascadia_metrics::CONSTRAINT_UNENFORCED_TOTAL
+                .with_label_values(&[reason.as_str()])
+                .get()
+        };
+        let soft = || {
+            GenerationTask::new("s", "p").with_grammar(
+                cascadia_types::GrammarSpec::best_effort_json_schema(OK_ENUM),
+            )
+        };
+        let now = std::time::Instant::now();
+        let link = MaskLink {
+            reply_owed: true,
+            ..MaskLink::default()
+        };
+        assert!(link.latched_at.is_none());
+        let before = count();
+        let mut t = soft();
+        latched_link_check(&mut t, &link, now).unwrap();
+        assert_eq!(t.grammar, None);
+        assert!(count() > before);
+
+        let mut t = soft();
+        assert!(drop_while_refused(&mut t, &link, now));
+        assert_eq!(t.grammar, None);
+
+        let mut strict = GenerationTask::new("j", "p").with_grammar(json_spec(OK_ENUM));
+        let err = latched_link_check(&mut strict, &link, now).unwrap_err();
+        assert!(
+            err.to_string().contains(STAGE_STILL_ANSWERING_MESSAGE),
+            "{err}"
+        );
+        assert!(strict.grammar.is_some());
+    }
+
     /// An acknowledged NACK is a stage failure on a chain that masks: the task
     /// fails as a lost batch, the link is not latched.
     #[tokio::test]
