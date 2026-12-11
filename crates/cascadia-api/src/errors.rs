@@ -185,6 +185,7 @@ const MAX_TEXT_BODY_BYTES: usize = 64 * 1024;
 /// Response middleware: under `/v1/`, a 4xx/5xx whose `Content-Type` is not
 /// JSON (axum's empty 404 and 405, a path rejection's text, a fallback's
 /// plain "not found") becomes the OpenAI envelope with the same status.
+/// `/v1/systemone`'s own rejections are the exception: they stay `text/plain`.
 ///
 /// A 404 reads `Invalid URL ({METHOD} {path})` and a 405
 /// `Method {METHOD} is not allowed for {path}`; any other status keeps its
@@ -211,7 +212,12 @@ pub async fn openai_error_bodies(
 
     let status = resp.status();
     let under_v1 = path == "/v1" || path.starts_with("/v1/");
+    // `/v1/systemone` speaks SystemOne's wire, not OpenAI's: its body
+    // rejections stay `text/plain`, the texts docs/DECISIONS.md documents for
+    // embedders. Only its unknown-method 404/405 get the envelope.
+    let systemone_own = path == "/v1/systemone" && !matches!(status.as_u16(), 404 | 405);
     if !under_v1
+        || systemone_own
         || !(status.is_client_error() || status.is_server_error())
         || is_json(resp.headers())
     {

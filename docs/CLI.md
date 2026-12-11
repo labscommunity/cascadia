@@ -529,7 +529,9 @@ cascadia completions bash > /etc/bash_completion.d/cascadia
 ## API errors
 
 Every error from the OpenAI-compatible API (`run` and `worker --api`) is
-OpenAI's envelope, on every `/v1/` route. `type` is `invalid_request_error` for
+OpenAI's envelope, on every `/v1/` route but `/v1/systemone`, whose body
+rejections stay SystemOne's `text/plain` (see
+[DECISIONS.md](DECISIONS.md)). `type` is `invalid_request_error` for
 a 4xx and `server_error` for a 5xx; `param` names the request field at fault
 and `code` a machine-readable reason, both `null` when unset:
 
