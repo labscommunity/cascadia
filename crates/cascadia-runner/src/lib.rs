@@ -221,9 +221,15 @@ pub fn prefill_reply_wait() -> Duration {
 /// [`Instant`], so wall-clock jumps (NTP, suspend) can neither fake nor hide
 /// a stall. Starts at 1: `0` is kept for "never" in the stamps that use it.
 pub fn monotonic_ms() -> u64 {
+    monotonic_ms_at(Instant::now())
+}
+
+/// `t` in [`monotonic_ms`]; an instant before the clock's start reads as `1`,
+/// the earliest time there is (never `0`, which means "never").
+pub fn monotonic_ms_at(t: Instant) -> u64 {
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     let start = *START.get_or_init(Instant::now);
-    u64::try_from(start.elapsed().as_millis())
+    u64::try_from(t.saturating_duration_since(start).as_millis())
         .unwrap_or(u64::MAX - 1)
         .saturating_add(1)
 }
@@ -254,6 +260,12 @@ pub struct EngineActivity {
     /// however long, is that work (a whole answer in one call, a long
     /// prefill).
     pub pipelined: bool,
+    /// When bytes last arrived from another stage on an activation link
+    /// ([`cascadia_transport::last_recv_progress`]); `0` if never, and always
+    /// `0` on a single-stage engine, which has no link. A call that waits on
+    /// the next stage hears from it once per reply, so a long call that keeps
+    /// hearing from it is slow, not stuck.
+    pub last_link_progress_ms: u64,
 }
 
 /// Whether an engine call's error refuses the request for its own fault (a
@@ -485,6 +497,10 @@ pub struct Runner {
     /// The engine's [`Engine::failure`] handle, grabbed once at `start()` so the server
     /// can watch it without the engine lock. A handle nothing sets until then.
     failure: Mutex<EngineFailure>,
+    /// Where [`EngineActivity::last_link_progress_ms`] comes from:
+    /// [`cascadia_transport::last_recv_progress`] unless replaced with
+    /// [`Runner::with_link_progress`].
+    link_progress: fn() -> Option<Instant>,
 }
 
 impl Runner {
@@ -495,7 +511,16 @@ impl Runner {
             model: Mutex::new(None),
             closing: Arc::new(AtomicBool::new(false)),
             failure: Mutex::new(EngineFailure::default()),
+            link_progress: cascadia_transport::last_recv_progress,
         }
+    }
+
+    /// Read link progress ([`EngineActivity::last_link_progress_ms`]) from
+    /// `source` instead of the transport's process-global stamp, so a test
+    /// can drive it without other tests' reads moving it.
+    pub fn with_link_progress(mut self, source: fn() -> Option<Instant>) -> Self {
+        self.link_progress = source;
+        self
     }
 
     /// The engine's failure handle (see [`Engine::failure`]). Never takes the engine
@@ -651,6 +676,7 @@ impl Runner {
     /// What the engine has been doing; see [`EngineActivity`].
     pub fn activity(&self) -> EngineActivity {
         let slot = &self.slot;
+        let pipelined = slot.pipelined.load(Ordering::Relaxed);
         EngineActivity {
             busy_since_ms: match slot.busy_since_ms.load(Ordering::Relaxed) {
                 0 => None,
@@ -659,7 +685,11 @@ impl Runner {
             last_step_end_ms: slot.last_step_end_ms.load(Ordering::Relaxed),
             stepping_since_ms: slot.stepping_since_ms.load(Ordering::Relaxed),
             last_output_ms: slot.last_output_ms.load(Ordering::Relaxed),
-            pipelined: slot.pipelined.load(Ordering::Relaxed),
+            pipelined,
+            last_link_progress_ms: match (self.link_progress)() {
+                Some(t) if pipelined => monotonic_ms_at(t),
+                _ => 0,
+            },
         }
     }
 
@@ -1663,6 +1693,7 @@ mod tests {
             model: Mutex::new(None),
             closing: Arc::new(AtomicBool::new(false)),
             failure: Mutex::new(EngineFailure::default()),
+            link_progress: cascadia_transport::last_recv_progress,
         });
 
         // Drive the relay loop on a worker thread, let it run for a window
@@ -1715,6 +1746,7 @@ mod tests {
             model: Mutex::new(None),
             closing: Arc::new(AtomicBool::new(false)),
             failure: Mutex::new(EngineFailure::default()),
+            link_progress: cascadia_transport::last_recv_progress,
         });
 
         // No external stop: the loop must terminate on its own. A timed join
@@ -1764,6 +1796,7 @@ mod tests {
                 model: Mutex::new(None),
                 closing: Arc::new(AtomicBool::new(false)),
                 failure: Mutex::new(EngineFailure::default()),
+                link_progress: cascadia_transport::last_recv_progress,
             });
             let driver = runner.clone();
             let handle = std::thread::spawn(move || driver.run_relay_loop());
@@ -3054,6 +3087,7 @@ mod tests {
             model: Mutex::new(Some(Arc::from(model))),
             closing: Arc::new(AtomicBool::new(false)),
             failure: Mutex::new(EngineFailure::default()),
+            link_progress: cascadia_transport::last_recv_progress,
         }
     }
 
@@ -3950,6 +3984,59 @@ mod tests {
         assert!(b >= a);
     }
 
+    /// An instant converts onto the stall clock: now reads as now, and an
+    /// instant from before the clock started reads as its start, never `0`.
+    #[test]
+    fn monotonic_ms_at_converts_an_instant_onto_the_stall_clock() {
+        let before = monotonic_ms();
+        let now = monotonic_ms_at(Instant::now());
+        let after = monotonic_ms();
+        assert!(before <= now && now <= after, "{before} {now} {after}");
+        let later = Instant::now() + Duration::from_secs(5);
+        let at = monotonic_ms_at(later);
+        assert!(at >= after + 5000 && at <= monotonic_ms() + 5000, "{at}");
+        let long_ago = Instant::now()
+            .checked_sub(Duration::from_secs(3600 * 24))
+            .unwrap();
+        assert_eq!(monotonic_ms_at(long_ago), 1);
+    }
+
+    /// A stage of a pipeline reports when bytes last arrived on its links,
+    /// from the transport, on the stall clock; a single-stage engine has no
+    /// link and reports `0`.
+    #[tokio::test]
+    async fn activity_reports_the_transports_link_progress_on_the_stall_clock() {
+        let start = |layout| async move {
+            let runner = Runner::new(Box::new(MockBuilder::new()));
+            runner
+                .start(layout, ShardSpec::single_stage("m", "CPU"))
+                .await
+                .unwrap();
+            runner
+        };
+        let staged = start(PeerLayout::first_of(cascadia_types::PeerEndpoint::new(
+            "127.0.0.1",
+            9,
+        )))
+        .await;
+        let single = start(PeerLayout::single_stage()).await;
+
+        let (mut near, mut far) = tokio::io::duplex(1 << 12);
+        let sent =
+            cascadia_transport::Tensor::new(cascadia_transport::DType::I8, [1, 1, 2], vec![1, 2]);
+        let before = monotonic_ms();
+        cascadia_transport::send_tensor(&mut far, &sent)
+            .await
+            .unwrap();
+        cascadia_transport::recv_tensor(&mut near).await.unwrap();
+        let heard = staged.activity().last_link_progress_ms;
+        assert!(
+            before <= heard && heard <= monotonic_ms(),
+            "{before} <= {heard}"
+        );
+        assert_eq!(single.activity().last_link_progress_ms, 0);
+    }
+
     /// A progress marker is engine work, not output: steps that produce only
     /// progress advance `last_step_end_ms` but not `last_output_ms`; the
     /// first real chunk advances both.
@@ -4026,6 +4113,7 @@ mod tests {
                 model: Mutex::new(None),
                 closing: Arc::new(AtomicBool::new(false)),
                 failure: Mutex::new(EngineFailure::default()),
+                link_progress: cascadia_transport::last_recv_progress,
             }
         };
         let client = runner(|| EngineError::PromptTooLong("prompt is 9 tokens".into()));

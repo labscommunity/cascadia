@@ -1189,17 +1189,13 @@ pub const STALL_SECS: u64 = 60;
 /// that wait is the bound instead ([`in_call_bound_ms`]).
 pub const IN_CALL_FACTOR: u32 = 10;
 
-/// How long one engine call on a pipeline stage may run before it counts as
-/// stuck, in ms: the longer of [`IN_CALL_FACTOR`] × `stall_after` and
-/// `prefill_wait`, the transport's own wait for one prefill reply.
-///
-/// This bounds one wait, not a whole call: a call can also spend its own
-/// compute before a reply, or chain several bounded waits (a chunked prefill,
-/// or sparse-moe's sync every 256 prompt tokens), so a long prompt can keep a
-/// healthy call past it. Such a call is read as stalled only at a capacity
-/// 503 (every slot full), and the mark clears at the next `/health` once the
-/// call produces output. Telling a slow call from a stuck one exactly needs a
-/// progress signal from the stage, which the transport does not expose.
+/// How long one engine call on a pipeline stage may go without bytes from
+/// another stage before it counts as stuck, in ms: the longer of
+/// [`IN_CALL_FACTOR`] × `stall_after` and `prefill_wait`, the transport's own
+/// wait for one prefill reply. It bounds one reply's wait, so it is measured
+/// from the call's start or the last bytes that arrived during it, whichever
+/// is later ([`stall_evidence`]): a call that chains many bounded waits (a
+/// chunked prefill) stays busy as long as each reply arrives.
 fn in_call_bound_ms(stall_after: std::time::Duration, prefill_wait: std::time::Duration) -> u64 {
     let ms = |d: std::time::Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
     ms(stall_after)
@@ -1235,14 +1231,21 @@ fn stepping_window_ms(bound_ms: u64) -> u64 {
 /// The stall rule on one reading of the engine's activity (all in
 /// [`cascadia_runner::monotonic_ms`]): `Some(evidence)` when the pipeline is
 /// stalled, where `evidence` is the time the stall is measured from (the
-/// stuck call's start, or the start of the output-less stretch); `None`
+/// stuck call's start or the last bytes it heard from another stage, or the
+/// start of the output-less stretch); `None`
 /// otherwise. A stretch without output starts at the later of the last real
 /// output and the start of the current run of steps, so time spent idle
 /// before a burst never counts.
 ///
-/// One call counts only past `in_call_ms` ([`in_call_bound_ms`]), the longest
-/// a healthy cross-stage wait takes; while a call runs longer than a step's
-/// gap the stretch-without-output rule doesn't count it either.
+/// A stage is stuck when it has been in one engine call with no bytes from
+/// another stage for `in_call_ms` ([`in_call_bound_ms`]), the longest a single
+/// reply may take: measured from the later of the call's start and
+/// [`cascadia_runner::EngineActivity::last_link_progress_ms`]. A long call that
+/// keeps hearing from the next stage (a chunked prefill gets one reply per
+/// chunk, sparse-moe syncs every 256 prompt tokens) is slow, not stuck; one
+/// whose peer went silent is caught one full bound after the last byte. While
+/// a call runs longer than a step's gap the stretch-without-output rule
+/// doesn't count it either.
 ///
 /// Only a stage of a multi-stage pipeline can stall this way: its calls wait
 /// on peers. On a single-stage server ([`cascadia_runner::EngineActivity::pipelined`]
@@ -1260,8 +1263,11 @@ fn stall_evidence(
     }
     if let Some(since) = a.busy_since_ms {
         let in_call = now.saturating_sub(since);
-        if in_call > in_call_ms {
-            return Some(since);
+        // Bytes from the next stage during the call show it is still
+        // answering; bytes from before the call say nothing about it.
+        let heard = since.max(a.last_link_progress_ms);
+        if now.saturating_sub(heard) > in_call_ms {
+            return Some(heard);
         }
         // One call longer than a step's gap is the stage working on one
         // thing (a prefill, or a wait the transport still bounds), not a run
@@ -11325,13 +11331,25 @@ mod tests {
         layout: PeerLayout,
         in_call_bound: Option<std::time::Duration>,
     ) -> (Router, Arc<std::sync::atomic::AtomicBool>) {
+        stall_app_heard(layout, in_call_bound, || None).await
+    }
+
+    /// [`stall_app_with`] whose engine hears from the next stage when `link`
+    /// says (the default hears nothing, so the transport's process-global
+    /// stamp, moved by other tests' reads, can't reach these tests).
+    async fn stall_app_heard(
+        layout: PeerLayout,
+        in_call_bound: Option<std::time::Duration>,
+        link: fn() -> Option<std::time::Instant>,
+    ) -> (Router, Arc<std::sync::atomic::AtomicBool>) {
         let stuck = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let runner = Runner::new(Box::new(StuckBuilder(Some(StuckEngine {
             stuck: stuck.clone(),
             pending: None,
             fail_after: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             seen: Arc::default(),
-        }))));
+        }))))
+        .with_link_progress(link);
         runner
             .start(layout, ShardSpec::single_stage("mock-model", "CPU"))
             .await
@@ -11464,6 +11482,64 @@ mod tests {
         let resp = app.clone().oneshot(stall_chat(false)).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(stall_health(&app).await, StatusCode::OK, "healed by a 2xx");
+    }
+
+    /// A stage in one engine call past the in-call bound that keeps hearing
+    /// from the next stage (a long chunked prefill: one reply per chunk) is
+    /// busy: a capacity 503 leaves `/health` ready. Once the next stage goes
+    /// quiet for the bound, the next capacity 503 marks it unready.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stage_that_keeps_hearing_from_the_next_stage_is_busy_until_it_goes_quiet() {
+        static HEARD: parking_lot::Mutex<Option<std::time::Instant>> =
+            parking_lot::Mutex::new(None);
+        let (app, stuck) = stall_app_heard(
+            first_of_two(),
+            Some(STALL_TEST_BOUND * IN_CALL_FACTOR),
+            || *HEARD.lock(),
+        )
+        .await;
+        stuck.store(true, Ordering::SeqCst);
+        let reader = {
+            let app = app.clone();
+            tokio::spawn(async move {
+                let resp = app.oneshot(stall_chat(true)).await.unwrap();
+                to_bytes(resp.into_body(), 1 << 20).await.unwrap()
+            })
+        };
+        // The next stage replies every bound, for twice the in-call bound.
+        let replying = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let replies = {
+            let replying = replying.clone();
+            tokio::spawn(async move {
+                while replying.load(Ordering::SeqCst) {
+                    *HEARD.lock() = Some(std::time::Instant::now());
+                    tokio::time::sleep(STALL_TEST_BOUND).await;
+                }
+            })
+        };
+        tokio::time::sleep(STALL_TEST_BOUND * (2 * IN_CALL_FACTOR)).await;
+        let hearing = app.clone().oneshot(stall_chat(false)).await.unwrap();
+        let hearing_health = stall_health(&app).await;
+
+        // The next stage goes quiet past the bound.
+        replying.store(false, Ordering::SeqCst);
+        replies.await.unwrap();
+        tokio::time::sleep(STALL_TEST_BOUND * (IN_CALL_FACTOR + 2)).await;
+        let quiet = app.clone().oneshot(stall_chat(false)).await.unwrap();
+        let quiet_health = stall_health(&app).await;
+        // Unstick before asserting, so a failure can't leave the engine
+        // blocked and the test hung.
+        stuck.store(false, Ordering::SeqCst);
+        let body = reader.await.unwrap();
+        assert_eq!(hearing.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(hearing_health, StatusCode::OK, "still hearing");
+        assert_eq!(quiet.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            quiet_health,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "quiet past the bound"
+        );
+        assert!(String::from_utf8_lossy(&body).contains("tok"));
     }
 
     /// A stage of a pipeline inside one long call (a first stage's prefill
@@ -11886,7 +11962,45 @@ mod tests {
             stepping_since_ms,
             last_output_ms,
             pipelined: true,
+            last_link_progress_ms: 0,
         }
+    }
+
+    /// A stage that is in one engine call and keeps hearing from the next
+    /// stage is slow, not stuck: the in-call bound counts from the later of
+    /// the call's start and the last bytes on a link (bound 1000 ms, in-call
+    /// 10 000 ms).
+    #[test]
+    fn link_progress_inside_a_call_keeps_it_from_counting_as_stuck() {
+        let b = 1000;
+        let heard = |a: cascadia_runner::EngineActivity, at| cascadia_runner::EngineActivity {
+            last_link_progress_ms: at,
+            ..a
+        };
+        let call = activity(Some(500), 400, 100, 400);
+        let now = 500 + 30 * b;
+        // 30 s into the call, the next stage's last reply 5 s ago: busy.
+        assert_eq!(
+            stall_evidence(&heard(call, now - 5 * b), now, b, 10 * b),
+            None
+        );
+        // Its last reply 10 s + 1 ms ago: stuck, measured from that reply.
+        assert_eq!(
+            stall_evidence(&heard(call, now - 10 * b - 1), now, b, 10 * b),
+            Some(now - 10 * b - 1)
+        );
+        // Bytes from before the call began don't extend it: the call's start
+        // is the evidence.
+        assert_eq!(
+            stall_evidence(&heard(call, 300), 500 + 10 * b + 1, b, 10 * b),
+            Some(500)
+        );
+        // A single-stage server never counts, whatever its links say.
+        let single = cascadia_runner::EngineActivity {
+            pipelined: false,
+            ..heard(call, 0)
+        };
+        assert_eq!(stall_evidence(&single, now, b, 10 * b), None);
     }
 
     /// One call on a stage counts as stuck only past the longer of
