@@ -97,10 +97,15 @@ def candidate_urls(version: str, os_name: str, dist: str | None) -> list[str]:
     ch = channel(version)
     if ch == "beta":
         dirs = [f"beta/{version}"]
-    elif ch == "nightly":
-        dirs = [f"nightly/{version}"]
-    else:
-        dirs = stable_dir_names(version)
+        return [f"{BASE}/{d}/{os_name}/{name}" for d in dirs]
+    if ch == "nightly":
+        # Intel publishes nightly archives flat under nightly/<version>/<archive>
+        # (no per-OS subdirectory); keep the per-OS path as a fallback.
+        return [
+            f"{BASE}/nightly/{version}/{name}",
+            f"{BASE}/nightly/{version}/{os_name}/{name}",
+        ]
+    dirs = stable_dir_names(version)
     return [f"{BASE}/{d}/{os_name}/{name}" for d in dirs]
 
 

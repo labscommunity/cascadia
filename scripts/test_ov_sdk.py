@@ -79,7 +79,17 @@ class Candidates(unittest.TestCase):
     def test_nightly_lives_under_nightly(self):
         self.assertEqual(
             ov_sdk.candidate_urls("2026.5.0.0.dev20260925", "linux", "ubuntu24"),
-            [f"{P}/nightly/2026.5.0.0.dev20260925/linux/openvino_genai_ubuntu24_2026.5.0.0.dev20260925_x86_64.tar.gz"],
+            [
+                f"{P}/nightly/2026.5.0.0.dev20260925/openvino_genai_ubuntu24_2026.5.0.0.dev20260925_x86_64.tar.gz",
+                f"{P}/nightly/2026.5.0.0.dev20260925/linux/openvino_genai_ubuntu24_2026.5.0.0.dev20260925_x86_64.tar.gz",
+            ],
+        )
+        self.assertEqual(
+            ov_sdk.candidate_urls("2027.0.0.0.dev20261210", "windows", None),
+            [
+                f"{P}/nightly/2027.0.0.0.dev20261210/openvino_genai_windows_2027.0.0.0.dev20261210_x86_64.zip",
+                f"{P}/nightly/2027.0.0.0.dev20261210/windows/openvino_genai_windows_2027.0.0.0.dev20261210_x86_64.zip",
+            ],
         )
 
     def test_macos(self):

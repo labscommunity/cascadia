@@ -299,17 +299,18 @@ impl Builder for OvGenaiBuilder {
         let is_vlm_layout = model_dir.join("openvino_language_model.xml").exists()
             && !model_dir.join("openvino_model.xml").exists();
         if let Some(sched) = &self.continuous_batching {
-            if is_vlm_layout {
-                return Err(EngineError::InvalidConfig(
-                    "--cb is not supported on VLM-layout exports; \
-                     ContinuousBatchingPipeline needs a plain LM export"
-                        .into(),
-                ));
-            }
             progress.push(LoadProgress::message(format!(
-                "compiling ContinuousBatchingPipeline on {} (cache {} GB, max_num_seqs {}, \
+                "{}compiling ContinuousBatchingPipeline on {} (cache {} GB, max_num_seqs {}, \
                  max_batched_tokens {})",
-                self.device, sched.cache_size_gb, sched.max_num_seqs, sched.max_num_batched_tokens,
+                if is_vlm_layout {
+                    "VLM-layout export detected; "
+                } else {
+                    ""
+                },
+                self.device,
+                sched.cache_size_gb,
+                sched.max_num_seqs,
+                sched.max_num_batched_tokens,
             )));
             let pipe = CbPipeline::new(&self.model_path, &self.device, sched, &plugin)
                 .map_err(map_ov_err)?;
@@ -2708,8 +2709,11 @@ mod tests {
         }
     }
 
+    /// VLM-layout exports (e.g. Qwen3.6 / Qwen4-35B-A3B) are accepted by `--cb`
+    /// and reach `CbPipeline::new` rather than failing config validation.
+    #[cfg(not(feature = "openvino"))]
     #[tokio::test]
-    async fn cb_rejects_vlm_layout() {
+    async fn cb_accepts_vlm_layout() {
         let dir = tempfile::tempdir().unwrap();
         for f in [
             "openvino_language_model.xml",
@@ -2721,8 +2725,11 @@ mod tests {
         let mut b = OvGenaiBuilder::new(dir.path().to_str().unwrap(), "CPU")
             .with_continuous_batching(CbSchedulerConfig::default());
         let shard = ShardSpec::single_stage("model", "CPU");
-        let err = b.load(shard).await.err().expect("must reject");
-        assert!(err.to_string().contains("VLM-layout"), "{err}");
+        let err = b.load(shard).await.err().expect("stub must error");
+        assert!(
+            matches!(err, EngineError::Backend(_)),
+            "expected stub Backend error reaching CbPipeline::new, got {err}"
+        );
     }
 
     /// Stub builds surface a Backend error from CbPipeline::new — proves the
