@@ -648,10 +648,10 @@ refusal of a request for its own fault, such as a prompt over the window; a
 progress marker or a step that fails for the server's fault does not count) for
 more than 60 s. This covers a step that hangs without failing while its
 requests hold every slot, so every new request is a capacity 503. A stage is
-stuck when it has been in one engine call with no bytes from the next stage for
-the longest a single reply may take: a long call that keeps hearing from the
-next stage (a chunked prefill gets one reply per chunk, `sparse-moe` syncs with
-it every 256 prompt tokens) is busy, however long the prompt, while one whose
+stuck when it has been in one engine call with no bytes from another stage for
+the longest a single reply may take: a long call that keeps hearing from
+another stage (a chunked prefill gets one reply per chunk, `sparse-moe` syncs
+with the next stage every 256 prompt tokens) is busy, however long the prompt, while one whose
 peer has gone silent is caught one full bound after the last bytes. The stage's
 own compute before a reply counts toward that bound too. The server
 is then ready again as soon as the engine produces real output, or once no

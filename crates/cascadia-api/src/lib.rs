@@ -508,13 +508,16 @@ pub struct Config {
     /// the request answered `408`. 30 s carries the largest allowed body
     /// (about 69 MB) at under 20 Mbit/s.
     pub media_body_timeout: std::time::Duration,
-    /// How long one engine call may run, or the engine step without real
-    /// output, with requests in flight, before a capacity 503 marks the
-    /// server unready (see [`STALL_SECS`] and [`track_pipeline_health`]).
+    /// How long the engine may step without real output, with requests in
+    /// flight, before a capacity 503 marks the server unready; it also sets
+    /// the floor of [`Config::in_call_bound`] (see [`STALL_SECS`] and
+    /// [`track_pipeline_health`]).
     /// [`STALL_SECS`] by default.
     pub stall_after: std::time::Duration,
-    /// How long one engine call on a pipeline stage may run before it counts
-    /// as stuck. `None` (the default): the longer of [`IN_CALL_FACTOR`] ×
+    /// How long one engine call on a pipeline stage may go with no bytes from
+    /// another stage, counted from its start or its last bytes (whichever is
+    /// later), before it counts as stuck. `None` (the default): the longer of
+    /// [`IN_CALL_FACTOR`] ×
     /// `stall_after` and the transport's wait for a prefill's reply
     /// ([`cascadia_runner::prefill_reply_wait`]), read at each check.
     pub in_call_bound: Option<std::time::Duration>,
@@ -1172,8 +1175,9 @@ struct CapacityRefusal;
 /// unready, when the engine keeps stepping (calls shorter than
 /// [`cascadia_runner::STEP_GAP`]) but has produced no real output (a token or
 /// a final, not a progress marker or an error) for longer than this, or when
-/// one engine call (a step, or a task's submit) has run past the in-call
-/// bound ([`in_call_bound_ms`]: at least [`IN_CALL_FACTOR`] × this). A busy
+/// one engine call (a step, or a task's submit) has had no bytes from another
+/// stage for the in-call bound ([`in_call_bound_ms`]: at least
+/// [`IN_CALL_FACTOR`] × this) since its start or its last bytes. A busy
 /// server returns from its steps with output; a wedged pipeline (a peer that
 /// stopped answering) sits in one call, or fails every step, while it holds
 /// every slot; a failed step's error also reaches its stream, which marks the
@@ -1241,7 +1245,7 @@ fn stepping_window_ms(bound_ms: u64) -> u64 {
 /// another stage for `in_call_ms` ([`in_call_bound_ms`]), the longest a single
 /// reply may take: measured from the later of the call's start and
 /// [`cascadia_runner::EngineActivity::last_link_progress_ms`]. A long call that
-/// keeps hearing from the next stage (a chunked prefill gets one reply per
+/// keeps hearing from another stage (a chunked prefill gets one reply per
 /// chunk, sparse-moe syncs every 256 prompt tokens) is slow, not stuck; one
 /// whose peer went silent is caught one full bound after the last byte. While
 /// a call runs longer than a step's gap the stretch-without-output rule
@@ -1263,7 +1267,7 @@ fn stall_evidence(
     }
     if let Some(since) = a.busy_since_ms {
         let in_call = now.saturating_sub(since);
-        // Bytes from the next stage during the call show it is still
+        // Bytes from another stage during the call show it is still
         // answering; bytes from before the call say nothing about it.
         let heard = since.max(a.last_link_progress_ms);
         if now.saturating_sub(heard) > in_call_ms {
