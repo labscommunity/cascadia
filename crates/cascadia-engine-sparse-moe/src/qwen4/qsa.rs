@@ -229,6 +229,9 @@ impl QsaLayer {
             "qsa position desync: cache has {}, got pos {pos}",
             self.state.len
         );
+        // Laps its own timer so decode and batched prefill split the step the
+        // same way; callers do not lap QSA_SDPA around it.
+        let mut timer = prof::start();
 
         let hq = w.hq;
         let hkv = w.hkv;
@@ -255,6 +258,7 @@ impl QsaLayer {
 
         self.state.append_kv(&k, v);
         self.state.push_idx_k(ik, pos, &w.idx_k_norm, w.eps, rope);
+        prof::lap(prof::QSA_SDPA, &mut timer);
 
         let q_count = pos + 1;
         let comp_g = q_count / w.idx_compress;
@@ -292,6 +296,7 @@ impl QsaLayer {
                     (g, s * inv_sqrt_id)
                 })
                 .collect();
+            prof::lap(prof::QSA_SCORE, &mut timer);
             let scored = top_groups(scored, max_groups);
 
             let tail_start = comp_g * w.idx_compress;
@@ -306,6 +311,7 @@ impl QsaLayer {
             for t in tail_start..q_count {
                 pos_list.push(t);
             }
+            prof::lap(prof::QSA_SELECT, &mut timer);
             Some(pos_list)
         } else {
             None
@@ -376,6 +382,7 @@ impl QsaLayer {
                     out_h[i] = to_bf16(a * sigmoid(gh[i]));
                 }
             });
+        prof::lap(prof::QSA_SDPA, &mut timer);
     }
 
     pub fn forward_token(&mut self, x: &[f32], pos: usize, rope: &RopeCache) -> Vec<f32> {
@@ -423,7 +430,8 @@ impl QsaLayer {
             prof::lap(prof::QSA_PROJ, &mut t);
             self.sdpa_step(&qg, &k_raw, &v, None, &ik, pos, rope, &mut attn_gated);
         }
-        prof::lap(prof::QSA_SDPA, &mut t);
+        // `sdpa_step` timed itself; restart so QSA_OUT is only o_proj.
+        t = prof::start();
 
         let mut out = vec![0.0f32; self.w.hidden_size];
         self.w.o_proj.forward_vec(&attn_gated, &mut out, true);
@@ -525,7 +533,8 @@ impl QsaLayer {
                 );
             }
         }
-        prof::lap(prof::QSA_SDPA, &mut t);
+        // `sdpa_step` timed each row itself; restart so QSA_OUT is only o_proj.
+        t = prof::start();
 
         let mut out_all = vec![0.0f32; rows * h_dim];
         self.w
