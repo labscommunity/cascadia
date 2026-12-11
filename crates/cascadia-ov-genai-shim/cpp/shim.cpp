@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -690,12 +691,14 @@ void cascadia_free_string(char* s) { std::free(s); }
 
 // ---- Continuous batching (issue #20) ---------------------------------------
 
+}  // extern "C"
+
 // Detect structural reasoning/tool tags registered as special tokens that
 // Tokenizer::decode()'s default skip_special_tokens=true would strip (e.g.
 // Qwen4 registers <think>, </think>, <tool_call>, </tool_call> as special).
 // Returns only those tags that encode to a single token and decode to empty
 // under skip_special_tokens=true, leaving all other models untouched.
-std::unordered_map<int64_t, std::string> detect_stripped_structural_tokens(
+static std::unordered_map<int64_t, std::string> detect_stripped_structural_tokens(
     ov::genai::Tokenizer& tok) {
     std::unordered_map<int64_t, std::string> out;
     static const char* const kTags[] = {
@@ -719,7 +722,7 @@ std::unordered_map<int64_t, std::string> detect_stripped_structural_tokens(
 // Decode `ids` with skip_special_tokens=true (suppressing EOS/BOS/PAD and all
 // other model control tokens), while splicing back any structural tags from
 // `preserved` (e.g. Qwen4's </think>, <tool_call>, </tool_call>).
-std::string decode_preserving_structural_tokens(
+static std::string decode_preserving_structural_tokens(
     ov::genai::Tokenizer& tok, const std::vector<int64_t>& ids,
     const std::unordered_map<int64_t, std::string>& preserved) {
     if (preserved.empty() || ids.empty()) {
@@ -758,13 +761,32 @@ struct cascadia_cb_pipeline_t {
     std::unordered_map<int64_t, std::string> preserved_special_tokens;
 };
 
+// Self-verified O(1) incremental decode for continuous batching: decodes only
+// the uncommitted tail and advances `committed_ids` once a cut point satisfies
+// `decode(A) + decode(B) == decode(A ++ B)` byte-for-byte. That invariant
+// guarantees exact equivalence across multi-byte UTF-8 boundaries and
+// SentencePiece leading-space stripping while eliminating O(N^2) re-decoding
+// on long or highly concurrent streams.
+static constexpr size_t CB_DECODE_WINDOW_TRIGGER = 32;
+static constexpr size_t CB_DECODE_LOOKBACK_TOKENS = 8;
+
+static bool ends_with_utf8_replacement(const std::string& s) {
+    return s.size() >= 3 &&
+           static_cast<unsigned char>(s[s.size() - 3]) == 0xEF &&
+           static_cast<unsigned char>(s[s.size() - 2]) == 0xBF &&
+           static_cast<unsigned char>(s[s.size() - 1]) == 0xBD;
+}
+
 struct cascadia_cb_handle_t {
     ov::genai::GenerationHandle handle;
-    // Accumulated token ids. The whole sequence is re-decoded when new tokens
-    // arrive (decoding only delta ids would split multi-byte codepoints across
-    // reads) and the FULL decode is returned; the caller owns emitted-prefix
-    // bookkeeping.
+    // Accumulated token ids. Only the uncommitted suffix `[committed_ids..]` is
+    // decoded on each step; verified prefixes are appended to `committed_text`.
+    // The FULL decode (`committed_text + tail_text`) is returned so the caller
+    // retains its monotonic-prefix invariant.
     std::vector<int64_t> acc_ids;
+    size_t committed_ids = 0;
+    size_t next_compact_tail_size = CB_DECODE_WINDOW_TRIGGER;
+    std::string committed_text;
     std::string last_decoded;
     // Latched from GenerationOutput. The terminal read can return no new
     // output at all (the last tokens were consumed by an earlier read, and an
@@ -773,6 +795,69 @@ struct cascadia_cb_handle_t {
     ov::genai::GenerationFinishReason finish_reason =
         ov::genai::GenerationFinishReason::NONE;
 };
+
+static std::string incremental_decode_cb(
+    ov::genai::Tokenizer& tok,
+    cascadia_cb_handle_t& h,
+    const std::unordered_map<int64_t, std::string>& preserved) {
+    if (h.acc_ids.empty()) {
+        return {};
+    }
+    std::vector<int64_t> tail_ids(
+        h.acc_ids.begin() + static_cast<std::ptrdiff_t>(h.committed_ids),
+        h.acc_ids.end());
+    std::string tail_text = decode_preserving_structural_tokens(tok, tail_ids, preserved);
+
+    // Try committing a verified prefix when the uncommitted tail reaches the
+    // trigger threshold. Check up to 4 adjacent cut points (max UTF-8 codepoint
+    // span) so a split multi-byte sequence on the default cut still compacts;
+    // if no cut verifies (e.g. consecutive SentencePiece leading-space tokens),
+    // defer the next attempt by CB_DECODE_WINDOW_TRIGGER tokens instead of
+    // retrying on every step.
+    if (tail_ids.size() >= h.next_compact_tail_size &&
+        tail_ids.size() > CB_DECODE_LOOKBACK_TOKENS) {
+        const size_t max_cut = tail_ids.size() - CB_DECODE_LOOKBACK_TOKENS;
+        const size_t min_cut = max_cut > 3 ? max_cut - 3 : 1;
+        bool compacted = false;
+        for (size_t cut_rel = max_cut; cut_rel >= min_cut; --cut_rel) {
+            std::vector<int64_t> prefix_ids(
+                tail_ids.begin(),
+                tail_ids.begin() + static_cast<std::ptrdiff_t>(cut_rel));
+            std::vector<int64_t> suffix_ids(
+                tail_ids.begin() + static_cast<std::ptrdiff_t>(cut_rel),
+                tail_ids.end());
+            std::string prefix_text =
+                decode_preserving_structural_tokens(tok, prefix_ids, preserved);
+            if (prefix_text.empty() || ends_with_utf8_replacement(prefix_text)) {
+                continue;
+            }
+            std::string suffix_text =
+                decode_preserving_structural_tokens(tok, suffix_ids, preserved);
+            if (!suffix_text.empty() &&
+                prefix_text.size() + suffix_text.size() == tail_text.size() &&
+                tail_text.compare(0, prefix_text.size(), prefix_text) == 0 &&
+                tail_text.compare(prefix_text.size(), suffix_text.size(), suffix_text) == 0) {
+                h.committed_text.append(prefix_text);
+                h.committed_ids += cut_rel;
+                h.next_compact_tail_size = CB_DECODE_WINDOW_TRIGGER;
+                tail_text.swap(suffix_text);
+                compacted = true;
+                break;
+            }
+        }
+        if (!compacted) {
+            h.next_compact_tail_size = tail_ids.size() + CB_DECODE_WINDOW_TRIGGER;
+        }
+    }
+
+    std::string full;
+    full.reserve(h.committed_text.size() + tail_text.size());
+    full.append(h.committed_text);
+    full.append(tail_text);
+    return full;
+}
+
+extern "C" {
 
 int32_t cascadia_cb_pipeline_create(
     const char* model_path, const char* device, uint64_t cache_size_gb,
@@ -943,8 +1028,8 @@ int32_t cascadia_cb_handle_read(
         // (e.g. Qwen4's </think>, <tool_call>, </tool_call>) while keeping
         // skip_special_tokens=true for all other special/control tokens.
         if (handle->acc_ids.size() != before) {
-            handle->last_decoded = decode_preserving_structural_tokens(
-                *pipeline->tok, handle->acc_ids, pipeline->preserved_special_tokens);
+            handle->last_decoded = incremental_decode_cb(
+                *pipeline->tok, *handle, pipeline->preserved_special_tokens);
         }
         const std::string& full = handle->last_decoded;
         if (full.size() > MAX_GENERATED_TEXT_BYTES) {
