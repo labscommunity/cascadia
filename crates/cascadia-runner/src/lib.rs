@@ -235,7 +235,10 @@ pub fn monotonic_ms_at(t: Instant) -> u64 {
 }
 
 /// What the engine has been doing, in [`monotonic_ms`]; read by the API's
-/// readiness rule. Every field is `0` / `None` before the first engine call.
+/// readiness rule. The engine-call fields are `0` / `None` before the first
+/// engine call; [`EngineActivity::pipelined`] is set at start, and
+/// [`EngineActivity::last_link_progress_ms`] follows the links, which can
+/// carry bytes before any call.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EngineActivity {
     /// When the engine call now running for a stream (a `step`, or a task's
@@ -515,9 +518,11 @@ impl Runner {
         }
     }
 
-    /// Read link progress ([`EngineActivity::last_link_progress_ms`]) from
-    /// `source` instead of the transport's process-global stamp, so a test
-    /// can drive it without other tests' reads moving it.
+    /// Test hook: swaps the link-progress source. Reads
+    /// [`EngineActivity::last_link_progress_ms`] from `source` instead of the
+    /// transport's process-global stamp, so a test can drive it without other
+    /// tests' reads moving it.
+    #[doc(hidden)]
     pub fn with_link_progress(mut self, source: fn() -> Option<Instant>) -> Self {
         self.link_progress = source;
         self
@@ -3995,10 +4000,13 @@ mod tests {
         let later = Instant::now() + Duration::from_secs(5);
         let at = monotonic_ms_at(later);
         assert!(at >= after + 5000 && at <= monotonic_ms() + 5000, "{at}");
-        let long_ago = Instant::now()
-            .checked_sub(Duration::from_secs(3600 * 24))
-            .unwrap();
-        assert_eq!(monotonic_ms_at(long_ago), 1);
+        // Further back than the clock has run (plus a second), so before its
+        // start whenever it was. An `Instant` can't predate the platform's
+        // own epoch (boot, on Windows); skip only if that is this recent.
+        let ran = Duration::from_millis(monotonic_ms()) + Duration::from_secs(1);
+        if let Some(before_start) = Instant::now().checked_sub(ran) {
+            assert_eq!(monotonic_ms_at(before_start), 1);
+        }
     }
 
     /// A stage of a pipeline reports when bytes last arrived on its links,
