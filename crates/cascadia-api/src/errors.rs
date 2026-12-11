@@ -31,10 +31,21 @@ pub fn error_body(
     param: Option<&str>,
     code: Option<&str>,
 ) -> serde_json::Value {
+    error_body_typed(error_type(status), message, param, code)
+}
+
+/// [`error_body`] with its `type` given rather than read from the status,
+/// for a route whose types are documented per error (`/v1/decisions`).
+pub fn error_body_typed(
+    kind: &str,
+    message: &str,
+    param: Option<&str>,
+    code: Option<&str>,
+) -> serde_json::Value {
     serde_json::json!({
         "error": {
             "message": message,
-            "type": error_type(status),
+            "type": kind,
             "param": param,
             "code": code,
         }
