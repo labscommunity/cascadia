@@ -644,4 +644,260 @@ mod tests {
             }
         }
     }
+
+    /// `attend_heads` with one task per (KV head, `heads_per_task` of its
+    /// query heads): the task walks the positions once, loads each K/V row
+    /// once and updates each of its heads with exactly `attend_heads`'
+    /// expressions, so every head sees the same arithmetic in the same order.
+    #[allow(clippy::too_many_arguments)]
+    fn attend_heads_grouped(
+        q: &[f32],
+        gate: &[f32],
+        k_cache: &[u16],
+        v_cache: &[u16],
+        positions: Option<&[usize]>,
+        q_count: usize,
+        hq: usize,
+        hkv: usize,
+        d: usize,
+        heads_per_task: usize,
+        out: &mut [f32],
+    ) {
+        let scale = (d as f32).sqrt().recip();
+        let groups_per_kv = hq / hkv;
+        assert_eq!(groups_per_kv % heads_per_task, 0);
+        let kv_stride = hkv * d;
+        let n = heads_per_task;
+
+        out.par_chunks_exact_mut(n * d)
+            .enumerate()
+            .for_each(|(task, out_t)| {
+                let h0 = task * n;
+                let kvh = h0 / groups_per_kv;
+                let mut m = vec![f32::NEG_INFINITY; n];
+                let mut l = vec![0.0f32; n];
+                let mut acc = vec![0.0f32; n * d];
+
+                let mut step_token = |t: usize| {
+                    let kv_base = t * kv_stride + kvh * d;
+                    let kt = &k_cache[kv_base..kv_base + d];
+                    let vt = &v_cache[kv_base..kv_base + d];
+                    for j in 0..n {
+                        let h = h0 + j;
+                        let qh = &q[h * d..(h + 1) * d];
+                        let acc = &mut acc[j * d..(j + 1) * d];
+                        let score = dot_bf16w(kt, qh) * scale;
+                        if score > m[j] {
+                            let corr = (m[j] - score).exp();
+                            l[j] = l[j] * corr + 1.0;
+                            for i in 0..d {
+                                let vf = f32::from_bits((vt[i] as u32) << 16);
+                                acc[i] = acc[i] * corr + vf;
+                            }
+                            m[j] = score;
+                        } else {
+                            let p = (score - m[j]).exp();
+                            l[j] += p;
+                            for i in 0..d {
+                                let vf = f32::from_bits((vt[i] as u32) << 16);
+                                acc[i] += p * vf;
+                            }
+                        }
+                    }
+                };
+
+                if let Some(positions) = positions {
+                    for &t in positions {
+                        step_token(t);
+                    }
+                } else {
+                    for t in 0..q_count {
+                        step_token(t);
+                    }
+                }
+
+                for j in 0..n {
+                    let h = h0 + j;
+                    let gh = &gate[h * d..(h + 1) * d];
+                    let acc = &acc[j * d..(j + 1) * d];
+                    let out_h = &mut out_t[j * d..(j + 1) * d];
+                    let inv_l = if l[j] > 0.0 { 1.0 / l[j] } else { 0.0 };
+                    for i in 0..d {
+                        let a = to_bf16(acc[i] * inv_l);
+                        out_h[i] = to_bf16(a * sigmoid(gh[i]));
+                    }
+                }
+            });
+    }
+
+    /// Deterministic generator for the attention tests.
+    struct AttnRng(u64);
+
+    impl AttnRng {
+        fn next_u32(&mut self) -> u32 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (self.0 >> 32) as u32
+        }
+
+        /// Uniform in `[-1, 1)`.
+        fn unit(&mut self) -> f32 {
+            (self.next_u32() >> 8) as f32 / 8_388_608.0 - 1.0
+        }
+
+        fn f32s(&mut self, n: usize, mag: f32) -> Vec<f32> {
+            (0..n).map(|_| self.unit() * mag).collect()
+        }
+
+        fn bf16s(&mut self, n: usize, mag: f32) -> Vec<u16> {
+            (0..n)
+                .map(|_| bf16::from_f32(self.unit() * mag).to_bits())
+                .collect()
+        }
+
+        /// A production-shaped selection over `q_count` positions: `groups`
+        /// distinct random groups of `compress`, ascending, then the tail.
+        fn selection(&mut self, q_count: usize, groups: usize, compress: usize) -> Vec<usize> {
+            let comp_g = q_count / compress;
+            assert!(comp_g > groups);
+            let mut picked = vec![false; comp_g];
+            let mut left = groups;
+            while left > 0 {
+                let g = self.next_u32() as usize % comp_g;
+                if !picked[g] {
+                    picked[g] = true;
+                    left -= 1;
+                }
+            }
+            let mut pos = Vec::with_capacity(groups * compress + compress);
+            for (g, _) in picked.iter().enumerate().filter(|(_, &p)| p) {
+                pos.extend(g * compress..(g + 1) * compress);
+            }
+            pos.extend(comp_g * compress..q_count);
+            pos
+        }
+    }
+
+    fn f32_bits(v: &[f32]) -> Vec<u32> {
+        v.iter().map(|x| x.to_bits()).collect()
+    }
+
+    #[test]
+    fn grouped_attention_heads_match_per_head_attention_bitwise() {
+        let (hq, hkv) = (16usize, 2usize);
+        let mut rng = AttnRng(0x51a5_0bad_cafe_f00d);
+        // (head_dim, history, sparse): odd short dense, production head_dim
+        // dense, and sparse past the 512-group budget with a 3-token tail.
+        for (d, q_count, sparse) in [
+            (64usize, 37usize, false),
+            (256, 300, false),
+            (256, 2_603, true),
+        ] {
+            let kv_len = q_count * hkv * d;
+            let k = rng.bf16s(kv_len, 1.0);
+            let v = rng.bf16s(kv_len, 1.0);
+            let q = rng.f32s(hq * d, 2.0);
+            let gate = rng.f32s(hq * d, 4.0);
+            let sel = sparse.then(|| rng.selection(q_count, 512, 4));
+            let mut want = vec![0.0f32; hq * d];
+            attend_heads(
+                &q,
+                &gate,
+                &k,
+                &v,
+                sel.as_deref(),
+                q_count,
+                hq,
+                hkv,
+                d,
+                &mut want,
+            );
+            for n in [2usize, 4, 8] {
+                let mut got = vec![f32::NAN; hq * d];
+                attend_heads_grouped(
+                    &q,
+                    &gate,
+                    &k,
+                    &v,
+                    sel.as_deref(),
+                    q_count,
+                    hq,
+                    hkv,
+                    d,
+                    n,
+                    &mut got,
+                );
+                assert_eq!(
+                    f32_bits(&got),
+                    f32_bits(&want),
+                    "d={d} q_count={q_count} sparse={sparse} heads_per_task={n}"
+                );
+            }
+        }
+    }
+
+    /// Per-row cost of QSA's attention step (`attend_heads`, the profiler's
+    /// `qsa_sdpa`) against the grouped-heads loop, at Qwen4's shape on random
+    /// bf16 K/V, on the production rayon pool. Each of 64 rows runs 10 layers,
+    /// each with its own fresh production-shaped selection (512 groups of 4 +
+    /// tail); the time is the median of 3 timed passes after a warm-up pass:
+    /// `cargo test --release -p cascadia-engine-sparse-moe --lib qsa_attend_heads_bench -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn qsa_attend_heads_bench() {
+        use std::time::Instant;
+        const ROWS: usize = 64;
+        const LAYERS: usize = 10;
+        let (hq, hkv, d) = (16usize, 2usize, 256usize);
+        crate::init_thread_pool();
+        let (mask, why) = crate::qwen4::moe::tests::bench_pin_mask();
+        println!(
+            "QSA_HEADS_BENCH threads={} pin_mask={} reason={why} RAYON_NUM_THREADS={}",
+            rayon::current_num_threads(),
+            mask.map_or("none".to_string(), |m| format!("{m:#x}")),
+            std::env::var("RAYON_NUM_THREADS").unwrap_or_else(|_| "unset".into()),
+        );
+        let mut rng = AttnRng(0x0b5e_55ed_d00d_1234);
+        for (hist, sparse) in [(2_048usize, false), (4_096, true), (30_000, true)] {
+            let kv_len = hist * hkv * d;
+            let k = rng.bf16s(kv_len, 1.0);
+            let v = rng.bf16s(kv_len, 1.0);
+            let calls = ROWS * LAYERS;
+            let qs: Vec<Vec<f32>> = (0..calls).map(|_| rng.f32s(hq * d, 2.0)).collect();
+            let gates: Vec<Vec<f32>> = (0..calls).map(|_| rng.f32s(hq * d, 4.0)).collect();
+            let sels: Vec<Option<Vec<usize>>> = (0..calls)
+                .map(|_| sparse.then(|| rng.selection(hist, 512, 4)))
+                .collect();
+            let mut want = vec![0.0f32; calls * hq * d];
+            let mut got = vec![0.0f32; calls * hq * d];
+            for n in [1usize, 2, 4, 8] {
+                let pass = |dst: &mut [f32]| -> f64 {
+                    let t = Instant::now();
+                    for (c, out) in dst.chunks_exact_mut(hq * d).enumerate() {
+                        let sel = sels[c].as_deref();
+                        if n == 1 {
+                            attend_heads(&qs[c], &gates[c], &k, &v, sel, hist, hq, hkv, d, out);
+                        } else {
+                            attend_heads_grouped(
+                                &qs[c], &gates[c], &k, &v, sel, hist, hq, hkv, d, n, out,
+                            );
+                        }
+                    }
+                    t.elapsed().as_secs_f64() * 1e3 / ROWS as f64
+                };
+                let dst = if n == 1 { &mut want } else { &mut got };
+                pass(dst);
+                let mut ms: Vec<f64> = (0..3).map(|_| pass(dst)).collect();
+                ms.sort_by(f64::total_cmp);
+                let equal = n == 1 || f32_bits(&got) == f32_bits(&want);
+                println!(
+                    "QSA_HEADS_BENCH hist={hist} sparse={sparse} heads_per_task={n} ms_per_row={:.3} (10 layers; min {:.3} max {:.3}) bitwise_equal={equal}",
+                    ms[1], ms[0], ms[2]
+                );
+            }
+        }
+        println!("QSA_HEADS_BENCH_DONE");
+    }
 }
