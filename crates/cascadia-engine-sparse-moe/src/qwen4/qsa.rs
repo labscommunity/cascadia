@@ -177,6 +177,27 @@ pub struct QsaLayer {
     pub state: QsaState,
 }
 
+/// Keep the `max_groups` best indexer groups and return them in ascending
+/// group order (cache-friendly KV scans). "Best" is descending score with ties
+/// broken by the lower group index (matches torch.sort stable=True). Group
+/// indices are distinct, so the comparator is a strict total order and a
+/// partial selection picks exactly the set a full stable sort would, without
+/// sorting every group.
+fn top_groups(mut scored: Vec<(usize, f32)>, max_groups: usize) -> Vec<(usize, f32)> {
+    if scored.len() > max_groups {
+        if max_groups == 0 {
+            scored.clear();
+        } else {
+            scored.select_nth_unstable_by(max_groups - 1, |a, b| {
+                b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+            });
+            scored.truncate(max_groups);
+        }
+    }
+    scored.sort_unstable_by_key(|&(g, _)| g);
+    scored
+}
+
 impl QsaLayer {
     pub fn new(w: QsaWeights) -> Self {
         let state = QsaState::new(&w);
@@ -256,7 +277,7 @@ impl QsaLayer {
             }
 
             let inv_sqrt_id = (idx_d as f32).sqrt().recip();
-            let mut scored: Vec<(usize, f32)> = (0..comp_g)
+            let scored: Vec<(usize, f32)> = (0..comp_g)
                 .into_par_iter()
                 .map(|g| {
                     let kg = &self.state.idx_k_pool[g * idx_d..(g + 1) * idx_d];
@@ -271,11 +292,7 @@ impl QsaLayer {
                     (g, s * inv_sqrt_id)
                 })
                 .collect();
-            // Descending score, stable tie-break by lower group index (matches torch.sort stable=True).
-            scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            scored.truncate(max_groups);
-            // Sort chosen group indices ascending for cache-friendly KV scans.
-            scored.sort_unstable_by_key(|&(g, _)| g);
+            let scored = top_groups(scored, max_groups);
 
             let tail_start = comp_g * w.idx_compress;
             let mut pos_list =
@@ -529,5 +546,64 @@ mod tests {
         let per_layer = QsaState::bytes_per_token(2, 256, 128, 4);
         assert_eq!(per_layer, 2048 + 64);
         assert_eq!(per_layer * 10, 21_120);
+    }
+
+    /// The selection `top_groups` replaced: full stable sort, truncate, ascending sort.
+    fn top_groups_full_sort(mut scored: Vec<(usize, f32)>, max_groups: usize) -> Vec<(usize, f32)> {
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        scored.truncate(max_groups);
+        scored.sort_unstable_by_key(|&(g, _)| g);
+        scored
+    }
+
+    #[test]
+    fn top_groups_picks_exactly_what_the_full_sort_picked() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as u32
+        };
+        let special = [0.0f32, -0.0, f32::NAN, -f32::NAN, 1.0, -1.0, f32::INFINITY];
+        // Score generators: random, heavy exact ties, signed zeros, NaN mixes.
+        let mut cases: Vec<(&str, Vec<f32>)> = Vec::new();
+        for n in [1usize, 7, 64, 65, 66, 200, 4096] {
+            cases.push(("random", (0..n).map(|_| next() as f32 / 1e6).collect()));
+            cases.push(("ties", (0..n).map(|_| (next() % 3) as f32).collect()));
+            cases.push((
+                "zeros",
+                (0..n)
+                    .map(|_| if next() % 2 == 0 { 0.0 } else { -0.0 })
+                    .collect(),
+            ));
+            cases.push((
+                "special",
+                (0..n)
+                    .map(|_| special[next() as usize % special.len()])
+                    .collect(),
+            ));
+        }
+        for (kind, scores) in &cases {
+            let n = scores.len();
+            let scored: Vec<(usize, f32)> = scores.iter().copied().enumerate().collect();
+            // Also feed the groups in a shuffled order.
+            let mut shuffled = scored.clone();
+            for i in (1..n).rev() {
+                shuffled.swap(i, next() as usize % (i + 1));
+            }
+            let mut budgets = vec![0, 1, n.saturating_sub(1), n, n + 1, n / 2, 64];
+            budgets.dedup();
+            for max_groups in budgets {
+                for input in [&scored, &shuffled] {
+                    let bits = |v: Vec<(usize, f32)>| -> Vec<(usize, u32)> {
+                        v.into_iter().map(|(g, s)| (g, s.to_bits())).collect()
+                    };
+                    let want = bits(top_groups_full_sort(input.clone(), max_groups));
+                    let got = bits(top_groups(input.clone(), max_groups));
+                    assert_eq!(got, want, "{kind}: n={n} max_groups={max_groups}");
+                }
+            }
+        }
     }
 }
