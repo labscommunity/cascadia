@@ -231,7 +231,9 @@ impl PipelineRecipe {
             PipelineKind::Draft {
                 path,
                 device: draft_device,
-            } => LlmPipeline::with_draft(model, device, path, draft_device, no_prefix_cache, plugin),
+            } => {
+                LlmPipeline::with_draft(model, device, path, draft_device, no_prefix_cache, plugin)
+            }
             PipelineKind::PromptLookup => {
                 LlmPipeline::with_prompt_lookup(model, device, no_prefix_cache, plugin)
             }
@@ -3125,6 +3127,21 @@ mod tests {
         fn count_tokens(&self, text: &str) -> Option<u32> {
             Some(if text == "hello" { 1000 } else { 1 })
         }
+        fn validate_json_schema(&self, _schema: &str) -> Result<(), OvError> {
+            Ok(())
+        }
+    }
+
+    /// The recipe `load` keeps for a plain `LLMPipeline`, for builders whose
+    /// pipe a test sets without loading.
+    fn plain_recipe() -> PipelineRecipe {
+        PipelineRecipe {
+            model_path: "no-model".into(),
+            device: "CPU".into(),
+            plugin: PluginConfig::new(),
+            kind: PipelineKind::Plain,
+            disable_prefix_caching: false,
+        }
     }
 
     /// The window set on the builder reaches the pipeline as the token limit,
@@ -3138,6 +3155,7 @@ mod tests {
                 limits: limits.clone(),
                 finish: CbFinish::Unknown,
             }));
+            b.recipe = Some(plain_recipe());
             let mut e = Box::new(b).build().unwrap();
             e.submit(task("t1", 4096)).unwrap();
             let out = e.step().unwrap();
@@ -3161,6 +3179,7 @@ mod tests {
                 limits: Arc::default(),
                 finish,
             }));
+            b.recipe = Some(plain_recipe());
             let mut e = Box::new(b).build().unwrap();
             e.submit(task("t1", 8)).unwrap();
             let out = e.step().unwrap();
@@ -6428,6 +6447,7 @@ mod tests {
             Ok(GenResult {
                 text,
                 generated_tokens: 1,
+                finish: CbFinish::Stop,
             })
         }
         fn count_tokens(&self, _text: &str) -> Option<u32> {
@@ -6459,6 +6479,7 @@ mod tests {
             prompt_lookup_ngram: 0,
             prompt_pretemplated: false,
             prompt_token_limit: 0,
+            context_window: None,
             pending: Vec::new(),
             max_tokens_default: 256,
             structured_unavailable: None,

@@ -7012,6 +7012,7 @@ mod tests {
             retry_source: None,
             retried: false,
             retry_resumed: 0,
+            grammar: None,
         };
         let c = decode_token_chunk("t0".into(), 5, "x".into(), &t);
         assert_eq!(c.prompt_tokens, Some(3));
@@ -11183,7 +11184,10 @@ mod tests {
                 .await
                 .unwrap();
         });
-        e.pending.push(verbalizer_pass("d1"));
+        e.pending.push(PendingTask {
+            task: verbalizer_pass("d1"),
+            grammar: None,
+        });
         let out = e.step_pipe_first();
         assert!(out[0].1.is_final && out[0].1.error.is_none(), "{out:?}");
         assert_span_ended(&e);
@@ -11242,9 +11246,9 @@ mod tests {
             until_fired(&f).await;
         });
         assert_quiet(&fired);
-        assert!(e.send_forward_recv_token(one_row(&e), 1, 0).is_ok());
+        assert!(e.send_forward_recv_token(one_row(&e), 1, 0, None).is_ok());
         assert_quiet(&fired);
-        assert!(e.send_forward_recv_token(one_row(&e), 1, 1).is_err());
+        assert!(e.send_forward_recv_token(one_row(&e), 1, 1, None).is_err());
         assert_quiet(&fired);
         cascadia_transport::set_activation_timeout_secs(0);
         rt.block_on(fake).unwrap();

@@ -4259,6 +4259,8 @@ mod tests {
             d_last_logit: Vec::new(),
             stats: SpecDecodeStats::default(),
             initialized: true,
+            grammar: None,
+            first_end: None,
         };
         let c = first_token_chunk(5, String::new(), &active);
         assert_eq!(c.prompt_tokens, Some(3));

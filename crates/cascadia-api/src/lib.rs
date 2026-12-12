@@ -19353,13 +19353,13 @@ level={{ effort_map[eff] }}";
 
     /// Records every submitted task and answers `{"ok":true}`, or refuses the
     /// submit with `reject` as an `InvalidConfig` error.
-    struct CaptureEngine {
+    struct SchemaCaptureEngine {
         seen: Captured,
         reject: Option<String>,
         pending: Option<(cascadia_types::TaskId, bool)>,
     }
 
-    impl cascadia_engine::Engine for CaptureEngine {
+    impl cascadia_engine::Engine for SchemaCaptureEngine {
         fn warmup(&mut self) {}
         fn submit(&mut self, task: GenerationTask) -> cascadia_engine::EngineResult<()> {
             if let Some(msg) = &self.reject {
@@ -19386,10 +19386,10 @@ level={{ effort_map[eff] }}";
         }
     }
 
-    struct CaptureBuilder(CaptureEngine);
+    struct SchemaCaptureBuilder(SchemaCaptureEngine);
 
     #[::async_trait::async_trait]
-    impl cascadia_engine::Builder for CaptureBuilder {
+    impl cascadia_engine::Builder for SchemaCaptureBuilder {
         async fn connect(&mut self, _peers: PeerLayout) -> cascadia_engine::EngineResult<()> {
             Ok(())
         }
@@ -19412,7 +19412,7 @@ level={{ effort_map[eff] }}";
         reject: Option<String>,
     ) -> (Router, Captured) {
         let seen: Captured = Arc::default();
-        let runner = Runner::new(Box::new(CaptureBuilder(CaptureEngine {
+        let runner = Runner::new(Box::new(SchemaCaptureBuilder(SchemaCaptureEngine {
             seen: seen.clone(),
             reject,
             pending: None,

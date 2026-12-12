@@ -5668,6 +5668,7 @@ mod tests {
             started: std::time::Instant::now(),
             t_alpha_compute: std::time::Duration::ZERO,
             t_wire: std::time::Duration::ZERO,
+            grammar: None,
         };
         let c = decode_token_chunk("t1".into(), 5, String::new(), &t);
         assert_eq!(c.prompt_tokens, Some(3));

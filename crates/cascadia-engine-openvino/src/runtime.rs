@@ -2915,6 +2915,7 @@ async fn probe_wait_reply(
     downstream: &Arc<tokio::sync::Mutex<ActivationClient>>,
     awaiting: u32,
     budget: std::time::Duration,
+    owed: &OwedAcks,
     link: &mut MaskLink,
 ) -> Result<i32, TokenWaitFailure> {
     let mut stale_ack = false;
@@ -2923,6 +2924,7 @@ async fn probe_wait_reply(
         awaiting,
         budget,
         ReplyWait::Probe,
+        owed,
         &mut stale_ack,
     )
     .await;
@@ -2948,12 +2950,13 @@ async fn probe_exchange(
     position: Option<i64>,
     width: usize,
     budget: std::time::Duration,
+    owed: &OwedAcks,
     link: &mut MaskLink,
 ) -> EngineResult<()> {
     send_probe_frames(downstream, seq, position, width)
         .await
         .map_err(|e| EngineError::Backend(e.to_string()))?;
-    let reply = probe_wait_reply(downstream, seq, budget, link).await;
+    let reply = probe_wait_reply(downstream, seq, budget, owed, link).await;
     link.probe_verdict(std::time::Instant::now(), reply)
 }
 
@@ -2962,8 +2965,14 @@ async fn probe_exchange(
 /// late answer) clears the latch; a late mask miss proves nothing. Any one
 /// settles an owed reply ([`MaskLink::reply_owed`]). Stops at the first
 /// frame that isn't a token reply or a control ack.
+///
+/// `owed`: the control acks the link still owes. A late one drained here is
+/// taken off the queue, so the next exchange's own ack isn't skipped in its
+/// place; an ack nobody owes is skipped quietly (the drain fails nothing). A
+/// drained token reply clears the queue: the downstream answers in order.
 async fn drain_late_replies(
     downstream: &Arc<tokio::sync::Mutex<ActivationClient>>,
+    owed: &OwedAcks,
     link: &mut MaskLink,
 ) {
     let mut guard = downstream.lock().await;
@@ -2973,11 +2982,13 @@ async fn drain_late_replies(
             return;
         };
         if frame.dtype == WireDType::I8 {
+            let _ = skip_late_control_ack(&frame, owed, "drain");
             continue;
         }
         match decode_token_reply(&frame) {
             Ok((token, seq, acked)) => {
                 debug!(seq, acked, token, "late token reply drained");
+                clear_owed_acks(owed);
                 link.reply_owed = false;
                 if acked && token != MASK_MISS_TOKEN {
                     link.on_acked();
@@ -3000,11 +3011,12 @@ async fn drain_late_replies(
 fn latched_refusal(
     handle: &tokio::runtime::Handle,
     downstream: Option<&Arc<tokio::sync::Mutex<ActivationClient>>>,
+    owed: &OwedAcks,
     link: &mut MaskLink,
 ) -> Option<EngineError> {
     if link.latched_at.is_some() || link.reply_owed {
         if let Some(downstream) = downstream {
-            crate::dist_spec::run_async_pub(handle, drain_late_replies(downstream, link));
+            crate::dist_spec::run_async_pub(handle, drain_late_replies(downstream, owed, link));
         }
     }
     link.refusal(std::time::Instant::now())
@@ -3324,7 +3336,7 @@ async fn recv_token_reply(
     } else {
         ReplyWait::Plain
     };
-    recv_reply_of(downstream, awaiting_seq, budget, kind, stale_ack).await
+    recv_reply_of(downstream, awaiting_seq, budget, kind, owed, stale_ack).await
 }
 
 /// What a token wait is waiting for.
@@ -3348,6 +3360,7 @@ async fn recv_reply_of(
     awaiting_seq: u32,
     budget: std::time::Duration,
     kind: ReplyWait,
+    owed: &OwedAcks,
     stale_ack: &mut bool,
 ) -> Result<i32, TokenWaitFailure> {
     let masked = kind != ReplyWait::Plain;
@@ -4532,6 +4545,7 @@ impl OvRuntimeEngine {
                 pos,
                 self.hidden_size,
                 budget,
+                &self.control_acks_owed,
                 &mut self.mask_link,
             ),
         );
@@ -4911,6 +4925,7 @@ impl OvRuntimeEngine {
                 if let Some(refused) = latched_refusal(
                     &self.runtime_handle,
                     self.downstream.as_ref(),
+                    &self.control_acks_owed,
                     &mut self.mask_link,
                 ) {
                     let id = task.task_id.clone();
@@ -6891,7 +6906,7 @@ impl RelayStage for OvRuntimeEngine {
         if let Some(down) = self.downstream.clone() {
             crate::dist_spec::run_async_pub(
                 &self.runtime_handle,
-                drain_late_replies(&down, &mut self.mask_link),
+                drain_late_replies(&down, &self.control_acks_owed, &mut self.mask_link),
             );
         }
         self.mask_link.reply_owed
@@ -6916,7 +6931,13 @@ impl RelayStage for OvRuntimeEngine {
         let handle = self.runtime_handle.clone();
         crate::dist_spec::run_async_pub(
             &handle,
-            probe_wait_reply(&downstream, awaiting, budget, &mut self.mask_link),
+            probe_wait_reply(
+                &downstream,
+                awaiting,
+                budget,
+                &self.control_acks_owed,
+                &mut self.mask_link,
+            ),
         )
     }
 }
@@ -7086,6 +7107,7 @@ impl Engine for OvRuntimeEngine {
             if let Some(refused) = latched_refusal(
                 &self.runtime_handle,
                 self.downstream.as_ref(),
+                &self.control_acks_owed,
                 &mut self.mask_link,
             ) {
                 return Err(refused);
@@ -9202,6 +9224,7 @@ mod tests {
             last_token: 5,
             started: std::time::Instant::now(),
             t_prefill: std::time::Duration::ZERO,
+            grammar: None,
         };
         let c = packed_token_chunk("t".into(), 5, String::new(), &t);
         assert_eq!(c.prompt_tokens, Some(3));
@@ -9541,7 +9564,14 @@ mod tests {
             .unwrap();
         let downstream = Arc::new(tokio::sync::Mutex::new(client));
         let mut link = MaskLink::default();
-        let reply = probe_wait_reply(&downstream, 5, decode_budget(), &mut link).await;
+        let reply = probe_wait_reply(
+            &downstream,
+            5,
+            decode_budget(),
+            &OwedAcks::default(),
+            &mut link,
+        )
+        .await;
         let now = std::time::Instant::now();
         let err = link.probe_verdict(now, reply).unwrap_err();
         assert!(err.to_string().contains(STAGE_STEP_FAILED_MESSAGE), "{err}");
@@ -10156,6 +10186,33 @@ mod tests {
         (client, server)
     }
 
+    /// [`recv_control_ack`] on a link that owes nothing: the ack (or why none
+    /// came) and what the wait saw on the way.
+    #[cfg(feature = "kv_coord")]
+    async fn read_control_ack(
+        g: &mut ActivationClient,
+        budget: Duration,
+        what: &str,
+    ) -> (EngineResult<WireTensor>, AckWaitSeen) {
+        let mut seen = AckWaitSeen::default();
+        let deadline_at = std::time::Instant::now() + budget;
+        let owed = OwedAcks::default();
+        let ack = recv_control_ack(g, deadline_at, budget, &owed, 0, what, "test", &mut seen).await;
+        (ack, seen)
+    }
+
+    /// Send `ABORT` downstream and read its ack through [`read_control_ack`].
+    #[cfg(feature = "kv_coord")]
+    async fn send_abort_frame(
+        downstream: &Arc<tokio::sync::Mutex<ActivationClient>>,
+        budget: Duration,
+    ) -> Result<(EngineResult<WireTensor>, AckWaitSeen), cascadia_transport::TransportError> {
+        let t = WireTensor::new(WireDType::I8, [1, 1, 1], vec![OPCODE_ABORT]);
+        let mut g = downstream.lock().await;
+        g.send(&t).await?;
+        Ok(read_control_ack(&mut g, budget, "ABORT").await)
+    }
+
     #[tokio::test]
     async fn recv_token_discards_stale_then_returns_correct() {
         let (client, mut server) = loopback().await;
@@ -10236,6 +10293,7 @@ mod tests {
             Duration::from_millis(50),
             Duration::from_millis(50),
             &owed,
+            &mut AckWaitSeen::default(),
         )
         .await
         .unwrap_err();
@@ -10246,16 +10304,23 @@ mod tests {
             "the timed-out RESTORE ack is owed"
         );
         release.send(()).unwrap();
-        abort_exchange(&downstream, Duration::from_secs(5), &owed)
-            .await
-            .unwrap();
+        abort_exchange(
+            &downstream,
+            Duration::from_secs(5),
+            &owed,
+            &mut AckWaitSeen::default(),
+        )
+        .await
+        .unwrap();
         assert!(
             owed_now(&owed).is_empty(),
             "the ABORT wait skipped the late RESTORE ack"
         );
 
         let hid = WireTensor::new(WireDType::F16, [1, 1, 2], vec![1, 2, 3, 4]);
-        send_hidden_frames(&downstream, 3, None, hid).await.unwrap();
+        send_hidden_frames(&downstream, 3, None, None, hid)
+            .await
+            .unwrap();
         let tok = recv_token_seq_checked(&downstream, 3, true, &owed)
             .await
             .map_err(TokenWaitFailure::into_error)
@@ -10281,13 +10346,19 @@ mod tests {
             &restore_frame(7),
             Duration::from_millis(50),
             Duration::from_millis(50),
-            &owed
+            &owed,
+            &mut AckWaitSeen::default()
         )
         .await
         .is_err());
-        abort_exchange(&downstream, Duration::from_millis(50), &owed)
-            .await
-            .unwrap();
+        abort_exchange(
+            &downstream,
+            Duration::from_millis(50),
+            &owed,
+            &mut AckWaitSeen::default(),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             owed_now(&owed),
             [OPCODE_RESTORE_ACK, OPCODE_ABORT_ACK],
@@ -10296,7 +10367,9 @@ mod tests {
         release.send(()).unwrap();
 
         let hid = WireTensor::new(WireDType::F16, [1, 1, 2], vec![1, 2, 3, 4]);
-        send_hidden_frames(&downstream, 3, None, hid).await.unwrap();
+        send_hidden_frames(&downstream, 3, None, None, hid)
+            .await
+            .unwrap();
         let tok = recv_token_seq_checked(&downstream, 3, true, &owed)
             .await
             .map_err(TokenWaitFailure::into_error)
@@ -10347,9 +10420,15 @@ mod tests {
         });
 
         let capture = WireTensor::new(WireDType::I8, [1, 1, 1], vec![OPCODE_CAPTURE]);
-        let err = capture_exchange(&downstream, &capture, Duration::from_millis(50), &owed)
-            .await
-            .unwrap_err();
+        let err = capture_exchange(
+            &downstream,
+            &capture,
+            Duration::from_millis(50),
+            &owed,
+            &mut AckWaitSeen::default(),
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("CAPTURE ack timed out"), "{err}");
         assert_eq!(owed_now(&owed), [OPCODE_CAPTURE_ACK]);
         release.send(()).unwrap();
@@ -10360,6 +10439,7 @@ mod tests {
             Duration::from_secs(5),
             Duration::from_secs(5),
             &owed,
+            &mut AckWaitSeen::default(),
         )
         .await
         .unwrap();
@@ -10393,6 +10473,7 @@ mod tests {
             Duration::from_secs(5),
             Duration::from_secs(5),
             &owed,
+            &mut AckWaitSeen::default(),
         )
         .await
         .unwrap();
@@ -10423,17 +10504,30 @@ mod tests {
         });
 
         let capture = WireTensor::new(WireDType::I8, [1, 1, 1], vec![OPCODE_CAPTURE]);
-        capture_exchange(&downstream, &capture, Duration::from_millis(50), &owed)
-            .await
-            .unwrap_err();
+        capture_exchange(
+            &downstream,
+            &capture,
+            Duration::from_millis(50),
+            &owed,
+            &mut AckWaitSeen::default(),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(owed_now(&owed), [OPCODE_CAPTURE_ACK]);
         release.send(()).unwrap();
 
         let budget = Duration::from_secs(5);
         let started = std::time::Instant::now();
-        let ok = restore_exchange(&downstream, &restore_frame(9), budget, budget, &owed)
-            .await
-            .unwrap();
+        let ok = restore_exchange(
+            &downstream,
+            &restore_frame(9),
+            budget,
+            budget,
+            &owed,
+            &mut AckWaitSeen::default(),
+        )
+        .await
+        .unwrap();
         assert!(ok, "the RESTORE must read its own verdict");
         assert!(
             started.elapsed() < budget / 2,
@@ -10474,14 +10568,20 @@ mod tests {
         });
 
         let capture = WireTensor::new(WireDType::I8, [1, 1, 1], vec![OPCODE_CAPTURE]);
-        capture_exchange(&downstream, &capture, Duration::from_millis(50), &owed)
-            .await
-            .unwrap_err();
+        capture_exchange(
+            &downstream,
+            &capture,
+            Duration::from_millis(50),
+            &owed,
+            &mut AckWaitSeen::default(),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(owed_now(&owed), [OPCODE_CAPTURE_ACK]);
 
         for seq in 1..=2 {
             let hid = WireTensor::new(WireDType::F16, [1, 1, 2], vec![1, 2, 3, 4]);
-            send_hidden_frames(&downstream, seq, None, hid)
+            send_hidden_frames(&downstream, seq, None, None, hid)
                 .await
                 .unwrap();
             let tok = recv_token_seq_checked(&downstream, seq, false, &owed)
@@ -10489,9 +10589,15 @@ mod tests {
                 .map_err(TokenWaitFailure::into_error)
                 .unwrap();
             assert_eq!(tok, 42);
-            capture_exchange(&downstream, &capture, Duration::from_secs(2), &owed)
-                .await
-                .expect("the CAPTURE must read its own ack");
+            capture_exchange(
+                &downstream,
+                &capture,
+                Duration::from_secs(2),
+                &owed,
+                &mut AckWaitSeen::default(),
+            )
+            .await
+            .expect("the CAPTURE must read its own ack");
             assert!(owed_now(&owed).is_empty());
         }
         let _ = done.send(());
@@ -10525,6 +10631,7 @@ mod tests {
             Duration::from_secs(5),
             Duration::from_secs(5),
             &owed,
+            &mut AckWaitSeen::default(),
         )
         .await
         .unwrap();
@@ -10557,13 +10664,20 @@ mod tests {
             tail.send(&encode_token_with_seq(42, seq)).await.unwrap();
         });
 
-        abort_exchange(&downstream, Duration::from_secs(5), &owed)
-            .await
-            .unwrap();
+        abort_exchange(
+            &downstream,
+            Duration::from_secs(5),
+            &owed,
+            &mut AckWaitSeen::default(),
+        )
+        .await
+        .unwrap();
         assert_eq!(owed_now(&owed), [OPCODE_ABORT_ACK]);
 
         let hid = WireTensor::new(WireDType::F16, [1, 1, 2], vec![1, 2, 3, 4]);
-        send_hidden_frames(&downstream, 3, None, hid).await.unwrap();
+        send_hidden_frames(&downstream, 3, None, None, hid)
+            .await
+            .unwrap();
         let tok = recv_token_seq_checked(&downstream, 3, true, &owed)
             .await
             .map_err(TokenWaitFailure::into_error)
@@ -10958,7 +11072,16 @@ mod tests {
 
         let mut streak = 0;
         for _ in 0..n + 2 {
-            let reply = wait_token_reply(&down, 1, budget, true, &mut streak, &mut link).await;
+            let reply = wait_token_reply(
+                &down,
+                1,
+                budget,
+                true,
+                &OwedAcks::default(),
+                &mut streak,
+                &mut link,
+            )
+            .await;
             assert!(
                 matches!(reply, Err(TokenWaitFailure::TimedOut(_))),
                 "{reply:?}"
@@ -10972,8 +11095,26 @@ mod tests {
         // Masked steps between plain timeouts neither count nor reset the streak.
         let mut streak = 0;
         for _ in 0..n {
-            let _ = wait_token_reply(&down, 1, budget, true, &mut streak, &mut link).await;
-            let reply = wait_token_reply(&down, 1, budget, false, &mut streak, &mut link).await;
+            let _ = wait_token_reply(
+                &down,
+                1,
+                budget,
+                true,
+                &OwedAcks::default(),
+                &mut streak,
+                &mut link,
+            )
+            .await;
+            let reply = wait_token_reply(
+                &down,
+                1,
+                budget,
+                false,
+                &OwedAcks::default(),
+                &mut streak,
+                &mut link,
+            )
+            .await;
             assert!(
                 matches!(reply, Err(TokenWaitFailure::TimedOut(_))),
                 "{reply:?}"
@@ -11011,8 +11152,16 @@ mod tests {
             let mut streak = 0;
             for _ in 0..n - 1 {
                 seq += 1;
-                let reply =
-                    wait_token_reply(&down, seq, budget, false, &mut streak, &mut link).await;
+                let reply = wait_token_reply(
+                    &down,
+                    seq,
+                    budget,
+                    false,
+                    &OwedAcks::default(),
+                    &mut streak,
+                    &mut link,
+                )
+                .await;
                 assert!(
                     matches!(reply, Err(TokenWaitFailure::TimedOut(_))),
                     "{reply:?}"
@@ -11025,7 +11174,16 @@ mod tests {
                 .send(&encode_token_reply(token, seq, acked))
                 .await
                 .unwrap();
-            let reply = wait_token_reply(&down, seq, budget, true, &mut streak, &mut link).await;
+            let reply = wait_token_reply(
+                &down,
+                seq,
+                budget,
+                true,
+                &OwedAcks::default(),
+                &mut streak,
+                &mut link,
+            )
+            .await;
             assert!(
                 !matches!(reply, Err(TokenWaitFailure::TimedOut(_))),
                 "{what}: {reply:?}"
@@ -11036,10 +11194,28 @@ mod tests {
         let mut streak = 0;
         for _ in 0..n - 1 {
             seq += 1;
-            let _ = wait_token_reply(&down, seq, budget, false, &mut streak, &mut link).await;
+            let _ = wait_token_reply(
+                &down,
+                seq,
+                budget,
+                false,
+                &OwedAcks::default(),
+                &mut streak,
+                &mut link,
+            )
+            .await;
         }
         seq += 1;
-        let reply = wait_token_reply(&down, seq, budget, true, &mut streak, &mut link).await;
+        let reply = wait_token_reply(
+            &down,
+            seq,
+            budget,
+            true,
+            &OwedAcks::default(),
+            &mut streak,
+            &mut link,
+        )
+        .await;
         assert!(
             matches!(reply, Err(TokenWaitFailure::TimedOut(_))),
             "{reply:?}"
@@ -11542,10 +11718,17 @@ mod tests {
         });
         let budget = Duration::from_secs(5);
 
-        let ok =
-            timed_restore_exchange(&downstream, &restore_frame(7), budget, budget, &owed, &rate)
-                .await
-                .unwrap();
+        let ok = timed_restore_exchange(
+            &downstream,
+            &restore_frame(7),
+            budget,
+            budget,
+            &owed,
+            &rate,
+            &mut AckWaitSeen::default(),
+        )
+        .await
+        .unwrap();
         assert!(ok);
         assert_eq!(
             lock_link_rate(&rate),
@@ -11554,9 +11737,17 @@ mod tests {
         );
 
         let frame = carried_restore_frame(7, LINK_RATE_MIN_FRAME_BYTES);
-        let ok = timed_restore_exchange(&downstream, &frame, budget, budget, &owed, &rate)
-            .await
-            .unwrap();
+        let ok = timed_restore_exchange(
+            &downstream,
+            &frame,
+            budget,
+            budget,
+            &owed,
+            &rate,
+            &mut AckWaitSeen::default(),
+        )
+        .await
+        .unwrap();
         assert!(ok);
         assert!(lock_link_rate(&rate).expect("a carried RESTORE records a rate") > 0.0);
 
@@ -11565,10 +11756,17 @@ mod tests {
         let timeout_rate = LinkRate::default();
         let short = Duration::from_millis(50);
         let t0 = std::time::Instant::now();
-        let err =
-            timed_restore_exchange(&downstream, &frame, short, short / 10, &owed, &timeout_rate)
-                .await
-                .unwrap_err();
+        let err = timed_restore_exchange(
+            &downstream,
+            &frame,
+            short,
+            short / 10,
+            &owed,
+            &timeout_rate,
+            &mut AckWaitSeen::default(),
+        )
+        .await
+        .unwrap_err();
         let outer = t0.elapsed();
         assert!(err.to_string().contains("RESTORE ack timed out"), "{err}");
         assert!(
@@ -11606,9 +11804,17 @@ mod tests {
 
         let frame = carried_restore_frame(7, 4 << 20);
         let base = Duration::from_secs(60);
-        let ok = timed_restore_exchange(&downstream, &frame, floor, base, &owed, &rate)
-            .await
-            .unwrap();
+        let ok = timed_restore_exchange(
+            &downstream,
+            &frame,
+            floor,
+            base,
+            &owed,
+            &rate,
+            &mut AckWaitSeen::default(),
+        )
+        .await
+        .unwrap();
         assert!(ok);
         assert!(owed_now(&owed).is_empty());
         tail.await.unwrap();
@@ -11635,9 +11841,16 @@ mod tests {
 
         let frame = carried_restore_frame(7, 32 << 20);
         let floor = Duration::from_secs(5);
-        let ok = restore_exchange(&downstream, &frame, budget, floor, &owed)
-            .await
-            .unwrap();
+        let ok = restore_exchange(
+            &downstream,
+            &frame,
+            budget,
+            floor,
+            &owed,
+            &mut AckWaitSeen::default(),
+        )
+        .await
+        .unwrap();
         assert!(ok);
         assert!(owed_now(&owed).is_empty());
         tail.await.unwrap();
@@ -13043,7 +13256,15 @@ mod tests {
             .await
             .unwrap();
         let mut link = MaskLink::default();
-        let reply = recv_token_reply(&downstream, 7, decode_budget(), true, &mut false).await;
+        let reply = recv_token_reply(
+            &downstream,
+            7,
+            decode_budget(),
+            true,
+            &OwedAcks::default(),
+            &mut false,
+        )
+        .await;
         assert_eq!(
             link.verdict(std::time::Instant::now(), reply).unwrap(),
             token
@@ -13089,7 +13310,15 @@ mod tests {
             let (client, mut server) = loopback().await;
             server.send(&reply).await.unwrap();
             let downstream = Arc::new(tokio::sync::Mutex::new(client));
-            let got = recv_token_reply(&downstream, 5, decode_budget(), true, &mut false).await;
+            let got = recv_token_reply(
+                &downstream,
+                5,
+                decode_budget(),
+                true,
+                &OwedAcks::default(),
+                &mut false,
+            )
+            .await;
             assert!(matches!(got, Err(TokenWaitFailure::NoAck(_))), "{got:?}");
             let now = std::time::Instant::now();
             let mut link = MaskLink {
@@ -13116,7 +13345,15 @@ mod tests {
         let _knob = crate::timeout_knob_lock();
         cascadia_transport::set_activation_timeout_secs(1);
         let downstream = Arc::new(tokio::sync::Mutex::new(client));
-        let got = recv_token_reply(&downstream, 5, decode_budget(), true, &mut false).await;
+        let got = recv_token_reply(
+            &downstream,
+            5,
+            decode_budget(),
+            true,
+            &OwedAcks::default(),
+            &mut false,
+        )
+        .await;
         cascadia_transport::set_activation_timeout_secs(0);
         assert!(matches!(got, Err(TokenWaitFailure::TimedOut(_))), "{got:?}");
         let mut link = MaskLink::default();
@@ -13135,7 +13372,15 @@ mod tests {
             .await
             .unwrap();
         let downstream = Arc::new(tokio::sync::Mutex::new(client));
-        let got = recv_token_reply(&downstream, 5, decode_budget(), true, &mut false).await;
+        let got = recv_token_reply(
+            &downstream,
+            5,
+            decode_budget(),
+            true,
+            &OwedAcks::default(),
+            &mut false,
+        )
+        .await;
         assert!(
             matches!(got, Err(TokenWaitFailure::AckedNack(_))),
             "{got:?}"
@@ -13151,7 +13396,15 @@ mod tests {
         let (client, mut server) = loopback().await;
         server.send(&encode_token_reply(3, 6, true)).await.unwrap();
         let downstream = Arc::new(tokio::sync::Mutex::new(client));
-        let got = recv_token_reply(&downstream, 6, decode_budget(), false, &mut false).await;
+        let got = recv_token_reply(
+            &downstream,
+            6,
+            decode_budget(),
+            false,
+            &OwedAcks::default(),
+            &mut false,
+        )
+        .await;
         assert!(matches!(got, Err(TokenWaitFailure::Other(_))), "{got:?}");
     }
 
@@ -13214,7 +13467,16 @@ mod tests {
             .unwrap();
         let budget = token_wait_budget(cascadia_transport::recv_timeout(), false, masked, mid_spec);
         let mut streak = 0;
-        let reply = wait_token_reply(mid_down, seq_down, budget, masked, &mut streak, link).await;
+        let reply = wait_token_reply(
+            mid_down,
+            seq_down,
+            budget,
+            masked,
+            &OwedAcks::default(),
+            &mut streak,
+            link,
+        )
+        .await;
         if masked && proves_masking(&reply) {
             link.on_acked();
         }
@@ -13240,6 +13502,7 @@ mod tests {
     // The timeout knob is process-global: hold its lock for the whole wait.
     #[allow(clippy::await_holding_lock)]
     async fn a_middle_relays_the_mask_and_the_acknowledgement() {
+        let owed_none = OwedAcks::default();
         let words = ok_enum_words();
         let w = test_factory().mask_width();
         let (head_c, mid_s) = loopback().await;
@@ -13280,6 +13543,7 @@ mod tests {
                     1,
                     head_budget,
                     true,
+                    &owed_none,
                     &mut head_streak,
                     &mut head_link
                 )
@@ -13327,6 +13591,7 @@ mod tests {
             2,
             decode_budget(),
             false,
+            &OwedAcks::default(),
             &mut head_streak,
             &mut head_link,
         )
@@ -13362,6 +13627,7 @@ mod tests {
             3,
             budget,
             true,
+            &OwedAcks::default(),
             &mut head_streak,
             &mut head_link,
         )
@@ -13383,6 +13649,7 @@ mod tests {
     // The timeout knob is process-global: hold its lock for the whole wait.
     #[allow(clippy::await_holding_lock)]
     async fn a_stall_on_a_proven_link_is_the_timeout_not_an_upgrade() {
+        let owed_none = OwedAcks::default();
         let words = ok_enum_words();
         let w = test_factory().mask_width();
         let logits = rows(&[bad_then(w, b'"')]);
@@ -13400,6 +13667,7 @@ mod tests {
                 &words,
                 f16_hidden(1),
                 decode_budget(),
+                &owed_none,
                 &mut streak,
                 &mut link,
             ),
@@ -13419,6 +13687,7 @@ mod tests {
                     &words,
                     f16_hidden(2),
                     decode_budget(),
+                    &owed_none,
                     &mut streak,
                     &mut link,
                 ),
@@ -13439,7 +13708,7 @@ mod tests {
         // Its reply is owed: a JSON request is refused at once (retryable,
         // no upgrade text, no latch) instead of waiting out the masked budget
         // again on a hung stage.
-        drain_late_replies(&downstream, &mut link).await;
+        drain_late_replies(&downstream, &OwedAcks::default(), &mut link).await;
         let now = std::time::Instant::now();
         let refused = link
             .refusal(now)
@@ -13456,7 +13725,7 @@ mod tests {
             .await
             .unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
-        drain_late_replies(&downstream, &mut link).await;
+        drain_late_replies(&downstream, &OwedAcks::default(), &mut link).await;
         assert!(
             link.refusal(std::time::Instant::now()).is_none(),
             "the late reply arrived: admitted again"
@@ -13469,6 +13738,7 @@ mod tests {
                 &words,
                 f16_hidden(3),
                 decode_budget(),
+                &owed_none,
                 &mut streak,
                 &mut link,
             ),
@@ -13494,6 +13764,7 @@ mod tests {
     #[cfg(feature = "kv_coord")]
     #[allow(clippy::await_holding_lock)]
     async fn a_control_ack_settles_an_owed_reply(middle: bool) {
+        let owed_none = OwedAcks::default();
         let words = ok_enum_words();
         let w = test_factory().mask_width();
         let logits = rows(&[bad_then(w, b'"')]);
@@ -13512,6 +13783,7 @@ mod tests {
                     &words,
                     f16_hidden(1),
                     decode_budget(),
+                    &owed_none,
                     &mut streak,
                     &mut head_link,
                 ),
@@ -13528,6 +13800,7 @@ mod tests {
                     &words,
                     f16_hidden(1),
                     decode_budget(),
+                    &owed_none,
                     &mut streak,
                     &mut above,
                 ),
@@ -13556,6 +13829,7 @@ mod tests {
                         &words,
                         f16_hidden(2),
                         Duration::from_secs(4),
+                        &owed_none,
                         &mut streak,
                         &mut head_link,
                     ),
@@ -13572,6 +13846,7 @@ mod tests {
                         &words,
                         f16_hidden(2),
                         decode_budget(),
+                        &owed_none,
                         &mut streak,
                         &mut above,
                     ),
@@ -13605,11 +13880,12 @@ mod tests {
             .await
             .unwrap();
         }
-        let read = {
+        let (ack, seen) = {
             let mut g = mid_down.lock().await;
-            recv_control_ack(&mut g, Duration::from_secs(5), "ABORT").await
+            read_control_ack(&mut g, Duration::from_secs(5), "ABORT").await
         };
-        let ack = settle_control_ack(&mut above, read).unwrap();
+        settle_control_ack(&mut above, seen);
+        let ack = ack.unwrap();
         assert_eq!(ack.data, vec![OPCODE_ABORT_ACK]);
         assert!(
             above.refusal(std::time::Instant::now()).is_none(),
@@ -13626,6 +13902,7 @@ mod tests {
                     &words,
                     f16_hidden(3),
                     decode_budget(),
+                    &owed_none,
                     &mut streak,
                     &mut head_link,
                 ),
@@ -13642,6 +13919,7 @@ mod tests {
                     &words,
                     f16_hidden(3),
                     decode_budget(),
+                    &owed_none,
                     &mut streak,
                     &mut above,
                 ),
@@ -13674,6 +13952,7 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn a_stall_below_a_proven_middle_is_not_an_upgrade() {
+        let owed_none = OwedAcks::default();
         let words = ok_enum_words();
         let w = test_factory().mask_width();
         let logits = rows(&[bad_then(w, b'"')]);
@@ -13689,6 +13968,7 @@ mod tests {
                 &words,
                 f16_hidden(1),
                 decode_budget(),
+                &owed_none,
                 &mut streak,
                 &mut head_link,
             ),
@@ -13708,6 +13988,7 @@ mod tests {
                     &words,
                     f16_hidden(2),
                     Duration::from_secs(4),
+                    &owed_none,
                     &mut streak,
                     &mut head_link,
                 ),
@@ -13746,6 +14027,7 @@ mod tests {
                     &words,
                     f16_hidden(3),
                     Duration::from_secs(4),
+                    &owed_none,
                     &mut streak,
                     &mut head_link,
                 ),
@@ -13788,6 +14070,7 @@ mod tests {
                 &words,
                 f16_hidden(4),
                 decode_budget(),
+                &owed_none,
                 &mut streak,
                 &mut head_link,
             ),
@@ -13803,6 +14086,7 @@ mod tests {
     /// read — never taken as the ack — and the plain step after it gets its
     /// own token, not the previous step's. The skipped acknowledged reply
     /// proves the tail masks.
+    #[cfg(feature = "kv_coord")]
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn a_late_masked_reply_before_a_restore_does_not_shift_the_link() {
@@ -13821,7 +14105,15 @@ mod tests {
         let got = {
             let _knob = crate::timeout_knob_lock();
             cascadia_transport::set_activation_timeout_secs(1);
-            let got = recv_token_reply(&downstream, 1, decode_budget(), true, &mut false).await;
+            let got = recv_token_reply(
+                &downstream,
+                1,
+                decode_budget(),
+                true,
+                &OwedAcks::default(),
+                &mut false,
+            )
+            .await;
             cascadia_transport::set_activation_timeout_secs(0);
             got
         };
@@ -13855,9 +14147,9 @@ mod tests {
             ))
             .await
             .unwrap();
-        let (ack, stale_ack) = {
+        let (ack, seen) = {
             let mut g = downstream.lock().await;
-            recv_control_ack(&mut g, Duration::from_secs(5), "RESTORE").await
+            read_control_ack(&mut g, Duration::from_secs(5), "RESTORE").await
         };
         let ack = ack.unwrap();
         assert_eq!(
@@ -13865,7 +14157,7 @@ mod tests {
             vec![RESTORE_ACK, 1],
             "the ack, not the late token"
         );
-        assert!(stale_ack, "the skipped late reply was acknowledged");
+        assert!(seen.stale_ack, "the skipped late reply was acknowledged");
         link.on_acked();
         assert!(link.refusal(std::time::Instant::now()).is_none());
 
@@ -13882,15 +14174,22 @@ mod tests {
             .send(&relay_reply_frame(&Ok(42), seq, false))
             .await
             .unwrap();
-        let tok = recv_token_reply(&downstream, 2, decode_budget(), false, &mut false)
-            .await
-            .unwrap();
+        let tok = recv_token_reply(
+            &downstream,
+            2,
+            decode_budget(),
+            false,
+            &OwedAcks::default(),
+            &mut false,
+        )
+        .await
+        .unwrap();
         assert_eq!(tok, 42);
 
         // A silent downstream still times the control read out.
         let (ack, _) = {
             let mut g = downstream.lock().await;
-            recv_control_ack(&mut g, Duration::from_millis(200), "ABORT").await
+            read_control_ack(&mut g, Duration::from_millis(200), "ABORT").await
         };
         assert!(ack.unwrap_err().to_string().contains("ABORT ack timed out"));
     }
@@ -13937,19 +14236,26 @@ mod tests {
     }
 
     /// `wait_token_reply`, the engine's wait: a discarded acknowledged reply
-    /// clears the latch; only a plain step's silence moves the streak; a late control ack is
-    /// skipped instead of failing the step.
+    /// clears the latch; only a plain step's silence moves the streak; a late control ack that
+    /// is owed is skipped instead of failing the step.
+    #[cfg(feature = "kv_coord")]
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn the_engine_wait_learns_from_late_replies_and_skips_late_control_acks() {
         let (client, mut server) = loopback().await;
         let downstream = Arc::new(tokio::sync::Mutex::new(client));
+        let owed = OwedAcks::default();
+        owe_control_ack(&owed, OPCODE_RESTORE_ACK);
         let mut link = MaskLink::default();
         let _ = link.on_unacked(std::time::Instant::now(), &EngineError::Backend("x".into()));
         let mut streak = 2;
         server.send(&encode_token_reply(7, 4, true)).await.unwrap();
         server
-            .send(&WireTensor::new(WireDType::I8, [1, 1, 2], vec![4, 1]))
+            .send(&WireTensor::new(
+                WireDType::I8,
+                [1, 1, 2],
+                vec![OPCODE_RESTORE_ACK, 1],
+            ))
             .await
             .unwrap();
         server
@@ -13961,12 +14267,14 @@ mod tests {
             5,
             decode_budget(),
             false,
+            &owed,
             &mut streak,
             &mut link,
         )
         .await
         .unwrap();
         assert_eq!(tok, 42);
+        assert!(lock_owed(&owed).is_empty(), "the owed ack was read");
         assert!(link.refusal(std::time::Instant::now()).is_none());
         assert_eq!(streak, 0);
 
@@ -13978,6 +14286,7 @@ mod tests {
                 6,
                 decode_budget(),
                 false,
+                &OwedAcks::default(),
                 &mut streak,
                 &mut link,
             )
@@ -14140,6 +14449,8 @@ mod tests {
             t_alpha_compute: std::time::Duration::ZERO,
             t_wire: std::time::Duration::ZERO,
             t_prefill: std::time::Duration::ZERO,
+            #[cfg(feature = "kv_coord")]
+            acks_owed_at_start: false,
             grammar,
             warm_unconfirmed: false,
         }
@@ -14214,6 +14525,7 @@ mod tests {
             &words,
             f16_hidden(1),
             decode_budget(),
+            &OwedAcks::default(),
             &mut streak,
             &mut link,
         )
@@ -14346,7 +14658,7 @@ mod tests {
         old_tail_step(&upstream, &mut warm).await;
         let (ack, _) = {
             let mut g = downstream.lock().await;
-            recv_control_ack(&mut g, Duration::from_secs(5), "RESTORE").await
+            read_control_ack(&mut g, Duration::from_secs(5), "RESTORE").await
         };
         assert_eq!(ack.unwrap().data, vec![OPCODE_RESTORE_ACK, 1]);
         assert!(warm);
@@ -14356,6 +14668,7 @@ mod tests {
         // upgrade: no latch, and the reply is owed.
         let hid = WireTensor::new(WireDType::F16, [1, 3, 1], vec![0; 6]);
         let words = ok_enum_words();
+        let owed_none = OwedAcks::default();
         let failed = {
             let _knob = crate::timeout_knob_lock();
             cascadia_transport::set_activation_timeout_secs(1);
@@ -14368,6 +14681,7 @@ mod tests {
                     &words,
                     hid.clone(),
                     decode_budget(),
+                    &owed_none,
                     &mut streak,
                     &mut link,
                 )
@@ -14406,6 +14720,7 @@ mod tests {
             2,
             decode_budget(),
             false,
+            &OwedAcks::default(),
             &mut streak,
             &mut link,
         )
@@ -14437,7 +14752,15 @@ mod tests {
         let got = {
             let _knob = crate::timeout_knob_lock();
             cascadia_transport::set_activation_timeout_secs(1);
-            let got = recv_token_reply(&downstream, 1, decode_budget(), true, &mut false).await;
+            let got = recv_token_reply(
+                &downstream,
+                1,
+                decode_budget(),
+                true,
+                &OwedAcks::default(),
+                &mut false,
+            )
+            .await;
             cascadia_transport::set_activation_timeout_secs(0);
             got
         };
@@ -14468,9 +14791,16 @@ mod tests {
             .await
             .unwrap();
         let mut stale_ack = false;
-        let tok = recv_token_reply(&downstream, 2, decode_budget(), false, &mut stale_ack)
-            .await
-            .unwrap();
+        let tok = recv_token_reply(
+            &downstream,
+            2,
+            decode_budget(),
+            false,
+            &OwedAcks::default(),
+            &mut stale_ack,
+        )
+        .await
+        .unwrap();
         assert_eq!(tok, 42, "the plain request is served on the same socket");
         assert!(
             stale_ack,
@@ -15109,6 +15439,7 @@ mod tests {
                 self.seq_down,
                 decode_budget(),
                 masked,
+                &OwedAcks::default(),
                 &mut streak,
                 &mut self.link,
             ))
@@ -15138,8 +15469,11 @@ mod tests {
         fn still_answering_below(&mut self) -> bool {
             if self.link.reply_owed {
                 let down = self.down.clone().expect("a middle has a downstream");
-                self.handle
-                    .block_on(drain_late_replies(&down, &mut self.link));
+                self.handle.block_on(drain_late_replies(
+                    &down,
+                    &OwedAcks::default(),
+                    &mut self.link,
+                ));
             }
             self.link.reply_owed
         }
@@ -15163,6 +15497,7 @@ mod tests {
                 &down,
                 self.seq_down,
                 self.probe_budget,
+                &OwedAcks::default(),
                 &mut self.link,
             ))
         }
@@ -15300,6 +15635,7 @@ mod tests {
     /// step goes full.
     #[tokio::test]
     async fn a_repeat_on_a_fresh_receiver_fails_the_task_without_latching() {
+        let owed_none = OwedAcks::default();
         let words = ok_enum_words();
         let w = test_factory().mask_width();
         let logits = rows(&[bad_then(w, b'"')]);
@@ -15319,6 +15655,7 @@ mod tests {
                 &words,
                 f16_hidden(1),
                 decode_budget(),
+                &owed_none,
                 &mut streak,
                 &mut link,
             ),
@@ -15363,6 +15700,7 @@ mod tests {
                 &words,
                 f16_hidden(2),
                 decode_budget(),
+                &owed_none,
                 &mut streak,
                 &mut link,
             ),
@@ -15446,6 +15784,7 @@ mod tests {
     /// acknowledged.
     #[tokio::test]
     async fn a_miss_at_the_tail_reaches_the_head_through_a_middle() {
+        let owed_none = OwedAcks::default();
         let words = ok_enum_words();
         let w = test_factory().mask_width();
         let logits = rows(&[bad_then(w, b'"')]);
@@ -15465,6 +15804,7 @@ mod tests {
                 &words,
                 f16_hidden(1),
                 decode_budget(),
+                &owed_none,
                 &mut streak,
                 &mut head_link,
             ),
@@ -15491,6 +15831,7 @@ mod tests {
                 &words,
                 f16_hidden(2),
                 decode_budget(),
+                &owed_none,
                 &mut streak,
                 &mut head_link,
             ),
@@ -15511,6 +15852,7 @@ mod tests {
     /// same link answers at once, with no stage waiting out a timeout.
     #[tokio::test]
     async fn a_grammar_failure_at_the_head_leaves_the_link_ready_for_the_next_task() {
+        let owed_none = OwedAcks::default();
         let props: Vec<String> = (0..600).map(|i| format!("\"p{i}\":{{}}")).collect();
         let wide = format!(
             r#"{{"type":"object","properties":{{{}}}}}"#,
@@ -15533,6 +15875,7 @@ mod tests {
                 &words,
                 f16_hidden(1),
                 decode_budget(),
+                &owed_none,
                 &mut streak,
                 &mut link,
             ),
@@ -15559,6 +15902,7 @@ mod tests {
                 &next,
                 f16_hidden(2),
                 decode_budget(),
+                &owed_none,
                 &mut streak,
                 &mut link,
             ),
@@ -15620,7 +15964,15 @@ mod tests {
                 ),
                 tail
             );
-            let reply = recv_token_reply(&head_down, seq, decode_budget(), true, &mut false).await;
+            let reply = recv_token_reply(
+                &head_down,
+                seq,
+                decode_budget(),
+                true,
+                &OwedAcks::default(),
+                &mut false,
+            )
+            .await;
             if fail {
                 assert!(reply.is_err());
                 // A failed step on the head's link clears its send cache.
@@ -15663,11 +16015,16 @@ mod tests {
             .await
             .unwrap();
         cached_middle_step(&mid_up, &mid_down, 11, &mut mid_recv, &mut mid_link, true).await;
-        assert!(
-            recv_token_reply(&head_down, 1, decode_budget(), true, &mut false)
-                .await
-                .is_err()
-        );
+        assert!(recv_token_reply(
+            &head_down,
+            1,
+            decode_budget(),
+            true,
+            &OwedAcks::default(),
+            &mut false
+        )
+        .await
+        .is_err());
         send_hidden_frames_cached(&head_down, 2, None, Some(&b), &mut head_send, f16_hidden(1))
             .await
             .unwrap();
@@ -15685,9 +16042,16 @@ mod tests {
         assert_eq!(lead, encode_wire_lead_masked(12, None, &b));
         assert_eq!(mask, Some(Ok(b.clone())));
         assert_eq!(
-            recv_token_reply(&head_down, 2, decode_budget(), true, &mut false)
-                .await
-                .unwrap(),
+            recv_token_reply(
+                &head_down,
+                2,
+                decode_budget(),
+                true,
+                &OwedAcks::default(),
+                &mut false
+            )
+            .await
+            .unwrap(),
             1
         );
     }
@@ -15717,6 +16081,7 @@ mod tests {
                 5,
                 decode_budget(),
                 masked,
+                &OwedAcks::default(),
                 &mut streak,
                 &mut link,
             )
@@ -15739,6 +16104,7 @@ mod tests {
                 5,
                 decode_budget(),
                 false,
+                &OwedAcks::default(),
                 &mut streak,
                 &mut link,
             )
@@ -15839,7 +16205,15 @@ mod tests {
         server.send(&encode_token_reply(9, 5, true)).await.unwrap();
         let downstream = Arc::new(tokio::sync::Mutex::new(client));
         let mut stale_ack = false;
-        let got = recv_token_reply(&downstream, 5, decode_budget(), true, &mut stale_ack).await;
+        let got = recv_token_reply(
+            &downstream,
+            5,
+            decode_budget(),
+            true,
+            &OwedAcks::default(),
+            &mut stale_ack,
+        )
+        .await;
         assert_eq!(got.unwrap(), 9);
         assert!(
             !stale_ack,
@@ -15852,7 +16226,15 @@ mod tests {
             .await
             .unwrap();
         let downstream = Arc::new(tokio::sync::Mutex::new(client));
-        let got = recv_token_reply(&downstream, 6, decode_budget(), false, &mut false).await;
+        let got = recv_token_reply(
+            &downstream,
+            6,
+            decode_budget(),
+            false,
+            &OwedAcks::default(),
+            &mut false,
+        )
+        .await;
         assert!(matches!(got, Err(TokenWaitFailure::Other(_))), "{got:?}");
     }
 
@@ -15878,6 +16260,7 @@ mod tests {
     /// a middle that can't vouch for the stages below answers unacknowledged.
     #[tokio::test]
     async fn a_miss_at_a_middle_answers_without_forwarding_and_vouches_only_when_acked() {
+        let owed_none = OwedAcks::default();
         let words = ok_enum_words();
         for acked in [true, false] {
             let (head_down, mid_up, mid_down, tail_up) = three_stage_pipe().await;
@@ -15897,6 +16280,7 @@ mod tests {
                     &words,
                     f16_hidden(1),
                     decode_budget(),
+                    &owed_none,
                     &mut streak,
                     &mut head_link,
                 ),
@@ -15972,6 +16356,7 @@ mod tests {
 
     /// A late mask-miss reply skipped by a control-ack read doesn't count as
     /// evidence that the chain masks.
+    #[cfg(feature = "kv_coord")]
     #[tokio::test]
     async fn a_late_mask_miss_before_a_control_ack_is_no_evidence() {
         let (mut client, mut server) = loopback().await;
@@ -15981,9 +16366,9 @@ mod tests {
             .unwrap();
         let ack = WireTensor::new(WireDType::I8, [1, 1, 1], vec![6]);
         server.send(&ack).await.unwrap();
-        let (got, stale_ack) = recv_control_ack(&mut client, Duration::from_secs(5), "ABORT").await;
+        let (got, seen) = read_control_ack(&mut client, Duration::from_secs(5), "ABORT").await;
         assert_eq!(got.unwrap(), ack);
-        assert!(!stale_ack);
+        assert!(!seen.stale_ack);
     }
 
     // ---- the mask-support probe ----
@@ -16122,6 +16507,7 @@ mod tests {
     /// evidence and its first masked step goes full and gets its token.
     #[tokio::test]
     async fn a_new_tail_acknowledges_the_probe_at_once_then_the_masked_step_runs() {
+        let owed_none = OwedAcks::default();
         let words = ok_enum_words();
         let (client, server) = loopback().await;
         let downstream = Arc::new(tokio::sync::Mutex::new(client));
@@ -16131,7 +16517,15 @@ mod tests {
         assert!(needs_mask_probe(true, true, &link));
         let t0 = std::time::Instant::now();
         let (head, (stage, tail)) = tokio::join!(
-            probe_exchange(&downstream, 1, None, 2, MASK_PROBE_TIMEOUT, &mut link),
+            probe_exchange(
+                &downstream,
+                1,
+                None,
+                2,
+                MASK_PROBE_TIMEOUT,
+                &owed_none,
+                &mut link
+            ),
             relay_stage_step(&upstream, None, &mut recv, false, 0, TEST_PROBE)
         );
         let took = t0.elapsed();
@@ -16155,6 +16549,7 @@ mod tests {
                 &words,
                 f16_hidden(2),
                 decode_budget(),
+                &owed_none,
                 &mut streak,
                 &mut link,
             ),
@@ -16170,6 +16565,7 @@ mod tests {
     /// aligned: the plain request after it gets its own token.
     #[tokio::test]
     async fn an_old_tail_leaves_the_probe_unanswered_and_the_head_latches_quickly() {
+        let owed_none = OwedAcks::default();
         for i in 0..25u32 {
             for want_pos in [false, true] {
                 let pos = want_pos.then_some(0);
@@ -16179,7 +16575,7 @@ mod tests {
                 let mut link = MaskLink::default();
                 let t0 = std::time::Instant::now();
                 let (head, answered) = tokio::join!(
-                    probe_exchange(&downstream, 1, pos, 2, TEST_PROBE, &mut link),
+                    probe_exchange(&downstream, 1, pos, 2, TEST_PROBE, &owed_none, &mut link),
                     old_stage_step(&upstream, want_pos)
                 );
                 let took = t0.elapsed();
@@ -16202,9 +16598,16 @@ mod tests {
                     .await
                     .unwrap();
                 assert!(old_stage_step(&upstream, want_pos).await);
-                let tok = recv_token_reply(&downstream, 2, decode_budget(), false, &mut false)
-                    .await
-                    .unwrap();
+                let tok = recv_token_reply(
+                    &downstream,
+                    2,
+                    decode_budget(),
+                    false,
+                    &OwedAcks::default(),
+                    &mut false,
+                )
+                .await
+                .unwrap();
                 assert_eq!(tok, 42, "{i}: the link stayed aligned");
             }
         }
@@ -16217,6 +16620,7 @@ mod tests {
     /// position 0 neither runs the ring nor parks the prefill model.
     #[tokio::test]
     async fn a_probe_touches_no_cache_kv_or_position() {
+        let owed_none = OwedAcks::default();
         let words = ok_enum_words();
         for want_pos in [false, true] {
             let pos = want_pos.then_some(0);
@@ -16231,7 +16635,7 @@ mod tests {
             recv.commit(&words);
             link.send.record(0, &words);
             let (head, (stage, tail)) = tokio::join!(
-                probe_exchange(&downstream, 1, pos, 2, TEST_PROBE, &mut link),
+                probe_exchange(&downstream, 1, pos, 2, TEST_PROBE, &owed_none, &mut link),
                 relay_stage_step(&upstream, None, &mut recv, want_pos, 0, TEST_PROBE)
             );
             head.unwrap();
@@ -16248,6 +16652,7 @@ mod tests {
     /// acknowledged, without running a layer.
     #[tokio::test]
     async fn a_middle_relays_the_probe_and_its_answer() {
+        let owed_none = OwedAcks::default();
         let (head_c, mid_s) = loopback().await;
         let (mid_c, tail_s) = loopback().await;
         let head_down = Arc::new(tokio::sync::Mutex::new(head_c));
@@ -16258,7 +16663,15 @@ mod tests {
         let (mut mid_recv, mut tail_recv) = (MaskRecvCache::default(), MaskRecvCache::default());
         let mid_budget = TEST_PROBE.mul_f64(0.75);
         let (head, (mid, mid_res), (tail, tail_res)) = tokio::join!(
-            probe_exchange(&head_down, 1, None, 2, MASK_PROBE_TIMEOUT, &mut link),
+            probe_exchange(
+                &head_down,
+                1,
+                None,
+                2,
+                MASK_PROBE_TIMEOUT,
+                &owed_none,
+                &mut link
+            ),
             relay_stage_step(
                 &mid_up,
                 Some(mid_down.clone()),
@@ -16284,6 +16697,7 @@ mod tests {
     /// head's.
     #[tokio::test]
     async fn a_middle_above_an_old_tail_nacks_the_probe_inside_the_heads_wait() {
+        let owed_none = OwedAcks::default();
         for layers in [(8, 16), (16, 24), (8, 31)] {
             let mid = probe_wait_budget(MASK_PROBE_TIMEOUT, &spec(false, false, layers, 32));
             let head = probe_wait_budget(MASK_PROBE_TIMEOUT, &spec(true, false, (0, 8), 32));
@@ -16304,7 +16718,7 @@ mod tests {
             let mid_budget = probe_wait_budget(head_budget, &spec(false, false, (8, 16), 32));
             let t0 = std::time::Instant::now();
             let (head, (mid, mid_res), answered) = tokio::join!(
-                probe_exchange(&head_down, 1, None, 2, head_budget, &mut link),
+                probe_exchange(&head_down, 1, None, 2, head_budget, &owed_none, &mut link),
                 relay_stage_step(
                     &mid_up,
                     Some(mid_down.clone()),
@@ -16339,13 +16753,14 @@ mod tests {
     /// and the acknowledged late answer clears the latch.
     #[tokio::test]
     async fn a_late_probe_answer_clears_the_latch_on_the_next_request() {
+        let owed_none = OwedAcks::default();
         for i in 0..20u32 {
             let (client, server) = loopback().await;
             let downstream = Arc::new(tokio::sync::Mutex::new(client));
             let upstream = Arc::new(tokio::sync::Mutex::new(server));
             let mut link = MaskLink::default();
             let (head, seq) = tokio::join!(
-                probe_exchange(&downstream, 1, None, 2, TEST_PROBE, &mut link),
+                probe_exchange(&downstream, 1, None, 2, TEST_PROBE, &owed_none, &mut link),
                 async {
                     let (lead, _) = recv_hidden_frames(&upstream, false).await.unwrap();
                     decode_wire_lead_masks(&lead, false).unwrap().0
@@ -16354,7 +16769,7 @@ mod tests {
             assert!(head.is_err());
             assert!(link.refusal(std::time::Instant::now()).is_some());
             // Nothing in the socket yet: the drain leaves the latch.
-            drain_late_replies(&downstream, &mut link).await;
+            drain_late_replies(&downstream, &OwedAcks::default(), &mut link).await;
             assert!(link.refusal(std::time::Instant::now()).is_some(), "{i}");
             upstream
                 .lock()
@@ -16363,7 +16778,7 @@ mod tests {
                 .await
                 .unwrap();
             until_readable(&downstream).await;
-            drain_late_replies(&downstream, &mut link).await;
+            drain_late_replies(&downstream, &OwedAcks::default(), &mut link).await;
             assert!(
                 link.refusal(std::time::Instant::now()).is_none(),
                 "{i}: unlatched"
@@ -16382,8 +16797,72 @@ mod tests {
             .await
             .unwrap();
         until_readable(&downstream).await;
-        drain_late_replies(&downstream, &mut link).await;
+        drain_late_replies(&downstream, &OwedAcks::default(), &mut link).await;
         assert!(link.refusal(std::time::Instant::now()).is_some());
+    }
+
+    /// A late control ack drained before a JSON step settles its owed entry,
+    /// so the next exchange's own ack is returned to its wait, not skipped as
+    /// the old one (which would cost a RESTORE its whole budget).
+    #[cfg(feature = "kv_coord")]
+    #[tokio::test]
+    async fn a_drained_late_control_ack_settles_what_the_link_owes() {
+        let (client, mut server) = loopback().await;
+        let downstream = Arc::new(tokio::sync::Mutex::new(client));
+        let owed = OwedAcks::default();
+        owe_control_ack(&owed, OPCODE_RESTORE_ACK);
+        let mut link = MaskLink {
+            reply_owed: true,
+            ..MaskLink::default()
+        };
+        let late = WireTensor::new(WireDType::I8, [1, 1, 2], vec![OPCODE_RESTORE_ACK, 0]);
+        server.send(&late).await.unwrap();
+        until_readable(&downstream).await;
+        drain_late_replies(&downstream, &owed, &mut link).await;
+        assert!(lock_owed(&owed).is_empty(), "the late ack was drained");
+
+        let own = WireTensor::new(WireDType::I8, [1, 1, 2], vec![OPCODE_RESTORE_ACK, 1]);
+        server.send(&own).await.unwrap();
+        let budget = Duration::from_secs(5);
+        let mut seen = AckWaitSeen::default();
+        let mut g = downstream.lock().await;
+        let ack = recv_control_ack(
+            &mut g,
+            std::time::Instant::now() + budget,
+            budget,
+            &owed,
+            OPCODE_RESTORE_ACK,
+            "RESTORE",
+            "test",
+            &mut seen,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            ack.data,
+            vec![OPCODE_RESTORE_ACK, 1],
+            "this exchange's own ack"
+        );
+    }
+
+    /// A token reply drained from the link clears what it owes: the
+    /// downstream answers in order, so an earlier ack has come or never will.
+    #[cfg(feature = "kv_coord")]
+    #[tokio::test]
+    async fn a_drained_token_reply_clears_the_owed_acks() {
+        let (client, mut server) = loopback().await;
+        let downstream = Arc::new(tokio::sync::Mutex::new(client));
+        let owed = OwedAcks::default();
+        owe_control_ack(&owed, OPCODE_CAPTURE_ACK);
+        let mut link = MaskLink {
+            reply_owed: true,
+            ..MaskLink::default()
+        };
+        server.send(&encode_token_reply(7, 3, false)).await.unwrap();
+        until_readable(&downstream).await;
+        drain_late_replies(&downstream, &owed, &mut link).await;
+        assert!(lock_owed(&owed).is_empty());
+        assert!(!link.reply_owed);
     }
 
     /// A latched head reads a slow but new tail's late probe answer at the
@@ -16393,6 +16872,7 @@ mod tests {
     /// runtime, entered from a plain thread.
     #[test]
     fn submit_reads_a_late_probe_answer_before_refusing() {
+        let owed_none = OwedAcks::default();
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -16405,7 +16885,7 @@ mod tests {
                 let upstream = Arc::new(tokio::sync::Mutex::new(server));
                 let mut link = MaskLink::default();
                 let (head, seq) = tokio::join!(
-                    probe_exchange(&downstream, 1, None, 2, TEST_PROBE, &mut link),
+                    probe_exchange(&downstream, 1, None, 2, TEST_PROBE, &owed_none, &mut link),
                     async {
                         let (lead, _) = recv_hidden_frames(&upstream, false).await.unwrap();
                         decode_wire_lead_masks(&lead, false).unwrap().0
@@ -16416,7 +16896,13 @@ mod tests {
             });
             // Nothing on the link yet: still refused.
             assert!(
-                latched_refusal(rt.handle(), Some(&downstream), &mut link).is_some(),
+                latched_refusal(
+                    rt.handle(),
+                    Some(&downstream),
+                    &OwedAcks::default(),
+                    &mut link
+                )
+                .is_some(),
                 "{i}"
             );
             rt.block_on(async {
@@ -16429,7 +16915,13 @@ mod tests {
             });
             wait_readable(&rt, &downstream);
             assert!(
-                latched_refusal(rt.handle(), Some(&downstream), &mut link).is_none(),
+                latched_refusal(
+                    rt.handle(),
+                    Some(&downstream),
+                    &OwedAcks::default(),
+                    &mut link
+                )
+                .is_none(),
                 "{i}: the late answer unlatched the link"
             );
             assert!(link.acked, "{i}");
@@ -16447,7 +16939,13 @@ mod tests {
             (Arc::new(tokio::sync::Mutex::new(client)), link)
         });
         wait_readable(&rt, &downstream);
-        assert!(latched_refusal(rt.handle(), Some(&downstream), &mut link).is_some());
+        assert!(latched_refusal(
+            rt.handle(),
+            Some(&downstream),
+            &OwedAcks::default(),
+            &mut link
+        )
+        .is_some());
     }
 
     /// Until the runtime has seen bytes on `downstream`, so the head's
@@ -16484,7 +16982,8 @@ mod tests {
             .unwrap();
         let downstream = Arc::new(tokio::sync::Mutex::new(client));
         let mut link = MaskLink::default();
-        let got = probe_wait_reply(&downstream, 5, TEST_PROBE, &mut link).await;
+        let got =
+            probe_wait_reply(&downstream, 5, TEST_PROBE, &OwedAcks::default(), &mut link).await;
         assert_eq!(got.unwrap(), MASK_PROBE_OK_TOKEN);
         assert!(link.acked);
 
@@ -16496,7 +16995,8 @@ mod tests {
             .unwrap();
         let downstream = Arc::new(tokio::sync::Mutex::new(client));
         let mut link = MaskLink::default();
-        let got = probe_wait_reply(&downstream, 5, TEST_PROBE, &mut link).await;
+        let got =
+            probe_wait_reply(&downstream, 5, TEST_PROBE, &OwedAcks::default(), &mut link).await;
         assert!(matches!(got, Err(TokenWaitFailure::NoAck(_))), "{got:?}");
         let err = link
             .probe_verdict(std::time::Instant::now(), got)
@@ -16511,7 +17011,8 @@ mod tests {
             .unwrap();
         let downstream = Arc::new(tokio::sync::Mutex::new(client));
         let mut link = MaskLink::default();
-        let got = probe_wait_reply(&downstream, 5, TEST_PROBE, &mut link).await;
+        let got =
+            probe_wait_reply(&downstream, 5, TEST_PROBE, &OwedAcks::default(), &mut link).await;
         assert!(matches!(got, Err(TokenWaitFailure::Other(_))), "{got:?}");
         assert!(link.probe_verdict(std::time::Instant::now(), got).is_err());
         assert!(
@@ -16525,7 +17026,8 @@ mod tests {
         server.send(&encode_token_reply(7, 5, true)).await.unwrap();
         let downstream = Arc::new(tokio::sync::Mutex::new(client));
         let mut link = MaskLink::default();
-        let got = probe_wait_reply(&downstream, 5, TEST_PROBE, &mut link).await;
+        let got =
+            probe_wait_reply(&downstream, 5, TEST_PROBE, &OwedAcks::default(), &mut link).await;
         assert!(matches!(got, Err(TokenWaitFailure::TimedOut(_))), "{got:?}");
     }
 
@@ -16586,9 +17088,16 @@ mod tests {
         server.send(&encode_token_with_seq(42, 2)).await.unwrap();
         let downstream = Arc::new(tokio::sync::Mutex::new(client));
         let mut stale_ack = false;
-        let tok = recv_token_reply(&downstream, 2, decode_budget(), false, &mut stale_ack)
-            .await
-            .unwrap();
+        let tok = recv_token_reply(
+            &downstream,
+            2,
+            decode_budget(),
+            false,
+            &OwedAcks::default(),
+            &mut stale_ack,
+        )
+        .await
+        .unwrap();
         assert_eq!(tok, 42);
         assert!(stale_ack, "an acknowledged probe answer is evidence");
     }
@@ -16600,6 +17109,7 @@ mod tests {
     /// upgrade message, no wait for the probe's deadline.
     #[tokio::test]
     async fn an_acknowledged_nack_to_the_probe_fails_the_task_without_latching() {
+        let owed_none = OwedAcks::default();
         for i in 0..20 {
             let (head_c, mid_s) = loopback().await;
             let (mid_c, _tail_s) = loopback().await;
@@ -16610,7 +17120,15 @@ mod tests {
             let mut mid_recv = MaskRecvCache::default();
             let t0 = std::time::Instant::now();
             let (head, (mid, mid_res)) = tokio::join!(
-                probe_exchange(&head_down, 1, None, 2, MASK_PROBE_TIMEOUT, &mut link),
+                probe_exchange(
+                    &head_down,
+                    1,
+                    None,
+                    2,
+                    MASK_PROBE_TIMEOUT,
+                    &owed_none,
+                    &mut link
+                ),
                 relay_stage_step_with(
                     &mid_up,
                     Some(mid_down.clone()),

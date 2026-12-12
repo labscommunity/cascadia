@@ -11601,7 +11601,7 @@ mod tests {
         // The default limit is the whole window: 3000 of 4096 leave 1096.
         assert_eq!(one_shot_max_new(4096, 3000, Some(4096)), 1096);
         assert_eq!(
-            finish_reason_for(1096, one_shot_max_new(4096, 3000, Some(4096))),
+            finish_reason_for(1096, one_shot_max_new(4096, 3000, Some(4096)), false),
             FinishReason::Length
         );
         assert_eq!(one_shot_max_new(100, 3000, Some(4096)), 100);
