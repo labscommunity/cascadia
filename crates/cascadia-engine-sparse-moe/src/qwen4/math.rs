@@ -15,6 +15,47 @@ pub fn silu(x: f32) -> f32 {
     x * sigmoid(x)
 }
 
+/// Exact f32 results of a scalar function for all 65,536 bf16 bit patterns,
+/// indexed by the pattern (`x.to_bits() >> 16`).
+///
+/// Built once by calling the function itself on every pattern, so a lookup
+/// returns the same bits as the call (NaN payloads included). Only valid for
+/// inputs that are already bf16-representable (low 16 bits zero): every call
+/// site passes a `to_bf16` result or a projection output rounded to bf16.
+pub struct Bf16Lut(Box<[f32; 1 << 16]>);
+
+impl Bf16Lut {
+    pub(crate) fn build(f: fn(f32) -> f32) -> Self {
+        let v: Vec<f32> = (0..1u32 << 16)
+            .map(|p| f(f32::from_bits(p << 16)))
+            .collect();
+        Self(v.into_boxed_slice().try_into().expect("65,536 entries"))
+    }
+
+    /// `f(x)` for a bf16-representable `x`.
+    #[inline(always)]
+    pub fn get(&self, x: f32) -> f32 {
+        debug_assert!(
+            x.to_bits() & 0xFFFF == 0,
+            "Bf16Lut: input {x} ({:#010x}) is not bf16-representable",
+            x.to_bits()
+        );
+        self.0[(x.to_bits() >> 16) as usize]
+    }
+}
+
+/// [`sigmoid`] as an exact table over bf16 inputs (built on first use).
+pub fn sigmoid_lut() -> &'static Bf16Lut {
+    static T: std::sync::OnceLock<Bf16Lut> = std::sync::OnceLock::new();
+    T.get_or_init(|| Bf16Lut::build(sigmoid))
+}
+
+/// [`silu`] as an exact table over bf16 inputs (built on first use).
+pub fn silu_lut() -> &'static Bf16Lut {
+    static T: std::sync::OnceLock<Bf16Lut> = std::sync::OnceLock::new();
+    T.get_or_init(|| Bf16Lut::build(silu))
+}
+
 #[inline]
 pub fn softplus(x: f32) -> f32 {
     if x > 20.0 {
@@ -57,6 +98,8 @@ pub fn gemma_rmsnorm(x: &[f32], w: &[f32], eps: f32, group_size: Option<usize>) 
 }
 
 /// Sigmoid-gated RMSNorm writing directly into `out` (zero heap allocation).
+/// `gate` must be bf16-representable (GDN's `in_proj_z` output, rounded to
+/// bf16): its sigmoid comes from [`sigmoid_lut`].
 pub fn rmsnorm_gated_sigmoid_into(x: &[f32], w: &[f32], gate: &[f32], eps: f32, out: &mut [f32]) {
     let dim = w.len();
     debug_assert_eq!(x.len(), dim);
@@ -64,17 +107,18 @@ pub fn rmsnorm_gated_sigmoid_into(x: &[f32], w: &[f32], gate: &[f32], eps: f32, 
     debug_assert_eq!(out.len(), dim);
     let ms: f32 = x.iter().map(|&v| v * v).sum::<f32>() / dim as f32;
     let r = 1.0 / (ms + eps).sqrt();
+    let sig = sigmoid_lut();
     for i in 0..dim {
         let xn = to_bf16(x[i] * r);
         let scaled = to_bf16(w[i] * xn);
-        out[i] = to_bf16(scaled * sigmoid(gate[i]));
+        out[i] = to_bf16(scaled * sig.get(gate[i]));
     }
 }
 
 /// Sigmoid-gated RMSNorm used at the output of Gated DeltaNet (`linear_attn.norm`).
 /// Matches HF `Qwen4MoeRMSNormGated`: uses `w` directly (NOT `1.0 + w`),
 /// rounds the normalized value to bf16 before multiplying by `w`, then gates
-/// by `sigmoid(gate)` and rounds to bf16.
+/// by `sigmoid(gate)` and rounds to bf16. `gate` must be bf16-representable.
 pub fn rmsnorm_gated_sigmoid(x: &[f32], w: &[f32], gate: &[f32], eps: f32) -> Vec<f32> {
     let mut out = vec![0.0f32; w.len()];
     rmsnorm_gated_sigmoid_into(x, w, gate, eps, &mut out);
@@ -230,6 +274,60 @@ pub fn linear_bf16_w_f32_out(x: &[f32], w: &[u16], out_dim: usize, in_dim: usize
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every bf16 pattern (NaNs and infinities included) looks up the exact
+    /// bits the function returns.
+    #[test]
+    fn bf16_luts_match_their_functions_on_every_pattern() {
+        for (name, lut, f) in [
+            ("sigmoid", sigmoid_lut(), sigmoid as fn(f32) -> f32),
+            ("silu", silu_lut(), silu),
+        ] {
+            for p in 0..1u32 << 16 {
+                let x = f32::from_bits(p << 16);
+                assert_eq!(
+                    lut.get(x).to_bits(),
+                    f(x).to_bits(),
+                    "{name}: pattern {p:#06x} (x={x})"
+                );
+            }
+        }
+    }
+
+    /// `rmsnorm_gated_sigmoid_into` with the table equals the libm `sigmoid`
+    /// expression it replaced, on random bf16 gates.
+    #[test]
+    fn gated_rmsnorm_lut_matches_libm_sigmoid_bitwise() {
+        let mut s = 0x9a7e_d5ee_d000_0001u64;
+        let mut f = || {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+        };
+        for dim in [1usize, 7, 128] {
+            for mag in [0.5f32, 8.0, 100.0] {
+                let x: Vec<f32> = (0..dim).map(|_| to_bf16(f() * 3.0)).collect();
+                let w: Vec<f32> = (0..dim).map(|_| to_bf16(f())).collect();
+                let gate: Vec<f32> = (0..dim).map(|_| to_bf16(f() * mag)).collect();
+                // The pre-table body, verbatim.
+                let ms: f32 = x.iter().map(|&v| v * v).sum::<f32>() / dim as f32;
+                let r = 1.0 / (ms + 1e-6).sqrt();
+                let want: Vec<u32> = (0..dim)
+                    .map(|i| {
+                        let xn = to_bf16(x[i] * r);
+                        let scaled = to_bf16(w[i] * xn);
+                        to_bf16(scaled * sigmoid(gate[i])).to_bits()
+                    })
+                    .collect();
+                let got: Vec<u32> = rmsnorm_gated_sigmoid(&x, &w, &gate, 1e-6)
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect();
+                assert_eq!(got, want, "dim={dim} mag={mag}");
+            }
+        }
+    }
 
     #[test]
     fn fwht_128_is_self_inverse() {

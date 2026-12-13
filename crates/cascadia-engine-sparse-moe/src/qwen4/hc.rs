@@ -11,7 +11,7 @@
 
 use crate::dsv4::math::{bf16_gemv_rows_default, dot_bf16w, linear_bf16_w, to_bf16};
 
-use super::math::{gemma_rmsnorm, sigmoid, silu};
+use super::math::{gemma_rmsnorm, sigmoid_lut, silu_lut};
 use super::qlinear::bf16_gemm_raw;
 
 /// Serial [`linear_bf16_w`]: the same per-output expression as its default
@@ -187,11 +187,13 @@ impl HcBlock {
         linear(hn, &self.down, self.lowrank, width, mid);
     }
 
-    /// Step 3: `mid = bf16(silu(bf16(mid / hc_count)))`.
+    /// Step 3: `mid = bf16(silu(bf16(mid / hc_count)))` (silu from its
+    /// exact bf16 table: the input is rounded to bf16 first).
     fn step_mid_act(&self, mid: &mut [f32]) {
         let inv_hc = 1.0 / self.hc_count as f32;
+        let silu = silu_lut();
         for v in mid.iter_mut() {
-            *v = to_bf16(silu(to_bf16(*v * inv_hc)));
+            *v = to_bf16(silu.get(to_bf16(*v * inv_hc)));
         }
     }
 
@@ -207,14 +209,17 @@ impl HcBlock {
     }
 
     /// Step 5: `mixed = mean_c(sigmoid(up[c]) * hn[c])`, rounded as the
-    /// reference does.
+    /// reference does. `up` is the up projection's bf16-rounded output
+    /// (`linear_bf16_w`, `linear_bf16_w_serial` or `bf16_gemm_raw(.., true)`),
+    /// so sigmoid comes from its exact bf16 table.
     fn step_mix(&self, up: &[f32], hn: &[f32], mixed: &mut [f32]) {
         let inv_hc = 1.0 / self.hc_count as f32;
+        let sigmoid = sigmoid_lut();
         mixed.fill(0.0);
         for c in 0..self.hc_count {
             let base = c * self.hidden_size;
             for d in 0..self.hidden_size {
-                let m = to_bf16(sigmoid(up[base + d]));
+                let m = to_bf16(sigmoid.get(up[base + d]));
                 mixed[d] += to_bf16(m * hn[base + d]);
             }
         }
@@ -237,8 +242,9 @@ impl HcBlock {
         let inv_hc = 1.0 / self.hc_count as f32;
         assert_eq!(raw.len(), self.hc_count);
         linear(hn, w_inj, self.hc_count, width, raw);
+        let sigmoid = sigmoid_lut();
         for v in raw.iter_mut() {
-            *v = to_bf16(2.0 * sigmoid(to_bf16(*v * inv_hc)));
+            *v = to_bf16(2.0 * sigmoid.get(to_bf16(*v * inv_hc)));
         }
     }
 
@@ -259,6 +265,7 @@ impl HcBlock {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::qwen4::math::{sigmoid, silu};
 
     struct Lcg(u64);
     impl Lcg {
@@ -305,6 +312,55 @@ mod tests {
                 .zip(hs.par_chunks(width))
                 .for_each(|(m, h)| b.mix_into(h, linear_bf16_w_serial, m, None)),
         }
+        (mixed, inj)
+    }
+
+    /// Step 3 before the bf16 tables, verbatim (libm `silu`).
+    fn step_mid_act_libm(b: &HcBlock, mid: &mut [f32]) {
+        let inv_hc = 1.0 / b.hc_count as f32;
+        for v in mid.iter_mut() {
+            *v = to_bf16(silu(to_bf16(*v * inv_hc)));
+        }
+    }
+
+    /// Step 5 before the bf16 tables, verbatim (libm `sigmoid`).
+    fn step_mix_libm(b: &HcBlock, up: &[f32], hn: &[f32], mixed: &mut [f32]) {
+        let inv_hc = 1.0 / b.hc_count as f32;
+        mixed.fill(0.0);
+        for c in 0..b.hc_count {
+            let base = c * b.hidden_size;
+            for d in 0..b.hidden_size {
+                let m = to_bf16(sigmoid(up[base + d]));
+                mixed[d] += to_bf16(m * hn[base + d]);
+            }
+        }
+        for v in mixed.iter_mut() {
+            *v = to_bf16(*v * inv_hc);
+        }
+    }
+
+    /// `mix` before the bf16 tables: the same steps with libm `sigmoid` and
+    /// `silu`. The bitwise reference and the bench baseline.
+    fn mix_libm_reference(b: &HcBlock, h: &[f32]) -> (Vec<f32>, Option<Vec<f32>>) {
+        let (hc, lr) = (b.hc_count, b.lowrank);
+        let width = hc * b.hidden_size;
+        let inv_hc = 1.0 / hc as f32;
+        let hn = b.step_norm(h);
+        let mut mid = vec![0.0f32; lr];
+        linear_bf16_w(&hn, &b.down, lr, width, &mut mid);
+        step_mid_act_libm(b, &mut mid);
+        let mut up = vec![0.0f32; width];
+        linear_bf16_w(&mid, &b.up, width, lr, &mut up);
+        let mut mixed = vec![0.0f32; b.hidden_size];
+        step_mix_libm(b, &up, &hn, &mut mixed);
+        let inj = b.inject.as_ref().map(|w| {
+            let mut raw = vec![0.0f32; hc];
+            linear_bf16_w(&hn, w, hc, width, &mut raw);
+            for v in raw.iter_mut() {
+                *v = to_bf16(2.0 * sigmoid(to_bf16(*v * inv_hc)));
+            }
+            raw
+        });
         (mixed, inj)
     }
 
@@ -367,6 +423,119 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// `mix` and `mix_batch` with the bf16 sigmoid/SiLU tables equal the
+    /// libm path they replaced, bit for bit, including large pre-activations
+    /// that saturate the sigmoid.
+    #[test]
+    fn mix_lut_matches_libm_mix_bitwise() {
+        let mut rng = Lcg(0x1a7_5eed);
+        let hc = 4;
+        for (hidden, lowrank) in [(64usize, 16usize), (19, 13), (512, 32)] {
+            for inject in [false, true] {
+                for scale in [1.0f32, 40.0] {
+                    let b = block(&mut rng, hidden, hc, lowrank, inject);
+                    let width = hc * hidden;
+                    let rows = 3;
+                    let hs: Vec<f32> = (0..rows * width)
+                        .map(|_| to_bf16(rng.f() * scale))
+                        .collect();
+                    let (bat_m, bat_i) = b.mix_batch(&hs, rows);
+                    for r in 0..rows {
+                        let h = &hs[r * width..(r + 1) * width];
+                        let (want_m, want_i) = mix_libm_reference(&b, h);
+                        let (got_m, got_i) = b.mix(h);
+                        let ctx =
+                            format!("hidden={hidden} lr={lowrank} inj={inject} x{scale} r={r}");
+                        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                        assert_eq!(bits(&got_m), bits(&want_m), "mixed {ctx}");
+                        assert_eq!(
+                            bits(&bat_m[r * hidden..(r + 1) * hidden]),
+                            bits(&want_m),
+                            "batch mixed {ctx}"
+                        );
+                        assert_eq!(
+                            got_i.as_deref().map(bits),
+                            want_i.as_deref().map(bits),
+                            "inj {ctx}"
+                        );
+                        assert_eq!(
+                            bat_i.as_deref().map(|i| bits(&i[r * hc..(r + 1) * hc])),
+                            want_i.as_deref().map(bits),
+                            "batch inj {ctx}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Decode-size (one row) cost of the HC activations, libm vs the bf16
+    /// tables: the mid SiLU and the 8192-wide mix sigmoid alone (single
+    /// thread), then the whole `mix` on the global pool. Median of 3 passes
+    /// of 1,000 calls each, after building both tables. Run with
+    /// `cargo test --release -p cascadia-engine-sparse-moe --lib bench_hc_mix_lut -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_hc_mix_lut() {
+        const CALLS: usize = 1_000;
+        let (hidden, hc, lowrank) = (2048usize, 4usize, 256usize);
+        let width = hc * hidden;
+        let mut rng = Lcg(0xbe_7c4_1a7);
+        let b = block(&mut rng, hidden, hc, lowrank, true);
+        let h: Vec<f32> = (0..width).map(|_| to_bf16(rng.f() * 3.0)).collect();
+        let hn = b.step_norm(&h);
+        let mut mid_raw = vec![0.0f32; lowrank];
+        b.step_down(&hn, linear_bf16_w_serial, &mut mid_raw);
+        let mut mid = mid_raw.clone();
+        b.step_mid_act(&mut mid);
+        let mut up = vec![0.0f32; width];
+        b.step_up(&mid, linear_bf16_w_serial, &mut up);
+        let (_, _) = (sigmoid_lut(), silu_lut());
+        let mut mixed = vec![0.0f32; hidden];
+        let mut act = vec![0.0f32; lowrank];
+        let time = |name: &str, f: &mut dyn FnMut()| {
+            let ms = median_ms(|| {
+                time_ms(|| {
+                    for _ in 0..CALLS {
+                        f();
+                    }
+                })
+            });
+            println!(
+                "LUT_BENCH hc step={name} ms_per_{CALLS}={ms:.3} us_per_call={:.2}",
+                ms * 1e3 / CALLS as f64
+            );
+            ms
+        };
+        let a0 = time("mid_act_libm", &mut || {
+            act.copy_from_slice(&mid_raw);
+            step_mid_act_libm(&b, std::hint::black_box(&mut act));
+        });
+        let a1 = time("mid_act_lut", &mut || {
+            act.copy_from_slice(&mid_raw);
+            b.step_mid_act(std::hint::black_box(&mut act));
+        });
+        let m0 = time("mix_libm", &mut || {
+            step_mix_libm(&b, std::hint::black_box(&up), &hn, &mut mixed)
+        });
+        let m1 = time("mix_lut", &mut || {
+            b.step_mix(std::hint::black_box(&up), &hn, &mut mixed)
+        });
+        let w0 = time("whole_mix_libm", &mut || {
+            std::hint::black_box(mix_libm_reference(&b, &h));
+        });
+        let w1 = time("whole_mix_lut", &mut || {
+            std::hint::black_box(b.mix(&h));
+        });
+        println!(
+            "LUT_BENCH hc speedup mid_act={:.2} mix={:.2} whole_mix={:.2} threads={}",
+            a0 / a1,
+            m0 / m1,
+            w0 / w1,
+            rayon::current_num_threads()
+        );
     }
 
     /// The model's `hc_lowrank`, read from `$CASCADIA_QWEN4_EXPORT`: the

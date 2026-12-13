@@ -18,7 +18,7 @@ use rayon::prelude::*;
 
 use crate::dsv4::math::to_bf16;
 
-use super::math::{rmsnorm_gated_sigmoid_into, sigmoid, silu, softplus};
+use super::math::{rmsnorm_gated_sigmoid_into, sigmoid, silu_lut, softplus};
 use super::prof;
 use super::qlinear::QLinear;
 
@@ -183,6 +183,8 @@ fn conv_and_norm_row(
     debug_assert_eq!(window.len(), conv_slots);
 
     let mut qkv = vec![0.0f32; qkv_dim];
+    // SiLU of a bf16-rounded value: its exact bf16 table.
+    let silu = silu_lut();
     for c in 0..qkv_dim {
         let w_base = c * conv_k;
         let mut acc = 0.0f32;
@@ -190,7 +192,7 @@ fn conv_and_norm_row(
             acc += slot[c] * w.conv1d_w[w_base + j];
         }
         acc += qkv_raw[c] * w.conv1d_w[w_base + conv_slots];
-        qkv[c] = to_bf16(silu(to_bf16(acc)));
+        qkv[c] = to_bf16(silu.get(to_bf16(acc)));
     }
 
     let q_slice = &qkv[0..q_len];
@@ -550,6 +552,7 @@ impl GdnLayer {
 mod tests {
     use super::super::qlinear::ShellQuant;
     use super::*;
+    use crate::qwen4::math::silu;
 
     struct Lcg(u64);
 
@@ -583,8 +586,16 @@ mod tests {
 
     /// Small random GDN layer (`hk=2, dk=4, hv=4, dv=4`: `qkv_dim = 32`).
     fn tiny_layer(seed: u64, conv_k: usize) -> GdnLayer {
+        layer_with(seed, conv_k, (2, 4, 4, 4))
+    }
+
+    /// Random GDN layer with heads `(hk, dk, hv, dv)` on a `HIDDEN`-wide input.
+    fn layer_with(
+        seed: u64,
+        conv_k: usize,
+        (hk, dk, hv, dv): (usize, usize, usize, usize),
+    ) -> GdnLayer {
         let mut g = Lcg(seed);
-        let (hk, dk, hv, dv) = (2, 4, 4, 4);
         let qkv_dim = hk * dk * 2 + hv * dv;
         let v_dim = hv * dv;
         GdnLayer::new(GdnWeights {
@@ -784,5 +795,56 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Decode-size cost of the GDN conv step (`conv_and_norm_step`, the
+    /// profiler's `gdn_conv`) at Qwen4's shape (`hk=16, dk=128, hv=32,
+    /// dv=128`: `qkv_dim = 8192`, `conv_k = 4`): the libm-SiLU reference vs
+    /// the bf16 table, single thread. Median of 3 passes of 1,000 calls, after
+    /// building the table. Run with
+    /// `cargo test --release -p cascadia-engine-sparse-moe --lib bench_gdn_conv_lut -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_gdn_conv_lut() {
+        const CALLS: usize = 1_000;
+        let mut layer = layer_with(0xbe_9d1, 4, (16, 128, 32, 128));
+        let mut g = Lcg(0xbe_9d2);
+        let init = g.vec(layer.state.conv_buf.len());
+        layer.state.conv_buf.copy_from_slice(&init);
+        let qkv_dim = layer.w.qkv_dim();
+        let q_len = layer.w.hk * layer.w.dk;
+        let v_dim = layer.w.v_dim();
+        let raw: Vec<f32> = g.vec(qkv_dim).into_iter().map(to_bf16).collect();
+        let (mut q, mut k, mut v) = (vec![0.0; q_len], vec![0.0; q_len], vec![0.0; v_dim]);
+        let _ = silu_lut();
+        let median = |f: &mut dyn FnMut()| {
+            let mut t: Vec<f64> = (0..3)
+                .map(|_| {
+                    let s = std::time::Instant::now();
+                    for _ in 0..CALLS {
+                        f();
+                    }
+                    s.elapsed().as_secs_f64() * 1e3
+                })
+                .collect();
+            t.sort_by(f64::total_cmp);
+            t[1]
+        };
+        let mut ref_state = layer.state.clone();
+        let old = median(&mut || {
+            conv_and_norm_step_reference(&layer.w, &mut ref_state, &raw, &mut q, &mut k, &mut v);
+            std::hint::black_box((&q, &k, &v));
+        });
+        let new = median(&mut || {
+            layer.conv_and_norm_step(&raw, &mut q, &mut k, &mut v);
+            std::hint::black_box((&q, &k, &v));
+        });
+        for (name, ms) in [("conv_libm", old), ("conv_lut", new)] {
+            println!(
+                "LUT_BENCH gdn step={name} qkv_dim={qkv_dim} ms_per_{CALLS}={ms:.3} us_per_call={:.2}",
+                ms * 1e3 / CALLS as f64
+            );
+        }
+        println!("LUT_BENCH gdn speedup conv={:.2}", old / new);
     }
 }

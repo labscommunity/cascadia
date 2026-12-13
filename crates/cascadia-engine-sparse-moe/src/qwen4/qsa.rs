@@ -17,7 +17,7 @@ use rayon::prelude::*;
 
 use crate::dsv4::math::{dot_bf16w, to_bf16};
 
-use super::math::{gemma_rmsnorm, sigmoid, RopeCache};
+use super::math::{gemma_rmsnorm, sigmoid_lut, RopeCache};
 use super::prof;
 use super::qlinear::QLinear;
 
@@ -337,6 +337,9 @@ fn attend_head_groups(
                 }
             }
 
+            // `gate` is `q_proj`'s bf16-rounded output: sigmoid from its
+            // exact bf16 table.
+            let sigmoid = sigmoid_lut();
             for j in 0..n {
                 let h = h0 + j;
                 let gh = &gate[h * d..(h + 1) * d];
@@ -345,7 +348,7 @@ fn attend_head_groups(
                 let inv_l = if l[j] > 0.0 { 1.0 / l[j] } else { 0.0 };
                 for i in 0..d {
                     let a = to_bf16(acc[i] * inv_l);
-                    out_h[i] = to_bf16(a * sigmoid(gh[i]));
+                    out_h[i] = to_bf16(a * sigmoid.get(gh[i]));
                 }
             }
         });
@@ -648,6 +651,7 @@ impl QsaLayer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::qwen4::math::sigmoid;
 
     #[test]
     fn qsa_bytes_per_token_matches_spec() {
@@ -718,6 +722,8 @@ mod tests {
 
     /// The per-head `attend_heads` as it was before heads were grouped per
     /// task (one task per query head), kept verbatim as the bitwise reference.
+    /// Its libm `sigmoid` gate also pins the bf16 sigmoid table the grouped
+    /// path uses.
     #[allow(clippy::too_many_arguments)]
     fn attend_heads_per_head_reference(
         q: &[f32],
@@ -922,7 +928,8 @@ mod tests {
             let k = rng.bf16s(kv_len, 1.0);
             let v = rng.bf16s(kv_len, 1.0);
             let q = rng.f32s(hq * d, 2.0);
-            let gate = rng.f32s(hq * d, 4.0);
+            // bf16 like `q_proj`'s rounded output, which the gate is.
+            let gate: Vec<f32> = rng.f32s(hq * d, 4.0).into_iter().map(to_bf16).collect();
             let sel = sparse.then(|| rng.selection(q_count, 512, 4));
             let mut want = vec![0.0f32; hq * d];
             attend_heads_per_head_reference(
@@ -1013,7 +1020,9 @@ mod tests {
             let v = rng.bf16s(kv_len, 1.0);
             let calls = ROWS * LAYERS;
             let qs: Vec<Vec<f32>> = (0..calls).map(|_| rng.f32s(hq * d, 2.0)).collect();
-            let gates: Vec<Vec<f32>> = (0..calls).map(|_| rng.f32s(hq * d, 4.0)).collect();
+            let gates: Vec<Vec<f32>> = (0..calls)
+                .map(|_| rng.f32s(hq * d, 4.0).into_iter().map(to_bf16).collect())
+                .collect();
             let sels: Vec<Option<Vec<usize>>> = (0..calls)
                 .map(|_| sparse.then(|| rng.selection(hist, 512, 4)))
                 .collect();

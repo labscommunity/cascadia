@@ -22,7 +22,7 @@ use crate::dsv4::expert_mmap::MmapExpert;
 use crate::dsv4::math::{dot_bf16w, to_bf16};
 use crate::glm::ffn::{swiglu, swiglu_f32w};
 
-use super::math::sigmoid;
+use super::math::{sigmoid, Bf16Lut};
 use super::prof;
 use super::qlinear::{
     int4_gemm_raw, int4_gemm_raw_q8rows, q8_path_active, Int4Act, Q8Rows, QLinear, INT4_GROUP_SIZE,
@@ -31,6 +31,25 @@ use super::qlinear::{
 #[inline]
 fn ffn_silu(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
+}
+
+/// [`ffn_silu`] as an exact table over bf16 inputs (built on first use).
+/// A separate table from `math::silu_lut`: `x / (1 + exp(-x))` and
+/// `x * sigmoid(x)` can round differently.
+fn ffn_silu_lut() -> &'static Bf16Lut {
+    static T: std::sync::OnceLock<Bf16Lut> = std::sync::OnceLock::new();
+    T.get_or_init(|| Bf16Lut::build(ffn_silu))
+}
+
+/// SwiGLU combine `gate[i] = ffn_silu(gate[i]) * up[i]`. `gate` is a gate
+/// projection's output rounded to bf16 (every caller projects with
+/// `round_bf16 = true`), so `ffn_silu` comes from its exact table.
+#[inline]
+fn swiglu_combine(gate: &mut [f32], up: &[f32]) {
+    let silu = ffn_silu_lut();
+    for (g, &u) in gate.iter_mut().zip(up) {
+        *g = silu.get(*g) * u;
+    }
 }
 
 #[inline]
@@ -101,9 +120,7 @@ fn swiglu_mmap_batch(
     int4_gemm_raw(w.w1_p, w.w1_s, inter, hidden, xs, rows, &mut gate, true);
     let mut up = vec![0.0f32; rows * inter];
     int4_gemm_raw(w.w3_p, w.w3_s, inter, hidden, xs, rows, &mut up, true);
-    for (g, &u) in gate.iter_mut().zip(&up) {
-        *g = ffn_silu(*g) * u;
-    }
+    swiglu_combine(&mut gate, &up);
     let mut out = vec![0.0f32; rows * hidden];
     int4_gemm_raw(w.w2_p, w.w2_s, hidden, inter, &gate, rows, &mut out, true);
     out
@@ -130,9 +147,7 @@ fn swiglu_mmap_batch_q8(
     int4_gemm_raw_q8rows(w.w1_p, w.w1_s, inter, hidden, q8, hit_rows, &mut gate, true);
     let mut up = vec![0.0f32; rows * inter];
     int4_gemm_raw_q8rows(w.w3_p, w.w3_s, inter, hidden, q8, hit_rows, &mut up, true);
-    for (g, &u) in gate.iter_mut().zip(&up) {
-        *g = ffn_silu(*g) * u;
-    }
+    swiglu_combine(&mut gate, &up);
     let mut out = vec![0.0f32; rows * hidden];
     int4_gemm_raw(w.w2_p, w.w2_s, hidden, inter, &gate, rows, &mut out, true);
     out
@@ -191,9 +206,7 @@ fn swiglu_mmap_token_fused(
     // lands in each expert's gate half.
     for e in 0..n {
         let (gate, up) = gu[e * 2 * inter..(e + 1) * 2 * inter].split_at_mut(inter);
-        for (g, &u) in gate.iter_mut().zip(up.iter()) {
-            *g = ffn_silu(*g) * u;
-        }
+        swiglu_combine(gate, up);
     }
 
     // Region 2: down rows of every expert. Layout `[expert][hidden]`.
@@ -390,9 +403,7 @@ impl Qwen4Moe {
         self.shared_wg.forward_vec(x, &mut g, true);
         let mut u = vec![0.0f32; self.shared_inter];
         self.shared_wu.forward_vec(x, &mut u, true);
-        for (gi, &ui) in g.iter_mut().zip(&u) {
-            *gi = ffn_silu(*gi) * ui;
-        }
+        swiglu_combine(&mut g, &u);
         let mut sh = vec![0.0f32; self.hidden_size];
         self.shared_wd.forward_vec(&g, &mut sh, true);
         let gate = sigmoid(to_bf16(dot_bf16w(&self.shared_expert_gate, x)));
@@ -409,9 +420,7 @@ impl Qwen4Moe {
         self.shared_wg.forward_batch(xs, rows, &mut g, true);
         let mut u = vec![0.0f32; rows * si];
         self.shared_wu.forward_batch(xs, rows, &mut u, true);
-        for (gi, &ui) in g.iter_mut().zip(&u) {
-            *gi = ffn_silu(*gi) * ui;
-        }
+        swiglu_combine(&mut g, &u);
         let mut sh = vec![0.0f32; rows * h];
         self.shared_wd.forward_batch(&g, rows, &mut sh, true);
         for r in 0..rows {
@@ -740,6 +749,77 @@ pub(crate) mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// Every bf16 pattern (NaNs and infinities included) looks up the exact
+    /// bits `ffn_silu` returns.
+    #[test]
+    fn ffn_silu_lut_matches_ffn_silu_on_every_pattern() {
+        let lut = ffn_silu_lut();
+        for p in 0..1u32 << 16 {
+            let x = f32::from_bits(p << 16);
+            assert_eq!(
+                lut.get(x).to_bits(),
+                ffn_silu(x).to_bits(),
+                "pattern {p:#06x} (x={x})"
+            );
+        }
+    }
+
+    /// The routed (`swiglu_mmap_batch`, GEMV and GEMM) and shared expert
+    /// paths with the `ffn_silu` table equal the libm combine they replaced,
+    /// bit for bit. The fused and Q8-rows paths are pinned to
+    /// `swiglu_mmap_batch` by the tests above.
+    #[test]
+    fn swiglu_lut_matches_libm_combine_bitwise() {
+        let (hidden, inter) = (160, 96);
+        let dir = tempfile::tempdir().unwrap();
+        let mut rng = Rng(0x5eed_1a7e_0f0f_0003);
+        let libm = |g: &mut [f32], u: &[f32]| {
+            for (g, &u) in g.iter_mut().zip(u) {
+                *g = ffn_silu(*g) * u;
+            }
+        };
+        let m = random_mmap_expert(dir.path(), 0, hidden, inter, &mut rng);
+        let moe = random_test_moe(dir.path(), &mut rng, (hidden, inter, 4, 2));
+        for rows in [1usize, 5] {
+            let xs: Vec<f32> = (0..rows * hidden).map(|_| rng.f() * 3.0).collect();
+
+            // `swiglu_mmap_batch` before the table, verbatim.
+            let w = mmap_sections(&m, hidden, inter, "test");
+            let mut gate = vec![0.0f32; rows * inter];
+            int4_gemm_raw(w.w1_p, w.w1_s, inter, hidden, &xs, rows, &mut gate, true);
+            let mut up = vec![0.0f32; rows * inter];
+            int4_gemm_raw(w.w3_p, w.w3_s, inter, hidden, &xs, rows, &mut up, true);
+            libm(&mut gate, &up);
+            let mut want = vec![0.0f32; rows * hidden];
+            int4_gemm_raw(w.w2_p, w.w2_s, hidden, inter, &gate, rows, &mut want, true);
+            let got = swiglu_mmap_batch(&m, &xs, rows, hidden, inter);
+            assert_eq!(bits(&got), bits(&want), "routed rows={rows}");
+
+            // `shared_forward` before the table, verbatim, per row.
+            let si = moe.shared_inter;
+            let mut want = Vec::with_capacity(rows * hidden);
+            for r in 0..rows {
+                let x = &xs[r * hidden..(r + 1) * hidden];
+                let mut g = vec![0.0f32; si];
+                moe.shared_wg.forward_vec(x, &mut g, true);
+                let mut u = vec![0.0f32; si];
+                moe.shared_wu.forward_vec(x, &mut u, true);
+                libm(&mut g, &u);
+                let mut sh = vec![0.0f32; hidden];
+                moe.shared_wd.forward_vec(&g, &mut sh, true);
+                let gate = sigmoid(to_bf16(dot_bf16w(&moe.shared_expert_gate, x)));
+                want.extend(sh.iter().map(|&v| to_bf16(v * gate)));
+                assert_eq!(
+                    bits(&moe.shared_forward(x)),
+                    bits(&want[r * hidden..]),
+                    "shared row {r}"
+                );
+            }
+            let got = moe.shared_forward_batch(&xs, rows);
+            assert_eq!(bits(&got), bits(&want), "shared batch rows={rows}");
         }
     }
 
@@ -1203,12 +1283,7 @@ pub(crate) mod tests {
         };
         st.w1 += timed(|| proj(w.w1_p, w.w1_s, &mut gate)).0;
         st.w3 += timed(|| proj(w.w3_p, w.w3_s, &mut up)).0;
-        st.silu += timed(|| {
-            for (g, &u) in gate.iter_mut().zip(&up) {
-                *g = ffn_silu(*g) * u;
-            }
-        })
-        .0;
+        st.silu += timed(|| swiglu_combine(&mut gate, &up)).0;
         st.w2 += timed(|| int4_gemm_raw(w.w2_p, w.w2_s, h, inter, &gate, rows, &mut out, true)).0;
         out
     }
