@@ -645,6 +645,44 @@ impl<'a> Int4Act<'a> {
         }
     }
 
+    /// [`Int4Act::prepare`] with the `u4 x s8` path forced on or off (tests
+    /// outside this module; `CASCADIA_QWEN4_Q8_ACT` is read once per process).
+    #[cfg(test)]
+    pub(crate) fn prepare_q8(x: &'a [f32], in_dim: usize, q8_on: bool) -> Self {
+        Self::with_isa(x, in_dim, detect_int4_isa(), q8_on.then(detect_q8_isa))
+    }
+
+    /// Every field, as comparable values (tests): the ISAs, `x`'s address and
+    /// bits, `in_dim`, and the Q8 bytes, scale bits, `nb8` and group count.
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn fields(
+        &self,
+    ) -> (
+        String,
+        (usize, Vec<u32>),
+        usize,
+        Option<(String, Vec<i8>, Vec<u32>, Vec<i32>, usize)>,
+    ) {
+        (
+            format!("{:?}", self.isa),
+            (
+                self.x.as_ptr() as usize,
+                self.x.iter().map(|v| v.to_bits()).collect(),
+            ),
+            self.in_dim,
+            self.q8.as_ref().map(|(qi, a)| {
+                (
+                    format!("{qi:?}"),
+                    a.qx.clone(),
+                    a.sx.iter().map(|v| v.to_bits()).collect(),
+                    a.nb8.clone(),
+                    a.ng,
+                )
+            }),
+        )
+    }
+
     /// One output row through [`Int4Act::rows`] (tests).
     #[cfg(test)]
     pub(crate) fn row(&self, p_row: &[u8], s_row: &[u8], round_bf16: bool) -> f32 {

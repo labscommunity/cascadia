@@ -166,12 +166,26 @@ const FUSED_ROW_CHUNK: usize = 32;
 /// row is computed by the same [`Int4Act::rows`] that `int4_gemv_raw` uses,
 /// from the same prepared activation (Q8 tile or f32 slice, same ISA), and the
 /// SwiGLU combine is the same elementwise expression. Only the scheduling of
-/// independent rows across threads changes.
+/// independent rows (and of independent experts' combine and activation
+/// preparation, see [`swiglu_down_acts`]) across threads changes.
 fn swiglu_mmap_token_fused(
     experts: &[&MmapExpert],
     x: &[f32],
     hidden: usize,
     inter: usize,
+) -> Vec<f32> {
+    swiglu_mmap_token_fused_with(experts, x, hidden, inter, swiglu_down_acts)
+}
+
+/// [`swiglu_mmap_token_fused`] with the step between the two row regions
+/// (SwiGLU combine and down-projection activations) given, so tests and the
+/// benchmark can run the former serial step in its place.
+fn swiglu_mmap_token_fused_with(
+    experts: &[&MmapExpert],
+    x: &[f32],
+    hidden: usize,
+    inter: usize,
+    middle: for<'a> fn(&'a mut [f32], usize) -> Vec<Int4Act<'a>>,
 ) -> Vec<f32> {
     let n = experts.len();
     let secs: Vec<MmapSections<'_>> = experts
@@ -202,19 +216,12 @@ fn swiglu_mmap_token_fused(
             x_act.rows(&p[r0 * ps1..r1 * ps1], &s[r0 * ss1..r1 * ss1], true, out);
         });
 
-    // SwiGLU combine per expert, exactly as `swiglu_mmap_batch`; the result
-    // lands in each expert's gate half.
-    for e in 0..n {
-        let (gate, up) = gu[e * 2 * inter..(e + 1) * 2 * inter].split_at_mut(inter);
-        swiglu_combine(gate, up);
-    }
+    let h_acts = middle(&mut gu, inter);
+    debug_assert_eq!(h_acts.len(), n);
 
     // Region 2: down rows of every expert. Layout `[expert][hidden]`.
     let ps2 = inter / 2;
     let ss2 = (inter / INT4_GROUP_SIZE) * 2;
-    let h_acts: Vec<Int4Act<'_>> = (0..n)
-        .map(|e| Int4Act::prepare(&gu[e * 2 * inter..e * 2 * inter + inter], inter))
-        .collect();
     let mut out = vec![0.0f32; n * hidden];
     out.par_chunks_mut(FUSED_ROW_CHUNK)
         .enumerate()
@@ -227,6 +234,39 @@ fn swiglu_mmap_token_fused(
             h_acts[e].rows(&p[r0 * ps2..r1 * ps2], &s[r0 * ss2..r1 * ss2], true, dst);
         });
     out
+}
+
+/// The step between [`swiglu_mmap_token_fused`]'s two row regions: for each
+/// expert's `[gate|up]` block of `gu` (`2 * inter` values), the SwiGLU combine
+/// into the gate half, exactly as `swiglu_mmap_batch`, then that half's
+/// down-projection activation ([`Int4Act::prepare`]). One rayon task per
+/// expert, so the pool's other threads no longer wait on one thread doing
+/// every expert in turn.
+///
+/// Bit-identical to doing the experts one after another: each task reads and
+/// writes only its own expert's block, runs the same per-value combine and
+/// the same per-group quantization in the same order within that block, and
+/// the activations come back in expert order (`collect` on an indexed
+/// iterator). No value depends on another expert's data or on the schedule.
+fn swiglu_down_acts(gu: &mut [f32], inter: usize) -> Vec<Int4Act<'_>> {
+    swiglu_down_acts_with(gu, inter, |h| Int4Act::prepare(h, inter))
+}
+
+/// [`swiglu_down_acts`] with the activation preparation given (tests force
+/// the Q8 path on or off).
+fn swiglu_down_acts_with<'a, P>(gu: &'a mut [f32], inter: usize, prepare: P) -> Vec<Int4Act<'a>>
+where
+    P: Fn(&'a [f32]) -> Int4Act<'a> + Sync,
+{
+    assert!(gu.len().is_multiple_of(2 * inter));
+    gu.par_chunks_mut(2 * inter)
+        .map(|block| {
+            let (gate, up) = block.split_at_mut(inter);
+            swiglu_combine(gate, up);
+            let gate: &'a [f32] = gate;
+            prepare(gate)
+        })
+        .collect()
 }
 
 pub enum Qwen4Expert {
@@ -752,6 +792,80 @@ pub(crate) mod tests {
         }
     }
 
+    /// The step between the fused path's row regions as it ran before it went
+    /// parallel: every expert's combine, then every expert's activation, in
+    /// turn on one thread. The reference for [`swiglu_down_acts`].
+    fn serial_down_acts_with<'a, P>(gu: &'a mut [f32], inter: usize, prepare: P) -> Vec<Int4Act<'a>>
+    where
+        P: Fn(&'a [f32]) -> Int4Act<'a>,
+    {
+        let n = gu.len() / (2 * inter);
+        for e in 0..n {
+            let (gate, up) = gu[e * 2 * inter..(e + 1) * 2 * inter].split_at_mut(inter);
+            swiglu_combine(gate, up);
+        }
+        let gu: &'a [f32] = gu;
+        (0..n)
+            .map(|e| prepare(&gu[e * 2 * inter..e * 2 * inter + inter]))
+            .collect()
+    }
+
+    fn serial_down_acts(gu: &mut [f32], inter: usize) -> Vec<Int4Act<'_>> {
+        serial_down_acts_with(gu, inter, |h| Int4Act::prepare(h, inter))
+    }
+
+    /// The parallel combine + activation step leaves the same `gu` bits and
+    /// prepares activations equal in every field (ISAs, the slice each one
+    /// reads, Q8 bytes, scales, `nb8`) to the serial step, Q8 on and off.
+    #[test]
+    fn parallel_down_acts_match_serial_bitwise() {
+        let inter = 512;
+        let mut rng = Rng(0x5eed_2b16_0008_0512);
+        for n in [1usize, 3, 8] {
+            for trial in 0..3 {
+                // bf16 gate and up values as the projections leave them, at
+                // several magnitudes, plus an all-zero group (scale floor).
+                let mut gu: Vec<f32> = (0..n * 2 * inter)
+                    .map(|i| to_bf16(rng.f() * (0.01 + (i % 7) as f32) * (1 + trial) as f32))
+                    .collect();
+                gu[64..96].fill(0.0);
+                for q8 in [true, false] {
+                    let mut want_gu = gu.clone();
+                    let mut got_gu = gu.clone();
+                    let want_base = want_gu.as_ptr() as usize;
+                    let got_base = got_gu.as_ptr() as usize;
+                    let want: Vec<_> = serial_down_acts_with(&mut want_gu, inter, |h| {
+                        Int4Act::prepare_q8(h, inter, q8)
+                    })
+                    .iter()
+                    .map(|a| a.fields())
+                    .collect();
+                    let got: Vec<_> = swiglu_down_acts_with(&mut got_gu, inter, |h| {
+                        Int4Act::prepare_q8(h, inter, q8)
+                    })
+                    .iter()
+                    .map(|a| a.fields())
+                    .collect();
+                    assert_eq!(got.len(), n);
+                    assert_eq!(want.len(), n);
+                    for (e, (mut w, mut g)) in want.into_iter().zip(got).enumerate() {
+                        // Compare where each activation reads, not the buffer address.
+                        w.1 .0 -= want_base;
+                        g.1 .0 -= got_base;
+                        assert_eq!(w.1 .0, e * 2 * inter * 4, "n {n}: expert {e} slice");
+                        assert_eq!(w.3.is_some(), q8);
+                        assert_eq!(g, w, "n {n}, trial {trial}, q8 {q8}: expert {e} activation");
+                    }
+                    assert_eq!(
+                        bits(&got_gu),
+                        bits(&want_gu),
+                        "n {n}, trial {trial}, q8 {q8}: gu"
+                    );
+                }
+            }
+        }
+    }
+
     /// Every bf16 pattern (NaNs and infinities included) looks up the exact
     /// bits `ffn_silu` returns.
     #[test]
@@ -1189,6 +1303,79 @@ pub(crate) mod tests {
         // Every worker has run its start handler once this returns.
         pool.broadcast(|_| ());
         pool
+    }
+
+    /// Single-token expert time of the fused path at the real shape (hidden
+    /// 2048, inter 512, 8 experts, 4 threads) with the former serial combine +
+    /// activation step and with the parallel one. Paths alternate per round;
+    /// medians over rounds.
+    ///
+    /// `cargo test --release -p cascadia-engine-sparse-moe --lib
+    /// bench_swiglu_token_middle -- --ignored --nocapture`
+    #[test]
+    #[ignore = "benchmark; run with --ignored --nocapture"]
+    fn bench_swiglu_token_middle() {
+        const THREADS: usize = 4;
+        const ROUNDS: usize = 21;
+        const ITERS: usize = 200;
+        let (hidden, inter, n) = (2048usize, 512usize, 8usize);
+        let pinned = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (mask, why) = bench_pin_mask();
+        let pool = bench_pool(THREADS, mask, &pinned);
+        println!(
+            "SWIGLU_BENCH threads={THREADS} isa={} pin={} reason={why} hidden={hidden} inter={inter} experts={n}",
+            crate::qwen4::qlinear::int4_isa_name(),
+            if mask.is_some() { "applied" } else { "none" },
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let mut rng = Rng(0xbe9c_5719_0008_2048);
+        let experts: Vec<MmapExpert> = (0..n)
+            .map(|i| random_mmap_expert(dir.path(), i, hidden, inter, &mut rng))
+            .collect();
+        let refs: Vec<&MmapExpert> = experts.iter().collect();
+        let x: Vec<f32> = (0..hidden).map(|_| rng.f()).collect();
+        type Middle = for<'a> fn(&'a mut [f32], usize) -> Vec<Int4Act<'a>>;
+        let paths: [(&str, Middle); 2] =
+            [("serial", serial_down_acts), ("parallel", swiglu_down_acts)];
+        let gu0: Vec<f32> = (0..n * 2 * inter).map(|_| to_bf16(rng.f())).collect();
+        let mut token = [Vec::new(), Vec::new()];
+        let mut middle = [Vec::new(), Vec::new()];
+        pool.install(|| {
+            let want = swiglu_mmap_token_fused_with(&refs, &x, hidden, inter, paths[0].1);
+            let got = swiglu_mmap_token_fused_with(&refs, &x, hidden, inter, paths[1].1);
+            assert_eq!(bits(&got), bits(&want));
+            for round in 0..ROUNDS {
+                for k in 0..2 {
+                    let i = (k + round) % 2;
+                    let f = paths[i].1;
+                    let s = std::time::Instant::now();
+                    for _ in 0..ITERS {
+                        std::hint::black_box(swiglu_mmap_token_fused_with(
+                            &refs, &x, hidden, inter, f,
+                        ));
+                    }
+                    token[i].push(s.elapsed().as_secs_f64() * 1e6 / ITERS as f64);
+                    let mut gu = gu0.clone();
+                    let s = std::time::Instant::now();
+                    for _ in 0..ITERS {
+                        gu.copy_from_slice(&gu0);
+                        std::hint::black_box(f(&mut gu, inter));
+                    }
+                    middle[i].push(s.elapsed().as_secs_f64() * 1e6 / ITERS as f64);
+                }
+            }
+        });
+        let median = |v: &mut Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+        for (i, (name, _)) in paths.iter().enumerate() {
+            println!(
+                "SWIGLU_BENCH path={name} us_per_token_layer={:.1} middle_us={:.1}",
+                median(&mut token[i]),
+                median(&mut middle[i])
+            );
+        }
     }
 
     /// Seeded routing: each row picks `top_k` distinct experts uniformly with
