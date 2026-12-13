@@ -158,8 +158,9 @@ fn swiglu_mmap_batch_q8(
 const FUSED_ROW_CHUNK: usize = 32;
 
 /// Single-token SwiGLU over several `int4_bin` experts at once: ONE rayon
-/// region for every expert's gate and up rows, then ONE for every expert's
-/// down rows (instead of three `int4_gemv_raw` regions per expert). Returns
+/// region for every expert's gate and up rows, one for the experts' SwiGLU
+/// combine and activation preparation, then ONE for every expert's down rows
+/// (instead of three `int4_gemv_raw` regions per expert). Returns
 /// `[n_experts * hidden]`, expert `i`'s output at `i * hidden`.
 ///
 /// Bit-identical to `swiglu_mmap_batch(m, x, 1, ..)` per expert: each output
@@ -476,7 +477,7 @@ impl Qwen4Moe {
     /// Weighted sum of the routed experts' outputs for one token. `selected`
     /// must be sorted by ascending expert id; outputs are accumulated in that
     /// order. When every selected expert is an `int4_bin` mmap expert, all of
-    /// them run in two rayon regions ([`swiglu_mmap_token_fused`]); otherwise
+    /// them run in three rayon regions ([`swiglu_mmap_token_fused`]); otherwise
     /// each expert runs on its own. Both are bit-identical.
     fn routed_token(&self, x: &[f32], selected: &[(usize, f32)]) -> Vec<f32> {
         let h = self.hidden_size;
@@ -491,7 +492,7 @@ impl Qwen4Moe {
         match mmaps {
             Some(ms) if !ms.is_empty() => {
                 let ys = swiglu_mmap_token_fused(&ms, x, h, self.moe_inter);
-                prof::note_par(2);
+                prof::note_par(3);
                 for (i, &(_, weight)) in selected.iter().enumerate() {
                     let y = &ys[i * h..(i + 1) * h];
                     for d in 0..h {
