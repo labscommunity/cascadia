@@ -1980,8 +1980,8 @@ mod tests {
         y
     }
 
-    /// The `u4 x s8` arithmetic this one replaced (the shipped AVX2 /
-    /// AVX-VNNI tile kernel up to 6e7103888), emulated in scalar code for the
+    /// The `u4 x s8` arithmetic this one replaced (the AVX2 / AVX-VNNI tile
+    /// kernel on `main`), emulated in scalar code for the
     /// closeness comparison only: per group, 8 lanes of 4 `u * q` products
     /// (bytes `4i..4i + 4` of the 16 low nibbles then the 16 high nibbles,
     /// `u` unsigned), `acc[i] = fma(p_i, sw * sx, acc[i])` and
