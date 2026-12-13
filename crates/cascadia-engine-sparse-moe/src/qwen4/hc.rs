@@ -115,7 +115,8 @@ impl HcBlock {
 
     /// Parallel regions one [`Self::mix`] call runs: two on its default
     /// (fused) path, three (down, up, inject GEMVs) on the
-    /// `CASCADIA_BF16_GEMV_ROWS` fallback. For the profiler's region count.
+    /// `CASCADIA_BF16_GEMV_ROWS` fallback, for a block with `inject` (both
+    /// per-layer call sites). For the profiler's region count.
     pub(crate) fn mix_regions() -> u64 {
         if bf16_gemv_rows_default() {
             2
