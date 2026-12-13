@@ -621,8 +621,8 @@ impl Qwen4Runner {
                     }
                 }
                 let (mixed_a, inj_a) = layer.attn_hc.mix(&h);
-                // HC mix = down, up and inject GEMVs (`hc.rs`), none via `forward_vec`.
-                prof::note_par(3);
+                // HC mix: its own parallel regions (`hc.rs`), none via `forward_vec`.
+                prof::note_par(super::hc::HcBlock::mix_regions());
                 prof::lap(prof::ATTN_MIX, &mut t);
                 let attn_out = match &mut layer.attn {
                     AttnKind::Gdn(g) => {
@@ -645,7 +645,7 @@ impl Qwen4Runner {
                 prof::lap(prof::INJECT, &mut t);
 
                 let (mixed_m, inj_m) = layer.mlp_hc.mix(&h);
-                prof::note_par(3);
+                prof::note_par(super::hc::HcBlock::mix_regions());
                 prof::lap(prof::MLP_MIX, &mut t);
                 let mlp_out = layer.moe.forward_token(&mixed_m);
                 prof::lap(prof::MOE, &mut t);

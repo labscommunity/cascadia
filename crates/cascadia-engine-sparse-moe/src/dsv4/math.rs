@@ -540,9 +540,17 @@ fn linear_bf16_w_tiled<const ROWS: usize>(x: &[f32], w: &[u16], in_dim: usize, y
         });
 }
 
+/// `y[r] = to_bf16(dot_bf16w_avx2(row r of w, x))` for `ROWS` rows of `w`
+/// (each `x.len()` long) at once, sharing each activation load across the
+/// rows. Each row keeps `dot_bf16w_avx2`'s two FMA chains, 8-wide tail,
+/// horizontal sum and scalar tail, so the bits are the same.
+///
+/// # Safety
+/// AVX2 and FMA must be available; `w.len() >= ROWS * x.len()` and
+/// `y.len() >= ROWS`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn bf16_rows_avx2<const ROWS: usize>(w: &[u16], x: &[f32], y: &mut [f32]) {
+pub(crate) unsafe fn bf16_rows_avx2<const ROWS: usize>(w: &[u16], x: &[f32], y: &mut [f32]) {
     use core::arch::x86_64::*;
     let n = x.len();
     let widen = |p: *const u16| -> __m256 {

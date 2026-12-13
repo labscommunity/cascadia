@@ -9,6 +9,8 @@
 //!   inj   = 2.0 * sigmoid(linear(hn, block_inject_weight) / hc_count)  // [hc_count]
 //!   h[c] += out * inj[c]
 
+#[cfg(target_arch = "x86_64")]
+use crate::dsv4::math::bf16_rows_avx2;
 use crate::dsv4::math::{bf16_gemv_rows_default, dot_bf16w, linear_bf16_w, to_bf16};
 
 #[cfg(target_arch = "x86_64")]
@@ -28,6 +30,46 @@ fn linear_bf16_w_serial(x: &[f32], w: &[u16], out_dim: usize, in_dim: usize, y: 
     }
 }
 
+/// Rows per `bf16_rows_avx2` tile in [`HcBlock::mix`].
+const MIX_ROWS: usize = 4;
+/// Down-projection output rows per parallel task in [`HcBlock::mix`].
+const MIX_DOWN_CHUNK: usize = 16;
+/// Mix columns (each `hc_count` up-projection rows) per parallel task in
+/// [`HcBlock::mix`].
+const MIX_UP_CHUNK: usize = 64;
+
+/// `y[r] = to_bf16(dot_bf16w(row r of w, x))` for each of `y.len()` rows
+/// (`x.len()` long) of `w`, serially: [`linear_bf16_w`]'s default path per
+/// output. With `simd` (AVX2+FMA present; the caller checks) and `R > 1`,
+/// full tiles of `R` rows run `bf16_rows_avx2`, the same per-row arithmetic
+/// as `dot_bf16w_avx2`, which `dot_bf16w` picks on such a CPU (it has no
+/// AVX-512 variant; if one is added, this must not take the tile path there).
+#[inline]
+fn bf16_rows<const R: usize>(w: &[u16], x: &[f32], y: &mut [f32], simd: bool) {
+    let n = x.len();
+    assert_eq!(w.len(), y.len() * n);
+    #[cfg(target_arch = "x86_64")]
+    let done = if simd && R > 1 {
+        let full = y.len() / R * R;
+        for (t, yt) in y[..full].chunks_exact_mut(R).enumerate() {
+            // SAFETY: the caller passes `simd` only with AVX2+FMA; the slice
+            // is exactly `R` rows of `n`, and `yt` is `R` long.
+            unsafe { bf16_rows_avx2::<R>(&w[t * R * n..(t + 1) * R * n], x, yt) };
+        }
+        full
+    } else {
+        0
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let done = {
+        let _ = simd;
+        0
+    };
+    for (r, yy) in y.iter_mut().enumerate().skip(done) {
+        *yy = to_bf16(dot_bf16w(&w[r * n..(r + 1) * n], x));
+    }
+}
+
 pub struct HcBlock {
     pub hc_norm: Vec<f32>,        // [hc_count * hidden_size]
     pub down: Vec<u16>,           // [lowrank, hc_count * hidden_size] bf16
@@ -44,11 +86,121 @@ impl HcBlock {
     /// `[hidden_size]` sublayer input, plus the `[hc_count]` injection weights
     /// when `inject` is present (all per-layer blocks; `None` for the final
     /// `hyper_connection_mixer`).
+    ///
+    /// Runs [`Self::mix_fused`] (two parallel regions; see there) on its
+    /// default path. When `CASCADIA_BF16_GEMV_ROWS` selects a tiled GEMV it
+    /// runs the step-by-step `mix_into` with [`linear_bf16_w`] instead (three
+    /// parallel regions), so that setting keeps its behaviour.
     pub fn mix(&self, h: &[f32]) -> (Vec<f32>, Option<Vec<f32>>) {
         let mut mixed = vec![0.0f32; self.hidden_size];
         let mut inj = self.inject.as_ref().map(|_| vec![0.0f32; self.hc_count]);
-        self.mix_into(h, linear_bf16_w, &mut mixed, inj.as_deref_mut());
+        if bf16_gemv_rows_default() {
+            #[cfg(target_arch = "x86_64")]
+            let simd = avx2_fma();
+            #[cfg(not(target_arch = "x86_64"))]
+            let simd = false;
+            self.mix_fused::<MIX_ROWS>(
+                h,
+                simd,
+                MIX_DOWN_CHUNK,
+                MIX_UP_CHUNK,
+                &mut mixed,
+                inj.as_deref_mut(),
+            );
+        } else {
+            self.mix_into(h, linear_bf16_w, &mut mixed, inj.as_deref_mut());
+        }
         (mixed, inj)
+    }
+
+    /// Parallel regions one [`Self::mix`] call runs: two on its default
+    /// (fused) path, three (down, up, inject GEMVs) on the
+    /// `CASCADIA_BF16_GEMV_ROWS` fallback. For the profiler's region count.
+    pub(crate) fn mix_regions() -> u64 {
+        if bf16_gemv_rows_default() {
+            2
+        } else {
+            3
+        }
+    }
+
+    /// The decode mix in two parallel regions, bit-identical to
+    /// `mix_into(h, linear_bf16_w, ..)` (only valid while
+    /// [`bf16_gemv_rows_default`] is true):
+    ///
+    /// 1. norm (serial), then one region: the down projection in fixed
+    ///    chunks of `down_chunk` output rows, joined with the inject GEMV and
+    ///    its activation (serial; only `hc_count` rows);
+    /// 2. mid activation (serial, `lowrank` values);
+    /// 3. one region over `hidden_size` in chunks of `up_chunk` columns: each
+    ///    chunk computes the up projection's `hc_count * up_chunk` outputs it
+    ///    needs, then mixes them. No full `up` vector, no barrier between up
+    ///    and mix.
+    ///
+    /// Every output is still `to_bf16(dot)` with the dot computed as
+    /// `dot_bf16w` does: with `simd` (AVX2+FMA, checked by the caller) `R`
+    /// rows at a time by `bf16_rows_avx2`, which keeps each row's FMA chains,
+    /// tails and horizontal sum, and the rest by `dot_bf16w` itself. The mix
+    /// keeps `mix_streams_body`'s per-element operations; mix columns are
+    /// independent, so chunking them changes no bits. `simd` also picks the
+    /// AVX2 copy of the mix loop (same source, same bits).
+    fn mix_fused<const R: usize>(
+        &self,
+        h: &[f32],
+        simd: bool,
+        down_chunk: usize,
+        up_chunk: usize,
+        mixed: &mut [f32],
+        inj_out: Option<&mut [f32]>,
+    ) {
+        use rayon::prelude::*;
+        let (hc, hd, lr) = (self.hc_count, self.hidden_size, self.lowrank);
+        let width = hc * hd;
+        assert_eq!(h.len(), width, "hc mix: bad stream width");
+        assert_eq!(mixed.len(), hd);
+        assert!(down_chunk > 0 && up_chunk > 0);
+        let hn = self.step_norm(h);
+
+        let mut mid = vec![0.0f32; lr];
+        let down = |mid: &mut [f32]| {
+            mid.par_chunks_mut(down_chunk)
+                .enumerate()
+                .for_each(|(i, y)| {
+                    let r0 = i * down_chunk;
+                    bf16_rows::<R>(&self.down[r0 * width..(r0 + y.len()) * width], &hn, y, simd);
+                })
+        };
+        match inj_out {
+            Some(raw) => {
+                rayon::join(
+                    || down(&mut mid),
+                    || self.step_inject(&hn, linear_bf16_w_serial, raw),
+                );
+            }
+            None => down(&mut mid),
+        }
+        self.step_mid_act(&mut mid);
+
+        // Up outputs per chunk, laid out `[chunk][stream][column]`: chunk `i`
+        // holds `hc * len` values, so its slice lines up with `mixed`'s.
+        let mut up = vec![0.0f32; width];
+        mixed
+            .par_chunks_mut(up_chunk)
+            .zip(up.par_chunks_mut(hc * up_chunk))
+            .enumerate()
+            .for_each(|(i, (m, u))| {
+                let (d0, len) = (i * up_chunk, m.len());
+                for c in 0..hc {
+                    let r0 = c * hd + d0;
+                    bf16_rows::<R>(
+                        &self.up[r0 * lr..(r0 + len) * lr],
+                        &mid,
+                        &mut u[c * len..(c + 1) * len],
+                        simd,
+                    );
+                }
+                mix_streams_strided(simd, hc, u, len, &hn[d0..], hd, m);
+            });
     }
 
     /// Parallel regions one [`Self::mix_batch`] call runs on its default
@@ -280,19 +432,70 @@ fn mix_streams_body(
     hn: &[f32],
     mixed: &mut [f32],
 ) {
+    mix_strided_body(hc_count, up, hidden_size, hn, hidden_size, mixed)
+}
+
+/// [`mix_streams_body`] over `mixed.len()` columns, with stream `c` of `up`
+/// at `c * up_stride` and of `hn` at `c * hn_stride` (a column chunk of the
+/// mix). Every column gets the same operations in the same order.
+#[inline(always)]
+fn mix_strided_body(
+    hc_count: usize,
+    up: &[f32],
+    up_stride: usize,
+    hn: &[f32],
+    hn_stride: usize,
+    mixed: &mut [f32],
+) {
     let inv_hc = 1.0 / hc_count as f32;
     let sigmoid = sigmoid_lut();
+    let len = mixed.len();
     mixed.fill(0.0);
     for c in 0..hc_count {
-        let base = c * hidden_size;
-        for d in 0..hidden_size {
-            let m = to_bf16(sigmoid.get(up[base + d]));
-            mixed[d] += to_bf16(m * hn[base + d]);
+        let (u, x) = (&up[c * up_stride..][..len], &hn[c * hn_stride..][..len]);
+        for d in 0..len {
+            let m = to_bf16(sigmoid.get(u[d]));
+            mixed[d] += to_bf16(m * x[d]);
         }
     }
     for v in mixed.iter_mut() {
         *v = to_bf16(*v * inv_hc);
     }
+}
+
+/// [`mix_strided_body`], as its AVX2+FMA copy when `simd` (the caller has
+/// checked the CPU) or as-is.
+fn mix_streams_strided(
+    simd: bool,
+    hc_count: usize,
+    up: &[f32],
+    up_stride: usize,
+    hn: &[f32],
+    hn_stride: usize,
+    mixed: &mut [f32],
+) {
+    #[cfg(target_arch = "x86_64")]
+    if simd {
+        // SAFETY: `simd` is passed only with AVX2 and FMA present.
+        return unsafe { mix_strided_avx2(hc_count, up, up_stride, hn, hn_stride, mixed) };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = simd;
+    mix_strided_body(hc_count, up, up_stride, hn, hn_stride, mixed)
+}
+
+/// [`mix_strided_body`] compiled for AVX2+FMA.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn mix_strided_avx2(
+    hc_count: usize,
+    up: &[f32],
+    up_stride: usize,
+    hn: &[f32],
+    hn_stride: usize,
+    mixed: &mut [f32],
+) {
+    mix_strided_body(hc_count, up, up_stride, hn, hn_stride, mixed)
 }
 
 /// The loop of [`HcBlock::inject_residual`]. Runs the AVX2+FMA copy when the
@@ -778,9 +981,307 @@ mod tests {
         }
     }
 
-    #[cfg(target_arch = "x86_64")]
-    fn bits(v: &[f32]) -> Vec<u32> {
+    /// `HcBlock::mix_fused::<R>` into fresh outputs.
+    fn run_fused<const R: usize>(
+        b: &HcBlock,
+        h: &[f32],
+        simd: bool,
+        down_chunk: usize,
+        up_chunk: usize,
+    ) -> (Vec<f32>, Option<Vec<f32>>) {
+        let mut mixed = vec![f32::NAN; b.hidden_size];
+        let mut inj = b.inject.as_ref().map(|_| vec![f32::NAN; b.hc_count]);
+        b.mix_fused::<R>(
+            h,
+            simd,
+            down_chunk,
+            up_chunk,
+            &mut mixed,
+            inj.as_deref_mut(),
+        );
+        (mixed, inj)
+    }
+
+    /// The step-by-step mix `mix` ran before `mix_fused`: `mix_into` with
+    /// the parallel [`linear_bf16_w`]. The bitwise reference and the bench
+    /// baseline.
+    fn mix_steps_reference(b: &HcBlock, h: &[f32]) -> (Vec<f32>, Option<Vec<f32>>) {
+        let mut mixed = vec![f32::NAN; b.hidden_size];
+        let mut inj = b.inject.as_ref().map(|_| vec![f32::NAN; b.hc_count]);
+        b.mix_into(h, linear_bf16_w, &mut mixed, inj.as_deref_mut());
+        (mixed, inj)
+    }
+
+    /// The SIMD settings `mix_fused` can run on this host: as-is, plus the
+    /// AVX2 path when the CPU has AVX2+FMA.
+    fn fused_simd_paths() -> Vec<bool> {
+        #[cfg(target_arch = "x86_64")]
+        if avx2_fma() {
+            return vec![false, true];
+        }
+        vec![false]
+    }
+
+    fn bits_of(v: &[f32]) -> Vec<u32> {
         v.iter().map(|x| x.to_bits()).collect()
+    }
+
+    /// The fused decode `mix`, at every tile height, chunking and SIMD path
+    /// this host has, gives the step-by-step `mix_into(.., linear_bf16_w,
+    /// ..)` bits, with and without inject: the model's shape (`4 x 2048`,
+    /// lowrank 256) and odd ones whose widths, lowranks, row counts and
+    /// column chunks leave tails (not multiples of 4, 8 or 16; `hc_count` 3).
+    /// `mix_batch` still equals `mix` per row.
+    #[test]
+    fn mix_fused_matches_step_mix_bit_for_bit() {
+        if !bf16_gemv_rows_default() {
+            println!("HCMIX_TEST skipped: CASCADIA_BF16_GEMV_ROWS selects the step path");
+            return;
+        }
+        let simds = fused_simd_paths();
+        println!("HCMIX_TEST simd paths={simds:?}");
+        let mut rng = Lcg(0xf05e_d001);
+        for (hc, hidden, lowrank) in [
+            (4usize, 2048usize, 256usize),
+            (4, 19, 13),
+            (4, 10, 24),
+            (4, 37, 7),
+            (3, 37, 33),
+            (4, 100, 40),
+        ] {
+            for inject in [false, true] {
+                let b = block(&mut rng, hidden, hc, lowrank, inject);
+                let width = hc * hidden;
+                let h: Vec<f32> = (0..width).map(|_| to_bf16(rng.f() * 3.0)).collect();
+                let (want_m, want_i) = mix_steps_reference(&b, &h);
+                let want_i = want_i.as_deref().map(bits_of);
+                let check = |(m, i): (Vec<f32>, Option<Vec<f32>>), what: &str| {
+                    let ctx = format!("{what} hc={hc} hidden={hidden} lr={lowrank} inj={inject}");
+                    assert_eq!(bits_of(&m), bits_of(&want_m), "mixed {ctx}");
+                    assert_eq!(i.as_deref().map(bits_of), want_i, "inj {ctx}");
+                };
+                check(b.mix(&h), "mix");
+                for &simd in &simds {
+                    for (dc, uc) in [(16usize, 64usize), (1, 1), (5, 3), (64, 512)] {
+                        let what = |r: usize| format!("R={r} simd={simd} chunks={dc}/{uc}");
+                        check(run_fused::<1>(&b, &h, simd, dc, uc), &what(1));
+                        check(run_fused::<4>(&b, &h, simd, dc, uc), &what(4));
+                        check(run_fused::<8>(&b, &h, simd, dc, uc), &what(8));
+                    }
+                }
+                let rows = 2;
+                let hs: Vec<f32> = (0..rows * width).map(|_| to_bf16(rng.f() * 3.0)).collect();
+                let (bm, bi) = b.mix_batch(&hs, rows);
+                for r in 0..rows {
+                    let (m, i) = b.mix(&hs[r * width..(r + 1) * width]);
+                    let ctx =
+                        format!("batch hc={hc} hidden={hidden} lr={lowrank} inj={inject} r={r}");
+                    assert_eq!(
+                        bits_of(&bm[r * hidden..(r + 1) * hidden]),
+                        bits_of(&m),
+                        "{ctx}"
+                    );
+                    assert_eq!(
+                        bi.as_deref().map(|v| bits_of(&v[r * hc..(r + 1) * hc])),
+                        i.as_deref().map(bits_of),
+                        "{ctx}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Decode (one-token) HC mix at the model's shape (`4 x 2048`, lowrank
+    /// 256, inject) over 40 distinct blocks, so each block's ~8 MiB of
+    /// weights streams from memory as in the real per-layer walk. On the
+    /// pinned bench pool at 1 and 4 threads: the step-by-step path's per-step
+    /// time (norm, down, mid, up, mix, inject; `linear_bf16_w` GEMVs on the
+    /// pool), then each `mix_fused` variant against it, bits checked first,
+    /// in rotated order, medians of 15 rounds. Times are µs per mix call.
+    ///
+    /// `cargo test -p cascadia-engine-sparse-moe --release --lib
+    /// bench_hc_mix_decode -- --ignored --nocapture --test-threads=1`
+    #[test]
+    #[ignore = "benchmark; run with --ignored --nocapture"]
+    fn bench_hc_mix_decode() {
+        use crate::qwen4::moe::tests::{bench_pin_mask, bench_pool};
+        use std::hint::black_box;
+        const BLOCKS: usize = 40;
+        const ROUNDS: usize = 15;
+        let (hidden, hc, lowrank) = (2048usize, 4usize, 256usize);
+        let width = hc * hidden;
+        let mut rng = Lcg(0xdec0_de40);
+        let blocks: Vec<HcBlock> = (0..BLOCKS)
+            .map(|_| block(&mut rng, hidden, hc, lowrank, true))
+            .collect();
+        let hs: Vec<Vec<f32>> = (0..BLOCKS)
+            .map(|_| (0..width).map(|_| to_bf16(rng.f() * 3.0)).collect())
+            .collect();
+        let _ = (sigmoid_lut(), silu_lut());
+        let (mask, why) = bench_pin_mask();
+        let simd = *fused_simd_paths().last().unwrap();
+        println!(
+            "HCMIX_BENCH blocks={BLOCKS} hidden={hidden} hc={hc} lowrank={lowrank} avx2_fma={simd} \
+             gemv_rows_default={} pin={} reason={why}",
+            bf16_gemv_rows_default(),
+            if mask.is_some() { "applied" } else { "none" },
+        );
+        assert!(bf16_gemv_rows_default(), "unset CASCADIA_BF16_GEMV_ROWS");
+
+        type Mix = (Vec<f32>, Option<Vec<f32>>);
+        type MixFn = Box<dyn Fn(&HcBlock, &[f32]) -> Mix + Sync>;
+        let variants: Vec<(&str, MixFn)> = vec![
+            ("steps_old", Box::new(mix_steps_reference)),
+            (
+                "fused_r1",
+                Box::new(move |b, h| run_fused::<1>(b, h, simd, 16, 64)),
+            ),
+            (
+                "fused_r4",
+                Box::new(move |b, h| run_fused::<4>(b, h, simd, 16, 64)),
+            ),
+            (
+                "fused_r8",
+                Box::new(move |b, h| run_fused::<8>(b, h, simd, 16, 64)),
+            ),
+            (
+                "fused_r4_coarse",
+                Box::new(move |b, h| run_fused::<4>(b, h, simd, 64, 512)),
+            ),
+            (
+                "fused_r4_fine",
+                Box::new(move |b, h| run_fused::<4>(b, h, simd, 8, 32)),
+            ),
+        ];
+        let median = |mut t: Vec<f64>| {
+            t.sort_by(f64::total_cmp);
+            t[t.len() / 2]
+        };
+        // µs per block for one pass of `f` over all blocks.
+        let pass = |f: &mut dyn FnMut(usize)| {
+            let s = std::time::Instant::now();
+            for i in 0..BLOCKS {
+                f(i);
+            }
+            s.elapsed().as_secs_f64() * 1e6 / BLOCKS as f64
+        };
+
+        for threads in [1usize, 4] {
+            let pinned = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let pool = bench_pool(threads, mask, &pinned);
+            pool.install(|| {
+                println!(
+                    "HCMIX_BENCH threads={threads} pinned_workers={}/{threads}",
+                    pinned.load(std::sync::atomic::Ordering::Relaxed)
+                );
+                // Bits first (also the warm-up).
+                let want: Vec<Mix> = (0..BLOCKS)
+                    .map(|i| mix_steps_reference(&blocks[i], &hs[i]))
+                    .collect();
+                for (name, f) in &variants {
+                    for i in 0..BLOCKS {
+                        let (m, inj) = f(&blocks[i], &hs[i]);
+                        assert_eq!(bits_of(&m), bits_of(&want[i].0), "{name} block {i}");
+                        assert_eq!(
+                            inj.as_deref().map(bits_of),
+                            want[i].1.as_deref().map(bits_of),
+                            "{name} inj block {i}"
+                        );
+                    }
+                }
+
+                // Per-step time of the step path, on each step's real inputs.
+                let hn: Vec<Vec<f32>> = (0..BLOCKS).map(|i| blocks[i].step_norm(&hs[i])).collect();
+                let mid_raw: Vec<Vec<f32>> = (0..BLOCKS)
+                    .map(|i| {
+                        let mut m = vec![0.0f32; lowrank];
+                        blocks[i].step_down(&hn[i], linear_bf16_w, &mut m);
+                        m
+                    })
+                    .collect();
+                let mid: Vec<Vec<f32>> = mid_raw
+                    .iter()
+                    .enumerate()
+                    .map(|(i, m)| {
+                        let mut m = m.clone();
+                        blocks[i].step_mid_act(&mut m);
+                        m
+                    })
+                    .collect();
+                let up: Vec<Vec<f32>> = (0..BLOCKS)
+                    .map(|i| {
+                        let mut u = vec![0.0f32; width];
+                        blocks[i].step_up(&mid[i], linear_bf16_w, &mut u);
+                        u
+                    })
+                    .collect();
+                let mut o_mid = vec![0.0f32; lowrank];
+                let mut o_up = vec![0.0f32; width];
+                let mut o_mixed = vec![0.0f32; hidden];
+                let mut o_inj = vec![0.0f32; hc];
+                let mut steps: Vec<(&str, Vec<f64>)> = ["norm", "down", "mid", "up", "mix", "inject"]
+                    .iter()
+                    .map(|n| (*n, Vec::new()))
+                    .collect();
+                for _ in 0..ROUNDS {
+                    for (k, (_, t)) in steps.iter_mut().enumerate() {
+                        t.push(match k {
+                            0 => pass(&mut |i| {
+                                black_box(blocks[i].step_norm(black_box(&hs[i])));
+                            }),
+                            1 => pass(&mut |i| {
+                                blocks[i].step_down(black_box(&hn[i]), linear_bf16_w, &mut o_mid)
+                            }),
+                            2 => pass(&mut |i| {
+                                o_mid.copy_from_slice(&mid_raw[i]);
+                                blocks[i].step_mid_act(black_box(&mut o_mid));
+                            }),
+                            3 => pass(&mut |i| {
+                                blocks[i].step_up(black_box(&mid[i]), linear_bf16_w, &mut o_up)
+                            }),
+                            4 => pass(&mut |i| {
+                                blocks[i].step_mix(black_box(&up[i]), &hn[i], &mut o_mixed)
+                            }),
+                            _ => pass(&mut |i| {
+                                blocks[i].step_inject(black_box(&hn[i]), linear_bf16_w, &mut o_inj)
+                            }),
+                        });
+                    }
+                }
+                black_box((&o_mid, &o_up, &o_mixed, &o_inj));
+                let mut sum = 0.0;
+                for (name, t) in steps {
+                    let us = median(t);
+                    sum += us;
+                    println!("HCMIX_BENCH threads={threads} step={name} us_per_mix={us:.1}");
+                }
+                println!("HCMIX_BENCH threads={threads} step=sum us_per_mix={sum:.1}");
+
+                // Whole mix, each variant, rotated order.
+                let nv = variants.len();
+                let mut t: Vec<Vec<f64>> = vec![Vec::new(); nv];
+                for round in 0..ROUNDS {
+                    for k in 0..nv {
+                        let v = (round + k) % nv;
+                        let f = &variants[v].1;
+                        t[v].push(pass(&mut |i| {
+                            black_box(f(&blocks[i], black_box(&hs[i])));
+                        }));
+                    }
+                }
+                let meds: Vec<f64> = t.into_iter().map(median).collect();
+                for (v, (name, _)) in variants.iter().enumerate() {
+                    println!(
+                        "HCMIX_BENCH threads={threads} variant={name} us_per_mix={:.1} speedup_vs_steps_old={:.2}",
+                        meds[v],
+                        meds[0] / meds[v]
+                    );
+                }
+            });
+        }
+        println!(
+            "HCMIX_BENCH production mix = fused_r{MIX_ROWS} chunks={MIX_DOWN_CHUNK}/{MIX_UP_CHUNK}"
+        );
     }
 
     /// The AVX2+FMA copies of the HC mix and residual-inject loops give the
@@ -803,7 +1304,7 @@ mod tests {
                     mix_streams_body(hc, hd, &up, &hn, &mut base);
                     // SAFETY: AVX2 and FMA checked by the gate.
                     unsafe { mix_streams_avx2(hc, hd, &up, &hn, &mut avx2) };
-                    assert_eq!(bits(&base), bits(&avx2), "mix hc={hc} hidden={hd}");
+                    assert_eq!(bits_of(&base), bits_of(&avx2), "mix hc={hc} hidden={hd}");
 
                     let h = simd_test_vec(&mut seed, hc * hd);
                     let out = simd_test_vec(&mut seed, hd);
@@ -812,7 +1313,7 @@ mod tests {
                     inject_streams_body(hd, &mut base, &out, &inj);
                     // SAFETY: AVX2 and FMA checked by the gate.
                     unsafe { inject_streams_avx2(hd, &mut avx2, &out, &inj) };
-                    assert_eq!(bits(&base), bits(&avx2), "inject hc={hc} hidden={hd}");
+                    assert_eq!(bits_of(&base), bits_of(&avx2), "inject hc={hc} hidden={hd}");
                 }
             }
         }
