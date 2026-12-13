@@ -4051,6 +4051,46 @@ mod tests {
         eprintln!("prepack_variants_match_current_bitwise: {cases} matrix results on {isas:?}");
     }
 
+    /// End to end: an INT4 `QLinear` with its decode prepack built gives
+    /// the same `forward_vec` bits as one without, rounded and not, on the
+    /// kernel set this host detects (skipped without a SIMD `u4 x s8` set or
+    /// with `CASCADIA_QWEN4_Q8_ACT` off, where prepack is never built).
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn qlinear_prepack_on_off_forward_vec_bitwise() {
+        if !use_q8_activations() || matches!(detect_q8_isa(), Q8Isa::Scalar) {
+            eprintln!("qlinear_prepack_on_off_forward_vec_bitwise: no SIMD u4 x s8 path, skipped");
+            return;
+        }
+        let mut rng = Lcg(0x6f6e_5f6f_6666_5f70);
+        for (out_dim, in_dim) in [(13usize, 160usize), (45, 512), (512, 2048), (2048, 512)] {
+            let w: Vec<u16> = (0..out_dim * in_dim)
+                .map(|_| bf16::from_f32(rng.unit() * 0.05).to_bits())
+                .collect();
+            let off = QLinear::from_bf16_vec(w.clone(), out_dim, in_dim, ShellQuant::Int4);
+            let mut on = QLinear::from_bf16_vec(w, out_dim, in_dim, ShellQuant::Int4);
+            let bytes = on.build_decode_prepack();
+            assert!(off.prepacked().is_none() && on.prepacked().is_some());
+            assert_eq!(
+                bytes,
+                (out_dim.div_ceil(8) * (in_dim / INT4_GROUP_SIZE) * (128 + 16))
+                    .next_multiple_of(64)
+            );
+            let x: Vec<f32> = rng.activations(in_dim);
+            for round_bf16 in [false, true] {
+                let mut y_off = vec![f32::NAN; out_dim];
+                let mut y_on = vec![f32::NAN; out_dim];
+                off.forward_vec(&x, &mut y_off, round_bf16);
+                on.forward_vec(&x, &mut y_on, round_bf16);
+                assert_eq!(
+                    bits_of(&y_on),
+                    bits_of(&y_off),
+                    "out={out_dim} in={in_dim} round={round_bf16}"
+                );
+            }
+        }
+    }
+
     /// The model-shape int4 benches.
     mod bench_model {
         use super::*;
