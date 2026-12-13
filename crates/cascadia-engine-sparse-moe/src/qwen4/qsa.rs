@@ -17,6 +17,8 @@ use rayon::prelude::*;
 
 use crate::dsv4::math::{dot_bf16w, to_bf16};
 
+#[cfg(target_arch = "x86_64")]
+use super::math::avx2_fma;
 use super::math::{gemma_rmsnorm, sigmoid_lut, RopeCache};
 use super::prof;
 use super::qlinear::QLinear;
@@ -351,91 +353,173 @@ fn attend_head_groups(
         .for_each(|(task, out_t)| {
             let h0 = task * n;
             let kvh = h0 / groups_per_kv;
-
-            let mut m_stack = [f32::NEG_INFINITY; STACK_HEADS];
-            let mut l_stack = [0.0f32; STACK_HEADS];
-            let mut acc_stack = [0.0f32; STACK_HEADS * STACK_HEAD_DIM];
-            let mut kf_stack = [0.0f32; STACK_HEAD_DIM];
-            let mut vf_stack = [0.0f32; STACK_HEAD_DIM];
-            let (mut m_heap, mut l_heap, mut acc_heap, mut kf_heap, mut vf_heap);
-            let (m, l, acc) = if n <= STACK_HEADS && d <= STACK_HEAD_DIM {
-                (
-                    &mut m_stack[..n],
-                    &mut l_stack[..n],
-                    &mut acc_stack[..n * d],
-                )
-            } else {
-                m_heap = vec![f32::NEG_INFINITY; n];
-                l_heap = vec![0.0f32; n];
-                acc_heap = vec![0.0f32; n * d];
-                (
-                    m_heap.as_mut_slice(),
-                    l_heap.as_mut_slice(),
-                    acc_heap.as_mut_slice(),
-                )
-            };
-            let (kf, vf) = if d <= STACK_HEAD_DIM {
-                (&mut kf_stack[..d], &mut vf_stack[..d])
-            } else {
-                kf_heap = vec![0.0f32; d];
-                vf_heap = vec![0.0f32; d];
-                (kf_heap.as_mut_slice(), vf_heap.as_mut_slice())
-            };
-
-            // Each K and V row widens to f32 once for all `n` heads; the
-            // widening is exact, so every head sees the same values as
-            // widening per head did.
-            let mut step_token = |t: usize| {
-                let kv_base = t * kv_stride + kvh * d;
-                widen_bf16(&k_cache[kv_base..kv_base + d], kf);
-                widen_bf16(&v_cache[kv_base..kv_base + d], vf);
-                for j in 0..n {
-                    let h = h0 + j;
-                    let qh = &q[h * d..(h + 1) * d];
-                    let acc = &mut acc[j * d..(j + 1) * d];
-                    let score = dot_widened(kf, qh) * scale;
-                    if score > m[j] {
-                        let corr = (m[j] - score).exp();
-                        l[j] = l[j] * corr + 1.0;
-                        for i in 0..d {
-                            acc[i] = acc[i] * corr + vf[i];
-                        }
-                        m[j] = score;
-                    } else {
-                        let p = (score - m[j]).exp();
-                        l[j] += p;
-                        for i in 0..d {
-                            acc[i] += p * vf[i];
-                        }
-                    }
-                }
-            };
-
-            if let Some(positions) = positions {
-                for &t in positions {
-                    step_token(t);
-                }
-            } else {
-                for t in 0..q_count {
-                    step_token(t);
-                }
-            }
-
-            // `gate` is `q_proj`'s bf16-rounded output: sigmoid from its
-            // exact bf16 table.
-            let sigmoid = sigmoid_lut();
-            for j in 0..n {
-                let h = h0 + j;
-                let gh = &gate[h * d..(h + 1) * d];
-                let acc = &acc[j * d..(j + 1) * d];
-                let out_h = &mut out_t[j * d..(j + 1) * d];
-                let inv_l = if l[j] > 0.0 { 1.0 / l[j] } else { 0.0 };
-                for i in 0..d {
-                    let a = to_bf16(acc[i] * inv_l);
-                    out_h[i] = to_bf16(a * sigmoid.get(gh[i]));
-                }
-            }
+            attend_task(
+                q, gate, k_cache, v_cache, positions, q_count, d, n, h0, kvh, kv_stride, scale,
+                out_t,
+            );
         });
+}
+
+/// One task of [`attend_head_groups`]: query heads `h0..h0 + n` on KV head
+/// `kvh`, written to `out_t` (`[n * d]`). Runs the AVX2+FMA copy when the CPU
+/// has it (same source, same bits; see `math::avx2_fma`), which widens the
+/// per-element value updates (`acc * corr + v`, `acc += p * v`), the bf16
+/// widening and the output gate; the check sits here, once per task.
+#[allow(clippy::too_many_arguments)]
+fn attend_task(
+    q: &[f32],
+    gate: &[f32],
+    k_cache: &[u16],
+    v_cache: &[u16],
+    positions: Option<&[usize]>,
+    q_count: usize,
+    d: usize,
+    n: usize,
+    h0: usize,
+    kvh: usize,
+    kv_stride: usize,
+    scale: f32,
+    out_t: &mut [f32],
+) {
+    #[cfg(target_arch = "x86_64")]
+    if avx2_fma() {
+        // SAFETY: AVX2 and FMA checked just above.
+        return unsafe {
+            attend_task_avx2(
+                q, gate, k_cache, v_cache, positions, q_count, d, n, h0, kvh, kv_stride, scale,
+                out_t,
+            )
+        };
+    }
+    attend_task_body(
+        q, gate, k_cache, v_cache, positions, q_count, d, n, h0, kvh, kv_stride, scale, out_t,
+    )
+}
+
+/// [`attend_task_body`] compiled for AVX2+FMA.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn attend_task_avx2(
+    q: &[f32],
+    gate: &[f32],
+    k_cache: &[u16],
+    v_cache: &[u16],
+    positions: Option<&[usize]>,
+    q_count: usize,
+    d: usize,
+    n: usize,
+    h0: usize,
+    kvh: usize,
+    kv_stride: usize,
+    scale: f32,
+    out_t: &mut [f32],
+) {
+    attend_task_body(
+        q, gate, k_cache, v_cache, positions, q_count, d, n, h0, kvh, kv_stride, scale, out_t,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn attend_task_body(
+    q: &[f32],
+    gate: &[f32],
+    k_cache: &[u16],
+    v_cache: &[u16],
+    positions: Option<&[usize]>,
+    q_count: usize,
+    d: usize,
+    n: usize,
+    h0: usize,
+    kvh: usize,
+    kv_stride: usize,
+    scale: f32,
+    out_t: &mut [f32],
+) {
+    let mut m_stack = [f32::NEG_INFINITY; STACK_HEADS];
+    let mut l_stack = [0.0f32; STACK_HEADS];
+    let mut acc_stack = [0.0f32; STACK_HEADS * STACK_HEAD_DIM];
+    let mut kf_stack = [0.0f32; STACK_HEAD_DIM];
+    let mut vf_stack = [0.0f32; STACK_HEAD_DIM];
+    let (mut m_heap, mut l_heap, mut acc_heap, mut kf_heap, mut vf_heap);
+    let (m, l, acc) = if n <= STACK_HEADS && d <= STACK_HEAD_DIM {
+        (
+            &mut m_stack[..n],
+            &mut l_stack[..n],
+            &mut acc_stack[..n * d],
+        )
+    } else {
+        m_heap = vec![f32::NEG_INFINITY; n];
+        l_heap = vec![0.0f32; n];
+        acc_heap = vec![0.0f32; n * d];
+        (
+            m_heap.as_mut_slice(),
+            l_heap.as_mut_slice(),
+            acc_heap.as_mut_slice(),
+        )
+    };
+    let (kf, vf) = if d <= STACK_HEAD_DIM {
+        (&mut kf_stack[..d], &mut vf_stack[..d])
+    } else {
+        kf_heap = vec![0.0f32; d];
+        vf_heap = vec![0.0f32; d];
+        (kf_heap.as_mut_slice(), vf_heap.as_mut_slice())
+    };
+
+    // Each K and V row widens to f32 once for all `n` heads; the
+    // widening is exact, so every head sees the same values as
+    // widening per head did.
+    let mut step_token = |t: usize| {
+        let kv_base = t * kv_stride + kvh * d;
+        widen_bf16(&k_cache[kv_base..kv_base + d], kf);
+        widen_bf16(&v_cache[kv_base..kv_base + d], vf);
+        for j in 0..n {
+            let h = h0 + j;
+            let qh = &q[h * d..(h + 1) * d];
+            let acc = &mut acc[j * d..(j + 1) * d];
+            let score = dot_widened(kf, qh) * scale;
+            if score > m[j] {
+                let corr = (m[j] - score).exp();
+                l[j] = l[j] * corr + 1.0;
+                for i in 0..d {
+                    acc[i] = acc[i] * corr + vf[i];
+                }
+                m[j] = score;
+            } else {
+                let p = (score - m[j]).exp();
+                l[j] += p;
+                for i in 0..d {
+                    acc[i] += p * vf[i];
+                }
+            }
+        }
+    };
+
+    if let Some(positions) = positions {
+        for &t in positions {
+            step_token(t);
+        }
+    } else {
+        for t in 0..q_count {
+            step_token(t);
+        }
+    }
+
+    // `gate` is `q_proj`'s bf16-rounded output: sigmoid from its
+    // exact bf16 table.
+    let sigmoid = sigmoid_lut();
+    for j in 0..n {
+        let h = h0 + j;
+        let gh = &gate[h * d..(h + 1) * d];
+        let acc = &acc[j * d..(j + 1) * d];
+        let out_h = &mut out_t[j * d..(j + 1) * d];
+        let inv_l = if l[j] > 0.0 { 1.0 / l[j] } else { 0.0 };
+        for i in 0..d {
+            let a = to_bf16(acc[i] * inv_l);
+            out_h[i] = to_bf16(a * sigmoid.get(gh[i]));
+        }
+    }
 }
 
 impl QsaLayer {
@@ -1328,5 +1412,171 @@ mod tests {
             }
         }
         println!("QSA_HEADS_BENCH_DONE");
+    }
+
+    /// Inputs for one `attend_task`: `hq` query heads on `hkv` KV heads of
+    /// width `d`, `tokens` cached K/V rows (bf16), bf16-rounded gate.
+    struct TaskInputs {
+        q: Vec<f32>,
+        gate: Vec<f32>,
+        k: Vec<u16>,
+        v: Vec<u16>,
+    }
+
+    fn task_inputs(seed: &mut u64, hq: usize, hkv: usize, d: usize, tokens: usize) -> TaskInputs {
+        use crate::qwen4::math::simd_test_vec;
+        let bf = |v: Vec<f32>| -> Vec<u16> {
+            v.into_iter()
+                .map(|x| (to_bf16(x).to_bits() >> 16) as u16)
+                .collect()
+        };
+        TaskInputs {
+            q: simd_test_vec(seed, hq * d),
+            gate: simd_test_vec(seed, hq * d)
+                .into_iter()
+                .map(to_bf16)
+                .collect(),
+            k: bf(simd_test_vec(seed, tokens * hkv * d)),
+            v: bf(simd_test_vec(seed, tokens * hkv * d)),
+        }
+    }
+
+    /// The AVX2+FMA copy of one attention task (K/V widening, online-softmax
+    /// value updates, output gate) gives the baseline's bits: Qwen4's
+    /// `d = 256` with 16 query heads on 2 KV heads at every heads-per-task,
+    /// all positions and a sparse subset, and odd sizes.
+    #[test]
+    fn attend_task_avx2_copy_matches_base_bits() {
+        if crate::qwen4::math::simd_test_gate("qsa_attend_task") {
+            #[cfg(target_arch = "x86_64")]
+            {
+                let mut seed = 0x05a_0001u64;
+                for (hq, hkv, d, tokens, n) in [
+                    (16usize, 2usize, 256usize, 97usize, 1usize),
+                    (16, 2, 256, 97, 4),
+                    (16, 2, 256, 97, 8),
+                    (3, 1, 37, 11, 3),
+                    (2, 2, 5, 1, 1),
+                ] {
+                    let t = task_inputs(&mut seed, hq, hkv, d, tokens);
+                    let picked: Vec<usize> = (0..tokens).filter(|i| i % 3 != 1).collect();
+                    let scale = (d as f32).sqrt().recip();
+                    let groups_per_kv = hq / hkv;
+                    for positions in [None, Some(&picked[..])] {
+                        for h0 in (0..hq).step_by(n) {
+                            let kvh = h0 / groups_per_kv;
+                            let (mut base, mut avx2) = (vec![0.0; n * d], vec![f32::NAN; n * d]);
+                            attend_task_body(
+                                &t.q,
+                                &t.gate,
+                                &t.k,
+                                &t.v,
+                                positions,
+                                tokens,
+                                d,
+                                n,
+                                h0,
+                                kvh,
+                                hkv * d,
+                                scale,
+                                &mut base,
+                            );
+                            // SAFETY: AVX2 and FMA checked by the gate.
+                            unsafe {
+                                attend_task_avx2(
+                                    &t.q,
+                                    &t.gate,
+                                    &t.k,
+                                    &t.v,
+                                    positions,
+                                    tokens,
+                                    d,
+                                    n,
+                                    h0,
+                                    kvh,
+                                    hkv * d,
+                                    scale,
+                                    &mut avx2,
+                                )
+                            };
+                            assert_eq!(
+                                base.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                                avx2.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                                "hq={hq} hkv={hkv} d={d} tokens={tokens} n={n} h0={h0} \
+                             sparse={}",
+                                positions.is_some()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Per-call cost of one attention task at Qwen4's decode shape (`d = 256`,
+    /// 4 heads on one KV head, 1,024 cached positions), baseline vs AVX2
+    /// copy, single thread. Run with
+    /// `cargo test --release -p cascadia-engine-sparse-moe --lib bench_simd -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_simd_qsa() {
+        use crate::qwen4::math::simd_bench;
+        let (hq, hkv, d, tokens, n) = (16usize, 2usize, 256usize, 1024usize, 4usize);
+        let mut seed = 0x05a_0002u64;
+        let t = task_inputs(&mut seed, hq, hkv, d, tokens);
+        let scale = (d as f32).sqrt().recip();
+        let _ = sigmoid_lut();
+        let mut out = vec![0.0f32; n * d];
+        let mut base = || {
+            attend_task_body(
+                std::hint::black_box(&t.q),
+                &t.gate,
+                &t.k,
+                &t.v,
+                None,
+                tokens,
+                d,
+                n,
+                0,
+                0,
+                hkv * d,
+                scale,
+                &mut out,
+            );
+            std::hint::black_box(&out);
+        };
+        #[cfg(target_arch = "x86_64")]
+        let mut out2 = vec![0.0f32; n * d];
+        #[cfg(target_arch = "x86_64")]
+        let mut avx2 = || {
+            // SAFETY: only passed to the bench when AVX2 and FMA are present.
+            unsafe {
+                attend_task_avx2(
+                    std::hint::black_box(&t.q),
+                    &t.gate,
+                    &t.k,
+                    &t.v,
+                    None,
+                    tokens,
+                    d,
+                    n,
+                    0,
+                    0,
+                    hkv * d,
+                    scale,
+                    &mut out2,
+                )
+            };
+            std::hint::black_box(&out2);
+        };
+        #[cfg(target_arch = "x86_64")]
+        let avx2: Option<&mut dyn FnMut()> = if crate::qwen4::math::avx2_fma() {
+            Some(&mut avx2)
+        } else {
+            None
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let avx2: Option<&mut dyn FnMut()> = None;
+        simd_bench("qsa_attend_task_d256_h4_t1024", 500, &mut base, avx2);
     }
 }

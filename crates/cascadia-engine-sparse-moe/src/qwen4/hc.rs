@@ -11,6 +11,8 @@
 
 use crate::dsv4::math::{bf16_gemv_rows_default, dot_bf16w, linear_bf16_w, to_bf16};
 
+#[cfg(target_arch = "x86_64")]
+use super::math::avx2_fma;
 use super::math::{gemma_rmsnorm, sigmoid_lut, silu_lut};
 use super::qlinear::bf16_gemm_raw;
 
@@ -213,19 +215,7 @@ impl HcBlock {
     /// (`linear_bf16_w`, `linear_bf16_w_serial` or `bf16_gemm_raw(.., true)`),
     /// so sigmoid comes from its exact bf16 table.
     fn step_mix(&self, up: &[f32], hn: &[f32], mixed: &mut [f32]) {
-        let inv_hc = 1.0 / self.hc_count as f32;
-        let sigmoid = sigmoid_lut();
-        mixed.fill(0.0);
-        for c in 0..self.hc_count {
-            let base = c * self.hidden_size;
-            for d in 0..self.hidden_size {
-                let m = to_bf16(sigmoid.get(up[base + d]));
-                mixed[d] += to_bf16(m * hn[base + d]);
-            }
-        }
-        for v in mixed.iter_mut() {
-            *v = to_bf16(*v * inv_hc);
-        }
+        mix_streams(self.hc_count, self.hidden_size, up, hn, mixed)
     }
 
     /// Step 6 (only with `inject`): `raw = 2 * sigmoid(inject · hn / hc_count)`.
@@ -253,11 +243,82 @@ impl HcBlock {
         assert_eq!(h.len(), self.hc_count * self.hidden_size);
         assert_eq!(out.len(), self.hidden_size);
         assert_eq!(inj.len(), self.hc_count);
-        for (c, &scale) in inj.iter().enumerate() {
-            let base = c * self.hidden_size;
-            for d in 0..self.hidden_size {
-                h[base + d] = to_bf16(h[base + d] + to_bf16(out[d] * scale));
-            }
+        inject_streams(self.hidden_size, h, out, inj)
+    }
+}
+
+/// The loop of [`HcBlock::step_mix`]. Runs the AVX2+FMA copy when the CPU has
+/// it (same source, same bits; see `math::avx2_fma`); the check sits here,
+/// once per row.
+fn mix_streams(hc_count: usize, hidden_size: usize, up: &[f32], hn: &[f32], mixed: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if avx2_fma() {
+        // SAFETY: AVX2 and FMA checked just above.
+        return unsafe { mix_streams_avx2(hc_count, hidden_size, up, hn, mixed) };
+    }
+    mix_streams_body(hc_count, hidden_size, up, hn, mixed)
+}
+
+/// [`mix_streams_body`] compiled for AVX2+FMA.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn mix_streams_avx2(
+    hc_count: usize,
+    hidden_size: usize,
+    up: &[f32],
+    hn: &[f32],
+    mixed: &mut [f32],
+) {
+    mix_streams_body(hc_count, hidden_size, up, hn, mixed)
+}
+
+#[inline(always)]
+fn mix_streams_body(
+    hc_count: usize,
+    hidden_size: usize,
+    up: &[f32],
+    hn: &[f32],
+    mixed: &mut [f32],
+) {
+    let inv_hc = 1.0 / hc_count as f32;
+    let sigmoid = sigmoid_lut();
+    mixed.fill(0.0);
+    for c in 0..hc_count {
+        let base = c * hidden_size;
+        for d in 0..hidden_size {
+            let m = to_bf16(sigmoid.get(up[base + d]));
+            mixed[d] += to_bf16(m * hn[base + d]);
+        }
+    }
+    for v in mixed.iter_mut() {
+        *v = to_bf16(*v * inv_hc);
+    }
+}
+
+/// The loop of [`HcBlock::inject_residual`]. Runs the AVX2+FMA copy when the
+/// CPU has it (same source, same bits); the check sits here, once per call.
+fn inject_streams(hidden_size: usize, h: &mut [f32], out: &[f32], inj: &[f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if avx2_fma() {
+        // SAFETY: AVX2 and FMA checked just above.
+        return unsafe { inject_streams_avx2(hidden_size, h, out, inj) };
+    }
+    inject_streams_body(hidden_size, h, out, inj)
+}
+
+/// [`inject_streams_body`] compiled for AVX2+FMA.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn inject_streams_avx2(hidden_size: usize, h: &mut [f32], out: &[f32], inj: &[f32]) {
+    inject_streams_body(hidden_size, h, out, inj)
+}
+
+#[inline(always)]
+fn inject_streams_body(hidden_size: usize, h: &mut [f32], out: &[f32], inj: &[f32]) {
+    for (c, &scale) in inj.iter().enumerate() {
+        let base = c * hidden_size;
+        for d in 0..hidden_size {
+            h[base + d] = to_bf16(h[base + d] + to_bf16(out[d] * scale));
         }
     }
 }
@@ -715,5 +776,107 @@ mod tests {
             );
             println!("MIX_BENCH lowrank={lowrank} speedup={:.2}", old / new);
         }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn bits(v: &[f32]) -> Vec<u32> {
+        v.iter().map(|x| x.to_bits()).collect()
+    }
+
+    /// The AVX2+FMA copies of the HC mix and residual-inject loops give the
+    /// baseline's bits: Qwen4's `4 x 2048` stream and odd sizes. `up` is
+    /// bf16-rounded, as the up projection writes it.
+    #[test]
+    fn hc_mix_and_inject_avx2_copies_match_base_bits() {
+        if crate::qwen4::math::simd_test_gate("hc_mix_streams+hc_inject_streams") {
+            #[cfg(target_arch = "x86_64")]
+            {
+                use crate::qwen4::math::simd_test_vec;
+                let mut seed = 0x4c_0001u64;
+                for (hc, hd) in [(4usize, 2048usize), (4, 2047), (3, 37), (1, 5)] {
+                    let up: Vec<f32> = simd_test_vec(&mut seed, hc * hd)
+                        .into_iter()
+                        .map(to_bf16)
+                        .collect();
+                    let hn = simd_test_vec(&mut seed, hc * hd);
+                    let (mut base, mut avx2) = (vec![0.0; hd], vec![f32::NAN; hd]);
+                    mix_streams_body(hc, hd, &up, &hn, &mut base);
+                    // SAFETY: AVX2 and FMA checked by the gate.
+                    unsafe { mix_streams_avx2(hc, hd, &up, &hn, &mut avx2) };
+                    assert_eq!(bits(&base), bits(&avx2), "mix hc={hc} hidden={hd}");
+
+                    let h = simd_test_vec(&mut seed, hc * hd);
+                    let out = simd_test_vec(&mut seed, hd);
+                    let inj = simd_test_vec(&mut seed, hc);
+                    let (mut base, mut avx2) = (h.clone(), h);
+                    inject_streams_body(hd, &mut base, &out, &inj);
+                    // SAFETY: AVX2 and FMA checked by the gate.
+                    unsafe { inject_streams_avx2(hd, &mut avx2, &out, &inj) };
+                    assert_eq!(bits(&base), bits(&avx2), "inject hc={hc} hidden={hd}");
+                }
+            }
+        }
+    }
+
+    /// Per-call cost of the HC mix and inject loops at Qwen4's `4 x 2048`
+    /// stream, baseline vs AVX2 copy, single thread. Run with
+    /// `cargo test --release -p cascadia-engine-sparse-moe --lib bench_simd -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_simd_hc() {
+        use crate::qwen4::math::{simd_bench, simd_test_vec};
+        let (hc, hd) = (4usize, 2048usize);
+        let mut seed = 0x4c_0002u64;
+        let up: Vec<f32> = simd_test_vec(&mut seed, hc * hd)
+            .into_iter()
+            .map(to_bf16)
+            .collect();
+        let hn = simd_test_vec(&mut seed, hc * hd);
+        let out = simd_test_vec(&mut seed, hd);
+        let inj: Vec<f32> = simd_test_vec(&mut seed, hc)
+            .iter()
+            .map(|v| v * 1e-3)
+            .collect();
+        let _ = sigmoid_lut();
+        #[cfg(target_arch = "x86_64")]
+        let on = crate::qwen4::math::avx2_fma();
+
+        let mut mixed = vec![0.0f32; hd];
+        let mut base = || {
+            mix_streams_body(hc, hd, std::hint::black_box(&up), &hn, &mut mixed);
+            std::hint::black_box(&mixed);
+        };
+        #[cfg(target_arch = "x86_64")]
+        let mut mixed2 = vec![0.0f32; hd];
+        #[cfg(target_arch = "x86_64")]
+        let mut avx2 = || {
+            // SAFETY: only passed to the bench when AVX2 and FMA are present.
+            unsafe { mix_streams_avx2(hc, hd, std::hint::black_box(&up), &hn, &mut mixed2) };
+            std::hint::black_box(&mixed2);
+        };
+        #[cfg(target_arch = "x86_64")]
+        let avx2: Option<&mut dyn FnMut()> = if on { Some(&mut avx2) } else { None };
+        #[cfg(not(target_arch = "x86_64"))]
+        let avx2: Option<&mut dyn FnMut()> = None;
+        simd_bench("hc_mix_streams_4x2048", 5_000, &mut base, avx2);
+
+        let mut h = simd_test_vec(&mut seed, hc * hd);
+        let mut base = || {
+            inject_streams_body(hd, &mut h, std::hint::black_box(&out), &inj);
+            std::hint::black_box(&h);
+        };
+        #[cfg(target_arch = "x86_64")]
+        let mut h2 = simd_test_vec(&mut seed, hc * hd);
+        #[cfg(target_arch = "x86_64")]
+        let mut avx2 = || {
+            // SAFETY: only passed to the bench when AVX2 and FMA are present.
+            unsafe { inject_streams_avx2(hd, &mut h2, std::hint::black_box(&out), &inj) };
+            std::hint::black_box(&h2);
+        };
+        #[cfg(target_arch = "x86_64")]
+        let avx2: Option<&mut dyn FnMut()> = if on { Some(&mut avx2) } else { None };
+        #[cfg(not(target_arch = "x86_64"))]
+        let avx2: Option<&mut dyn FnMut()> = None;
+        simd_bench("hc_inject_streams_4x2048", 5_000, &mut base, avx2);
     }
 }

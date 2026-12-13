@@ -18,6 +18,8 @@ use rayon::prelude::*;
 
 use crate::dsv4::math::to_bf16;
 
+#[cfg(target_arch = "x86_64")]
+use super::math::avx2_fma;
 use super::math::{rmsnorm_gated_sigmoid_into, sigmoid, silu_lut, softplus};
 use super::prof;
 use super::qlinear::QLinear;
@@ -102,9 +104,78 @@ pub struct GdnLayer {
 /// Single-step delta-rule update for one value head `hv` using caller-supplied
 /// scratch slices (`kv_mem`, `delta`, `o`, each of length `dv`) so the hot loop
 /// performs zero heap allocations.
+///
+/// Runs the AVX2+FMA copy when the CPU has it (same source, same bits; see
+/// `math::avx2_fma`); the check sits here, once per head step.
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn gdn_head_step(
+    s_mat: &mut [f32],
+    qh: &[f32],
+    kh: &[f32],
+    vh: &[f32],
+    zh: &[f32],
+    a_val: f32,
+    b_val: f32,
+    a_log_hv: f32,
+    dt_bias_hv: f32,
+    norm_w: &[f32],
+    eps: f32,
+    dk: usize,
+    dv: usize,
+    kv_mem: &mut [f32],
+    delta: &mut [f32],
+    o: &mut [f32],
+    y_out: &mut [f32],
+) {
+    #[cfg(target_arch = "x86_64")]
+    if avx2_fma() {
+        // SAFETY: AVX2 and FMA checked just above.
+        return unsafe {
+            gdn_head_step_avx2(
+                s_mat, qh, kh, vh, zh, a_val, b_val, a_log_hv, dt_bias_hv, norm_w, eps, dk, dv,
+                kv_mem, delta, o, y_out,
+            )
+        };
+    }
+    gdn_head_step_body(
+        s_mat, qh, kh, vh, zh, a_val, b_val, a_log_hv, dt_bias_hv, norm_w, eps, dk, dv, kv_mem,
+        delta, o, y_out,
+    )
+}
+
+/// [`gdn_head_step_body`] compiled for AVX2+FMA.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn gdn_head_step_avx2(
+    s_mat: &mut [f32],
+    qh: &[f32],
+    kh: &[f32],
+    vh: &[f32],
+    zh: &[f32],
+    a_val: f32,
+    b_val: f32,
+    a_log_hv: f32,
+    dt_bias_hv: f32,
+    norm_w: &[f32],
+    eps: f32,
+    dk: usize,
+    dv: usize,
+    kv_mem: &mut [f32],
+    delta: &mut [f32],
+    o: &mut [f32],
+    y_out: &mut [f32],
+) {
+    gdn_head_step_body(
+        s_mat, qh, kh, vh, zh, a_val, b_val, a_log_hv, dt_bias_hv, norm_w, eps, dk, dv, kv_mem,
+        delta, o, y_out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn gdn_head_step_body(
     s_mat: &mut [f32],
     qh: &[f32],
     kh: &[f32],
@@ -183,17 +254,7 @@ fn conv_and_norm_row(
     debug_assert_eq!(window.len(), conv_slots);
 
     let mut qkv = vec![0.0f32; qkv_dim];
-    // SiLU of a bf16-rounded value: its exact bf16 table.
-    let silu = silu_lut();
-    for c in 0..qkv_dim {
-        let w_base = c * conv_k;
-        let mut acc = 0.0f32;
-        for (j, slot) in window.iter().enumerate() {
-            acc += slot[c] * w.conv1d_w[w_base + j];
-        }
-        acc += qkv_raw[c] * w.conv1d_w[w_base + conv_slots];
-        qkv[c] = to_bf16(silu.get(to_bf16(acc)));
-    }
+    conv_silu(&w.conv1d_w, conv_k, window, qkv_raw, &mut qkv);
 
     let q_slice = &qkv[0..q_len];
     let k_slice = &qkv[q_len..2 * q_len];
@@ -221,6 +282,55 @@ fn conv_and_norm_row(
             q_norm[base + d] = q_slice[base + d] * qs;
             k_norm[base + d] = k_slice[base + d] * ks;
         }
+    }
+}
+
+/// Depthwise causal conv over `window` then the current token, and SiLU, for
+/// every channel of `qkv` (`conv_w` is `[qkv.len(), conv_k]`). Runs the
+/// AVX2+FMA copy when the CPU has it (same source, same bits); the check sits
+/// here, once per token row.
+fn conv_silu(conv_w: &[f32], conv_k: usize, window: &[&[f32]], qkv_raw: &[f32], qkv: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if avx2_fma() {
+        // SAFETY: AVX2 and FMA checked just above.
+        return unsafe { conv_silu_avx2(conv_w, conv_k, window, qkv_raw, qkv) };
+    }
+    conv_silu_body(conv_w, conv_k, window, qkv_raw, qkv)
+}
+
+/// [`conv_silu_body`] compiled for AVX2+FMA.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn conv_silu_avx2(
+    conv_w: &[f32],
+    conv_k: usize,
+    window: &[&[f32]],
+    qkv_raw: &[f32],
+    qkv: &mut [f32],
+) {
+    conv_silu_body(conv_w, conv_k, window, qkv_raw, qkv)
+}
+
+#[inline(always)]
+fn conv_silu_body(
+    conv_w: &[f32],
+    conv_k: usize,
+    window: &[&[f32]],
+    qkv_raw: &[f32],
+    qkv: &mut [f32],
+) {
+    let qkv_dim = qkv.len();
+    let conv_slots = conv_k.saturating_sub(1);
+    // SiLU of a bf16-rounded value: its exact bf16 table.
+    let silu = silu_lut();
+    for c in 0..qkv_dim {
+        let w_base = c * conv_k;
+        let mut acc = 0.0f32;
+        for (j, slot) in window.iter().enumerate() {
+            acc += slot[c] * conv_w[w_base + j];
+        }
+        acc += qkv_raw[c] * conv_w[w_base + conv_slots];
+        qkv[c] = to_bf16(silu.get(to_bf16(acc)));
     }
 }
 
@@ -846,5 +956,196 @@ mod tests {
             );
         }
         println!("LUT_BENCH gdn speedup conv={:.2}", old / new);
+    }
+
+    /// One GDN head's inputs at `dk x dv`, with `k` L2-normalised and `z`
+    /// bf16-rounded (as the layer feeds them).
+    struct HeadInputs {
+        s_mat: Vec<f32>,
+        q: Vec<f32>,
+        k: Vec<f32>,
+        v: Vec<f32>,
+        z: Vec<f32>,
+        norm: Vec<f32>,
+    }
+
+    fn head_inputs(seed: &mut u64, dk: usize, dv: usize) -> HeadInputs {
+        use crate::qwen4::math::simd_test_vec;
+        let mut k = simd_test_vec(seed, dk);
+        let kn = k.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-6);
+        k.iter_mut().for_each(|v| *v /= kn);
+        HeadInputs {
+            s_mat: simd_test_vec(seed, dk * dv),
+            q: simd_test_vec(seed, dk),
+            k,
+            v: simd_test_vec(seed, dv),
+            z: simd_test_vec(seed, dv).into_iter().map(to_bf16).collect(),
+            norm: simd_test_vec(seed, dv),
+        }
+    }
+
+    /// The AVX2+FMA copy of the GDN head step (decay + `kv_mem`, delta,
+    /// update + output, gated norm) gives the baseline's bits for the state
+    /// and the output, over several chained steps: Qwen4's `128 x 128` head
+    /// and odd sizes.
+    #[test]
+    fn gdn_head_step_avx2_copy_matches_base_bits() {
+        if crate::qwen4::math::simd_test_gate("gdn_head_step") {
+            #[cfg(target_arch = "x86_64")]
+            {
+                let mut seed = 0x9d_0001u64;
+                for (dk, dv) in [(128usize, 128usize), (37, 45), (1, 3)] {
+                    let h = head_inputs(&mut seed, dk, dv);
+                    let (mut s_base, mut s_avx2) = (h.s_mat.clone(), h.s_mat.clone());
+                    for step in 0..4 {
+                        let (a, b) = (0.3 * step as f32 - 0.5, 0.7 - 0.4 * step as f32);
+                        let run = |s: &mut [f32], avx2: bool| {
+                            let (mut kv, mut dl, mut o, mut y) =
+                                (vec![0.0; dv], vec![0.0; dv], vec![0.0; dv], vec![0.0; dv]);
+                            let args = (&h.q[..], &h.k[..], &h.v[..], &h.z[..]);
+                            if avx2 {
+                                // SAFETY: AVX2 and FMA checked by the gate.
+                                unsafe {
+                                    gdn_head_step_avx2(
+                                        s, args.0, args.1, args.2, args.3, a, b, 0.1, -0.2,
+                                        &h.norm, 1e-6, dk, dv, &mut kv, &mut dl, &mut o, &mut y,
+                                    )
+                                }
+                            } else {
+                                gdn_head_step_body(
+                                    s, args.0, args.1, args.2, args.3, a, b, 0.1, -0.2, &h.norm,
+                                    1e-6, dk, dv, &mut kv, &mut dl, &mut o, &mut y,
+                                )
+                            }
+                            (kv, dl, o, y)
+                        };
+                        let want = run(&mut s_base, false);
+                        let got = run(&mut s_avx2, true);
+                        let ctx = format!("dk={dk} dv={dv} step={step}");
+                        assert_eq!(bits(&s_base), bits(&s_avx2), "state {ctx}");
+                        assert_eq!(bits(&want.0), bits(&got.0), "kv_mem {ctx}");
+                        assert_eq!(bits(&want.1), bits(&got.1), "delta {ctx}");
+                        assert_eq!(bits(&want.2), bits(&got.2), "o {ctx}");
+                        assert_eq!(bits(&want.3), bits(&got.3), "y {ctx}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The AVX2+FMA copy of the conv + SiLU loop gives the baseline's bits:
+    /// Qwen4's `qkv_dim = 8192` at `conv_k = 4`, and odd widths and kernels
+    /// (`conv_k = 1` has an empty window).
+    #[test]
+    fn conv_silu_avx2_copy_matches_base_bits() {
+        if crate::qwen4::math::simd_test_gate("gdn_conv_silu") {
+            #[cfg(target_arch = "x86_64")]
+            {
+                use crate::qwen4::math::simd_test_vec;
+                let mut seed = 0x9d_0002u64;
+                for (qkv_dim, conv_k) in [(8192usize, 4usize), (8191, 4), (37, 2), (37, 1)] {
+                    let slots = conv_k - 1;
+                    let conv_w = simd_test_vec(&mut seed, qkv_dim * conv_k);
+                    let buf = simd_test_vec(&mut seed, slots * qkv_dim);
+                    let window: Vec<&[f32]> =
+                        buf.chunks_exact(qkv_dim.max(1)).take(slots).collect();
+                    let raw = simd_test_vec(&mut seed, qkv_dim);
+                    let (mut base, mut avx2) = (vec![0.0; qkv_dim], vec![f32::NAN; qkv_dim]);
+                    conv_silu_body(&conv_w, conv_k, &window, &raw, &mut base);
+                    // SAFETY: AVX2 and FMA checked by the gate.
+                    unsafe { conv_silu_avx2(&conv_w, conv_k, &window, &raw, &mut avx2) };
+                    assert_eq!(
+                        bits(&base),
+                        bits(&avx2),
+                        "qkv_dim={qkv_dim} conv_k={conv_k}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Per-call cost of the GDN head step (`128 x 128`) and the conv + SiLU
+    /// loop (`qkv_dim = 8192`, `conv_k = 4`), baseline vs AVX2 copy, single
+    /// thread. Run with
+    /// `cargo test --release -p cascadia-engine-sparse-moe --lib bench_simd -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_simd_gdn() {
+        use crate::qwen4::math::{simd_bench, simd_test_vec};
+        let (dk, dv) = (128usize, 128usize);
+        let mut seed = 0x9d_0003u64;
+        let h = head_inputs(&mut seed, dk, dv);
+        let mut s = h.s_mat.clone();
+        let (mut kv, mut dl, mut o, mut y) =
+            (vec![0.0; dv], vec![0.0; dv], vec![0.0; dv], vec![0.0; dv]);
+        let mut base = || {
+            gdn_head_step_body(
+                &mut s, &h.q, &h.k, &h.v, &h.z, 0.2, 0.1, 0.1, -0.2, &h.norm, 1e-6, dk, dv,
+                &mut kv, &mut dl, &mut o, &mut y,
+            );
+            std::hint::black_box(&y);
+        };
+        #[cfg(target_arch = "x86_64")]
+        let on = crate::qwen4::math::avx2_fma();
+        #[cfg(target_arch = "x86_64")]
+        let mut s2 = h.s_mat.clone();
+        #[cfg(target_arch = "x86_64")]
+        let (mut kv2, mut dl2, mut o2, mut y2) =
+            (vec![0.0; dv], vec![0.0; dv], vec![0.0; dv], vec![0.0; dv]);
+        #[cfg(target_arch = "x86_64")]
+        let mut avx2 = || {
+            // SAFETY: only passed to the bench when AVX2 and FMA are present.
+            unsafe {
+                gdn_head_step_avx2(
+                    &mut s2, &h.q, &h.k, &h.v, &h.z, 0.2, 0.1, 0.1, -0.2, &h.norm, 1e-6, dk, dv,
+                    &mut kv2, &mut dl2, &mut o2, &mut y2,
+                )
+            };
+            std::hint::black_box(&y2);
+        };
+        #[cfg(target_arch = "x86_64")]
+        let avx2: Option<&mut dyn FnMut()> = if on { Some(&mut avx2) } else { None };
+        #[cfg(not(target_arch = "x86_64"))]
+        let avx2: Option<&mut dyn FnMut()> = None;
+        simd_bench("gdn_head_step_128x128", 20_000, &mut base, avx2);
+
+        let (qkv_dim, conv_k) = (8192usize, 4usize);
+        let conv_w = simd_test_vec(&mut seed, qkv_dim * conv_k);
+        let buf = simd_test_vec(&mut seed, (conv_k - 1) * qkv_dim);
+        let window: Vec<&[f32]> = buf.chunks_exact(qkv_dim).collect();
+        let raw = simd_test_vec(&mut seed, qkv_dim);
+        let mut out = vec![0.0f32; qkv_dim];
+        let _ = silu_lut();
+        let mut base = || {
+            conv_silu_body(
+                &conv_w,
+                conv_k,
+                &window,
+                std::hint::black_box(&raw),
+                &mut out,
+            );
+            std::hint::black_box(&out);
+        };
+        #[cfg(target_arch = "x86_64")]
+        let mut out2 = vec![0.0f32; qkv_dim];
+        #[cfg(target_arch = "x86_64")]
+        let mut avx2 = || {
+            // SAFETY: only passed to the bench when AVX2 and FMA are present.
+            unsafe {
+                conv_silu_avx2(
+                    &conv_w,
+                    conv_k,
+                    &window,
+                    std::hint::black_box(&raw),
+                    &mut out2,
+                )
+            };
+            std::hint::black_box(&out2);
+        };
+        #[cfg(target_arch = "x86_64")]
+        let avx2: Option<&mut dyn FnMut()> = if on { Some(&mut avx2) } else { None };
+        #[cfg(not(target_arch = "x86_64"))]
+        let avx2: Option<&mut dyn FnMut()> = None;
+        simd_bench("gdn_conv_silu_8192", 2_000, &mut base, avx2);
     }
 }
