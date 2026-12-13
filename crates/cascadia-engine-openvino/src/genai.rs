@@ -492,6 +492,7 @@ impl Builder for OvGenaiBuilder {
                 blamed_in_run: HashMap::new(),
                 canary_failed_in_run: false,
                 structured_unavailable: None,
+                ov_version: cascadia_ov_genai_shim::ov_version,
                 quarantined: QuarantineSet::default(),
                 strikes: StrikeSet::default(),
                 compiled: QuarantineSet::default(),
@@ -517,6 +518,7 @@ impl Builder for OvGenaiBuilder {
             max_tokens_default: 256,
             context_window: self.context_window,
             structured_unavailable: None,
+            ov_version: cascadia_ov_genai_shim::ov_version,
             schema_budget: SchemaBudget::default(),
             build_pipe: Box::new(move || {
                 recipe
@@ -1011,6 +1013,11 @@ fn draft_model_gate(draft_model: bool) -> Option<String> {
             .to_owned()
     })
 }
+
+/// Where an engine reads the loaded GenAI runtime's version at warmup:
+/// [`cascadia_ov_genai_shim::ov_version`] in every real engine; tests pin a
+/// fixed version so the verdict doesn't depend on the host's runtime.
+type OvVersionSource = fn() -> Result<cascadia_ov_genai_shim::OvVersion, OvError>;
 
 /// Why structured output cannot run on the loaded GenAI runtime, without
 /// trying it: an output constraint on GenAI older than 2026.4 crashes the
@@ -1542,6 +1549,8 @@ pub struct OvGenaiEngine {
     /// Set by the warmup probe when this model cannot do structured output;
     /// tasks with a grammar are then refused at submit with this reason.
     structured_unavailable: Option<String>,
+    /// The runtime version the warmup's [`version_gate`] reads.
+    ov_version: OvVersionSource,
     schema_budget: SchemaBudget,
     /// Builds the pipeline again when the schema budget is full.
     build_pipe: Rebuild<dyn StatefulPipe>,
@@ -1571,11 +1580,7 @@ impl Engine for OvGenaiEngine {
         // so a model or pipeline that cannot run with an output constraint
         // is found here rather than per request. A draft model skips it: see
         // `draft_model_gate`.
-        if let Some(reason) = structured_gate(
-            &self.device,
-            self.draft_model,
-            cascadia_ov_genai_shim::ov_version(),
-        ) {
+        if let Some(reason) = structured_gate(&self.device, self.draft_model, (self.ov_version)()) {
             self.structured_unavailable = record_probe(Some(reason));
             return;
         }
@@ -1969,6 +1974,8 @@ pub struct OvGenaiCbEngine {
     canary_failed_in_run: bool,
     /// Set by the warmup probe when this model cannot do structured output.
     structured_unavailable: Option<String>,
+    /// The runtime version the warmup's [`version_gate`] reads.
+    ov_version: OvVersionSource,
     /// Schemas that recently took a scheduler iteration down with them.
     quarantined: QuarantineSet,
     /// Strikes against schemas that shared a failed step with others.
@@ -2045,9 +2052,7 @@ impl Engine for OvGenaiCbEngine {
 
         // `--cb` refuses a draft model at load, so only the device and the
         // runtime decide here.
-        if let Some(reason) =
-            structured_gate(&self.device, false, cascadia_ov_genai_shim::ov_version())
-        {
+        if let Some(reason) = structured_gate(&self.device, false, (self.ov_version)()) {
             self.structured_unavailable = record_probe(Some(reason));
             return;
         }
@@ -3372,6 +3377,22 @@ mod tests {
         }
     }
 
+    /// A GenAI version whose runtime build string is `runtime`.
+    fn ov_version_at(runtime: &str) -> Result<cascadia_ov_genai_shim::OvVersion, OvError> {
+        Ok(cascadia_ov_genai_shim::OvVersion {
+            built_genai: "2026.4.1".into(),
+            built_core: "2026.4.1".into(),
+            runtime_genai: runtime.into(),
+            runtime_core: runtime.into(),
+        })
+    }
+
+    /// The version every mock engine reads at warmup: one that can do
+    /// structured output, whatever runtime the test host has.
+    fn supported_ov_version() -> Result<cascadia_ov_genai_shim::OvVersion, OvError> {
+        ov_version_at("2026.4.1.0-3408-ab01d1771e4")
+    }
+
     impl RebuildClock for FakeClock {
         fn now(&self) -> Instant {
             *self.now.lock().unwrap()
@@ -3439,6 +3460,7 @@ mod tests {
             blamed_in_run: HashMap::new(),
             canary_failed_in_run: false,
             structured_unavailable: None,
+            ov_version: supported_ov_version,
             quarantined: QuarantineSet::default(),
             strikes: StrikeSet::default(),
             compiled: QuarantineSet::default(),
@@ -5665,6 +5687,44 @@ mod tests {
         assert_eq!(e.structured_unavailable.as_deref(), Some("second"));
     }
 
+    /// Both engines' warmup reads the runtime version through the injected
+    /// source: on GenAI 2026.2 structured output is refused before the probe,
+    /// on 2026.4.1 the probe decides.
+    #[test]
+    fn warmup_refuses_structured_output_on_a_runtime_older_than_2026_4() {
+        const OLD: &str =
+            "needs OpenVINO GenAI 2026.4 or newer; this runtime is 2026.2.0.0-3121-adf73e80e66";
+        let old: OvVersionSource = || ov_version_at("2026.2.0.0-3121-adf73e80e66");
+        for (version, want) in [(old, Some(OLD)), (supported_ov_version, None)] {
+            let st = Arc::new(Mutex::new(MockState::default()));
+            {
+                let mut s = st.lock().unwrap();
+                s.reads.push(VecDeque::from(vec![Ok(read_of(
+                    CbStatus::Finished,
+                    1,
+                    "hi",
+                    CbFinish::Stop,
+                ))]));
+                s.reads.push(VecDeque::from(vec![Ok(read_of(
+                    CbStatus::Finished,
+                    6,
+                    "{\"k\":\"zq\"}",
+                    CbFinish::Stop,
+                ))]));
+            }
+            let mut e = mock_engine(&st);
+            e.ov_version = version;
+            e.warmup();
+            assert_eq!(e.structured_unavailable.as_deref(), want, "cb");
+
+            let st = Arc::new(Mutex::new(LlmState::default()));
+            let mut e = stateful_engine_at(&st, &FakeClock::new(Duration::ZERO));
+            e.ov_version = version;
+            e.warmup();
+            assert_eq!(e.structured_unavailable.as_deref(), want, "stateful");
+        }
+    }
+
     #[test]
     fn stateful_finish_reports_length_when_either_count_hits_the_cap() {
         // A whitespace run re-tokenises into far fewer tokens than were
@@ -6483,6 +6543,7 @@ mod tests {
             pending: Vec::new(),
             max_tokens_default: 256,
             structured_unavailable: None,
+            ov_version: supported_ov_version,
             schema_budget: SchemaBudget::default(),
             build_pipe: Box::new(move || {
                 let mut s = rebuild_st.lock().unwrap();
