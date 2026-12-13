@@ -3506,12 +3506,14 @@ mod tests {
     /// Test-only experiment: [`bench_int4_decode_kernels`]' shapes, working
     /// set and pinned 1 / 4 thread pools, timing the production GEMV kernel
     /// (`current`) against the [`prepack`] variants (`split`, `prepacked`,
-    /// `prepacked_split`) on the detected `u4 x s8` kernels, every variant
-    /// through the same driver (32-row rayon tasks, activation quantization
-    /// in the timed call). The prepacked layout is built before timing (a
-    /// one-off load cost). Prints `PREPACK_BENCH shape=...` per shape,
-    /// variant and thread count, and `PREPACK_BENCH variant=<v> isa=<isa>
-    /// threads=<n> total_ms_per_token=<x>` per variant and thread count
+    /// `prepacked_split`) on every SIMD `u4 x s8` kernel set the host has,
+    /// every variant through the same driver (32-row rayon tasks,
+    /// activation quantization in the timed call), interleaved in a rotated
+    /// order. The prepacked layout is built before timing (a one-off load
+    /// cost) on 64-byte-aligned buffers. Prints `PREPACK_BENCH shape=...`
+    /// per shape, variant, kernel set and thread count (with the buffers'
+    /// base `% 64`), and `PREPACK_BENCH variant=<v> isa=<isa> threads=<n>
+    /// total_ms_per_token=<x>` per variant, kernel set and thread count
     /// (weighted as `DECODE_TOTAL`).
     ///
     /// `cargo test --release -p cascadia-engine-sparse-moe --lib
@@ -3845,25 +3847,36 @@ mod tests {
         }
 
         /// [`super::bench_int4_prepack_decode`]: [`decode`]'s cases, data
-        /// (same seed) and pools, each [`prepack::Variant`] per shape.
+        /// (same seed) and pools, each [`prepack::Variant`] per shape on
+        /// every SIMD `u4 x s8` kernel set the host has. The variants run
+        /// interleaved, one pass over the sets each per repetition, in an
+        /// order rotated by one every repetition (repetition `r` starts at
+        /// variant `r % 4`), so clock or thermal drift is spread over all
+        /// of them; each variant's median over `REPS` (a multiple of 4,
+        /// after one discarded warm-up round) is reported.
         #[cfg(target_arch = "x86_64")]
         pub(super) fn prepack() {
             use super::prepack::{prepack, variant_rows, Prepacked, Variant};
-            const REPS: usize = 7;
+            const REPS: usize = 8;
             const WORKING_SET: usize = 96 << 20;
-            let isa = detect_q8_isa();
-            if matches!(isa, Q8Isa::Scalar) {
+            const NV: usize = Variant::ALL.len();
+            let isas: Vec<Q8Isa> = host_q8_isas()
+                .into_iter()
+                .filter(|i| !matches!(i, Q8Isa::Scalar))
+                .collect();
+            if isas.is_empty() {
                 println!("PREPACK_BENCH skip reason=no_simd_u4xs8_kernels");
                 return;
             }
             let d = dims();
             println!(
-                "PREPACK_BENCH config src={} hidden={} layers={} qsa={} top_k={} isa={isa:?} reps={REPS} working_set_min_mib={} row_chunk={Q8_ROW_CHUNK} (prepack convert not timed)",
+                "PREPACK_BENCH config src={} hidden={} layers={} qsa={} top_k={} isas={isas:?} detected={:?} reps={REPS} order=rotated working_set_min_mib={} row_chunk={Q8_ROW_CHUNK} (prepack convert not timed)",
                 d.src,
                 d.h,
                 d.layers,
                 d.qsa,
                 d.top_k,
+                detect_q8_isa(),
                 WORKING_SET >> 20
             );
             let mut cases: Vec<(String, usize, usize, usize, bool, usize)> =
@@ -3889,7 +3902,8 @@ mod tests {
             ));
             let pools = pools("PREPACK_BENCH");
             let mut rng = Lcg(0x7238_6765_6d76_6265);
-            let mut totals = vec![[0.0f64; Variant::ALL.len()]; pools.len()];
+            // [pool][isa][variant].
+            let mut totals = vec![vec![[0.0f64; NV]; isas.len()]; pools.len()];
             for (shape, out_dim, in_dim, per_call, shared, per_token) in &cases {
                 let (out_dim, in_dim, per_call, shared) = (*out_dim, *in_dim, *per_call, *shared);
                 assert!(
@@ -3930,9 +3944,15 @@ mod tests {
                             .collect()
                     })
                     .collect();
-                // One decode call of variant `v` on set `i`, activation
-                // quantization included (as `Int4Act::prepare` does it).
-                let call = |v: Variant, i: usize| {
+                // Worst base `% 64` over the prepacked buffers (0: aligned).
+                let (cmod, smod) = pks.iter().flatten().fold((0, 0), |(c, s), pk| {
+                    let (pc, psc) = pk.base_mod64();
+                    (c.max(pc), s.max(psc))
+                });
+                // One decode call of variant `v` on kernel set `isa` and set
+                // `i`, activation quantization included (as
+                // `Int4Act::prepare` does it).
+                let call = |isa: Q8Isa, v: Variant, i: usize| {
                     let (set, pk) = (&mats[i], &pks[i]);
                     let acts: Vec<Q8Act> = xs[i]
                         .iter()
@@ -3962,31 +3982,48 @@ mod tests {
                     black_box(&y);
                 };
                 for (pi, (threads, pool)) in pools.iter().enumerate() {
-                    for (vi, v) in Variant::ALL.into_iter().enumerate() {
-                        let us = pool.install(|| {
-                            median(REPS, || {
-                                let t = Instant::now();
-                                for i in 0..sets {
-                                    call(v, i);
+                    for (ii, &isa) in isas.iter().enumerate() {
+                        // `samples[vi]`: per-call us of each repetition.
+                        let samples = pool.install(|| {
+                            let mut samples: Vec<Vec<f64>> =
+                                (0..NV).map(|_| Vec::with_capacity(REPS)).collect();
+                            for r in 0..=REPS {
+                                for k in 0..NV {
+                                    let vi = (r + k) % NV;
+                                    let t = Instant::now();
+                                    for i in 0..sets {
+                                        call(isa, Variant::ALL[vi], i);
+                                    }
+                                    let us = t.elapsed().as_secs_f64() * 1e6 / sets as f64;
+                                    // Round 0 is the warm-up.
+                                    if r > 0 {
+                                        samples[vi].push(us);
+                                    }
                                 }
-                                t.elapsed().as_secs_f64() * 1e6 / sets as f64
-                            })
+                            }
+                            samples
                         });
-                        totals[pi][vi] += us * *per_token as f64;
-                        println!(
-                            "PREPACK_BENCH shape={shape} out={out_dim} in={in_dim} mats_per_call={per_call} variant={} isa={isa:?} threads={threads} us={us:.1} sets={sets} calls_per_token={per_token}",
-                            v.name()
-                        );
+                        for (vi, mut v_us) in samples.into_iter().enumerate() {
+                            v_us.sort_by(f64::total_cmp);
+                            let us = v_us[REPS / 2];
+                            totals[pi][ii][vi] += us * *per_token as f64;
+                            println!(
+                                "PREPACK_BENCH shape={shape} out={out_dim} in={in_dim} mats_per_call={per_call} variant={} isa={isa:?} threads={threads} us={us:.1} sets={sets} calls_per_token={per_token} chunks_mod64={cmod} scales_mod64={smod}",
+                                Variant::ALL[vi].name()
+                            );
+                        }
                     }
                 }
             }
             for (pi, (threads, _)) in pools.iter().enumerate() {
-                for (vi, v) in Variant::ALL.into_iter().enumerate() {
-                    println!(
-                        "PREPACK_BENCH variant={} isa={isa:?} threads={threads} total_ms_per_token={:.3}",
-                        v.name(),
-                        totals[pi][vi] / 1e3
-                    );
+                for (ii, isa) in isas.iter().enumerate() {
+                    for (vi, v) in Variant::ALL.into_iter().enumerate() {
+                        println!(
+                            "PREPACK_BENCH variant={} isa={isa:?} threads={threads} total_ms_per_token={:.3}",
+                            v.name(),
+                            totals[pi][ii][vi] / 1e3
+                        );
+                    }
                 }
             }
         }
@@ -4148,12 +4185,47 @@ mod tests {
         /// Bytes of one (block, group) of prepacked bf16 scales: 8 rows.
         const PP_SCALE_BG: usize = Q8_BLOCK_ROWS * 2;
 
-        /// One matrix in the prepacked layout (see the module docs).
+        /// One 64-byte cache line: the prepacked buffers' unit, so they
+        /// start on a line and no 32-byte chunk or 16-byte scale load
+        /// splits one (a `Vec<u8>` is only allocator-aligned).
+        #[derive(Clone, Copy)]
+        #[repr(C, align(64))]
+        struct Line([u8; 64]);
+
+        /// `n` zero bytes on whole, 64-byte-aligned lines.
+        fn zeroed_lines(n: usize) -> Vec<Line> {
+            vec![Line([0; 64]); n.div_ceil(64)]
+        }
+
+        fn line_bytes(v: &[Line]) -> &[u8] {
+            // SAFETY: `Line` is `repr(C)` over `[u8; 64]` (size 64, no
+            // padding), so `v` is `v.len() * 64` initialized bytes.
+            unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 64) }
+        }
+
+        fn line_bytes_mut(v: &mut [Line]) -> &mut [u8] {
+            // SAFETY: as `line_bytes`, borrowed mutably.
+            unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, v.len() * 64) }
+        }
+
+        /// One matrix in the prepacked layout (see the module docs), both
+        /// buffers 64-byte aligned.
         pub(super) struct Prepacked {
-            chunks: Vec<u8>,
-            scales: Vec<u8>,
+            chunks: Vec<Line>,
+            scales: Vec<Line>,
             ng: usize,
             blocks: usize,
+        }
+
+        impl Prepacked {
+            /// The nibble and scale buffers' base addresses `% 64` (0 for
+            /// both: printed by the bench as a check).
+            pub(super) fn base_mod64(&self) -> (usize, usize) {
+                (
+                    self.chunks.as_ptr() as usize % 64,
+                    self.scales.as_ptr() as usize % 64,
+                )
+            }
         }
 
         /// The kernel variants the experiment compares.
@@ -4207,8 +4279,9 @@ mod tests {
             let (ps, ss) = (in_dim / 2, ng * 2);
             assert!(packed.len() == out_dim * ps && scales.len() == out_dim * ss);
             let blocks = out_dim.div_ceil(Q8_BLOCK_ROWS);
-            let mut chunks = vec![0u8; blocks * ng * PP_CHUNK_BG];
-            let mut sc = vec![0u8; blocks * ng * PP_SCALE_BG];
+            let mut chunks = zeroed_lines(blocks * ng * PP_CHUNK_BG);
+            let mut sc_lines = zeroed_lines(blocks * ng * PP_SCALE_BG);
+            let sc = line_bytes_mut(&mut sc_lines);
             let mut p8 = vec![0u8; Q8_BLOCK_ROWS * ps];
             for b in 0..blocks {
                 let r0 = b * Q8_BLOCK_ROWS;
@@ -4224,7 +4297,7 @@ mod tests {
                             p8.as_ptr(),
                             ps,
                             g,
-                            chunks.as_mut_ptr().add(bg * PP_CHUNK_BG),
+                            line_bytes_mut(&mut chunks)[bg * PP_CHUNK_BG..].as_mut_ptr(),
                         )
                     };
                     for j in 0..nr {
@@ -4236,7 +4309,7 @@ mod tests {
             }
             Prepacked {
                 chunks,
-                scales: sc,
+                scales: sc_lines,
                 ng,
                 blocks,
             }
@@ -4438,8 +4511,10 @@ mod tests {
                     && q8.sx.len() >= ng
                     && q8.nb8.len() >= ng
             );
-            let ch = pk.chunks[b * ng * PP_CHUNK_BG..(b + 1) * ng * PP_CHUNK_BG].as_ptr();
-            let sc = pk.scales[b * ng * PP_SCALE_BG..(b + 1) * ng * PP_SCALE_BG].as_ptr();
+            let ch =
+                line_bytes(&pk.chunks)[b * ng * PP_CHUNK_BG..(b + 1) * ng * PP_CHUNK_BG].as_ptr();
+            let sc =
+                line_bytes(&pk.scales)[b * ng * PP_SCALE_BG..(b + 1) * ng * PP_SCALE_BG].as_ptr();
             macro_rules! by_split {
                 ($k:ident) => {
                     if split {
