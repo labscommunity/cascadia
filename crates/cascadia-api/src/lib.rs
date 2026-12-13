@@ -1455,7 +1455,9 @@ struct WireChatMessage {
     content: String,
     #[serde(default)]
     name: Option<String>,
-    #[serde(default)]
+    /// As on [`ChatMessage`]: a replayed custom call arrives in the function
+    /// form with arguments `{"input": ...}`.
+    #[serde(default, deserialize_with = "tools::de_tool_calls")]
     tool_calls: Option<Vec<ToolCall>>,
     #[serde(default)]
     tool_call_id: Option<String>,
@@ -11194,6 +11196,30 @@ mod tests {
         assert_eq!(calls[0].id, "call_abc");
         assert_eq!(calls[0].function.name, "get_weather");
         assert_eq!(calls[0].function.arguments, "{\"city\":\"Paris\"}");
+    }
+
+    #[test]
+    fn a_request_accepts_a_replayed_custom_call() {
+        // The request path reads messages through `WireChatMessage` (legacy
+        // `function_call` mapping), not `ChatMessage`: it must take the custom
+        // form too, or the second turn of a custom-tool exchange is a 422.
+        let raw = r#"{"model":"m","messages":[
+            {"role":"user","content":"Patch it."},
+            {"role":"assistant","content":null,"tool_calls":[
+                {"id":"call_1","type":"custom","custom":{"name":"apply_patch","input":"*** Begin"}}]},
+            {"role":"tool","tool_call_id":"call_1","content":"done"}]}"#;
+        let req: ChatCompletionRequest = serde_json::from_str(raw).unwrap();
+        let calls = req.messages[1]
+            .tool_calls
+            .clone()
+            .expect("tool_calls parse");
+        assert_eq!(calls[0].id, "call_1");
+        assert_eq!(calls[0].function.name, "apply_patch");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&calls[0].function.arguments).unwrap(),
+            serde_json::json!({"input": "*** Begin"})
+        );
+        assert_eq!(req.messages[2].tool_call_id.as_deref(), Some("call_1"));
     }
 
     #[test]
