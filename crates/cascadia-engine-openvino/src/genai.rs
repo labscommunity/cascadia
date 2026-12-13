@@ -3385,6 +3385,7 @@ mod tests {
             plugin: PluginConfig::new(),
             kind: PipelineKind::Plain,
             disable_prefix_caching: false,
+            keep: Vec::new(),
         }
     }
 
@@ -7675,6 +7676,7 @@ mod tests {
             device: "CPU".into(),
             plugin: PluginConfig::default(),
             kind: PipelineKind::Plain,
+            disable_prefix_caching: false,
             keep: keep.clone(),
         };
         let spy = recipe.with_keep_tokens(KeepSpy::default());

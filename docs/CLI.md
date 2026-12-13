@@ -1333,9 +1333,9 @@ pair is still a 400.
   `reasoning_budget_tokens: 0`, as a JSON request with thinking off does,
   and keeps it when the request is sent again without the constraint.
 - `finish_reason` is `"stop"` for a named function or custom tool (as OpenAI
-  reports it) and `"tool_calls"` for every other answer with calls. A
-  forced answer cut by `max_tokens` before it parses is returned as content
-  with `finish_reason: "length"`.
+  reports it) and `"tool_calls"` for every other answer with calls. An
+  answer cut by `max_tokens` reports `"length"`: with the calls that came
+  out whole, or, when none parses, with the text as content.
 - `parallel_tool_calls: false` gives at most one call: enforced in the
   constraint when one is sent, otherwise the first parsed call is kept
   (streamed and not). Only an explicit `false` counts; a non-boolean value is

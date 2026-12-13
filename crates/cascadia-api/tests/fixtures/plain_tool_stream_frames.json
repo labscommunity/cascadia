@@ -68,9 +68,9 @@
       "model": "mock-model",
       "choices": [],
       "usage": {
-        "prompt_tokens": 0,
+        "prompt_tokens": 12,
         "completion_tokens": 12,
-        "total_tokens": 12
+        "total_tokens": 24
       }
     }
   ],
@@ -350,9 +350,9 @@
       "model": "mock-model",
       "choices": [],
       "usage": {
-        "prompt_tokens": 0,
+        "prompt_tokens": 12,
         "completion_tokens": 12,
-        "total_tokens": 12
+        "total_tokens": 24
       }
     }
   ],

@@ -7089,6 +7089,7 @@ mod tests {
             retried: false,
             retry_resumed: 0,
             grammar: None,
+            best_effort: None,
         };
         let c = decode_token_chunk("t0".into(), 5, "x".into(), &t);
         assert_eq!(c.prompt_tokens, Some(3));

@@ -16512,6 +16512,7 @@ mod tests {
         let down = Arc::new(tokio::sync::Mutex::new(client));
         let up = Arc::new(tokio::sync::Mutex::new(server));
         let (mut link, mut recv, mut streak) = (MaskLink::default(), MaskRecvCache::default(), 0);
+        let owed_none = OwedAcks::default();
         let (head, tail) = tokio::join!(
             masked_exchange(
                 &down,
@@ -16520,6 +16521,7 @@ mod tests {
                 &words,
                 f16_hidden(1),
                 decode_budget(),
+                &owed_none,
                 &mut streak,
                 &mut link,
             ),
@@ -16547,7 +16549,9 @@ mod tests {
         sent.unwrap();
         assert_eq!(tail, (2, None));
         assert_eq!(
-            recv_token_seq_checked(&down, 2, false).await.unwrap(),
+            recv_token_seq_checked(&down, 2, false, &owed_none)
+                .await
+                .unwrap(),
             BAD as i32,
             "the plain argmax"
         );

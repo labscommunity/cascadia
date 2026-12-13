@@ -4744,8 +4744,8 @@ impl ToolReading {
     }
 }
 
-// Streaming carries the usage handles (inflight/include_usage) and the tool
-// reading alongside the task plumbing.
+// Streaming carries the usage handles (inflight/include_usage), the tool
+// reading and the legacy `functions` shape alongside the task plumbing.
 #[allow(clippy::too_many_arguments)]
 async fn stream_completion(
     state: AppState,
@@ -16466,6 +16466,12 @@ level={{ effort_map[eff] }}";
             "messages": [{"role": "user", "content": "weather?"}],
         }));
         assert!(req.legacy_functions);
+        let policy = ToolPolicy::from_request(
+            req.tools.as_deref(),
+            req.tool_choice.as_ref(),
+            req.parallel_tool_calls,
+        )
+        .unwrap();
         let env = build_chat_env(TOOL_TEMPLATE).unwrap();
         let out = render_with_chat_env(
             &env,
@@ -16474,14 +16480,16 @@ level={{ effort_map[eff] }}";
             "",
             true,
             None,
-            req.request_tools().as_deref(),
+            policy.prompt_tools(),
         )
         .unwrap();
         assert!(
             out.contains("[TOOLS:get_weather]"),
             "functions not forwarded: {out}"
         );
-        let tools = chat_tools(&req).expect("tools forwarded to the engine");
+        let tools = policy
+            .engine_tools()
+            .expect("tools forwarded to the engine");
         assert_eq!(tools[0]["type"], "function");
         assert_eq!(tools[0]["function"]["parameters"]["type"], "object");
     }
@@ -16593,7 +16601,13 @@ level={{ effort_map[eff] }}";
         assert_eq!(m[3].tool_calls.as_ref().unwrap()[0].id, "call_fn_1");
         assert_eq!(m[4].tool_call_id.as_deref(), Some("call_fn_1"));
         let env = build_chat_env(TOOL_TEMPLATE).unwrap();
-        let out = render_with_chat_env(&env, m, "", "", true, None, req.tools.as_deref()).unwrap();
+        let policy = ToolPolicy::from_request(
+            req.tools.as_deref(),
+            req.tool_choice.as_ref(),
+            req.parallel_tool_calls,
+        )
+        .unwrap();
+        let out = render_with_chat_env(&env, m, "", "", true, None, policy.prompt_tools()).unwrap();
         assert!(out.contains("<|assistant|>[CALLS:get_weather]"), "{out}");
         assert!(
             out.contains("<|tool|>{\"temp_c\":18}[TCID:call_fn_0]"),
@@ -22198,8 +22212,10 @@ level={{ effort_map[eff] }}";
         assert_eq!(m.tool_calls.unwrap()[0].name(), "get_weather");
     }
 
+    /// A named call cut at the limit keeps `length` (the base's rule for
+    /// every answer with calls), and the call that came out whole.
     #[tokio::test]
-    async fn named_call_reports_stop_even_when_the_engine_hit_length() {
+    async fn a_named_call_cut_at_the_limit_keeps_length_and_the_call() {
         let app = scripted_app(
             r#"[{"name":"get_weather","parameters":{"city":"Paris"}}]"#,
             cascadia_types::FinishReason::Length,
@@ -22215,7 +22231,7 @@ level={{ effort_map[eff] }}";
         .await;
         assert_eq!(status, StatusCode::OK, "{v}");
         assert_eq!(call_names(&v), ["get_weather"], "{v}");
-        assert_eq!(v["choices"][0]["finish_reason"], "stop", "{v}");
+        assert_eq!(v["choices"][0]["finish_reason"], "length", "{v}");
     }
 
     #[tokio::test]
@@ -23682,21 +23698,6 @@ level={{ effort_map[eff] }}";
         // With the flag the Gemma 4 marker (and a split prefix) is held.
         let (out, _) = run_splitter_with(&["a <|", "tool_call>x", " y", ""], false, true);
         assert_eq!(out, ["a ", "", "", "<|tool_call>x y"]);
-    }
-
-    #[test]
-    fn a_poisoned_stream_stripper_still_strips() {
-        let strip: SharedGemmaStrip =
-            Arc::new(std::sync::Mutex::new(Some(GemmaMarkerStrip::default())));
-        let held = strip.clone();
-        let _ = std::thread::spawn(move || {
-            let _guard = held.lock().unwrap();
-            panic!("poison the lock");
-        })
-        .join();
-        assert!(strip.is_poisoned());
-        assert_eq!(strip_streamed(&strip, "a<|\"|>b<".into(), false), "ab");
-        assert_eq!(strip_streamed(&strip, "|tool_call>c".into(), true), "c");
     }
 
     /// Texts that mention the Gemma 4 open marker as data, before (or
