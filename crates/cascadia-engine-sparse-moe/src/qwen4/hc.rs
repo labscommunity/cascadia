@@ -33,10 +33,10 @@ fn linear_bf16_w_serial(x: &[f32], w: &[u16], out_dim: usize, in_dim: usize, y: 
 /// Rows per `bf16_rows_avx2` tile in [`HcBlock::mix`].
 const MIX_ROWS: usize = 4;
 /// Down-projection output rows per parallel task in [`HcBlock::mix`].
-const MIX_DOWN_CHUNK: usize = 16;
+const MIX_DOWN_CHUNK: usize = 8;
 /// Mix columns (each `hc_count` up-projection rows) per parallel task in
 /// [`HcBlock::mix`].
-const MIX_UP_CHUNK: usize = 64;
+const MIX_UP_CHUNK: usize = 32;
 
 /// `y[r] = to_bf16(dot_bf16w(row r of w, x))` for each of `y.len()` rows
 /// (`x.len()` long) of `w`, serially: [`linear_bf16_w`]'s default path per
@@ -1063,7 +1063,14 @@ mod tests {
                 };
                 check(b.mix(&h), "mix");
                 for &simd in &simds {
-                    for (dc, uc) in [(16usize, 64usize), (1, 1), (5, 3), (64, 512)] {
+                    for (dc, uc) in [
+                        (8usize, 32usize),
+                        (4, 16),
+                        (16, 64),
+                        (1, 1),
+                        (5, 3),
+                        (64, 512),
+                    ] {
                         let what = |r: usize| format!("R={r} simd={simd} chunks={dc}/{uc}");
                         check(run_fused::<1>(&b, &h, simd, dc, uc), &what(1));
                         check(run_fused::<4>(&b, &h, simd, dc, uc), &what(4));
@@ -1152,6 +1159,14 @@ mod tests {
             (
                 "fused_r4_fine",
                 Box::new(move |b, h| run_fused::<4>(b, h, simd, 8, 32)),
+            ),
+            (
+                "fused_r4_finer",
+                Box::new(move |b, h| run_fused::<4>(b, h, simd, 4, 16)),
+            ),
+            (
+                "fused_r8_fine",
+                Box::new(move |b, h| run_fused::<8>(b, h, simd, 8, 32)),
             ),
         ];
         let median = |mut t: Vec<f64>| {
