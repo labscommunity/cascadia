@@ -13,6 +13,9 @@
 //!   reuses each weight group across up to 8 tokens (AVX-512) or 4 tokens
 //!   (AVX2) in SIMD registers (`u4 x f32`), cutting prefill weight traffic
 //!   while staying **bit-exact** with `forward_vec`.
+//! - On x86_64, stage load also builds a [`Prepacked`] copy of each shell INT4
+//!   matrix for single-token decode (`CASCADIA_QWEN4_PREPACK`, default on),
+//!   read with plain loads instead of a per-token transpose; same bits.
 
 use half::bf16;
 use rayon::prelude::*;
@@ -92,6 +95,11 @@ enum QLinearInner {
         scales: Vec<u8>,
         out_dim: usize,
         in_dim: usize,
+        /// The decode GEMV's copy of `packed` / `scales`, built at load by
+        /// [`DecodePrepack::apply`]; `None` runs decode on the row-major
+        /// bytes (same bits).
+        #[cfg(target_arch = "x86_64")]
+        prepacked: Option<Prepacked>,
     },
 }
 
@@ -116,6 +124,37 @@ impl QLinear {
         matches!(self.0, QLinearInner::Int4 { .. })
     }
 
+    /// The decode GEMV's prepacked copy, if built.
+    #[cfg(target_arch = "x86_64")]
+    fn prepacked(&self) -> Option<&Prepacked> {
+        match &self.0 {
+            QLinearInner::Int4 { prepacked, .. } => prepacked.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Builds the decode GEMV's [`Prepacked`] copy of an INT4 matrix (kept
+    /// beside `packed` / `scales`, which prompt GEMM and row slices read).
+    /// Returns the bytes added: 0 if not INT4 or already built. Needs AVX2.
+    #[cfg(target_arch = "x86_64")]
+    fn build_decode_prepack(&mut self) -> usize {
+        match &mut self.0 {
+            QLinearInner::Int4 {
+                packed,
+                scales,
+                out_dim,
+                in_dim,
+                prepacked: prepacked @ None,
+            } => {
+                let pk = Prepacked::build(packed, scales, *out_dim, *in_dim);
+                let bytes = pk.bytes();
+                *prepacked = Some(pk);
+                bytes
+            }
+            _ => 0,
+        }
+    }
+
     /// Build from an owned BF16 weight matrix, optionally quantizing to INT4
     /// group-32 in parallel and dropping the BF16 buffer.
     pub fn from_bf16_vec(w: Vec<u16>, out_dim: usize, in_dim: usize, quant: ShellQuant) -> Self {
@@ -127,6 +166,8 @@ impl QLinear {
                 scales,
                 out_dim,
                 in_dim,
+                #[cfg(target_arch = "x86_64")]
+                prepacked: None,
             })
         } else {
             Self(QLinearInner::Bf16 { w, out_dim, in_dim })
@@ -149,6 +190,8 @@ impl QLinear {
                 scales,
                 out_dim,
                 in_dim,
+                #[cfg(target_arch = "x86_64")]
+                prepacked: None,
             })
         } else {
             Self(QLinearInner::MappedBf16 { w, out_dim, in_dim })
@@ -179,7 +222,13 @@ impl QLinear {
                 scales,
                 out_dim,
                 in_dim,
+                ..
             } => {
+                #[cfg(target_arch = "x86_64")]
+                if let Some(pk) = self.prepacked() {
+                    int4_gemv_prepacked(pk, packed, scales, *out_dim, *in_dim, x, y, round_bf16);
+                    return;
+                }
                 int4_gemv_raw(packed, scales, *out_dim, *in_dim, x, y, round_bf16);
             }
         }
@@ -409,6 +458,105 @@ fn use_q8_activations() -> bool {
             }
         }
     })
+}
+
+/// `CASCADIA_QWEN4_PREPACK`: whether stage load builds the decode GEMV's
+/// [`Prepacked`] copy of each shell INT4 matrix (see [`DecodePrepack`]).
+/// Default: enabled; `0|false|off|no` turns it off (saves the copy's RAM).
+#[inline]
+fn prepack_switch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("CASCADIA_QWEN4_PREPACK")
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase());
+        match raw.as_deref() {
+            None | Some("") | Some("1") | Some("true") | Some("on") | Some("yes") => true,
+            Some("0") | Some("false") | Some("off") | Some("no") => false,
+            Some(other) => {
+                tracing::warn!(
+                    value = other,
+                    "unrecognized CASCADIA_QWEN4_PREPACK value; expected 1|0|true|false|on|off|yes|no (defaulting to enabled)"
+                );
+                true
+            }
+        }
+    })
+}
+
+/// Whether a stage load prepacks its shell INT4 matrices for decode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrepackMode {
+    /// Built; decode runs on this host's `u4 x s8` SIMD kernel set.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    On(Q8Isa),
+    /// Not built, for this reason; decode reads the row-major bytes.
+    Off(&'static str),
+}
+
+/// The load-time decode prepack of one stage's shell INT4 matrices: on when
+/// `CASCADIA_QWEN4_PREPACK` and `CASCADIA_QWEN4_Q8_ACT` are on and the host
+/// has a SIMD `u4 x s8` kernel set (AVX2, AVX-VNNI or AVX-512-VNNI; never
+/// off x86_64). Every shell INT4 matrix is prepacked, whatever its shape.
+/// Counts the matrices and bytes added, for [`DecodePrepack::log`].
+pub(crate) struct DecodePrepack {
+    mode: PrepackMode,
+    matrices: usize,
+    extra_bytes: usize,
+}
+
+impl DecodePrepack {
+    pub(crate) fn resolve() -> Self {
+        let mode = if !prepack_switch() {
+            PrepackMode::Off("CASCADIA_QWEN4_PREPACK=off")
+        } else if !use_q8_activations() {
+            PrepackMode::Off("CASCADIA_QWEN4_Q8_ACT=off")
+        } else {
+            match detect_q8_isa() {
+                Q8Isa::Scalar => PrepackMode::Off("no_simd_u4xs8_kernels"),
+                #[cfg(target_arch = "x86_64")]
+                isa => PrepackMode::On(isa),
+            }
+        };
+        Self {
+            mode,
+            matrices: 0,
+            extra_bytes: 0,
+        }
+    }
+
+    /// `q` with its decode copy built when prepack is on and `q` is INT4.
+    pub(crate) fn apply(&mut self, #[allow(unused_mut)] mut q: QLinear) -> QLinear {
+        #[cfg(target_arch = "x86_64")]
+        if let PrepackMode::On(_) = self.mode {
+            let bytes = q.build_decode_prepack();
+            if bytes > 0 {
+                self.matrices += 1;
+                self.extra_bytes += bytes;
+            }
+        }
+        q
+    }
+
+    /// One INFO line for the stage `[lo, hi)`: on or off (and why), the
+    /// kernel set, matrices prepacked and the bytes added.
+    pub(crate) fn log(&self, lo: usize, hi: usize) {
+        let (prepack, kernels, reason) = match self.mode {
+            PrepackMode::On(isa) => ("on", format!("{isa:?}"), "none"),
+            PrepackMode::Off(why) => ("off", "none".to_string(), why),
+        };
+        tracing::info!(
+            lo,
+            hi,
+            prepack,
+            kernels = %kernels,
+            reason,
+            matrices = self.matrices,
+            extra_bytes = self.extra_bytes,
+            extra_mib = format_args!("{:.1}", self.extra_bytes as f64 / (1 << 20) as f64),
+            "qwen4 decode prepack of shell int4 matrices"
+        );
+    }
 }
 
 /// The kernels that run the `u4 x s8` arithmetic on this host. Every
@@ -756,6 +904,40 @@ pub fn int4_gemv_raw(
             out,
         );
     });
+}
+
+/// [`int4_gemv_raw`] reading the [`Prepacked`] copy `pk` of `packed` /
+/// `scales` (same bits): same checks, same activation preparation and
+/// 32-row rayon tasks. Falls back to `int4_gemv_raw` when the activation
+/// has no SIMD `u4 x s8` kernel set (not reached: [`DecodePrepack`] builds
+/// `pk` only when it has).
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::too_many_arguments)]
+fn int4_gemv_prepacked(
+    pk: &Prepacked,
+    packed: &[u8],
+    scales: &[u8],
+    out_dim: usize,
+    in_dim: usize,
+    x: &[f32],
+    y: &mut [f32],
+    round_bf16: bool,
+) {
+    assert!(
+        in_dim > 0 && in_dim.is_multiple_of(INT4_GROUP_SIZE),
+        "int4_gemv_prepacked: in_dim={in_dim} must be > 0 and multiple of {INT4_GROUP_SIZE}"
+    );
+    assert_eq!(pk.out_dim, out_dim);
+    assert_eq!(pk.ng * INT4_GROUP_SIZE, in_dim);
+    assert_eq!(x.len(), in_dim);
+    assert_eq!(y.len(), out_dim);
+    let act = Int4Act::prepare(x, in_dim);
+    match &act.q8 {
+        Some((isa, q8)) if !matches!(isa, Q8Isa::Scalar) => {
+            q8_gemv_prepacked(*isa, pk, q8, round_bf16, y)
+        }
+        _ => int4_gemv_raw(packed, scales, out_dim, in_dim, x, y, round_bf16),
+    }
 }
 
 /// Token tiles `(t0, b)` of up to `max_tile` tokens each, from `t0 = 0`: the
@@ -1481,14 +1663,16 @@ unsafe fn q8_unpack_block_avx2(p: &[u8], s: &[u8], ng: usize, u: &mut [u8], sw: 
 }
 
 /// Generates the `u4 x s8` GEMM pass kernel (`$pass`: one unpacked 8-row
-/// block x `B` tokens `k0..k0 + B` of a tile) and the GEMV block kernel
-/// (`$gemv`: 8 row-major rows x token 0, interleave built in registers) for
-/// one integer step (`$step` / `$finish`). Both compute, per row lane `j`
-/// and group `g` ascending: `d = finish(sum over 8 steps) - nb8` (exact),
-/// `sv = sw[j] * sx`, `acc[j] = fma(cvt(d), sv, acc[j])`: the [`Q8Act`]
-/// arithmetic, so both equal [`q8_dot_scalar`] bit for bit.
+/// block x `B` tokens `k0..k0 + B` of a tile), the GEMV block kernel
+/// (`$gemv`: 8 row-major rows x token 0, interleave built in registers) and
+/// the prepacked GEMV block kernel (`$pp`: one [`Prepacked`] block x token
+/// 0, read with plain loads) for one integer step (`$step` / `$finish`).
+/// All three compute, per row lane `j` and group `g` ascending:
+/// `d = finish(sum over 8 steps) - nb8` (exact), `sv = sw[j] * sx`,
+/// `acc[j] = fma(cvt(d), sv, acc[j])`: the [`Q8Act`] arithmetic, so all
+/// equal [`q8_dot_scalar`] bit for bit.
 macro_rules! q8_kernels {
-    ($pass:ident, $gemv:ident, $feat:literal, $step:ident, $finish:ident) => {
+    ($pass:ident, $gemv:ident, $pp:ident, $feat:literal, $step:ident, $finish:ident) => {
         #[cfg(target_arch = "x86_64")]
         #[target_feature(enable = $feat)]
         unsafe fn $pass<const B: usize>(
@@ -1570,12 +1754,52 @@ macro_rules! q8_kernels {
             }
             _mm256_storeu_ps(out.as_mut_ptr(), acc);
         }
+
+        /// # Safety
+        /// `$feat`; `ch` / `sc` hold `q8.ng` groups of one prepacked block
+        /// (`PP_CHUNK_BG` / `PP_SCALE_BG` bytes each); `q8` token 0 complete.
+        #[cfg(target_arch = "x86_64")]
+        #[target_feature(enable = $feat)]
+        unsafe fn $pp(ch: *const u8, sc: *const u8, q8: &Q8Act, out: &mut [f32; Q8_BLOCK_ROWS]) {
+            use core::arch::x86_64::*;
+            let ng = q8.ng;
+            let qxp = q8.qx.as_ptr();
+            let mask = _mm256_set1_epi8(0x0F);
+            let mut acc = _mm256_setzero_ps();
+            for g in 0..ng {
+                let cg = ch.add(g * PP_CHUNK_BG);
+                let v = [
+                    _mm256_loadu_si256(cg as *const __m256i),
+                    _mm256_loadu_si256(cg.add(32) as *const __m256i),
+                    _mm256_loadu_si256(cg.add(64) as *const __m256i),
+                    _mm256_loadu_si256(cg.add(96) as *const __m256i),
+                ];
+                let qg = qxp.add(g * INT4_GROUP_SIZE);
+                let mut isum = _mm256_setzero_si256();
+                for (c, &vc) in v.iter().enumerate() {
+                    let lo = _mm256_and_si256(vc, mask);
+                    let hi = _mm256_and_si256(_mm256_srli_epi16::<4>(vc), mask);
+                    let qlo = (qg.add(4 * c) as *const i32).read_unaligned();
+                    let qhi = (qg.add(16 + 4 * c) as *const i32).read_unaligned();
+                    isum = $step(isum, lo, _mm256_set1_epi32(qlo));
+                    isum = $step(isum, hi, _mm256_set1_epi32(qhi));
+                }
+                let d = _mm256_sub_epi32($finish(isum), _mm256_set1_epi32(q8.nb8[g]));
+                let sv = _mm256_mul_ps(
+                    bf16x8_to_f32_avx2(sc.add(g * PP_SCALE_BG)),
+                    _mm256_set1_ps(q8.sx[g]),
+                );
+                acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(d), sv, acc);
+            }
+            _mm256_storeu_ps(out.as_mut_ptr(), acc);
+        }
     };
 }
 
 q8_kernels!(
     q8_gemm_pass_avxvnni_k,
     q8_gemv_block_avxvnni_k,
+    q8_gemv_pp_avxvnni_k,
     "avx2,fma,avxvnni",
     q8_step_vnni,
     q8_finish_vnni
@@ -1583,6 +1807,7 @@ q8_kernels!(
 q8_kernels!(
     q8_gemm_pass_avx512vnni_k,
     q8_gemv_block_avx512vnni_k,
+    q8_gemv_pp_avx512vnni_k,
     "avx2,fma,avx512vnni,avx512vl",
     q8_step_vnni512,
     q8_finish_vnni
@@ -1590,6 +1815,7 @@ q8_kernels!(
 q8_kernels!(
     q8_gemm_pass_avx2_k,
     q8_gemv_block_avx2_k,
+    q8_gemv_pp_avx2_k,
     "avx2,fma",
     q8_step_avx2,
     q8_finish_avx2
@@ -1664,6 +1890,200 @@ fn q8_gemv_block(isa: Q8Isa, p8: &[u8], s8: &[u8], q8: &Q8Act, out: &mut [f32; Q
         Q8Isa::Avx2 => unsafe { q8_gemv_block_avx2_k(p8, s8, q8, out) },
         Q8Isa::Scalar => unreachable!("q8_gemv_block: no scalar block kernel"),
     }
+}
+
+/// Bytes of one (8-row block, group) of [`Prepacked`] nibbles: 4 chunk vectors.
+#[cfg(target_arch = "x86_64")]
+const PP_CHUNK_BG: usize = 4 * 32;
+/// Bytes of one (8-row block, group) of [`Prepacked`] bf16 scales: 8 rows.
+#[cfg(target_arch = "x86_64")]
+const PP_SCALE_BG: usize = Q8_BLOCK_ROWS * 2;
+
+/// One 64-byte cache line: the [`Prepacked`] buffers' unit, so they start
+/// on a line and no 32-byte chunk or 16-byte scale load splits one (a
+/// `Vec<u8>` is only allocator-aligned).
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy)]
+#[repr(C, align(64))]
+struct Line([u8; 64]);
+
+/// `n` zero bytes on whole, 64-byte-aligned lines.
+#[cfg(target_arch = "x86_64")]
+fn zeroed_lines(n: usize) -> Vec<Line> {
+    vec![Line([0; 64]); n.div_ceil(64)]
+}
+
+#[cfg(target_arch = "x86_64")]
+fn line_bytes(v: &[Line]) -> &[u8] {
+    // SAFETY: `Line` is `repr(C)` over `[u8; 64]` (size 64, no padding), so
+    // `v` is `v.len() * 64` initialized bytes.
+    unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 64) }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn line_bytes_mut(v: &mut [Line]) -> &mut [u8] {
+    // SAFETY: as `line_bytes`, borrowed mutably.
+    unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, v.len() * 64) }
+}
+
+/// [`q8_block_chunks`] of group `g`, stored to `dst` (128 bytes).
+///
+/// # Safety
+/// AVX2; as `q8_block_chunks`; `dst..dst + 128` writable.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn store_block_chunks(p8: *const u8, ps: usize, g: usize, dst: *mut u8) {
+    use core::arch::x86_64::*;
+    for (c, v) in q8_block_chunks(p8, ps, g).iter().enumerate() {
+        _mm256_storeu_si256(dst.add(c * 32) as *mut __m256i, *v);
+    }
+}
+
+/// One int4 matrix in the layout the decode GEMV reads with plain loads,
+/// built once at load from the row-major `packed` / `scales` (which stay,
+/// for prompt GEMM and row slices). Per 8-row block `b` and group `g`,
+/// ascending (`(b * ng + g)` order): `chunks[.. * PP_CHUNK_BG..]` = the 4
+/// vectors [`q8_block_chunks`] returns for that group, stored back to back,
+/// and `scales[.. * PP_SCALE_BG..]` = the 8 rows' bf16 scales of that group
+/// in row order (the transpose [`q8_block_scales`] does, left as bf16 so
+/// the layout moves the same bytes as the row-major one). The kernel
+/// decodes them with [`bf16x8_to_f32_avx2`], the decode `q8_block_scales`
+/// uses (bit-identical to `half`'s for the partial 8-group blocks). The
+/// last block's missing rows are zero nibbles and zero scales, as
+/// [`q8_gemv_rows`] pads them. Integer sums are exact and the float steps
+/// run in the row-major kernel's order, so every output equals
+/// [`q8_gemv_rows`]' bit for bit. Both buffers are 64-byte aligned.
+#[cfg(target_arch = "x86_64")]
+pub(crate) struct Prepacked {
+    chunks: Vec<Line>,
+    scales: Vec<Line>,
+    out_dim: usize,
+    ng: usize,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Prepacked {
+    /// Converts row-major `packed` / `scales` (`out_dim x in_dim`), 8-row
+    /// blocks in parallel. Needs AVX2 (it stores `q8_block_chunks`).
+    fn build(packed: &[u8], scales: &[u8], out_dim: usize, in_dim: usize) -> Self {
+        assert!(
+            is_x86_feature_detected!("avx2"),
+            "Prepacked::build: AVX2 required"
+        );
+        assert!(
+            in_dim > 0 && in_dim.is_multiple_of(INT4_GROUP_SIZE),
+            "Prepacked::build: in_dim={in_dim} must be > 0 and multiple of {INT4_GROUP_SIZE}"
+        );
+        let ng = in_dim / INT4_GROUP_SIZE;
+        let (ps, ss) = (in_dim / 2, ng * 2);
+        assert!(
+            packed.len() == out_dim * ps && scales.len() == out_dim * ss,
+            "Prepacked::build: buffer lengths"
+        );
+        let blocks = out_dim.div_ceil(Q8_BLOCK_ROWS);
+        let (cb, sb) = (ng * PP_CHUNK_BG, ng * PP_SCALE_BG);
+        let mut chunks = zeroed_lines(blocks * cb);
+        let mut sc_lines = zeroed_lines(blocks * sb);
+        line_bytes_mut(&mut chunks)[..blocks * cb]
+            .par_chunks_mut(cb)
+            .zip(line_bytes_mut(&mut sc_lines)[..blocks * sb].par_chunks_mut(sb))
+            .enumerate()
+            .for_each(|(b, (cdst, sdst))| {
+                let r0 = b * Q8_BLOCK_ROWS;
+                let nr = Q8_BLOCK_ROWS.min(out_dim - r0);
+                let padded;
+                let p8: &[u8] = if nr == Q8_BLOCK_ROWS {
+                    &packed[r0 * ps..(r0 + nr) * ps]
+                } else {
+                    let mut v = vec![0u8; Q8_BLOCK_ROWS * ps];
+                    v[..nr * ps].copy_from_slice(&packed[r0 * ps..(r0 + nr) * ps]);
+                    padded = v;
+                    &padded
+                };
+                for g in 0..ng {
+                    // SAFETY: AVX2 asserted above; `p8` holds 8 rows of `ps`
+                    // bytes, `cdst` 128 bytes at `g * PP_CHUNK_BG`.
+                    unsafe {
+                        store_block_chunks(p8.as_ptr(), ps, g, cdst[g * PP_CHUNK_BG..].as_mut_ptr())
+                    };
+                    for j in 0..nr {
+                        let so = (r0 + j) * ss + g * 2;
+                        let d = g * PP_SCALE_BG + j * 2;
+                        sdst[d..d + 2].copy_from_slice(&scales[so..so + 2]);
+                    }
+                }
+            });
+        Self {
+            chunks,
+            scales: sc_lines,
+            out_dim,
+            ng,
+        }
+    }
+
+    /// Bytes this copy holds (nibbles and scales, whole lines).
+    fn bytes(&self) -> usize {
+        (self.chunks.len() + self.scales.len()) * 64
+    }
+
+    /// The nibble and scale buffers' base addresses `% 64` (0 for both:
+    /// printed by the prepack bench as a check).
+    #[cfg(test)]
+    fn base_mod64(&self) -> (usize, usize) {
+        (
+            self.chunks.as_ptr() as usize % 64,
+            self.scales.as_ptr() as usize % 64,
+        )
+    }
+
+    /// Rows `r0..r0 + out.len()` (`r0` a multiple of 8) for token 0 of `q8`
+    /// on the SIMD kernel set `isa`, bf16-rounded if asked, as
+    /// [`q8_gemv_rows`] computes them from the row-major bytes.
+    fn rows(&self, isa: Q8Isa, r0: usize, q8: &Q8Act, round_bf16: bool, out: &mut [f32]) {
+        let ng = self.ng;
+        assert!(
+            r0.is_multiple_of(Q8_BLOCK_ROWS)
+                && r0 + out.len() <= self.out_dim
+                && q8.ng == ng
+                && q8.qx.len() >= ng * INT4_GROUP_SIZE
+                && q8.sx.len() >= ng
+                && q8.nb8.len() >= ng,
+            "Prepacked::rows: bad shapes (r0={r0}, n={}, ng={ng})",
+            out.len()
+        );
+        let (cb, sb) = (ng * PP_CHUNK_BG, ng * PP_SCALE_BG);
+        let (cbytes, sbytes) = (line_bytes(&self.chunks), line_bytes(&self.scales));
+        let mut o = [0.0f32; Q8_BLOCK_ROWS];
+        for (bi, ob) in out.chunks_mut(Q8_BLOCK_ROWS).enumerate() {
+            let b = r0 / Q8_BLOCK_ROWS + bi;
+            let ch = cbytes[b * cb..(b + 1) * cb].as_ptr();
+            let sc = sbytes[b * sb..(b + 1) * sb].as_ptr();
+            match isa {
+                // SAFETY: AVX2+FMA+AVX-VNNI verified by `detect_q8_isa`; block
+                // `b` in bounds (sliced above).
+                Q8Isa::AvxVnni => unsafe { q8_gemv_pp_avxvnni_k(ch, sc, q8, &mut o) },
+                // SAFETY: AVX2+FMA+AVX-512-VNNI/VL verified by `detect_q8_isa`; as above.
+                Q8Isa::Avx512Vnni => unsafe { q8_gemv_pp_avx512vnni_k(ch, sc, q8, &mut o) },
+                // SAFETY: AVX2+FMA verified by `detect_q8_isa`; as above.
+                Q8Isa::Avx2 => unsafe { q8_gemv_pp_avx2_k(ch, sc, q8, &mut o) },
+                Q8Isa::Scalar => unreachable!("Prepacked::rows: no scalar kernel"),
+            }
+            for (slot, &v) in ob.iter_mut().zip(&o) {
+                *slot = if round_bf16 { to_bf16(v) } else { v };
+            }
+        }
+    }
+}
+
+/// The prepacked decode GEMV: `y[r] = dot(W[r], token 0 of q8)` from `pk`,
+/// rayon over `Q8_ROW_CHUNK`-row tasks as [`int4_gemv_raw`] runs the
+/// `u4 x s8` path, so its bits equal `int4_gemv_raw`'s.
+#[cfg(target_arch = "x86_64")]
+fn q8_gemv_prepacked(isa: Q8Isa, pk: &Prepacked, q8: &Q8Act, round_bf16: bool, y: &mut [f32]) {
+    assert_eq!(y.len(), pk.out_dim, "q8_gemv_prepacked: y length");
+    y.par_chunks_mut(Q8_ROW_CHUNK)
+        .enumerate()
+        .for_each(|(ci, out)| pk.rows(isa, ci * Q8_ROW_CHUNK, q8, round_bf16, out));
 }
 
 #[inline]
@@ -2748,6 +3168,8 @@ mod tests {
                 scales: scales.clone(),
                 out_dim,
                 in_dim,
+                #[cfg(target_arch = "x86_64")]
+                prepacked: None,
             });
             for trial in 0..3 {
                 // Plain, spiky (tiny .. 3e6 in one vector), and all-tiny.
@@ -2982,6 +3404,8 @@ mod tests {
                 scales,
                 out_dim,
                 in_dim,
+                #[cfg(target_arch = "x86_64")]
+                prepacked: None,
             })
         };
         let shell = make(shell_out);
@@ -3541,18 +3965,17 @@ mod tests {
         bench_model::decode();
     }
 
-    /// Test-only experiment: [`bench_int4_decode_kernels`]' shapes, working
-    /// set and pinned 1 / 4 thread pools, timing the production GEMV kernel
-    /// (`current`) against the [`prepack`] variants (`split`, `prepacked`,
-    /// `prepacked_split`) on every SIMD `u4 x s8` kernel set the host has,
-    /// every variant through the same driver (32-row rayon tasks,
-    /// activation quantization in the timed call), interleaved in a rotated
-    /// order. The prepacked layout is built before timing (a one-off load
-    /// cost) on 64-byte-aligned buffers. Prints `PREPACK_BENCH shape=...`
-    /// per shape, variant, kernel set and thread count (with the buffers'
-    /// base `% 64`), and `PREPACK_BENCH variant=<v> isa=<isa> threads=<n>
+    /// [`bench_int4_decode_kernels`]' shell shapes, working set and pinned
+    /// 1 / 4 thread pools, timing the row-major GEMV kernel (`current`)
+    /// against the [`Prepacked`] one (`prepacked`) on every SIMD `u4 x s8`
+    /// kernel set the host has, both through the production driver shape
+    /// (32-row rayon tasks, activation quantization in the timed call),
+    /// interleaved in a rotated order. The prepacked copies are built before
+    /// timing (a one-off load cost). Prints `PREPACK_BENCH shape=...` per
+    /// shape, variant, kernel set and thread count (with the buffers' base
+    /// `% 64`), and `PREPACK_BENCH variant=<v> isa=<isa> threads=<n>
     /// total_ms_per_token=<x>` per variant, kernel set and thread count
-    /// (weighted as `DECODE_TOTAL`).
+    /// (weighted as `DECODE_TOTAL`, shells only).
     ///
     /// `cargo test --release -p cascadia-engine-sparse-moe --lib
     /// qwen4::qlinear::tests::bench_int4_prepack_decode -- --ignored
@@ -3564,11 +3987,12 @@ mod tests {
         bench_model::prepack();
     }
 
-    /// Every [`prepack`] variant's rows equal the production GEMV kernel's
-    /// ([`q8_gemv_rows`]) bit for bit, rounded and not, on every SIMD
-    /// `u4 x s8` kernel set the host has: at the decode bench's shapes and at
-    /// group counts that are not a multiple of 8 with a partial last 8-row
-    /// block, driven in 32-row pieces as the decode drivers call them.
+    /// The prepacked decode GEMV ([`q8_gemv_prepacked`]) equals the
+    /// row-major one ([`q8_gemv_rows`]) bit for bit, rounded and not, on
+    /// every SIMD `u4 x s8` kernel set the host has: at the decode bench's
+    /// shapes (qkv / q, z, out / o, k / v / shared wg / wu, idx, shared wd,
+    /// experts) and at odd shapes: group counts that are not a multiple of
+    /// 8 and `out_dim % 8 != 0` (the zero-padded last block).
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn prepack_variants_match_current_bitwise() {
@@ -3584,17 +4008,23 @@ mod tests {
             .into_iter()
             .map(|(_, o, i)| (o, i))
             .collect();
-        // ng 5, 9, 65: 8-group scale-block tails; out_dim % 8 != 0: the
-        // zero-padded last block.
-        shapes.extend([(13usize, 160usize), (21, 288), (37, 2080), (45, 512)]);
+        // ng 1, 5, 9, 65: 8-group scale-block tails; out_dim % 8 != 0: the
+        // zero-padded last block (out 3: a single partial block).
+        shapes.extend([
+            (3usize, 32usize),
+            (13, 160),
+            (21, 288),
+            (37, 2080),
+            (45, 512),
+        ]);
         let mut rng = Lcg(0x7072_6570_6163_6b5f);
         let mut cases = 0usize;
         for &(out_dim, in_dim) in &shapes {
             let ng = in_dim / INT4_GROUP_SIZE;
-            let (ps, ss) = (in_dim / 2, ng * 2);
-            let packed = rng.bytes(out_dim * ps);
+            let packed = rng.bytes(out_dim * in_dim / 2);
             let scales = rng.scales(out_dim * ng);
-            let pk = prepack::prepack(&packed, &scales, out_dim, in_dim);
+            let pk = Prepacked::build(&packed, &scales, out_dim, in_dim);
+            assert_eq!(pk.base_mod64(), (0, 0));
             for trial in 0..2 {
                 let x: Vec<f32> = if trial == 0 {
                     (0..in_dim).map(|_| rng.unit()).collect()
@@ -3606,31 +4036,14 @@ mod tests {
                     for round_bf16 in [false, true] {
                         let mut want = vec![f32::NAN; out_dim];
                         q8_gemv_rows(isa, &packed, &scales, &q8, in_dim, round_bf16, &mut want);
-                        for v in prepack::Variant::ALL {
-                            let mut got = vec![f32::NAN; out_dim];
-                            for (ci, out) in got.chunks_mut(Q8_ROW_CHUNK).enumerate() {
-                                let r0 = ci * Q8_ROW_CHUNK;
-                                let r1 = r0 + out.len();
-                                prepack::variant_rows(
-                                    v,
-                                    isa,
-                                    &packed[r0 * ps..r1 * ps],
-                                    &scales[r0 * ss..r1 * ss],
-                                    &pk,
-                                    r0,
-                                    &q8,
-                                    round_bf16,
-                                    out,
-                                );
-                            }
-                            assert_eq!(
-                                bits_of(&got),
-                                bits_of(&want),
-                                "{} {isa:?} out={out_dim} in={in_dim} trial={trial} round={round_bf16}",
-                                v.name()
-                            );
-                            cases += 1;
-                        }
+                        let mut got = vec![f32::NAN; out_dim];
+                        q8_gemv_prepacked(isa, &pk, &q8, round_bf16, &mut got);
+                        assert_eq!(
+                            bits_of(&got),
+                            bits_of(&want),
+                            "{isa:?} out={out_dim} in={in_dim} trial={trial} round={round_bf16}"
+                        );
+                        cases += 1;
                     }
                 }
             }
@@ -3884,20 +4297,19 @@ mod tests {
             v
         }
 
-        /// [`super::bench_int4_prepack_decode`]: [`decode`]'s cases, data
-        /// (same seed) and pools, each [`prepack::Variant`] per shape on
-        /// every SIMD `u4 x s8` kernel set the host has. The variants run
-        /// interleaved, one pass over the sets each per repetition, in an
-        /// order rotated by one every repetition (repetition `r` starts at
-        /// variant `r % 4`), so clock or thermal drift is spread over all
-        /// of them; each variant's median over `REPS` (a multiple of 4,
-        /// after one discarded warm-up round) is reported.
+        /// [`super::bench_int4_prepack_decode`]: [`decode`]'s shell cases,
+        /// data (same seed) and pools, `current` (row-major) and `prepacked`
+        /// per shape on every SIMD `u4 x s8` kernel set the host has. The two
+        /// run interleaved, one pass over the sets each per repetition, in
+        /// an order rotated by one every repetition, so clock or thermal
+        /// drift is spread over both; each one's median over `REPS` (after
+        /// one discarded warm-up round) is reported.
         #[cfg(target_arch = "x86_64")]
         pub(super) fn prepack() {
-            use super::prepack::{prepack, variant_rows, Prepacked, Variant};
             const REPS: usize = 8;
             const WORKING_SET: usize = 96 << 20;
-            const NV: usize = Variant::ALL.len();
+            const VARIANTS: [&str; 2] = ["current", "prepacked"];
+            const NV: usize = VARIANTS.len();
             let isas: Vec<Q8Isa> = host_q8_isas()
                 .into_iter()
                 .filter(|i| !matches!(i, Q8Isa::Scalar))
@@ -3908,115 +4320,73 @@ mod tests {
             }
             let d = dims();
             println!(
-                "PREPACK_BENCH config src={} hidden={} layers={} qsa={} top_k={} isas={isas:?} detected={:?} reps={REPS} order=rotated working_set_min_mib={} row_chunk={Q8_ROW_CHUNK} (prepack convert not timed)",
+                "PREPACK_BENCH config src={} hidden={} layers={} qsa={} isas={isas:?} detected={:?} reps={REPS} order=rotated working_set_min_mib={} row_chunk={Q8_ROW_CHUNK} (prepack convert not timed)",
                 d.src,
                 d.h,
                 d.layers,
                 d.qsa,
-                d.top_k,
                 detect_q8_isa(),
                 WORKING_SET >> 20
             );
-            let mut cases: Vec<(String, usize, usize, usize, bool, usize)> =
-                shell_shapes(&d, "PREPACK_BENCH")
-                    .into_iter()
-                    .map(|(n, o, i, c)| (n, o, i, 1, true, c))
-                    .collect();
-            cases.push((
-                "expert_w1+w3_fused".into(),
-                d.inter,
-                d.h,
-                2 * d.top_k,
-                true,
-                d.layers,
-            ));
-            cases.push((
-                "expert_w2_fused".into(),
-                d.h,
-                d.inter,
-                d.top_k,
-                false,
-                d.layers,
-            ));
+            let cases = shell_shapes(&d, "PREPACK_BENCH");
             let pools = pools("PREPACK_BENCH");
             let mut rng = Lcg(0x7238_6765_6d76_6265);
             // [pool][isa][variant].
             let mut totals = vec![vec![[0.0f64; NV]; isas.len()]; pools.len()];
-            for (shape, out_dim, in_dim, per_call, shared, per_token) in &cases {
-                let (out_dim, in_dim, per_call, shared) = (*out_dim, *in_dim, *per_call, *shared);
-                assert!(
-                    per_call == 1 || out_dim.is_multiple_of(Q8_ROW_CHUNK),
-                    "PREPACK_BENCH: fused shape out={out_dim} not a multiple of {Q8_ROW_CHUNK}"
-                );
+            for (shape, out_dim, in_dim, per_token) in &cases {
+                let (out_dim, in_dim) = (*out_dim, *in_dim);
                 let ng = in_dim / INT4_GROUP_SIZE;
                 let (ps, ss) = (in_dim / 2, ng * 2);
                 let mat_bytes = out_dim * ps + out_dim * ss;
-                let sets = WORKING_SET.div_ceil(mat_bytes * per_call).max(2);
-                let mats: Vec<Vec<(Vec<u8>, Vec<u8>)>> = (0..sets)
+                let sets = WORKING_SET.div_ceil(mat_bytes).max(2);
+                let mats: Vec<(Vec<u8>, Vec<u8>)> = (0..sets)
                     .map(|_| {
-                        (0..per_call)
-                            .map(|_| {
-                                let p = rng.bytes(out_dim * ps);
-                                let s: Vec<u8> = (0..out_dim * ng)
-                                    .flat_map(|_| bf16::from_f32(rng.unit() * 0.01).to_le_bytes())
-                                    .collect();
-                                (p, s)
-                            })
-                            .collect()
+                        let p = rng.bytes(out_dim * ps);
+                        let s: Vec<u8> = (0..out_dim * ng)
+                            .flat_map(|_| bf16::from_f32(rng.unit() * 0.01).to_le_bytes())
+                            .collect();
+                        (p, s)
                     })
                     .collect();
-                let n_act = if shared { 1 } else { per_call };
-                let xs: Vec<Vec<Vec<f32>>> = (0..sets)
-                    .map(|_| {
-                        (0..n_act)
-                            .map(|_| (0..in_dim).map(|_| rng.unit()).collect())
-                            .collect()
-                    })
+                let xs: Vec<Vec<f32>> = (0..sets)
+                    .map(|_| (0..in_dim).map(|_| rng.unit()).collect())
                     .collect();
                 // The one-off load-time conversion, outside every timing.
-                let pks: Vec<Vec<Prepacked>> = mats
+                let pks: Vec<Prepacked> = mats
                     .iter()
-                    .map(|set| {
-                        set.iter()
-                            .map(|(p, s)| prepack(p, s, out_dim, in_dim))
-                            .collect()
-                    })
+                    .map(|(p, s)| Prepacked::build(p, s, out_dim, in_dim))
                     .collect();
                 // Worst base `% 64` over the prepacked buffers (0: aligned).
-                let (cmod, smod) = pks.iter().flatten().fold((0, 0), |(c, s), pk| {
+                let (cmod, smod) = pks.iter().fold((0, 0), |(c, s), pk| {
                     let (pc, psc) = pk.base_mod64();
                     (c.max(pc), s.max(psc))
                 });
-                // One decode call of variant `v` on kernel set `isa` and set
+                // One decode call of variant `vi` on kernel set `isa` and set
                 // `i`, activation quantization included (as
                 // `Int4Act::prepare` does it).
-                let call = |isa: Q8Isa, v: Variant, i: usize| {
-                    let (set, pk) = (&mats[i], &pks[i]);
-                    let acts: Vec<Q8Act> = xs[i]
-                        .iter()
-                        .map(|x| Q8Act::quantize(x, in_dim, 1))
-                        .collect();
-                    let mut y = vec![0.0f32; per_call * out_dim];
-                    y.par_chunks_mut(Q8_ROW_CHUNK)
-                        .enumerate()
-                        .for_each(|(ci, out)| {
-                            let base = ci * Q8_ROW_CHUNK;
-                            let (m, r0) = (base / out_dim, base % out_dim);
-                            let r1 = r0 + out.len();
-                            let (p, s) = (&set[m].0, &set[m].1);
-                            let a = &acts[if acts.len() == 1 { 0 } else { m }];
-                            variant_rows(
-                                v,
-                                isa,
-                                &p[r0 * ps..r1 * ps],
-                                &s[r0 * ss..r1 * ss],
-                                &pk[m],
-                                r0,
-                                a,
-                                true,
-                                out,
-                            );
-                        });
+                let call = |isa: Q8Isa, vi: usize, i: usize| {
+                    let q8 = Q8Act::quantize(&xs[i], in_dim, 1);
+                    let mut y = vec![0.0f32; out_dim];
+                    if vi == 0 {
+                        let (p, s) = (&mats[i].0, &mats[i].1);
+                        y.par_chunks_mut(Q8_ROW_CHUNK)
+                            .enumerate()
+                            .for_each(|(ci, out)| {
+                                let r0 = ci * Q8_ROW_CHUNK;
+                                let r1 = r0 + out.len();
+                                q8_gemv_rows(
+                                    isa,
+                                    &p[r0 * ps..r1 * ps],
+                                    &s[r0 * ss..r1 * ss],
+                                    &q8,
+                                    in_dim,
+                                    true,
+                                    out,
+                                );
+                            });
+                    } else {
+                        q8_gemv_prepacked(isa, &pks[i], &q8, true, &mut y);
+                    }
                     black_box(&y);
                 };
                 for (pi, (threads, pool)) in pools.iter().enumerate() {
@@ -4030,7 +4400,7 @@ mod tests {
                                     let vi = (r + k) % NV;
                                     let t = Instant::now();
                                     for i in 0..sets {
-                                        call(isa, Variant::ALL[vi], i);
+                                        call(isa, vi, i);
                                     }
                                     let us = t.elapsed().as_secs_f64() * 1e6 / sets as f64;
                                     // Round 0 is the warm-up.
@@ -4046,8 +4416,8 @@ mod tests {
                             let us = v_us[REPS / 2];
                             totals[pi][ii][vi] += us * *per_token as f64;
                             println!(
-                                "PREPACK_BENCH shape={shape} out={out_dim} in={in_dim} mats_per_call={per_call} variant={} isa={isa:?} threads={threads} us={us:.1} sets={sets} calls_per_token={per_token} chunks_mod64={cmod} scales_mod64={smod}",
-                                Variant::ALL[vi].name()
+                                "PREPACK_BENCH shape={shape} out={out_dim} in={in_dim} variant={} isa={isa:?} threads={threads} us={us:.1} sets={sets} calls_per_token={per_token} chunks_mod64={cmod} scales_mod64={smod}",
+                                VARIANTS[vi]
                             );
                         }
                     }
@@ -4055,10 +4425,9 @@ mod tests {
             }
             for (pi, (threads, _)) in pools.iter().enumerate() {
                 for (ii, isa) in isas.iter().enumerate() {
-                    for (vi, v) in Variant::ALL.into_iter().enumerate() {
+                    for (vi, v) in VARIANTS.into_iter().enumerate() {
                         println!(
-                            "PREPACK_BENCH variant={} isa={isa:?} threads={threads} total_ms_per_token={:.3}",
-                            v.name(),
+                            "PREPACK_BENCH variant={v} isa={isa:?} threads={threads} total_ms_per_token={:.3}",
                             totals[pi][ii][vi] / 1e3
                         );
                     }
@@ -4184,453 +4553,6 @@ mod tests {
                     "DECODE_TOTAL threads={threads} ms_per_token={:.3} (sum over shapes of median per-call us x calls_per_token; int4 shell + routed expert GEMVs only)",
                     totals[pi] / 1e3
                 );
-            }
-        }
-    }
-
-    /// Test-only decode-kernel experiments, measured against the production
-    /// GEMV kernel (the `q8_kernels!` `$gemv`) and never called by it:
-    ///
-    /// - `prepacked`: one matrix converted once into a layout the kernel
-    ///   reads with plain loads. Per 8-row block `b` and group `g`, ascending
-    ///   (`(b * ng + g)` order): `chunks[.. * PP_CHUNK_BG..]` = the 4 vectors
-    ///   [`q8_block_chunks`] returns for that group, stored back to back, and
-    ///   `scales[.. * PP_SCALE_BG..]` = the 8 rows' bf16 scales of that group
-    ///   in row order (the transpose [`q8_block_scales`] does, left as bf16
-    ///   so the layout moves the same bytes as the row-major one). The kernel
-    ///   decodes them with [`bf16x8_to_f32_avx2`], the decode `q8_block_scales`
-    ///   uses (bit-identical to `half`'s for the partial 8-group blocks).
-    ///   The last block's missing rows are zero nibbles and zero scales, as
-    ///   [`q8_gemv_rows`] pads them.
-    /// - `split`: the production kernel with the group's 8 integer steps as
-    ///   two independent chains (low nibbles, high nibbles), joined by one
-    ///   add before `$finish`: `_mm256_add_epi32` for the VNNI steps and
-    ///   `_mm256_add_epi16` for the AVX2 step, whose accumulator holds i16
-    ///   pairs (each chain reaches at most `4 * 3810`, their sum at most the
-    ///   production chain's `30480`, so every value is exact).
-    /// - `prepacked_split`: both.
-    ///
-    /// Integer sums are exact and the float steps (`cvt`, `mul`, `fma`) run
-    /// in the production order, so every variant's bits equal the
-    /// production kernel's.
-    #[cfg(target_arch = "x86_64")]
-    mod prepack {
-        use super::*;
-        use core::arch::x86_64::*;
-
-        /// Bytes of one (block, group) of prepacked nibbles: 4 chunk vectors.
-        const PP_CHUNK_BG: usize = 4 * 32;
-        /// Bytes of one (block, group) of prepacked bf16 scales: 8 rows.
-        const PP_SCALE_BG: usize = Q8_BLOCK_ROWS * 2;
-
-        /// One 64-byte cache line: the prepacked buffers' unit, so they
-        /// start on a line and no 32-byte chunk or 16-byte scale load
-        /// splits one (a `Vec<u8>` is only allocator-aligned).
-        #[derive(Clone, Copy)]
-        #[repr(C, align(64))]
-        struct Line([u8; 64]);
-
-        /// `n` zero bytes on whole, 64-byte-aligned lines.
-        fn zeroed_lines(n: usize) -> Vec<Line> {
-            vec![Line([0; 64]); n.div_ceil(64)]
-        }
-
-        fn line_bytes(v: &[Line]) -> &[u8] {
-            // SAFETY: `Line` is `repr(C)` over `[u8; 64]` (size 64, no
-            // padding), so `v` is `v.len() * 64` initialized bytes.
-            unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 64) }
-        }
-
-        fn line_bytes_mut(v: &mut [Line]) -> &mut [u8] {
-            // SAFETY: as `line_bytes`, borrowed mutably.
-            unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, v.len() * 64) }
-        }
-
-        /// One matrix in the prepacked layout (see the module docs), both
-        /// buffers 64-byte aligned.
-        pub(super) struct Prepacked {
-            chunks: Vec<Line>,
-            scales: Vec<Line>,
-            ng: usize,
-            blocks: usize,
-        }
-
-        impl Prepacked {
-            /// The nibble and scale buffers' base addresses `% 64` (0 for
-            /// both: printed by the bench as a check).
-            pub(super) fn base_mod64(&self) -> (usize, usize) {
-                (
-                    self.chunks.as_ptr() as usize % 64,
-                    self.scales.as_ptr() as usize % 64,
-                )
-            }
-        }
-
-        /// The kernel variants the experiment compares.
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        pub(super) enum Variant {
-            Current,
-            Split,
-            Prepacked,
-            PrepackedSplit,
-        }
-
-        impl Variant {
-            pub(super) const ALL: [Variant; 4] = [
-                Variant::Current,
-                Variant::Split,
-                Variant::Prepacked,
-                Variant::PrepackedSplit,
-            ];
-
-            pub(super) fn name(self) -> &'static str {
-                match self {
-                    Variant::Current => "current",
-                    Variant::Split => "split",
-                    Variant::Prepacked => "prepacked",
-                    Variant::PrepackedSplit => "prepacked_split",
-                }
-            }
-        }
-
-        /// [`q8_block_chunks`] of group `g`, stored to `dst` (128 bytes).
-        ///
-        /// # Safety
-        /// AVX2; as `q8_block_chunks`; `dst..dst + 128` writable.
-        #[target_feature(enable = "avx2")]
-        unsafe fn store_block_chunks(p8: *const u8, ps: usize, g: usize, dst: *mut u8) {
-            for (c, v) in q8_block_chunks(p8, ps, g).iter().enumerate() {
-                _mm256_storeu_si256(dst.add(c * 32) as *mut __m256i, *v);
-            }
-        }
-
-        /// Converts row-major `packed` / `scales` (`out_dim x in_dim`) to the
-        /// prepacked layout. Needs AVX2 (it stores `q8_block_chunks` itself).
-        pub(super) fn prepack(
-            packed: &[u8],
-            scales: &[u8],
-            out_dim: usize,
-            in_dim: usize,
-        ) -> Prepacked {
-            assert!(is_x86_feature_detected!("avx2"), "prepack: AVX2 required");
-            let ng = in_dim / INT4_GROUP_SIZE;
-            let (ps, ss) = (in_dim / 2, ng * 2);
-            assert!(packed.len() == out_dim * ps && scales.len() == out_dim * ss);
-            let blocks = out_dim.div_ceil(Q8_BLOCK_ROWS);
-            let mut chunks = zeroed_lines(blocks * ng * PP_CHUNK_BG);
-            let mut sc_lines = zeroed_lines(blocks * ng * PP_SCALE_BG);
-            let sc = line_bytes_mut(&mut sc_lines);
-            let mut p8 = vec![0u8; Q8_BLOCK_ROWS * ps];
-            for b in 0..blocks {
-                let r0 = b * Q8_BLOCK_ROWS;
-                let nr = Q8_BLOCK_ROWS.min(out_dim - r0);
-                p8.fill(0);
-                p8[..nr * ps].copy_from_slice(&packed[r0 * ps..(r0 + nr) * ps]);
-                for g in 0..ng {
-                    let bg = b * ng + g;
-                    // SAFETY: AVX2 asserted above; `p8` holds 8 rows of `ps`
-                    // bytes, `chunks` 128 bytes at `bg`.
-                    unsafe {
-                        store_block_chunks(
-                            p8.as_ptr(),
-                            ps,
-                            g,
-                            line_bytes_mut(&mut chunks)[bg * PP_CHUNK_BG..].as_mut_ptr(),
-                        )
-                    };
-                    for j in 0..nr {
-                        let so = (r0 + j) * ss + g * 2;
-                        let d = bg * PP_SCALE_BG + j * 2;
-                        sc[d..d + 2].copy_from_slice(&scales[so..so + 2]);
-                    }
-                }
-            }
-            Prepacked {
-                chunks,
-                scales: sc_lines,
-                ng,
-                blocks,
-            }
-        }
-
-        /// VNNI join of the split chains: i32 lanes.
-        #[target_feature(enable = "avx2")]
-        #[inline]
-        unsafe fn join_epi32(a: __m256i, b: __m256i) -> __m256i {
-            _mm256_add_epi32(a, b)
-        }
-
-        /// AVX2 join of the split chains: the accumulator's i16 pairs.
-        #[target_feature(enable = "avx2")]
-        #[inline]
-        unsafe fn join_epi16(a: __m256i, b: __m256i) -> __m256i {
-            _mm256_add_epi16(a, b)
-        }
-
-        /// One group's integer sum (before `$finish`) from its 4 chunk
-        /// vectors `$ch` and activations at `$qg`: the production chain, or
-        /// with `$split` the two chains joined by `$join`.
-        macro_rules! group_isum {
-            ($ch:expr, $qg:expr, $mask:expr, $split:expr, $step:ident, $join:ident) => {{
-                let (ch, qg, mask) = ($ch, $qg, $mask);
-                if $split {
-                    let mut ilo = _mm256_setzero_si256();
-                    let mut ihi = _mm256_setzero_si256();
-                    for (c, &v) in ch.iter().enumerate() {
-                        let lo = _mm256_and_si256(v, mask);
-                        let hi = _mm256_and_si256(_mm256_srli_epi16::<4>(v), mask);
-                        let qlo = (qg.add(4 * c) as *const i32).read_unaligned();
-                        let qhi = (qg.add(16 + 4 * c) as *const i32).read_unaligned();
-                        ilo = $step(ilo, lo, _mm256_set1_epi32(qlo));
-                        ihi = $step(ihi, hi, _mm256_set1_epi32(qhi));
-                    }
-                    $join(ilo, ihi)
-                } else {
-                    let mut isum = _mm256_setzero_si256();
-                    for (c, &v) in ch.iter().enumerate() {
-                        let lo = _mm256_and_si256(v, mask);
-                        let hi = _mm256_and_si256(_mm256_srli_epi16::<4>(v), mask);
-                        let qlo = (qg.add(4 * c) as *const i32).read_unaligned();
-                        let qhi = (qg.add(16 + 4 * c) as *const i32).read_unaligned();
-                        isum = $step(isum, lo, _mm256_set1_epi32(qlo));
-                        isum = $step(isum, hi, _mm256_set1_epi32(qhi));
-                    }
-                    isum
-                }
-            }};
-        }
-
-        /// `$split_rm`: the production `$gemv` (8 row-major rows) with split
-        /// chains. `$pp`: one prepacked block, chains split when `SPLIT`.
-        macro_rules! experiment_kernels {
-            ($split_rm:ident, $pp:ident, $feat:literal, $step:ident, $finish:ident, $join:ident) => {
-                /// # Safety
-                /// `$feat`; shapes as `q8_gemv_block` asserts.
-                #[target_feature(enable = $feat)]
-                unsafe fn $split_rm(
-                    p8: &[u8],
-                    s8: &[u8],
-                    q8: &Q8Act,
-                    out: &mut [f32; Q8_BLOCK_ROWS],
-                ) {
-                    let ng = q8.ng;
-                    let (ps, ss) = (ng * 16, ng * 2);
-                    let pp = p8.as_ptr();
-                    let qxp = q8.qx.as_ptr();
-                    let mask = _mm256_set1_epi8(0x0F);
-                    let mut acc = _mm256_setzero_ps();
-                    let mut sw_t = [0.0f32; 8 * Q8_BLOCK_ROWS];
-                    let mut g = 0usize;
-                    while g < ng {
-                        let gb = (ng - g).min(8);
-                        q8_block_scales(s8.as_ptr(), ss, g, gb, sw_t.as_mut_ptr());
-                        for i in 0..gb {
-                            let gg = g + i;
-                            let ch = q8_block_chunks(pp, ps, gg);
-                            let qg = qxp.add(gg * INT4_GROUP_SIZE);
-                            let isum = group_isum!(ch, qg, mask, true, $step, $join);
-                            let d = _mm256_sub_epi32($finish(isum), _mm256_set1_epi32(q8.nb8[gg]));
-                            let sv = _mm256_mul_ps(
-                                _mm256_loadu_ps(sw_t.as_ptr().add(i * Q8_BLOCK_ROWS)),
-                                _mm256_set1_ps(q8.sx[gg]),
-                            );
-                            acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(d), sv, acc);
-                        }
-                        g += gb;
-                    }
-                    _mm256_storeu_ps(out.as_mut_ptr(), acc);
-                }
-
-                /// # Safety
-                /// `$feat`; `ch` / `sc` hold `q8.ng` groups of one prepacked
-                /// block (`PP_CHUNK_BG` / `PP_SCALE_BG` bytes each); `q8`
-                /// token 0 complete.
-                #[target_feature(enable = $feat)]
-                unsafe fn $pp<const SPLIT: bool>(
-                    ch: *const u8,
-                    sc: *const u8,
-                    q8: &Q8Act,
-                    out: &mut [f32; Q8_BLOCK_ROWS],
-                ) {
-                    let ng = q8.ng;
-                    let qxp = q8.qx.as_ptr();
-                    let mask = _mm256_set1_epi8(0x0F);
-                    let mut acc = _mm256_setzero_ps();
-                    for g in 0..ng {
-                        let cg = ch.add(g * PP_CHUNK_BG);
-                        let v = [
-                            _mm256_loadu_si256(cg as *const __m256i),
-                            _mm256_loadu_si256(cg.add(32) as *const __m256i),
-                            _mm256_loadu_si256(cg.add(64) as *const __m256i),
-                            _mm256_loadu_si256(cg.add(96) as *const __m256i),
-                        ];
-                        let qg = qxp.add(g * INT4_GROUP_SIZE);
-                        let isum = group_isum!(v, qg, mask, SPLIT, $step, $join);
-                        let d = _mm256_sub_epi32($finish(isum), _mm256_set1_epi32(q8.nb8[g]));
-                        let sv = _mm256_mul_ps(
-                            bf16x8_to_f32_avx2(sc.add(g * PP_SCALE_BG)),
-                            _mm256_set1_ps(q8.sx[g]),
-                        );
-                        acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(d), sv, acc);
-                    }
-                    _mm256_storeu_ps(out.as_mut_ptr(), acc);
-                }
-            };
-        }
-
-        experiment_kernels!(
-            split_rm_avxvnni_k,
-            pp_avxvnni_k,
-            "avx2,fma,avxvnni",
-            q8_step_vnni,
-            q8_finish_vnni,
-            join_epi32
-        );
-        experiment_kernels!(
-            split_rm_avx512vnni_k,
-            pp_avx512vnni_k,
-            "avx2,fma,avx512vnni,avx512vl",
-            q8_step_vnni512,
-            q8_finish_vnni,
-            join_epi32
-        );
-        experiment_kernels!(
-            split_rm_avx2_k,
-            pp_avx2_k,
-            "avx2,fma",
-            q8_step_avx2,
-            q8_finish_avx2,
-            join_epi16
-        );
-
-        /// The split kernel on one full row-major block, bounds checked.
-        fn split_block(
-            isa: Q8Isa,
-            p8: &[u8],
-            s8: &[u8],
-            q8: &Q8Act,
-            out: &mut [f32; Q8_BLOCK_ROWS],
-        ) {
-            let ng = q8.ng;
-            assert!(
-                p8.len() >= Q8_BLOCK_ROWS * ng * 16
-                    && s8.len() >= Q8_BLOCK_ROWS * ng * 2
-                    && q8.qx.len() >= ng * INT4_GROUP_SIZE
-                    && q8.sx.len() >= ng
-                    && q8.nb8.len() >= ng
-            );
-            match isa {
-                // SAFETY: the host has the kernel set's features (callers
-                // pass a `detect_q8_isa` / `host_q8_isas` set); bounds above.
-                Q8Isa::AvxVnni => unsafe { split_rm_avxvnni_k(p8, s8, q8, out) },
-                // SAFETY: as above.
-                Q8Isa::Avx512Vnni => unsafe { split_rm_avx512vnni_k(p8, s8, q8, out) },
-                // SAFETY: as above.
-                Q8Isa::Avx2 => unsafe { split_rm_avx2_k(p8, s8, q8, out) },
-                Q8Isa::Scalar => unreachable!("split_block: no scalar kernel"),
-            }
-        }
-
-        /// Prepacked block `b` of `pk`, chains split when `split`, bounds
-        /// checked.
-        fn pp_block(
-            isa: Q8Isa,
-            split: bool,
-            pk: &Prepacked,
-            b: usize,
-            q8: &Q8Act,
-            out: &mut [f32; Q8_BLOCK_ROWS],
-        ) {
-            let ng = pk.ng;
-            assert!(
-                b < pk.blocks
-                    && q8.ng == ng
-                    && q8.qx.len() >= ng * INT4_GROUP_SIZE
-                    && q8.sx.len() >= ng
-                    && q8.nb8.len() >= ng
-            );
-            let ch =
-                line_bytes(&pk.chunks)[b * ng * PP_CHUNK_BG..(b + 1) * ng * PP_CHUNK_BG].as_ptr();
-            let sc =
-                line_bytes(&pk.scales)[b * ng * PP_SCALE_BG..(b + 1) * ng * PP_SCALE_BG].as_ptr();
-            macro_rules! by_split {
-                ($k:ident) => {
-                    if split {
-                        $k::<true>(ch, sc, q8, out)
-                    } else {
-                        $k::<false>(ch, sc, q8, out)
-                    }
-                };
-            }
-            match isa {
-                // SAFETY: features as `split_block`; block `b` in bounds above.
-                Q8Isa::AvxVnni => unsafe { by_split!(pp_avxvnni_k) },
-                // SAFETY: as above.
-                Q8Isa::Avx512Vnni => unsafe { by_split!(pp_avx512vnni_k) },
-                // SAFETY: as above.
-                Q8Isa::Avx2 => unsafe { by_split!(pp_avx2_k) },
-                Q8Isa::Scalar => unreachable!("pp_block: no scalar kernel"),
-            }
-        }
-
-        /// Rows `r0..r0 + out.len()` of one matrix through variant `v`
-        /// (`r0` a multiple of 8): `p` / `s` are those rows row-major
-        /// (`current`, `split`), `pk` the whole matrix prepacked
-        /// (`prepacked*`). Bf16-rounded if asked, as `q8_gemv_rows`.
-        #[allow(clippy::too_many_arguments)]
-        pub(super) fn variant_rows(
-            v: Variant,
-            isa: Q8Isa,
-            p: &[u8],
-            s: &[u8],
-            pk: &Prepacked,
-            r0: usize,
-            q8: &Q8Act,
-            round_bf16: bool,
-            out: &mut [f32],
-        ) {
-            let in_dim = q8.ng * INT4_GROUP_SIZE;
-            let (ps, ss) = (in_dim / 2, q8.ng * 2);
-            let round = |x: f32| if round_bf16 { to_bf16(x) } else { x };
-            let mut o = [0.0f32; Q8_BLOCK_ROWS];
-            match v {
-                Variant::Current => q8_gemv_rows(isa, p, s, q8, in_dim, round_bf16, out),
-                Variant::Split => {
-                    let n = out.len();
-                    assert!(p.len() == n * ps && s.len() == n * ss);
-                    for (bi, ob) in out.chunks_mut(Q8_BLOCK_ROWS).enumerate() {
-                        let (a, nr) = (bi * Q8_BLOCK_ROWS, ob.len());
-                        if nr == Q8_BLOCK_ROWS {
-                            split_block(
-                                isa,
-                                &p[a * ps..(a + nr) * ps],
-                                &s[a * ss..(a + nr) * ss],
-                                q8,
-                                &mut o,
-                            );
-                        } else {
-                            // The zero-padded tail, as `q8_gemv_rows` pads it.
-                            let mut p8 = vec![0u8; Q8_BLOCK_ROWS * ps];
-                            let mut s8 = vec![0u8; Q8_BLOCK_ROWS * ss];
-                            p8[..nr * ps].copy_from_slice(&p[a * ps..(a + nr) * ps]);
-                            s8[..nr * ss].copy_from_slice(&s[a * ss..(a + nr) * ss]);
-                            split_block(isa, &p8, &s8, q8, &mut o);
-                        }
-                        for (slot, &x) in ob.iter_mut().zip(&o) {
-                            *slot = round(x);
-                        }
-                    }
-                }
-                Variant::Prepacked | Variant::PrepackedSplit => {
-                    assert!(r0.is_multiple_of(Q8_BLOCK_ROWS), "variant_rows: r0={r0}");
-                    let split = v == Variant::PrepackedSplit;
-                    for (bi, ob) in out.chunks_mut(Q8_BLOCK_ROWS).enumerate() {
-                        pp_block(isa, split, pk, r0 / Q8_BLOCK_ROWS + bi, q8, &mut o);
-                        for (slot, &x) in ob.iter_mut().zip(&o) {
-                            *slot = round(x);
-                        }
-                    }
-                }
             }
         }
     }
