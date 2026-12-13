@@ -3995,13 +3995,15 @@ mod tests {
     /// 8 and `out_dim % 8 != 0` (the zero-padded last block).
     #[cfg(target_arch = "x86_64")]
     #[test]
-    fn prepack_variants_match_current_bitwise() {
+    fn prepacked_decode_matches_row_major_bitwise() {
         let isas: Vec<Q8Isa> = host_q8_isas()
             .into_iter()
             .filter(|i| !matches!(i, Q8Isa::Scalar))
             .collect();
         if isas.is_empty() {
-            eprintln!("prepack_variants_match_current_bitwise: no SIMD u4 x s8 kernels, skipped");
+            eprintln!(
+                "prepacked_decode_matches_row_major_bitwise: no SIMD u4 x s8 kernels, skipped"
+            );
             return;
         }
         let mut shapes: Vec<(usize, usize)> = bench_model::decode_shapes()
@@ -4048,7 +4050,7 @@ mod tests {
                 }
             }
         }
-        eprintln!("prepack_variants_match_current_bitwise: {cases} matrix results on {isas:?}");
+        eprintln!("prepacked_decode_matches_row_major_bitwise: {cases} matrix results on {isas:?}");
     }
 
     /// End to end: an INT4 `QLinear` with its decode prepack built gives
