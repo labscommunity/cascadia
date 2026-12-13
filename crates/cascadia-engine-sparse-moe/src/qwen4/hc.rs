@@ -31,7 +31,7 @@ fn linear_bf16_w_serial(x: &[f32], w: &[u16], out_dim: usize, in_dim: usize, y: 
 }
 
 /// Rows per `bf16_rows_avx2` tile in [`HcBlock::mix`].
-const MIX_ROWS: usize = 4;
+const MIX_ROWS: usize = 8;
 /// Down-projection output rows per parallel task in [`HcBlock::mix`].
 const MIX_DOWN_CHUNK: usize = 8;
 /// Mix columns (each `hc_count` up-projection rows) per parallel task in
