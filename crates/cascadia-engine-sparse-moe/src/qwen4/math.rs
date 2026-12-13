@@ -212,7 +212,6 @@ pub(crate) fn gemma_rmsnorm_body(
 /// Sigmoid-gated RMSNorm writing directly into `out` (zero heap allocation).
 /// `gate` must be bf16-representable (GDN's `in_proj_z` output, rounded to
 /// bf16): its sigmoid comes from [`sigmoid_lut`].
-#[inline]
 pub fn rmsnorm_gated_sigmoid_into(x: &[f32], w: &[f32], gate: &[f32], eps: f32, out: &mut [f32]) {
     let dim = w.len();
     debug_assert_eq!(x.len(), dim);
