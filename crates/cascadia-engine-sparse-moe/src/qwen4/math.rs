@@ -22,7 +22,7 @@ pub fn silu(x: f32) -> f32 {
 /// returns the same bits as the call (NaN payloads included). Only valid for
 /// inputs that are already bf16-representable (low 16 bits zero): every call
 /// site passes a `to_bf16` result or a projection output rounded to bf16.
-pub struct Bf16Lut(Box<[f32; 1 << 16]>);
+pub(crate) struct Bf16Lut(Box<[f32; 1 << 16]>);
 
 impl Bf16Lut {
     pub(crate) fn build(f: fn(f32) -> f32) -> Self {
@@ -34,7 +34,7 @@ impl Bf16Lut {
 
     /// `f(x)` for a bf16-representable `x`.
     #[inline(always)]
-    pub fn get(&self, x: f32) -> f32 {
+    pub(crate) fn get(&self, x: f32) -> f32 {
         debug_assert!(
             x.to_bits() & 0xFFFF == 0,
             "Bf16Lut: input {x} ({:#010x}) is not bf16-representable",
@@ -45,13 +45,13 @@ impl Bf16Lut {
 }
 
 /// [`sigmoid`] as an exact table over bf16 inputs (built on first use).
-pub fn sigmoid_lut() -> &'static Bf16Lut {
+pub(crate) fn sigmoid_lut() -> &'static Bf16Lut {
     static T: std::sync::OnceLock<Bf16Lut> = std::sync::OnceLock::new();
     T.get_or_init(|| Bf16Lut::build(sigmoid))
 }
 
 /// [`silu`] as an exact table over bf16 inputs (built on first use).
-pub fn silu_lut() -> &'static Bf16Lut {
+pub(crate) fn silu_lut() -> &'static Bf16Lut {
     static T: std::sync::OnceLock<Bf16Lut> = std::sync::OnceLock::new();
     T.get_or_init(|| Bf16Lut::build(silu))
 }
