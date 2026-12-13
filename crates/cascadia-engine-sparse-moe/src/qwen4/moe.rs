@@ -735,7 +735,9 @@ pub(crate) mod tests {
     }
 
     /// Writes a random `int4_bin` expert (w1, w3, w2: packed nibbles then
-    /// bf16-LE scales) and opens it.
+    /// bf16-LE scales) and opens it. The file must not exist yet: Windows
+    /// refuses to rewrite a file another `MmapExpert` still maps, so reusing
+    /// a `dir` + `idx` fails here on every OS.
     fn random_mmap_expert(
         dir: &std::path::Path,
         idx: usize,
@@ -753,7 +755,7 @@ pub(crate) mod tests {
             }
         }
         let path = dir.join(format!("expert_{idx:03}.bin"));
-        std::fs::write(&path, &bytes).unwrap();
+        std::io::Write::write_all(&mut std::fs::File::create_new(&path).unwrap(), &bytes).unwrap();
         MmapExpert::open(&path, hidden, inter).unwrap()
     }
 
@@ -897,7 +899,10 @@ pub(crate) mod tests {
             }
         };
         let m = random_mmap_expert(dir.path(), 0, hidden, inter, &mut rng);
-        let moe = random_test_moe(dir.path(), &mut rng, (hidden, inter, 4, 2));
+        // Its own dir: `random_test_moe` writes `expert_000.bin` too, and `m`
+        // still maps the one above.
+        let moe_dir = tempfile::tempdir().unwrap();
+        let moe = random_test_moe(moe_dir.path(), &mut rng, (hidden, inter, 4, 2));
         for rows in [1usize, 5] {
             let xs: Vec<f32> = (0..rows * hidden).map(|_| rng.f() * 3.0).collect();
 
