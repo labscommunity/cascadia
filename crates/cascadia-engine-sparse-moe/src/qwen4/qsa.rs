@@ -243,6 +243,80 @@ fn attend_heads(
 const STACK_HEADS: usize = 8;
 const STACK_HEAD_DIM: usize = 256;
 
+/// Widens bf16 bits to f32 by the exact `<<16` expansion.
+#[inline]
+fn widen_bf16(src: &[u16], dst: &mut [f32]) {
+    for (d, &s) in dst.iter_mut().zip(src) {
+        *d = f32::from_bits((s as u32) << 16);
+    }
+}
+
+/// [`dot_bf16w`] for a key row already widened by [`widen_bf16`]: the same
+/// runtime dispatch, lanes, accumulators, FMAs and reduction tree on each ISA,
+/// so the same bits; it only skips widening the row again for every head.
+#[inline]
+fn dot_widened(k: &[f32], x: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            // SAFETY: feature-gated at runtime; both reads are bounded by `n`.
+            return unsafe { dot_widened_avx2(k, x) };
+        }
+    }
+    dot_widened_scalar(k, x)
+}
+
+/// `dot_bf16w`'s scalar fallback: one left-to-right sum, mul then add.
+#[inline]
+fn dot_widened_scalar(k: &[f32], x: &[f32]) -> f32 {
+    let n = k.len().min(x.len());
+    let mut acc = 0.0f32;
+    for i in 0..n {
+        acc += k[i] * x[i];
+    }
+    acc
+}
+
+/// `dot_bf16w`'s AVX2 kernel with the widen replaced by a plain load: two
+/// 8-lane FMA accumulators over 16-wide steps, one more 8-wide step into the
+/// first, the same horizontal reduction, then a mul-then-add scalar tail.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_widened_avx2(k: &[f32], x: &[f32]) -> f32 {
+    use core::arch::x86_64::*;
+    let n = k.len().min(x.len());
+    let (pk, px) = (k.as_ptr(), x.as_ptr());
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut i = 0usize;
+    while i + 16 <= n {
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(pk.add(i)), _mm256_loadu_ps(px.add(i)), acc0);
+        acc1 = _mm256_fmadd_ps(
+            _mm256_loadu_ps(pk.add(i + 8)),
+            _mm256_loadu_ps(px.add(i + 8)),
+            acc1,
+        );
+        i += 16;
+    }
+    while i + 8 <= n {
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(pk.add(i)), _mm256_loadu_ps(px.add(i)), acc0);
+        i += 8;
+    }
+    let acc = _mm256_add_ps(acc0, acc1);
+    let hi = _mm256_extractf128_ps(acc, 1);
+    let lo = _mm256_castps256_ps128(acc);
+    let s = _mm_add_ps(lo, hi);
+    let shuf = _mm_movehdup_ps(s);
+    let sums = _mm_add_ps(s, shuf);
+    let shuf2 = _mm_movehl_ps(shuf, sums);
+    let mut total = _mm_cvtss_f32(_mm_add_ss(sums, shuf2));
+    while i < n {
+        total += *pk.add(i) * *px.add(i);
+        i += 1;
+    }
+    total
+}
+
 /// [`attend_heads`] with `heads_per_task` consecutive query heads (all on one
 /// KV head) per parallel task: the task walks the positions once in order,
 /// loads each K/V row once and updates each of its heads in turn with the
@@ -281,7 +355,9 @@ fn attend_head_groups(
             let mut m_stack = [f32::NEG_INFINITY; STACK_HEADS];
             let mut l_stack = [0.0f32; STACK_HEADS];
             let mut acc_stack = [0.0f32; STACK_HEADS * STACK_HEAD_DIM];
-            let (mut m_heap, mut l_heap, mut acc_heap);
+            let mut kf_stack = [0.0f32; STACK_HEAD_DIM];
+            let mut vf_stack = [0.0f32; STACK_HEAD_DIM];
+            let (mut m_heap, mut l_heap, mut acc_heap, mut kf_heap, mut vf_heap);
             let (m, l, acc) = if n <= STACK_HEADS && d <= STACK_HEAD_DIM {
                 (
                     &mut m_stack[..n],
@@ -298,30 +374,38 @@ fn attend_head_groups(
                     acc_heap.as_mut_slice(),
                 )
             };
+            let (kf, vf) = if d <= STACK_HEAD_DIM {
+                (&mut kf_stack[..d], &mut vf_stack[..d])
+            } else {
+                kf_heap = vec![0.0f32; d];
+                vf_heap = vec![0.0f32; d];
+                (kf_heap.as_mut_slice(), vf_heap.as_mut_slice())
+            };
 
+            // Each K and V row widens to f32 once for all `n` heads; the
+            // widening is exact, so every head sees the same values as
+            // widening per head did.
             let mut step_token = |t: usize| {
                 let kv_base = t * kv_stride + kvh * d;
-                let kt = &k_cache[kv_base..kv_base + d];
-                let vt = &v_cache[kv_base..kv_base + d];
+                widen_bf16(&k_cache[kv_base..kv_base + d], kf);
+                widen_bf16(&v_cache[kv_base..kv_base + d], vf);
                 for j in 0..n {
                     let h = h0 + j;
                     let qh = &q[h * d..(h + 1) * d];
                     let acc = &mut acc[j * d..(j + 1) * d];
-                    let score = dot_bf16w(kt, qh) * scale;
+                    let score = dot_widened(kf, qh) * scale;
                     if score > m[j] {
                         let corr = (m[j] - score).exp();
                         l[j] = l[j] * corr + 1.0;
                         for i in 0..d {
-                            let vf = f32::from_bits((vt[i] as u32) << 16);
-                            acc[i] = acc[i] * corr + vf;
+                            acc[i] = acc[i] * corr + vf[i];
                         }
                         m[j] = score;
                     } else {
                         let p = (score - m[j]).exp();
                         l[j] += p;
                         for i in 0..d {
-                            let vf = f32::from_bits((vt[i] as u32) << 16);
-                            acc[i] += p * vf;
+                            acc[i] += p * vf[i];
                         }
                     }
                 }
@@ -802,6 +886,115 @@ mod tests {
             });
     }
 
+    /// `attend_head_groups` as it was before each K/V row was widened once per
+    /// group (every head widened both rows again), kept verbatim as the
+    /// bench baseline.
+    #[allow(clippy::too_many_arguments)]
+    fn attend_head_groups_widening_per_head(
+        q: &[f32],
+        gate: &[f32],
+        k_cache: &[u16],
+        v_cache: &[u16],
+        positions: Option<&[usize]>,
+        q_count: usize,
+        hq: usize,
+        hkv: usize,
+        d: usize,
+        heads_per_task: usize,
+        out: &mut [f32],
+    ) {
+        let scale = (d as f32).sqrt().recip();
+        let groups_per_kv = hq / hkv;
+        let n = heads_per_task;
+        assert_eq!(
+            groups_per_kv % n,
+            0,
+            "heads_per_task {n} must divide {groups_per_kv} query heads per KV head"
+        );
+        let kv_stride = hkv * d;
+
+        out.par_chunks_exact_mut(n * d)
+            .enumerate()
+            .for_each(|(task, out_t)| {
+                let h0 = task * n;
+                let kvh = h0 / groups_per_kv;
+
+                let mut m_stack = [f32::NEG_INFINITY; STACK_HEADS];
+                let mut l_stack = [0.0f32; STACK_HEADS];
+                let mut acc_stack = [0.0f32; STACK_HEADS * STACK_HEAD_DIM];
+                let (mut m_heap, mut l_heap, mut acc_heap);
+                let (m, l, acc) = if n <= STACK_HEADS && d <= STACK_HEAD_DIM {
+                    (
+                        &mut m_stack[..n],
+                        &mut l_stack[..n],
+                        &mut acc_stack[..n * d],
+                    )
+                } else {
+                    m_heap = vec![f32::NEG_INFINITY; n];
+                    l_heap = vec![0.0f32; n];
+                    acc_heap = vec![0.0f32; n * d];
+                    (
+                        m_heap.as_mut_slice(),
+                        l_heap.as_mut_slice(),
+                        acc_heap.as_mut_slice(),
+                    )
+                };
+
+                let mut step_token = |t: usize| {
+                    let kv_base = t * kv_stride + kvh * d;
+                    let kt = &k_cache[kv_base..kv_base + d];
+                    let vt = &v_cache[kv_base..kv_base + d];
+                    for j in 0..n {
+                        let h = h0 + j;
+                        let qh = &q[h * d..(h + 1) * d];
+                        let acc = &mut acc[j * d..(j + 1) * d];
+                        let score = dot_bf16w(kt, qh) * scale;
+                        if score > m[j] {
+                            let corr = (m[j] - score).exp();
+                            l[j] = l[j] * corr + 1.0;
+                            for i in 0..d {
+                                let vf = f32::from_bits((vt[i] as u32) << 16);
+                                acc[i] = acc[i] * corr + vf;
+                            }
+                            m[j] = score;
+                        } else {
+                            let p = (score - m[j]).exp();
+                            l[j] += p;
+                            for i in 0..d {
+                                let vf = f32::from_bits((vt[i] as u32) << 16);
+                                acc[i] += p * vf;
+                            }
+                        }
+                    }
+                };
+
+                if let Some(positions) = positions {
+                    for &t in positions {
+                        step_token(t);
+                    }
+                } else {
+                    for t in 0..q_count {
+                        step_token(t);
+                    }
+                }
+
+                // `gate` is `q_proj`'s bf16-rounded output: sigmoid from its
+                // exact bf16 table.
+                let sigmoid = sigmoid_lut();
+                for j in 0..n {
+                    let h = h0 + j;
+                    let gh = &gate[h * d..(h + 1) * d];
+                    let acc = &acc[j * d..(j + 1) * d];
+                    let out_h = &mut out_t[j * d..(j + 1) * d];
+                    let inv_l = if l[j] > 0.0 { 1.0 / l[j] } else { 0.0 };
+                    for i in 0..d {
+                        let a = to_bf16(acc[i] * inv_l);
+                        out_h[i] = to_bf16(a * sigmoid.get(gh[i]));
+                    }
+                }
+            });
+    }
+
     /// Deterministic generator for the attention tests.
     struct AttnRng(u64);
 
@@ -854,6 +1047,58 @@ mod tests {
 
     fn f32_bits(v: &[f32]) -> Vec<u32> {
         v.iter().map(|x| x.to_bits()).collect()
+    }
+
+    /// `dot_bf16w`'s scalar fallback, copied so the scalar mirror is checked
+    /// on hosts where `dot_bf16w` itself takes the AVX2 kernel.
+    fn dot_bf16w_scalar_copy(w: &[u16], x: &[f32]) -> f32 {
+        let mut acc = 0.0f32;
+        for (&wk, &xk) in w.iter().zip(x) {
+            acc += f32::from_bits((wk as u32) << 16) * xk;
+        }
+        acc
+    }
+
+    #[test]
+    fn widened_dot_matches_dot_bf16w_bitwise_on_every_available_isa() {
+        let mut rng = AttnRng(0xd07_b16f_0a11_15a5);
+        // d=256, odd lengths around the 8- and 16-lane steps, and a long row.
+        let lens = [
+            256usize, 1, 3, 7, 9, 15, 17, 23, 31, 33, 127, 255, 257, 1_023,
+        ];
+        for &len in &lens {
+            for rep in 0..64 {
+                // Mixed magnitudes so the sums round differently per order.
+                let mag = [1.0f32, 1e-3, 37.0, 1e4][rep % 4];
+                let mut kw = rng.bf16s(len, mag);
+                if rep % 8 == 7 {
+                    // signed zero and a subnormal-range bf16
+                    kw[0] = 0x8000;
+                    kw[len - 1] = 0x0001;
+                }
+                let q = rng.f32s(len, 2.0);
+                let mut kf = vec![f32::NAN; len];
+                widen_bf16(&kw, &mut kf);
+                let want = dot_bf16w(&kw, &q).to_bits();
+                let ctx = format!("len={len} rep={rep}");
+                assert_eq!(dot_widened(&kf, &q).to_bits(), want, "dispatched {ctx}");
+                assert_eq!(
+                    dot_widened_scalar(&kf, &q).to_bits(),
+                    dot_bf16w_scalar_copy(&kw, &q).to_bits(),
+                    "scalar {ctx}"
+                );
+                #[cfg(target_arch = "x86_64")]
+                if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+                    // SAFETY: feature-gated at runtime.
+                    let got = unsafe { dot_widened_avx2(&kf, &q) };
+                    assert_eq!(got.to_bits(), want, "avx2 {ctx}");
+                } else {
+                    assert_eq!(dot_widened_scalar(&kf, &q).to_bits(), want, "scalar {ctx}");
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                assert_eq!(dot_widened_scalar(&kf, &q).to_bits(), want, "scalar {ctx}");
+            }
+        }
     }
 
     #[test]
@@ -1029,8 +1274,17 @@ mod tests {
             let mut want = vec![f32::NAN; calls * hq * d];
             let mut got = vec![f32::NAN; calls * hq * d];
             // None: the original per-head reference; Some(0): `attend_heads`
-            // (auto); Some(n): forced n heads per task.
-            for variant in [None, Some(1usize), Some(2), Some(4), Some(8), Some(0)] {
+            // (auto); Some(n): forced n heads per task; Some(usize::MAX): the
+            // grouped path before row widening, at the auto group size.
+            for variant in [
+                None,
+                Some(1usize),
+                Some(2),
+                Some(4),
+                Some(8),
+                Some(usize::MAX),
+                Some(0),
+            ] {
                 let pass = |dst: &mut [f32]| -> f64 {
                     let t = Instant::now();
                     for (c, out) in dst.chunks_exact_mut(hq * d).enumerate() {
@@ -1041,6 +1295,9 @@ mod tests {
                                 q, g, &k, &v, sel, hist, hq, hkv, d, out,
                             ),
                             Some(0) => attend_heads(q, g, &k, &v, sel, hist, hq, hkv, d, out),
+                            Some(usize::MAX) => attend_head_groups_widening_per_head(
+                                q, g, &k, &v, sel, hist, hq, hkv, d, auto, out,
+                            ),
                             Some(n) => {
                                 attend_head_groups(q, g, &k, &v, sel, hist, hq, hkv, d, n, out)
                             }
@@ -1060,6 +1317,7 @@ mod tests {
                 let name = match variant {
                     None => "original_per_head".to_string(),
                     Some(0) => format!("auto({auto})"),
+                    Some(usize::MAX) => format!("widening_per_head({auto})"),
                     Some(n) => n.to_string(),
                 };
                 let equal = variant.is_none() || f32_bits(&got) == f32_bits(&want);
