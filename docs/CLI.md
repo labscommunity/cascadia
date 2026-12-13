@@ -397,8 +397,10 @@ stored. `/v1/completions` accepts `user` and `metadata` the same way.
 assistant message's `function_call` becomes a tool call, and the `function`-role
 message after it becomes the `tool` reply to it. A request that used
 `functions` gets the old answer shape: `message.function_call` (or
-`delta.function_call` when streaming) with `finish_reason: "function_call"`,
-and only the first call, since that field holds one. Sending `functions` with
+`delta.function_call` when streaming) with `finish_reason: "function_call"`
+(`"stop"` when `function_call` names the function, as a named `tool_choice`
+does, and `"length"` when the answer was cut at the token limit), and only the
+first call, since that field holds one. Sending `functions` with
 `tools`, or `function_call` with `tool_choice`, is a 400, as is a
 `function_call` that is not `"none"`, `"auto"` or `{"name": ...}`, or that
 names a function not in `functions` (or `tools`). A malformed message
