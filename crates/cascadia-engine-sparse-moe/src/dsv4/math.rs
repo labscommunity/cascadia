@@ -622,8 +622,10 @@ mod bf16_tiled_tests {
                     .collect();
                 let mut got2 = vec![f32::NAN; rows];
                 let mut got4 = vec![f32::NAN; rows];
+                let mut got8 = vec![f32::NAN; rows];
                 linear_bf16_w_tiled::<2>(x, w, n, &mut got2);
                 linear_bf16_w_tiled::<4>(x, w, n, &mut got4);
+                linear_bf16_w_tiled::<8>(x, w, n, &mut got8);
                 for r in 0..rows {
                     assert_eq!(
                         got2[r].to_bits(),
@@ -634,6 +636,11 @@ mod bf16_tiled_tests {
                         got4[r].to_bits(),
                         want[r].to_bits(),
                         "4-row n={n} rows={rows} r={r}"
+                    );
+                    assert_eq!(
+                        got8[r].to_bits(),
+                        want[r].to_bits(),
+                        "8-row n={n} rows={rows} r={r}"
                     );
                 }
             }

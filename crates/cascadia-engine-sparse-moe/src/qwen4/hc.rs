@@ -159,6 +159,10 @@ impl HcBlock {
         let width = hc * hd;
         assert_eq!(h.len(), width, "hc mix: bad stream width");
         assert_eq!(mixed.len(), hd);
+        // Whole-matrix sizes, as `linear_bf16_w` checks them on the step
+        // path: the tiles below slice only the rows they use.
+        assert_eq!(self.down.len(), lr * width, "hc mix: bad down weight size");
+        assert_eq!(self.up.len(), width * lr, "hc mix: bad up weight size");
         assert!(down_chunk > 0 && up_chunk > 0);
         let hn = self.step_norm(h);
 
@@ -1025,6 +1029,100 @@ mod tests {
 
     fn bits_of(v: &[f32]) -> Vec<u32> {
         v.iter().map(|x| x.to_bits()).collect()
+    }
+
+    /// `mix_streams_body` as it was before the fused path: a frozen copy, so
+    /// a change to the shared loop can't pass by changing both sides.
+    fn mix_frozen_pre_fusion(
+        hc_count: usize,
+        hidden_size: usize,
+        up: &[f32],
+        hn: &[f32],
+    ) -> Vec<f32> {
+        let inv_hc = 1.0 / hc_count as f32;
+        let sigmoid = sigmoid_lut();
+        let mut mixed = vec![0.0f32; hidden_size];
+        for c in 0..hc_count {
+            let base = c * hidden_size;
+            for d in 0..hidden_size {
+                let m = to_bf16(sigmoid.get(up[base + d]));
+                mixed[d] += to_bf16(m * hn[base + d]);
+            }
+        }
+        for v in mixed.iter_mut() {
+            *v = to_bf16(*v * inv_hc);
+        }
+        mixed
+    }
+
+    /// The fused path rejects a down or up weight with extra rows, as the
+    /// step path's `linear_bf16_w` does, instead of reading only its tiles.
+    #[test]
+    fn mix_fused_rejects_oversized_weights() {
+        for grow_up in [false, true] {
+            let mut rng = Lcg(7);
+            let mut b = block(&mut rng, 33, 4, 7, true);
+            let width = 4 * 33;
+            if grow_up {
+                b.up.extend(std::iter::repeat_n(0u16, 7));
+            } else {
+                b.down.extend(std::iter::repeat_n(0u16, width));
+            }
+            let h: Vec<f32> = (0..width).map(|_| to_bf16(rng.f() * 3.0)).collect();
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_fused::<8>(&b, &h, false, 8, 32)
+            }));
+            let msg = r.expect_err("oversized weight accepted");
+            let msg = msg
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| msg.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_default();
+            let want = if grow_up {
+                "bad up weight size"
+            } else {
+                "bad down weight size"
+            };
+            assert!(msg.contains(want), "grow_up={grow_up}: {msg}");
+        }
+    }
+
+    /// The shared mix loop, whole and in column chunks, on every SIMD path
+    /// this host has, gives the frozen pre-fusion loop's bits.
+    #[test]
+    fn mix_loop_matches_frozen_pre_fusion_copy() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            to_bf16(((state >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 16.0)
+        };
+        for (hc, hd) in [(4usize, 2048usize), (3, 37), (4, 33)] {
+            let up: Vec<f32> = (0..hc * hd).map(|_| next()).collect();
+            let hn: Vec<f32> = (0..hc * hd).map(|_| next()).collect();
+            let want = bits_of(&mix_frozen_pre_fusion(hc, hd, &up, &hn));
+            for &simd in &fused_simd_paths() {
+                let mut got = vec![f32::NAN; hd];
+                mix_streams_strided(simd, hc, &up, hd, &hn, hd, &mut got);
+                assert_eq!(bits_of(&got), want, "whole hc={hc} hd={hd} simd={simd}");
+                for chunk in [1usize, 5, 32] {
+                    let mut got = vec![f32::NAN; hd];
+                    for (i, m) in got.chunks_mut(chunk).enumerate() {
+                        let (d0, len) = (i * chunk, m.len());
+                        let u: Vec<f32> = (0..hc)
+                            .flat_map(|c| up[c * hd + d0..c * hd + d0 + len].iter().copied())
+                            .collect();
+                        mix_streams_strided(simd, hc, &u, len, &hn[d0..], hd, m);
+                    }
+                    assert_eq!(
+                        bits_of(&got),
+                        want,
+                        "chunk={chunk} hc={hc} hd={hd} simd={simd}"
+                    );
+                }
+            }
+        }
     }
 
     /// The fused decode `mix`, at every tile height, chunking and SIMD path
