@@ -7,9 +7,8 @@ use crate::dsv4::math::{dot_bf16w, to_bf16};
 
 /// True when this CPU has AVX2 and FMA (checked once, then cached).
 ///
-/// The plain element-wise loops of the decode path (GDN recurrence and conv,
-/// HC mix and inject, the attention value update, [`gemma_rmsnorm`]) are
-/// compiled twice from one `#[inline(always)]` body: as-is (baseline x86-64)
+/// The plain element-wise loops of HC mix and inject and [`gemma_rmsnorm`]
+/// are compiled twice from one `#[inline(always)]` body: as-is (baseline x86-64)
 /// and inside an `#[target_feature(enable = "avx2,fma")]` wrapper, picked at
 /// runtime with this check. Rust never contracts `a * b + c` into an FMA
 /// without `mul_add` and never reorders a float reduction, so the AVX2 copy
