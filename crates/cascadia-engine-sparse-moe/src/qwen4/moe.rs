@@ -755,7 +755,13 @@ pub(crate) mod tests {
             }
         }
         let path = dir.join(format!("expert_{idx:03}.bin"));
-        std::io::Write::write_all(&mut std::fs::File::create_new(&path).unwrap(), &bytes).unwrap();
+        let mut f = std::fs::File::create_new(&path).unwrap_or_else(|e| {
+            panic!(
+                "{} already written by this test ({e}); use a fresh dir",
+                path.display()
+            )
+        });
+        std::io::Write::write_all(&mut f, &bytes).unwrap();
         MmapExpert::open(&path, hidden, inter).unwrap()
     }
 

@@ -1036,9 +1036,12 @@ mod tests {
         };
         let threads = rayon::current_num_threads();
         let auto = heads_per_task(hq, hkv, threads);
+        // A predicted mask only counts if the pool really has one worker per
+        // masked core (an earlier default pool makes `init_thread_pool` a no-op).
+        let pinned = mask.is_some_and(|m| m.count_ones() as usize == threads);
         println!(
             "QSA_HEADS_BENCH threads={threads} auto_heads_per_task={auto} pin={} mask={} reason={why} RAYON_NUM_THREADS={}",
-            if mask.is_some() { "applied" } else { "none" },
+            if pinned { "applied" } else { "none" },
             mask.map_or("none".to_string(), |m| format!("{m:#x}")),
             std::env::var("RAYON_NUM_THREADS").unwrap_or_else(|_| "unset".into()),
         );
