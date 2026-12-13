@@ -1028,11 +1028,17 @@ mod tests {
         const LAYERS: usize = 10;
         let (hq, hkv, d) = (16usize, 2usize, 256usize);
         crate::init_thread_pool();
-        let (mask, why) = crate::qwen4::moe::tests::bench_pin_mask();
+        // `init_thread_pool` pins the global pool to this mask unless
+        // `RAYON_NUM_THREADS` is set, which skips pinning altogether.
+        let (mask, why) = match std::env::var_os("RAYON_NUM_THREADS") {
+            Some(_) => (None, "off_by_RAYON_NUM_THREADS".to_string()),
+            None => crate::qwen4::moe::tests::bench_pin_mask(),
+        };
         let threads = rayon::current_num_threads();
         let auto = heads_per_task(hq, hkv, threads);
         println!(
-            "QSA_HEADS_BENCH threads={threads} auto_heads_per_task={auto} pin_mask={} reason={why} RAYON_NUM_THREADS={}",
+            "QSA_HEADS_BENCH threads={threads} auto_heads_per_task={auto} pin={} mask={} reason={why} RAYON_NUM_THREADS={}",
+            if mask.is_some() { "applied" } else { "none" },
             mask.map_or("none".to_string(), |m| format!("{m:#x}")),
             std::env::var("RAYON_NUM_THREADS").unwrap_or_else(|_| "unset".into()),
         );
