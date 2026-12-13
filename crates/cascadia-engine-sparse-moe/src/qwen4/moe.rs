@@ -14,7 +14,7 @@
 //!   BF16 on tiny fixtures), while the tiny router and `shared_expert_gate`
 //!   stay BF16 to preserve exact routing decisions.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rayon::prelude::*;
 
@@ -322,67 +322,45 @@ impl Qwen4Expert {
     }
 }
 
-/// Decode tokens before a routed expert's read-ahead hint is repeated.
+/// Per-layer gate for routed-expert read-ahead hints: each expert is hinted
+/// once per request, on its first use (in prefill or decode).
 ///
 /// The hint (`PrefetchVirtualMemory` / `madvise(WILLNEED)` over the whole
 /// expert file) costs ~90 µs per call even when the pages are already in
-/// RAM; hinting all 8 experts of all 40 layers on every token cost ~30 ms of
-/// a ~132 ms decode token on an Intel Core Ultra 7 258V. Repeating it only
-/// for an expert not hinted in this many tokens keeps the read-ahead for
-/// first use and for rarely used experts (the ones most likely to have been
-/// dropped from RAM) while skipping it for the hot ones.
-pub const REHINT_AFTER_TOKENS: u64 = 64;
-
-/// Per-layer throttle for routed-expert read-ahead hints (see
-/// [`REHINT_AFTER_TOKENS`]). Only decides *whether* to hint; it never changes
-/// what is computed.
+/// RAM. Repeating it for hot experts every 64 decode tokens was measured as
+/// pure cost on an Intel Core Ultra 7 258V: about 2 ms per decode token, with
+/// no change in page faults or expert time. [`PrefetchGate::forget`] at the
+/// start of each request covers pages the OS dropped while the server sat
+/// idle. Only decides *whether* to hint; it never changes what is computed.
 pub struct PrefetchGate {
-    /// Decode tokens seen by this layer's MoE so far.
-    tick: AtomicU64,
-    /// Per expert: the tick of its last hint (0 = never hinted).
-    last: Vec<AtomicU64>,
+    /// Per expert: hinted since the last [`PrefetchGate::forget`].
+    hinted: Vec<AtomicBool>,
 }
 
 impl PrefetchGate {
     pub fn new(num_experts: usize) -> Self {
         Self {
-            tick: AtomicU64::new(0),
-            last: (0..num_experts).map(|_| AtomicU64::new(0)).collect(),
+            hinted: (0..num_experts).map(|_| AtomicBool::new(false)).collect(),
         }
     }
 
-    /// Advance one decode token and return its tick (1-based).
-    fn next_tick(&self) -> u64 {
-        self.tick.fetch_add(1, Ordering::Relaxed) + 1
-    }
-
-    /// The current tick (the last decode token seen; 0 before any).
-    fn now(&self) -> u64 {
-        self.tick.load(Ordering::Relaxed)
-    }
-
-    /// Whether expert `eid` should be hinted at `tick`: never hinted, or last
-    /// hinted at least [`REHINT_AFTER_TOKENS`] ticks ago. Records the hint.
-    fn should_hint(&self, eid: usize, tick: u64) -> bool {
-        let last = self.last[eid].load(Ordering::Relaxed);
-        if last != 0 && tick.saturating_sub(last) < REHINT_AFTER_TOKENS {
-            return false;
-        }
-        self.last[eid].store(tick.max(1), Ordering::Relaxed);
-        true
+    /// Whether expert `eid` should be hinted now: true only on its first use
+    /// since the last [`PrefetchGate::forget`]. Records the hint.
+    fn should_hint(&self, eid: usize) -> bool {
+        !self.hinted[eid].swap(true, Ordering::Relaxed)
     }
 
     /// Record that expert `eid` was hinted outside decode (prefill).
     fn mark(&self, eid: usize) {
-        self.last[eid].store(self.now().max(1), Ordering::Relaxed);
+        self.hinted[eid].store(true, Ordering::Relaxed);
     }
 
     /// Forget every hint, so each expert is hinted again on its first use.
     /// Called at the start of each request: while the server sat idle, the OS
     /// may have dropped expert pages that were hinted just before.
     pub fn forget(&self) {
-        for last in &self.last {
-            last.store(0, Ordering::Relaxed);
+        for hinted in &self.hinted {
+            hinted.store(false, Ordering::Relaxed);
         }
     }
 }
@@ -398,7 +376,7 @@ pub struct Qwen4Moe {
     pub moe_inter: usize,
     pub shared_inter: usize,
     pub top_k: usize,
-    /// Throttles the per-token expert read-ahead hints in decode.
+    /// Limits expert read-ahead hints to each expert's first use per request.
     pub prefetch_gate: PrefetchGate,
 }
 
@@ -519,10 +497,9 @@ impl Qwen4Moe {
         // decode is bit-for-bit identical to `forward_batch`.
         selected.sort_unstable_by_key(|&(eid, _)| eid);
         prof::lap(prof::ROUTER, &mut t);
-        let tick = self.prefetch_gate.next_tick();
         let mut hinted = 0u64;
         for &(eid, _) in &selected {
-            if self.prefetch_gate.should_hint(eid, tick) && self.experts[eid].prefetch() {
+            if self.prefetch_gate.should_hint(eid) && self.experts[eid].prefetch() {
                 hinted += 1;
             }
         }
@@ -1228,36 +1205,28 @@ pub(crate) mod tests {
         assert!(active.iter().any(|&a| a) && !active.iter().all(|&a| a));
         moe.forward_batch(&xs, rows);
         for (eid, &a) in active.iter().enumerate() {
-            let marked = moe.prefetch_gate.last[eid].load(Ordering::Relaxed) != 0;
+            let marked = moe.prefetch_gate.hinted[eid].load(Ordering::Relaxed);
             assert_eq!(marked, a, "expert {eid}: marked {marked}, active {a}");
         }
     }
 
     #[test]
-    fn prefetch_gate_hints_first_use_then_only_after_the_window() {
+    fn prefetch_gate_hints_each_expert_once_per_request() {
         let g = PrefetchGate::new(4);
-        let t1 = g.next_tick();
-        assert!(g.should_hint(2, t1), "first use is hinted");
-        assert!(!g.should_hint(2, t1), "same token: no repeat");
-        for _ in 1..REHINT_AFTER_TOKENS {
-            let t = g.next_tick();
-            assert!(!g.should_hint(2, t), "hot expert not re-hinted at {t}");
+        assert!(g.should_hint(2), "first use is hinted");
+        for i in 0..3 * 64 {
+            assert!(!g.should_hint(2), "hot expert re-hinted at token {i}");
         }
-        let t = g.next_tick();
-        assert_eq!(t - t1, REHINT_AFTER_TOKENS);
-        assert!(g.should_hint(2, t), "re-hinted once the window has passed");
-        assert!(g.should_hint(3, t), "other experts are independent");
-        // A prefill hint counts as recent: the next decode token skips it.
+        assert!(g.should_hint(3), "other experts are independent");
+        // A prefill hint counts as hinted: decode does not repeat it.
         g.mark(1);
-        let t = g.next_tick();
-        assert!(!g.should_hint(1, t));
-        // Before any decode token, a prefill mark still counts as hinted.
-        let g = PrefetchGate::new(2);
-        g.mark(0);
-        assert!(!g.should_hint(0, g.next_tick()));
-        // A new request forgets the hints: the hot expert is hinted again.
+        assert!(!g.should_hint(1));
+        assert!(g.should_hint(0), "first use after a mark elsewhere");
+        // A new request forgets the hints: every expert is hinted again.
         g.forget();
-        assert!(g.should_hint(0, g.next_tick()), "hinted again after forget");
+        for eid in 0..4 {
+            assert!(g.should_hint(eid), "expert {eid} hinted again after forget");
+        }
     }
 
     // ---- bench_moe_batch_steps ----------------------------------------
