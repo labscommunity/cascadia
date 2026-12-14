@@ -11625,6 +11625,18 @@ mod tests {
         /// `(base, rows)` of every batched-prefill call (rank 0 reads it).
         batches: Arc<std::sync::Mutex<Vec<(usize, usize)>>>,
         opts: HashOpts,
+        /// Rank 0's downstream link, which `HashOpts::cut_link` closes.
+        link: Option<(Arc<TokioMutex<ActivationClient>>, tokio::runtime::Handle)>,
+    }
+
+    /// Where rank 0 closes its downstream link, once, so that the next frame
+    /// send fails.
+    #[derive(Clone, Copy)]
+    enum CutLink {
+        /// After rank 0 restores this key, before `send_restore_prefix`.
+        Restore(u64),
+        /// After rank 0 caches this key, before `send_cache_prefix`.
+        Cache(u64),
     }
 
     /// Behaviour switches for [`HashRunner`] (the same on every rank, except
@@ -11640,6 +11652,10 @@ mod tests {
         lose_key: Option<u64>,
         /// The `max_prefix_tokens` hook (qwen4: 65,536, glm5: none).
         max_prefix: Option<usize>,
+        /// Rank 0 closes its downstream link once at this point.
+        cut_link: Option<CutLink>,
+        /// The runner panics once in a batched forward from this base.
+        panic_at_base: Option<usize>,
     }
 
     const QWEN_LIKE: HashOpts = HashOpts {
@@ -11647,6 +11663,8 @@ mod tests {
         refresh_on_restore: false,
         lose_key: None,
         max_prefix: None,
+        cut_link: None,
+        panic_at_base: None,
     };
 
     const HASH_VOCAB: usize = 16;
@@ -11660,6 +11678,18 @@ mod tests {
                 cache: Default::default(),
                 batches: Default::default(),
                 opts,
+                link: None,
+            }
+        }
+
+        /// Close rank 0's downstream link once when `at` is the cut point.
+        fn cut_link_at(&mut self, at: fn(CutLink) -> Option<u64>, key: u64) {
+            let Some((link, handle)) = &self.link else {
+                return;
+            };
+            if self.opts.cut_link.and_then(at) == Some(key) {
+                self.opts.cut_link = None;
+                cascadia_runner::run_async(handle, async { link.lock().await.close().await });
             }
         }
     }
@@ -11699,6 +11729,10 @@ mod tests {
         }
         fn forward_layers_batch(&mut self, hidden: Vec<f32>, base: usize, rows: usize) -> Vec<f32> {
             self.batches.lock().unwrap().push((base, rows));
+            if self.opts.panic_at_base == Some(base) {
+                self.opts.panic_at_base = None;
+                panic!("hash runner: injected forward panic at base {base}");
+            }
             let mut out = Vec::with_capacity(hidden.len());
             for (r, h) in hidden.chunks(2).enumerate() {
                 out.extend(self.forward_layers(h.to_vec(), base + r, None));
@@ -11732,9 +11766,24 @@ mod tests {
             }
             self.pos = pos;
             self.acc = acc;
+            drop(cache);
+            self.cut_link_at(
+                |c| match c {
+                    CutLink::Restore(k) => Some(k),
+                    CutLink::Cache(_) => None,
+                },
+                key,
+            );
             Some(pos)
         }
         fn cache_prefix(&mut self, key: u64) {
+            self.cut_link_at(
+                |c| match c {
+                    CutLink::Cache(k) => Some(k),
+                    CutLink::Restore(_) => None,
+                },
+                key,
+            );
             if self.opts.lose_key == Some(key) {
                 return;
             }
@@ -11772,6 +11821,8 @@ mod tests {
         index_keys: Vec<u64>,
         /// The tenant of each `index_keys` entry, same order.
         index_tenants: Vec<String>,
+        /// The length of rank 0's index after each turn.
+        index_lens: Vec<usize>,
         rank_keys: [Vec<u64>; 2],
     }
 
@@ -11806,13 +11857,14 @@ mod tests {
         let up = Arc::new(TokioMutex::new(srv));
         let down = Arc::new(TokioMutex::new(cli));
 
-        let r0 = HashRunner::new(
+        let mut r0 = HashRunner::new(
             cap,
             HashOpts {
                 lose_key: None,
                 ..opts
             },
         );
+        r0.link = Some((down.clone(), handle.clone()));
         let r1 = HashRunner::new(cap, opts);
         let (batches0, cache0, cache1) = (r0.batches.clone(), r0.cache.clone(), r1.cache.clone());
         let mut e0 = PipelineEngine::new(
@@ -11850,10 +11902,11 @@ mod tests {
         });
 
         let first = first.to_string();
-        let (outputs, errors, batches, index) = tokio::task::spawn_blocking(move || {
+        let (outputs, errors, batches, index, lens) = tokio::task::spawn_blocking(move || {
             let mut outputs: Vec<Vec<i64>> = Vec::new();
             let mut errors = Vec::new();
             let mut batches = Vec::new();
+            let mut lens = Vec::new();
             let mut prompt = first;
             for (turn, tenant) in tenants.into_iter().enumerate() {
                 if turn > 0 {
@@ -11883,19 +11936,21 @@ mod tests {
                 }
                 if error.is_some() {
                     toks.clear();
-                } else {
+                } else if opts.cut_link.is_none() {
+                    // A cut link can end a turn early with a partial answer.
                     assert_eq!(toks.len(), 4, "turn {turn} did not finish");
                 }
                 outputs.push(toks);
                 errors.push(error);
                 batches.push(batches0.lock().unwrap().clone());
+                lens.push(e0.prefix_index.len());
             }
             let index: Vec<(String, u64)> = e0
                 .prefix_index
                 .iter()
                 .map(|((t, _), k)| (t.clone(), *k))
                 .collect();
-            (outputs, errors, batches, index)
+            (outputs, errors, batches, index, lens)
         })
         .await
         .unwrap();
@@ -11917,6 +11972,7 @@ mod tests {
             batches,
             index_keys,
             index_tenants,
+            index_lens: lens,
             rank_keys: [keys(&cache0), keys(&cache1)],
         }
     }
@@ -11941,7 +11997,6 @@ mod tests {
         follow_up: impl Fn(&str, &[i64]) -> String + Send + 'static,
         tenants: &[&str],
     ) -> TurnRun {
-        let turns = tenants.len();
         let r0 = HashRunner::new(cap, opts);
         let (batches0, cache0) = (r0.batches.clone(), r0.cache.clone());
         let mut e0 = PipelineEngine::new(
@@ -11957,7 +12012,9 @@ mod tests {
             Some(cap),
         );
         let mut outputs: Vec<Vec<i64>> = Vec::new();
+        let mut errors = Vec::new();
         let mut batches = Vec::new();
+        let mut index_lens = Vec::new();
         let mut prompt = first.to_string();
         for (turn, tenant) in tenants.iter().enumerate() {
             if turn > 0 {
@@ -11970,6 +12027,15 @@ mod tests {
             task.tenant = tenant.to_string();
             e0.submit(task).unwrap();
             let chunks = e0.step().expect("step");
+            batches.push(batches0.lock().unwrap().clone());
+            index_lens.push(e0.prefix_index.len());
+            // Only a run with an injected panic may fail a turn.
+            let error = chunks.iter().find_map(|(_, c)| c.error.clone());
+            if error.is_some() && opts.panic_at_base.is_some() {
+                outputs.push(Vec::new());
+                errors.push(error);
+                continue;
+            }
             assert!(chunks.iter().all(|(_, c)| c.error.is_none()));
             assert!(chunks.last().is_some_and(|(_, c)| c.is_final));
             let toks: Vec<i64> = chunks
@@ -11979,7 +12045,7 @@ mod tests {
                 .collect();
             assert_eq!(toks.len(), 4, "turn {turn} did not finish");
             outputs.push(toks);
-            batches.push(batches0.lock().unwrap().clone());
+            errors.push(None);
         }
         let index_keys = e0.prefix_index.iter().map(|(_, k)| *k).collect::<Vec<_>>();
         let index_tenants = e0
@@ -11989,11 +12055,12 @@ mod tests {
             .collect();
         let rank0 = cache0.lock().unwrap().iter().map(|(k, _)| *k).collect();
         TurnRun {
-            errors: vec![None; turns],
+            errors,
             outputs,
             batches,
             index_keys,
             index_tenants,
+            index_lens,
             rank_keys: [rank0, Vec::new()],
         }
     }
@@ -12137,6 +12204,90 @@ mod tests {
         assert_eq!(run.index_keys, vec![2, 3]);
         assert_eq!(run.rank_keys[0], vec![1, 2, 3]);
         assert_eq!(run.rank_keys[1], vec![1, 2, 3]);
+    }
+
+    /// Keys: P1=0, P1A1=1. Turn 2 hits P1, and the link fails at the
+    /// `RestorePrefix` send. The failure clears rank 0's index, so the retry
+    /// prefills in full and answers like a run with the cache off.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn prefix_cache_restore_send_failure_forgets_the_index() {
+        let first = "w1 w2 w3 w4 w5";
+        let cut = HashOpts {
+            cut_link: Some(CutLink::Restore(0)),
+            ..QWEN_LIKE
+        };
+        let run = run_turns(3, cut, first, retry_or_rewritten, 3).await;
+        let off = run_turns(0, QWEN_LIKE, first, rewritten_history, 2).await;
+
+        assert!(run.errors[0].is_none(), "turn 1: {:?}", run.errors[0]);
+        assert!(run.errors[1].is_some(), "turn 2 must fail at the restore");
+        assert_eq!(run.index_lens[1], 0, "the failure clears the index");
+        assert!(run.errors[2].is_none(), "retry failed: {:?}", run.errors[2]);
+        assert_eq!(run.batches[2], vec![(0, 8)], "retry prefills in full");
+        assert_eq!(run.outputs[2], off.outputs[1]);
+    }
+
+    /// The link fails at turn 1's prompt-end `CachePrefix` send (P1 = key 0),
+    /// so rank 1 never gets P1. The failure clears rank 0's index. The
+    /// follow-up prefills in full instead of a hit on P1 that rank 1 cannot
+    /// restore.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn prefix_cache_prompt_end_send_failure_forgets_the_index() {
+        let first = "w1 w2 w3 w4 w5";
+        let cut = HashOpts {
+            cut_link: Some(CutLink::Cache(0)),
+            ..QWEN_LIKE
+        };
+        let run = run_turns(3, cut, first, rewritten_history, 2).await;
+        let off = run_turns(0, QWEN_LIKE, first, rewritten_history, 2).await;
+
+        assert_eq!(run.index_lens[0], 0, "the failure clears the index");
+        assert!(run.errors[1].is_none(), "turn 2: {:?}", run.errors[1]);
+        assert_eq!(run.batches[1], vec![(0, 8)], "turn 2 prefills in full");
+        assert_eq!(run.outputs[1], off.outputs[1]);
+    }
+
+    /// The link fails at turn 1's post-decode `CachePrefix` send (P1A1 =
+    /// key 1). The turn still finishes, and the failure clears rank 0's
+    /// index. The follow-up prefills in full and answers like a run with the
+    /// cache off.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn prefix_cache_post_decode_send_failure_forgets_the_index() {
+        let first = "w1 w2 w3 w4 w5";
+        let cut = HashOpts {
+            cut_link: Some(CutLink::Cache(1)),
+            ..QWEN_LIKE
+        };
+        let run = run_turns(3, cut, first, rewritten_history, 2).await;
+        let off = run_turns(0, QWEN_LIKE, first, rewritten_history, 2).await;
+
+        assert!(run.errors.iter().all(Option::is_none), "{:?}", run.errors);
+        assert_eq!(run.outputs[0], off.outputs[0]);
+        assert_eq!(run.index_lens[0], 0, "the failure clears the index");
+        assert_eq!(run.batches[1], vec![(0, 8)], "turn 2 prefills in full");
+        assert_eq!(run.outputs[1], off.outputs[1]);
+    }
+
+    /// One machine: turn 2 hits P1 (key 0) and the forward panics in the
+    /// suffix prefill. The panic clears the index, so the retry prefills in
+    /// full and answers like a run with the cache off.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn single_stage_forward_panic_forgets_the_index() {
+        let first = "w1 w2 w3 w4 w5";
+        let panics = HashOpts {
+            panic_at_base: Some(5),
+            ..QWEN_LIKE
+        };
+        let run = run_turns_single_as(3, panics, first, retry_or_rewritten, &[""; 3]).await;
+        let off = run_turns_single(0, QWEN_LIKE, first, rewritten_history, 2).await;
+
+        assert!(run.errors[0].is_none(), "turn 1: {:?}", run.errors[0]);
+        assert_eq!(run.batches[1], vec![(5, 3)], "turn 2 hits P1");
+        assert!(run.errors[1].is_some(), "turn 2 must fail on the panic");
+        assert_eq!(run.index_lens[1], 0, "the panic clears the index");
+        assert!(run.errors[2].is_none(), "retry failed: {:?}", run.errors[2]);
+        assert_eq!(run.batches[2], vec![(0, 8)], "retry prefills in full");
+        assert_eq!(run.outputs[2], off.outputs[1]);
     }
 
     /// One machine (`total == 1`) uses the same prefix cache: each rewritten
