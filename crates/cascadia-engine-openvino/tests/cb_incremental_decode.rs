@@ -144,3 +144,32 @@ fn cb_long_output_matches_llm_pipeline_across_compactions() {
         128,
     );
 }
+
+/// Emoji and CJK characters take 3 or 4 UTF-8 bytes, and byte-level
+/// tokenizers often split one character over several tokens. A compaction
+/// cut inside such a character must not commit a partial sequence.
+#[test]
+fn cb_multibyte_output_matches_llm_pipeline_across_compactions() {
+    let Some((model, device)) = model() else {
+        return;
+    };
+    let prompts = [
+        "Repeat the emoji 🙂 80 times, separated by spaces.",
+        "请用中文写一篇关于大海和灯塔的长文章。",
+    ];
+    // 160 tokens: about four compactions at a 32-token trigger.
+    let texts = assert_cb_matches_llm(&model, &device, &prompts, 160, 96);
+    for (prompt, text) in prompts.iter().zip(texts) {
+        assert!(
+            !text.contains('\u{FFFD}'),
+            "{prompt:?}: CB text contains U+FFFD: {text:?}"
+        );
+        // Without multi-byte output the test proves nothing about the cut.
+        let multibyte = text.chars().filter(|c| c.len_utf8() >= 3).count();
+        assert!(
+            multibyte >= 16,
+            "{prompt:?}: only {multibyte} multi-byte chars in the CB text; \
+             use a model that follows the prompt"
+        );
+    }
+}
