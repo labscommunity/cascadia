@@ -940,9 +940,9 @@ fn int4_gemv_prepacked(
     }
 }
 
-/// Token tiles `(t0, b)` of up to `max_tile` tokens each, from `t0 = 0`: the
-/// same tile boundaries the batched kernels have always used, so every tile
-/// kernel call sees the same tile composition and `b`.
+/// Token tiles `(t0, b)` of up to `max_tile` tokens each, from `t0 = 0`, with
+/// one shorter last tile. Each output is computed on its own inside a tile, so
+/// the tile size never changes an output's bits.
 fn token_tiles(rows: usize, max_tile: usize) -> Vec<(usize, usize)> {
     let mut tiles = Vec::with_capacity(rows.div_ceil(max_tile));
     let mut t0 = 0;
@@ -964,9 +964,7 @@ fn token_tiles(rows: usize, max_tile: usize) -> Vec<(usize, usize)> {
 /// every `k < b`, where `(t0, b) = tiles[ti]` and `acc.len() == b`. The value
 /// is bf16-rounded if `round_bf16` and stored at `ys[(t0 + k) * out_dim + r]`.
 ///
-/// Scratch: `out_dim * rows` f32 (the size of `ys`), laid out per row chunk as
-/// `[token][row in chunk]`, then copied into `ys` with one contiguous copy per
-/// (token, chunk).
+/// Scratch and copy-out as [`gemm_row_chunks`].
 fn gemm_weights_outer<K>(
     out_dim: usize,
     rows: usize,
@@ -978,6 +976,33 @@ fn gemm_weights_outer<K>(
 ) where
     K: Fn(usize, usize, &mut [f32]) + Sync,
 {
+    gemm_row_chunks(out_dim, rows, row_chunk, ys, |r0, n_here, dst| {
+        let mut acc = [0.0f32; MAX_TILE_AVX512];
+        for (ti, &(t0, b)) in tiles.iter().enumerate() {
+            for off in 0..n_here {
+                kernel(r0 + off, ti, &mut acc[..b]);
+                for k in 0..b {
+                    dst[(t0 + k) * n_here + off] =
+                        if round_bf16 { to_bf16(acc[k]) } else { acc[k] };
+                }
+            }
+        }
+    });
+}
+
+/// The parallel skeleton of the batched GEMM drivers: one parallel region
+/// over chunks of `row_chunk` output rows, where `chunk(r0, n_here, dst)`
+/// must write the output of row `r0 + off` for token `t` into
+/// `dst[t * n_here + off]` for every `t < rows` and `off < n_here`; then a
+/// second region copies the outputs into `ys[t * out_dim + r]`.
+///
+/// Scratch: `out_dim * rows` f32 (the size of `ys`), laid out per row chunk as
+/// `[token][row in chunk]`, then copied into `ys` with one contiguous copy per
+/// (token, chunk).
+fn gemm_row_chunks<C>(out_dim: usize, rows: usize, row_chunk: usize, ys: &mut [f32], chunk: C)
+where
+    C: Fn(usize, usize, &mut [f32]) + Sync,
+{
     debug_assert_eq!(ys.len(), rows * out_dim);
     if out_dim == 0 || rows == 0 {
         return;
@@ -986,20 +1011,7 @@ fn gemm_weights_outer<K>(
     scratch
         .par_chunks_mut(row_chunk * rows)
         .enumerate()
-        .for_each(|(ci, dst)| {
-            let r0 = ci * row_chunk;
-            let n_here = dst.len() / rows;
-            let mut acc = [0.0f32; MAX_TILE_AVX512];
-            for (ti, &(t0, b)) in tiles.iter().enumerate() {
-                for off in 0..n_here {
-                    kernel(r0 + off, ti, &mut acc[..b]);
-                    for k in 0..b {
-                        dst[(t0 + k) * n_here + off] =
-                            if round_bf16 { to_bf16(acc[k]) } else { acc[k] };
-                    }
-                }
-            }
-        });
+        .for_each(|(ci, dst)| chunk(ci * row_chunk, dst.len() / rows, dst));
     let n_chunks = out_dim.div_ceil(row_chunk);
     ys.par_chunks_mut(out_dim)
         .enumerate()
@@ -1141,7 +1153,25 @@ pub(crate) fn int4_gemm_raw_q8rows(
     );
 }
 
+/// Weight rows per [`bf16_dot_tile_2x3_avx2`] call.
+#[cfg(target_arch = "x86_64")]
+const BF16_TILE_ROWS: usize = 2;
+/// Tokens per [`bf16_dot_tile_2x3_avx2`] call.
+#[cfg(target_arch = "x86_64")]
+const BF16_TILE_TOKENS: usize = 3;
+
 /// Raw BF16 multi-token tiled GEMM, bit-exact with `dot_bf16w`.
+///
+/// Weights outer, as [`gemm_weights_outer`]: one parallel task per 16 output
+/// rows, and inside it every token tile over the task's rows. With AVX2+FMA
+/// the tiles are 2 weight rows x 3 tokens ([`bf16_dot_tile_2x3_avx2`]), so
+/// each widened weight vector serves 3 tokens and each loaded activation
+/// vector 2 rows; a task's odd last row and a short last token tile (1 or
+/// 2 tokens) run [`bf16_dot_tile_avx2_k`]. Measured on an AVX2 laptop part
+/// against the former 1 row x 4 tokens: 1.35-1.41x on the HC mix's down
+/// GEMM (256 x 8192) and 1.14-1.24x on its up GEMM (8192 x 256); 2 x 2 and
+/// 3 x 2 were slower than 2 x 3. Both kernels compute every output with the
+/// same operations in the same order, so the bits do not depend on the tile.
 pub(crate) fn bf16_gemm_raw(
     w: &[u16],
     out_dim: usize,
@@ -1155,26 +1185,60 @@ pub(crate) fn bf16_gemm_raw(
     assert_eq!(xs.len(), rows * in_dim);
     assert_eq!(ys.len(), rows * out_dim);
     #[cfg(target_arch = "x86_64")]
-    let has_avx2 = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
+    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+        let tiles = token_tiles(rows, BF16_TILE_TOKENS);
+        let round = |v: f32| if round_bf16 { to_bf16(v) } else { v };
+        gemm_row_chunks(out_dim, rows, 16, ys, |r0, n_here, dst| {
+            let pairs = n_here / BF16_TILE_ROWS * BF16_TILE_ROWS;
+            let mut acc = [0.0f32; BF16_TILE_TOKENS];
+            for &(t0, b) in &tiles {
+                let x_tile = &xs[t0 * in_dim..(t0 + b) * in_dim];
+                let tiled = if b == BF16_TILE_TOKENS { pairs } else { 0 };
+                for off in (0..tiled).step_by(BF16_TILE_ROWS) {
+                    let r = r0 + off;
+                    let mut o = [[0.0f32; BF16_TILE_TOKENS]; BF16_TILE_ROWS];
+                    // SAFETY: AVX2+FMA detected at runtime; the slices are
+                    // exactly 2 weight rows and 3 tokens of `in_dim`.
+                    unsafe {
+                        bf16_dot_tile_2x3_avx2(
+                            &w[r * in_dim..(r + BF16_TILE_ROWS) * in_dim],
+                            x_tile,
+                            in_dim,
+                            &mut o,
+                        )
+                    };
+                    for (j, oj) in o.iter().enumerate() {
+                        for (k, &v) in oj.iter().enumerate() {
+                            dst[(t0 + k) * n_here + off + j] = round(v);
+                        }
+                    }
+                }
+                for off in tiled..n_here {
+                    let r = r0 + off;
+                    let w_row = &w[r * in_dim..(r + 1) * in_dim];
+                    // SAFETY: AVX2+FMA detected at runtime; `x_tile` is `b`
+                    // tokens of `in_dim` and `acc[..b]` has `b` outputs.
+                    unsafe {
+                        match b {
+                            1 => bf16_dot_tile_avx2_k::<1>(w_row, x_tile, in_dim, &mut acc[..1]),
+                            2 => bf16_dot_tile_avx2_k::<2>(w_row, x_tile, in_dim, &mut acc[..2]),
+                            3 => bf16_dot_tile_avx2_k::<3>(w_row, x_tile, in_dim, &mut acc[..3]),
+                            _ => unreachable!(),
+                        }
+                    }
+                    for k in 0..b {
+                        dst[(t0 + k) * n_here + off] = round(acc[k]);
+                    }
+                }
+            }
+        });
+        return;
+    }
     let tiles = token_tiles(rows, MAX_TILE_AVX2);
     gemm_weights_outer(out_dim, rows, &tiles, 16, ys, round_bf16, |r, ti, acc| {
         let (t0, b) = tiles[ti];
         let x_tile = &xs[t0 * in_dim..(t0 + b) * in_dim];
         let w_row = &w[r * in_dim..(r + 1) * in_dim];
-        #[cfg(target_arch = "x86_64")]
-        if has_avx2 {
-            // SAFETY: AVX2+FMA detected at runtime; lengths validated above.
-            unsafe {
-                match b {
-                    1 => bf16_dot_tile_avx2_k::<1>(w_row, x_tile, in_dim, acc),
-                    2 => bf16_dot_tile_avx2_k::<2>(w_row, x_tile, in_dim, acc),
-                    3 => bf16_dot_tile_avx2_k::<3>(w_row, x_tile, in_dim, acc),
-                    4 => bf16_dot_tile_avx2_k::<4>(w_row, x_tile, in_dim, acc),
-                    _ => unreachable!(),
-                }
-            }
-            return;
-        }
         for k in 0..b {
             acc[k] = dot_bf16w(w_row, &x_tile[k * in_dim..(k + 1) * in_dim]);
         }
@@ -2245,6 +2309,15 @@ fn int4_dot_tile_scalar(
     out[..b].copy_from_slice(&acc[..b]);
 }
 
+/// `out[k] = dot(w_row, token k of x_tile)` for `B` tokens (`x_tile` is
+/// `B * in_dim`, token-major), each computed exactly as `dot_bf16w`'s AVX2
+/// path: two FMA chains per output (`a` over elements `i..i+8`, `c` over
+/// `i+8..i+16` of each 16-element step), the 8-element tail into `a`,
+/// `a + c`, the horizontal sum, then the scalar tail in column order.
+///
+/// # Safety
+/// AVX2 and FMA must be available, `w_row.len() >= in_dim`,
+/// `x_tile.len() >= B * in_dim` and `out.len() >= B`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn bf16_dot_tile_avx2_k<const B: usize>(
@@ -2293,6 +2366,88 @@ unsafe fn bf16_dot_tile_avx2_k<const B: usize>(
             total += f32::from_bits((w_row[col] as u32) << 16) * x_tile[k * in_dim + col];
         }
         out[k] = total;
+    }
+}
+
+/// `out[j][k] = dot(row j of w_rows, token k of x_tile)` for 2 weight rows
+/// (`w_rows` is `2 * in_dim`, row-major) and 3 tokens (`x_tile` is
+/// `3 * in_dim`, token-major). Each output gets exactly
+/// [`bf16_dot_tile_avx2_k`]'s operations in its order (its own `a` and `c`
+/// FMA chains, the 8-element tail into `a`, `a + c`, the same horizontal sum,
+/// the scalar tail in column order); only independent outputs interleave, so
+/// the bits match it. Each widened weight vector serves 3 tokens and each
+/// loaded activation vector 2 rows: 12 accumulators, 4 weight and 2
+/// activation registers, within AVX2's 16.
+///
+/// # Safety
+/// AVX2 and FMA must be available, `w_rows.len() == 2 * in_dim` and
+/// `x_tile.len() == 3 * in_dim` (both asserted).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn bf16_dot_tile_2x3_avx2(
+    w_rows: &[u16],
+    x_tile: &[f32],
+    in_dim: usize,
+    out: &mut [[f32; BF16_TILE_TOKENS]; BF16_TILE_ROWS],
+) {
+    use core::arch::x86_64::*;
+    const RW: usize = BF16_TILE_ROWS;
+    const BT: usize = BF16_TILE_TOKENS;
+    assert_eq!(w_rows.len(), RW * in_dim);
+    assert_eq!(x_tile.len(), BT * in_dim);
+    let widen = |p: *const u16| -> __m256 {
+        _mm256_castsi256_ps(_mm256_slli_epi32(
+            _mm256_cvtepu16_epi32(_mm_loadu_si128(p.cast())),
+            16,
+        ))
+    };
+    let mut a = [[_mm256_setzero_ps(); BT]; RW];
+    let mut c = [[_mm256_setzero_ps(); BT]; RW];
+    let wp = w_rows.as_ptr();
+    let xp = x_tile.as_ptr();
+    let mut i = 0;
+    while i + 16 <= in_dim {
+        let mut w0 = [_mm256_setzero_ps(); RW];
+        let mut w1 = [_mm256_setzero_ps(); RW];
+        for j in 0..RW {
+            w0[j] = widen(wp.add(j * in_dim + i));
+            w1[j] = widen(wp.add(j * in_dim + i + 8));
+        }
+        for k in 0..BT {
+            let xk = xp.add(k * in_dim + i);
+            let x0 = _mm256_loadu_ps(xk);
+            let x1 = _mm256_loadu_ps(xk.add(8));
+            for j in 0..RW {
+                a[j][k] = _mm256_fmadd_ps(w0[j], x0, a[j][k]);
+                c[j][k] = _mm256_fmadd_ps(w1[j], x1, c[j][k]);
+            }
+        }
+        i += 16;
+    }
+    if i + 8 <= in_dim {
+        for (j, aj) in a.iter_mut().enumerate() {
+            let w0 = widen(wp.add(j * in_dim + i));
+            for (k, ajk) in aj.iter_mut().enumerate() {
+                let x0 = _mm256_loadu_ps(xp.add(k * in_dim + i));
+                *ajk = _mm256_fmadd_ps(w0, x0, *ajk);
+            }
+        }
+        i += 8;
+    }
+    for j in 0..RW {
+        let w_row = &w_rows[j * in_dim..(j + 1) * in_dim];
+        for k in 0..BT {
+            let acc = _mm256_add_ps(a[j][k], c[j][k]);
+            let s = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps::<1>(acc));
+            let shuf = _mm_movehdup_ps(s);
+            let sums = _mm_add_ps(s, shuf);
+            let shuf2 = _mm_movehl_ps(shuf, sums);
+            let mut total = _mm_cvtss_f32(_mm_add_ss(sums, shuf2));
+            for col in i..in_dim {
+                total += f32::from_bits((w_row[col] as u32) << 16) * x_tile[k * in_dim + col];
+            }
+            out[j][k] = total;
+        }
     }
 }
 
@@ -2475,7 +2630,9 @@ mod tests {
     }
 
     /// `bf16_gemm_raw` before the loop interchange, verbatim (see
-    /// [`int4_gemm_raw_reference`]).
+    /// [`int4_gemm_raw_reference`]): one weight row against up to four
+    /// tokens ([`bf16_dot_tile_avx2_k`]) with AVX2+FMA. Do not edit: it pins
+    /// the bits the 2 x 3 tiles must give.
     fn bf16_gemm_raw_reference(
         w: &[u16],
         out_dim: usize,
@@ -3580,6 +3737,59 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The 2 weight rows x 3 tokens AVX2 tiles of [`bf16_gemm_raw`] equal
+    /// the frozen 1 row x 4 tokens loop ([`bf16_gemm_raw_reference`]) bit
+    /// for bit, rounded and not: at the HC mix's down (256 x 8192) and up
+    /// (8192 x 256) shapes, and at shapes whose `in_dim` exercises the
+    /// 8-element and scalar tails (and only the scalar tail) and whose
+    /// `out_dim` leaves an odd row or a short chunk; token counts 1..=7
+    /// (every short last tile) and 100.
+    #[test]
+    fn bf16_gemm_2x3_matches_frozen_bitwise() {
+        #[cfg(target_arch = "x86_64")]
+        let avx2_fma = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
+        #[cfg(not(target_arch = "x86_64"))]
+        let avx2_fma = false;
+        if !avx2_fma {
+            println!("GEMM_2X3_TEST: skipped (no AVX2+FMA on this host)");
+            return;
+        }
+        let mut rng = Lcg(0x6765_6d6d_5f32_7833);
+        // (out_dim, in_dim): HC down, HC up, then tails.
+        let shapes = [
+            (256usize, 8192usize),
+            (8192, 256),
+            (37, 8192 + 8 + 3),
+            (50, 29),
+            (19, 37),
+            (3, 24),
+            (7, 5),
+            (5, 12),
+        ];
+        let mut n = 0usize;
+        for &(out_dim, in_dim) in &shapes {
+            let w: Vec<u16> = (0..out_dim * in_dim)
+                .map(|_| bf16::from_f32(rng.unit()).to_bits())
+                .collect();
+            for rows in (1usize..=7).chain([100]) {
+                let xs = rng.activations(rows * in_dim);
+                for round_bf16 in [true, false] {
+                    let mut want = vec![f32::NAN; rows * out_dim];
+                    bf16_gemm_raw_reference(&w, out_dim, in_dim, &xs, rows, &mut want, round_bf16);
+                    let mut got = vec![f32::NAN; rows * out_dim];
+                    bf16_gemm_raw(&w, out_dim, in_dim, &xs, rows, &mut got, round_bf16);
+                    assert_eq!(
+                        bits_of(&got),
+                        bits_of(&want),
+                        "out={out_dim} in={in_dim} rows={rows} round={round_bf16}"
+                    );
+                    n += 1;
+                }
+            }
+        }
+        println!("GEMM_2X3_TEST: {n} matrix results");
     }
 
     /// `Q8Tile::quantize` before its per-row body moved into

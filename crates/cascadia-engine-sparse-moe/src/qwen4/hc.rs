@@ -222,7 +222,7 @@ impl HcBlock {
     /// Runs in phases over ALL rows so the two big bf16 projections stream
     /// their weights once per call instead of once per row: norm per row,
     /// then the down and up projections as batched GEMMs (`bf16_gemm_raw`,
-    /// weights outer, 4-token tiles) with the mid activation between them,
+    /// weights outer, 2-row x 3-token tiles) with the mid activation between them,
     /// then mix and inject per row. Inject stays a per-row serial GEMV: its
     /// weight is only `hc_count` rows (fits in L2), and as a GEMM its
     /// `hc_count` outputs would be a single 16-row chunk, i.e. one thread.
