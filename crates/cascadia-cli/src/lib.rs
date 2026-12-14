@@ -11,9 +11,9 @@ use std::sync::Arc;
 use anyhow::{anyhow, Context, Result};
 use cascadia_engine::Builder;
 use cascadia_engine_llamacpp::{
-    llama_device_args, probe_stream_weights, resolve_accelerator, resolve_llama_bin,
-    validate_extra_args, Accelerator, ElasticVram, LlamaCppBuilder, LlamaCppConfig,
-    StreamWeightsSupport,
+    auto_parallel, gguf_kv_bytes_per_token, gguf_model_bytes, llama_device_args,
+    probe_stream_weights, resolve_accelerator, resolve_llama_bin, validate_extra_args, Accelerator,
+    ElasticVram, LlamaCppBuilder, LlamaCppConfig, Parallel, StreamWeightsSupport,
 };
 use cascadia_engine_mock::MockBuilder;
 use cascadia_engine_openvino::{
@@ -234,7 +234,8 @@ pub enum EngineKind {
     Qwen36Moe,
     /// External llama.cpp engine (`llama-cpp`; `sycl-llama` kept as an
     /// alias): spawns a llama-server child of any GPU API (see
-    /// `--accelerator`) and proxies its OpenAI API. Single-stage, batch=1.
+    /// `--accelerator`) and proxies its OpenAI API. Single-stage; serves
+    /// `--llama-parallel` requests at once.
     /// On this engine, `--elastic` maps to GGML_STREAM_WEIGHTS=1 on the
     /// child — device-side weight streaming (disk-tier O1), orthogonal to
     /// the host interposer.
@@ -302,6 +303,14 @@ pub struct WorkerArgs {
     /// llama-cpp only.
     #[arg(long, value_name = "API", default_value_t = Accelerator::Auto)]
     pub accelerator: Accelerator,
+
+    /// Requests the llama-server decodes at once (`--parallel` slots), each
+    /// with the full `--llama-ctx`. `auto` fits up to 4 slots in the
+    /// device's free memory after the weights (all shards of a split GGUF);
+    /// 1 with `--llama-mtp`, `--elastic`, on CPU, or when free memory, the
+    /// model size or its KV size is unknown. llama-cpp only.
+    #[arg(long, value_name = "auto|N", default_value_t = Parallel::Auto)]
+    pub llama_parallel: Parallel,
 
     /// Extra raw arguments appended to the llama-server command line,
     /// verbatim. One value per occurrence, split on spaces — quote args
@@ -1005,6 +1014,11 @@ pub struct RunArgs {
     #[arg(long, value_name = "API", default_value_t = Accelerator::Auto)]
     pub accelerator: Accelerator,
 
+    /// Requests decoded at once (`auto` or a slot count). See
+    /// `cascadia worker --help`. llama-cpp only.
+    #[arg(long, value_name = "auto|N", default_value_t = Parallel::Auto)]
+    pub llama_parallel: Parallel,
+
     /// Extra raw arguments for the spawned llama-server. One value per
     /// occurrence, split on spaces: `--llama-args "-ctk q8_0 -fa on"`.
     /// Repeatable. llama-cpp only.
@@ -1131,6 +1145,7 @@ impl WorkerArgs {
             max_seq: None,
             llama_ngl: 999,
             accelerator: Accelerator::Auto,
+            llama_parallel: Parallel::Auto,
             llama_args: Vec::new(),
             llama_host_layers: None,
             llama_load_timeout: None,
@@ -1413,6 +1428,7 @@ fn worker_from_run(args: RunArgs) -> WorkerArgs {
     worker.max_seq = args.max_seq;
     worker.llama_ngl = args.llama_ngl;
     worker.accelerator = args.accelerator;
+    worker.llama_parallel = args.llama_parallel;
     worker.llama_args = args.llama_args;
     worker.llama_host_layers = args.llama_host_layers;
     worker.llama_load_timeout = args.llama_load_timeout;
@@ -2530,7 +2546,8 @@ fn build_builder(args: &WorkerArgs, prefix_cache_bytes: usize) -> Result<Box<dyn
                 .collect();
             validate_extra_args(&extra_args, args.llama_mtp).map_err(|e| anyhow!("{e}"))?;
             // What the binary and the host offer decide the GPU API that
-            // `--device GPU` / `GPU.N` map to.
+            // `--device GPU` / `GPU.N` map to and, for `--llama-parallel
+            // auto`, how many requests fit at once.
             let listed = doctor::llama_list_devices(&bin);
             let nvidia = doctor::probe_nvidia_gpus();
             let accelerator = resolve_accelerator(
@@ -2541,13 +2558,48 @@ fn build_builder(args: &WorkerArgs, prefix_cache_bytes: usize) -> Result<Box<dyn
             )
             .map_err(|e| anyhow!("{} ({})", e, bin.display()))?;
             let (dev_args, ngl) = llama_device_args(&args.device, accelerator, args.llama_ngl);
+            let first_dev = dev_args[1].split(',').next().unwrap_or_default();
+            let free_mib = listed
+                .iter()
+                .flatten()
+                .find(|d| d.name == first_dev)
+                .map(|d| d.free_mib)
+                .or_else(|| {
+                    let i: u32 = first_dev.strip_prefix("CUDA")?.parse().ok()?;
+                    nvidia
+                        .iter()
+                        .find(|g| g.index == i)
+                        .map(|g| g.memory_free_mib)
+                });
+            let parallel = match args.llama_parallel {
+                Parallel::Slots(n) => n,
+                // MTP draft state per slot, streamed weights, and the CPU
+                // all keep the historical single slot unless asked
+                Parallel::Auto
+                    if args.llama_mtp || args.elastic || accelerator == Accelerator::Cpu =>
+                {
+                    1
+                }
+                Parallel::Auto => {
+                    let model = std::path::Path::new(&args.model);
+                    auto_parallel(
+                        free_mib,
+                        gguf_model_bytes(model),
+                        gguf_kv_bytes_per_token(model),
+                        args.llama_ctx,
+                    )
+                }
+            };
             info!(
                 %accelerator,
                 device = %dev_args[1],
                 ngl,
                 listed = ?listed.as_ref().map(|l| l.iter().map(|d| d.name.as_str()).collect::<Vec<_>>()),
                 nvidia_gpus = nvidia.len(),
-                "llama-cpp: device resolved"
+                free_mib = ?free_mib,
+                parallel,
+                ctx_per_slot = args.llama_ctx,
+                "llama-cpp: device and slots resolved"
             );
             Ok(Box::new(LlamaCppBuilder::new(LlamaCppConfig {
                 llama_bin: bin,
@@ -2555,6 +2607,7 @@ fn build_builder(args: &WorkerArgs, prefix_cache_bytes: usize) -> Result<Box<dyn
                 device: args.device.clone(),
                 accelerator,
                 ctx: args.llama_ctx,
+                parallel,
                 ngl: args.llama_ngl,
                 elastic: args.elastic,
                 elastic_vram: args.elastic_vram,
@@ -6071,11 +6124,14 @@ mod sycl_llama_flag_tests {
             "llama-cpp",
             "--accelerator",
             "cuda",
+            "--llama-parallel",
+            "4",
             "--device",
             "CUDA.0",
         ]);
         assert_eq!(r.engine, EngineKind::SyclLlama);
         assert_eq!(r.accelerator, Accelerator::Cuda);
+        assert_eq!(r.llama_parallel, Parallel::Slots(4));
         assert_eq!(r.llama_ngl, 999);
         // defaults: auto API, every layer offloaded
         let w = worker_args(&[
@@ -6091,15 +6147,21 @@ mod sycl_llama_flag_tests {
             "llama-cpp",
         ]);
         assert_eq!(w.accelerator, Accelerator::Auto);
+        assert_eq!(w.llama_parallel, Parallel::Auto);
         assert_eq!(w.llama_ngl, 999);
         // the historical name still selects the same engine, and discovery
         // keeps advertising it under that name
         let legacy = run_args(&["cascadia", "run", "m.gguf", "--engine", "sycl-llama"]);
         assert_eq!(legacy.engine, EngineKind::SyclLlama);
         assert_eq!(engine_name(legacy.engine), "sycl-llama");
-        let mut argv = vec!["cascadia", "run", "m.gguf", "--engine", "llama-cpp"];
-        argv.extend(["--accelerator", "opencl"]);
-        assert!(Cli::try_parse_from(argv).is_err());
+        for bad in [
+            &["--accelerator", "opencl"][..],
+            &["--llama-parallel", "0"][..],
+        ] {
+            let mut argv = vec!["cascadia", "run", "m.gguf", "--engine", "llama-cpp"];
+            argv.extend_from_slice(bad);
+            assert!(Cli::try_parse_from(argv).is_err(), "{bad:?}");
+        }
     }
 
     /// `--gpu-keepalive-ms` is off (0) unless given, parses as a period in ms, and the qwen35
