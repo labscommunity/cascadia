@@ -19,7 +19,8 @@ use std::process::{Command, Stdio};
 
 use anyhow::Result;
 use cascadia_engine_llamacpp::{
-    probe_expert_streaming, probe_stream_weights, resolve_llama_bin, StreamWeightsSupport,
+    parse_list_devices, parse_nvidia_smi, probe_expert_streaming, probe_stream_weights,
+    resolve_llama_bin, LlamaDevice, NvidiaGpu, StreamWeightsSupport, NVIDIA_SMI_ARGS,
 };
 use clap::Parser;
 
@@ -97,12 +98,12 @@ fn first_line_of(cmd: &str, arg: &str) -> Option<String> {
 /// Run `<bin> <arg>` capturing stdout+stderr, with a hard timeout so a
 /// hung binary can't wedge the report. Returns the trimmed output (stderr
 /// included so loader errors like a missing shared library show up).
-fn run_capturing(bin: &std::path::Path, arg: &str, secs: u64) -> Result<String, String> {
+fn run_capturing(bin: &std::path::Path, args: &[&str], secs: u64) -> Result<String, String> {
     use std::sync::mpsc::channel;
     use std::time::{Duration, Instant};
 
     let mut child = Command::new(bin)
-        .arg(arg)
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -172,9 +173,9 @@ fn run_capturing(bin: &std::path::Path, arg: &str, secs: u64) -> Result<String, 
     Err(format!("timed out after {secs} s"))
 }
 
-/// sycl-llama: is there a usable llama-server, does it have the
-/// weight-streaming patch, and which SYCL devices does it see.
-fn check_sycl_llama(r: &mut Report) {
+/// llama-cpp: is there a usable llama-server, does it have the
+/// weight-streaming patch, and which devices does it see.
+fn check_llama_cpp(r: &mut Report) {
     let bin = match resolve_llama_bin(
         None,
         std::env::var_os("CASCADIA_LLAMA_BIN"),
@@ -184,13 +185,13 @@ fn check_sycl_llama(r: &mut Report) {
         Err(e) => {
             // Optional engine: a missing binary is a note, not a failure.
             r.line(Level::Info, "llama-server", "not found");
-            r.note(&format!("{e} (needed only for `--engine sycl-llama`)"));
+            r.note(&format!("{e} (needed only for `--engine llama-cpp`)"));
             return;
         }
     };
     r.line(Level::Ok, "llama-server", &format!("{}", bin.display()));
 
-    match run_capturing(&bin, "--version", 10) {
+    match run_capturing(&bin, &["--version"], 10) {
         Ok(v) if v.contains("shared libraries") || v.contains("error while loading") => {
             r.line(Level::Warn, "llama-server --version", &v);
             r.note("oneAPI runtime missing: `source /opt/intel/oneapi/setvars.sh` before launching cascadia");
@@ -224,15 +225,78 @@ fn check_sycl_llama(r: &mut Report) {
         );
     }
 
-    match run_capturing(&bin, "--list-devices", 10) {
-        Ok(devs) if !devs.is_empty() => {
+    match llama_list_devices(&bin) {
+        Some(devs) if !devs.is_empty() => {
             r.line(Level::Ok, "llama-server devices", "");
-            for l in devs.lines().take(10) {
-                r.note(l);
+            for d in devs.iter().take(10) {
+                r.note(&format!(
+                    "{}: {} ({} MiB, {} MiB free)",
+                    d.name, d.description, d.total_mib, d.free_mib
+                ));
             }
         }
-        _ => {}
+        Some(_) => r.line(
+            Level::Info,
+            "llama-server devices",
+            "none: a CPU-only build",
+        ),
+        None => r.line(
+            Level::Info,
+            "llama-server devices",
+            "could not list (`--list-devices` unsupported or failed)",
+        ),
     }
+}
+
+/// The devices a llama-server build offers (`--list-devices`). `None` when
+/// the listing could not be read: the run failed, or the build predates the
+/// flag (no "Available devices" header), which is not the same as a
+/// CPU-only build listing nothing.
+pub(crate) fn llama_list_devices(bin: &std::path::Path) -> Option<Vec<LlamaDevice>> {
+    // CUDA/SYCL init on a cold driver can take several seconds
+    let out = run_capturing(bin, &["--list-devices"], 30).ok()?;
+    out.contains("Available devices")
+        .then(|| parse_list_devices(&out))
+}
+
+/// NVIDIA GPUs from `nvidia-smi`: on PATH (Linux, and System32 on current
+/// Windows drivers), else where older Windows drivers install it. Empty
+/// when there is no NVIDIA driver; never an error.
+pub(crate) fn probe_nvidia_gpus() -> Vec<NvidiaGpu> {
+    let mut candidates = vec![std::path::PathBuf::from("nvidia-smi")];
+    if cfg!(windows) {
+        candidates.push(r"C:\Program Files\NVIDIA Corporation\NVSMI\nvidia-smi.exe".into());
+    }
+    candidates
+        .iter()
+        .filter_map(|c| run_capturing(c, NVIDIA_SMI_ARGS, 10).ok())
+        .map(|out| parse_nvidia_smi(&out))
+        .find(|g| !g.is_empty())
+        .unwrap_or_default()
+}
+
+/// NVIDIA GPUs as cascadia names them (`CUDA.N`), for `--accelerator cuda`.
+fn check_nvidia(r: &mut Report) {
+    let gpus = probe_nvidia_gpus();
+    if gpus.is_empty() {
+        r.line(
+            Level::Info,
+            "NVIDIA GPUs",
+            "none (no nvidia-smi or no NVIDIA driver)",
+        );
+        return;
+    }
+    for g in gpus {
+        r.line(
+            Level::Ok,
+            &format!("CUDA.{}", g.index),
+            &format!(
+                "{} ({} MiB, {} MiB free), driver {}",
+                g.name, g.memory_total_mib, g.memory_free_mib, g.driver_version
+            ),
+        );
+    }
+    r.note("Serve GGUF on it with `--engine llama-cpp` and a CUDA build of llama-server.");
 }
 
 fn check_rust(r: &mut Report) {
@@ -427,8 +491,8 @@ fn check_ov_devices(r: &mut Report) -> Vec<(String, u64)> {
             "OpenVINO runtime",
             "this binary was built WITHOUT --features openvino (stub mode)",
         );
-        r.note("OpenVINO engines need --features openvino; `mock` and `sycl-llama` do not.");
-        r.note("For GGUF inference, build the patched SYCL child and check the sycl-llama section below. See INSTALL.md.");
+        r.note("OpenVINO engines need --features openvino; `mock` and `llama-cpp` do not.");
+        r.note("For GGUF inference, use a llama-server build for your GPU (CUDA, SYCL, Vulkan, ...) and check the llama-cpp section below. See INSTALL.md.");
         return gpu_totals;
     }
 
@@ -611,8 +675,11 @@ pub fn cmd_doctor(args: DoctorArgs) -> Result<()> {
     let gpu_totals = check_ov_devices(&mut r);
     check_gpu_budget(&mut r, &gpu_totals);
 
-    println!("\nsycl-llama:");
-    check_sycl_llama(&mut r);
+    println!("\nNVIDIA:");
+    check_nvidia(&mut r);
+
+    println!("\nllama-cpp:");
+    check_llama_cpp(&mut r);
 
     println!();
     match r.worst {
@@ -661,7 +728,7 @@ mod tests {
     fn run_capturing_drains_output_larger_than_the_pipe() {
         let (_dir, f) =
             script("#!/bin/sh\nhead -c 200000 /dev/zero | tr '\\0' 'x'\necho err >&2\n");
-        let out = run_capturing(sh(), &f, 10).expect("large output captured");
+        let out = run_capturing(sh(), &[&f], 10).expect("large output captured");
         assert_eq!(out.len(), 200000);
         assert!(out.chars().all(|c| c == 'x'));
     }
@@ -674,7 +741,7 @@ mod tests {
         // the background sleep inherits stdout; the foreground exits at once
         let (_dir, f) = script("#!/bin/sh\nsleep 60 &\necho done\n");
         let t0 = Instant::now();
-        let out = run_capturing(sh(), &f, 10).expect("capture returned");
+        let out = run_capturing(sh(), &[&f], 10).expect("capture returned");
         assert_eq!(out, "done");
         assert!(t0.elapsed() < Duration::from_secs(15));
     }
@@ -685,7 +752,7 @@ mod tests {
     fn run_capturing_kills_and_reaps_on_timeout() {
         let (_dir, f) = script("#!/bin/sh\nsleep 60\n");
         let t0 = Instant::now();
-        let err = run_capturing(sh(), &f, 1).unwrap_err();
+        let err = run_capturing(sh(), &[&f], 1).unwrap_err();
         assert!(err.contains("timed out"), "{err}");
         assert!(t0.elapsed() < Duration::from_secs(10));
         std::thread::sleep(Duration::from_millis(300));
