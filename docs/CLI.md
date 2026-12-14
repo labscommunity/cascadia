@@ -528,7 +528,7 @@ All flags exist on both `cascadia run` and `cascadia worker`.
 | `--llama-bin <PATH>` | auto | `CASCADIA_LLAMA_BIN` | Path to `llama-server`. Resolution: flag > env > `llama-server` on `PATH`. |
 | `--llama-ctx <N>` | `4096` | — | Context per request slot; the child gets `-c` = N × slots. |
 | `--llama-parallel <auto\|N>` | `auto` (`1` with `sycl-llama`) | — | Requests decoded at once (`--parallel` slots on the child). `auto` estimates up to 4 from free memory, all GGUF shards and attention KV. It keeps 1 with MTP, elastic streaming, CPU, multiple devices or unknown inputs. More than one slot requires a nonzero context. |
-| `--llama-ngl <N>` | `999` | — | GPU layers (`-ngl`); the default offloads every layer. Forced to 0 when `--device CPU` or `--accelerator cpu`. |
+| `--llama-ngl <N>` | `999` (`99` with `sycl-llama`) | — | GPU layers (`-ngl`). Forced to 0 on CPU. For a GPU accelerator on `worker`, pass `--device GPU` instead of the CPU default. |
 | `--accelerator <API>` | `auto` | — | GPU API of the `llama-server` build: `auto`, `cuda`, `vulkan`, `metal`, `sycl`, `hip`, `cpu`. `auto` reads `llama-server --list-devices` and takes the first of CUDA, HIP, SYCL, Metal, Vulkan; when the list cannot be read, an NVIDIA GPU (`nvidia-smi`) means CUDA, else SYCL. An explicit API the build does not list is an error. It decides what `--device GPU` / `GPU.N` map to (`CUDA0`, `SYCL1`, ...); `--device CUDA.N` also works. |
 | `--llama-args <ARGS>` | — | — | Extra raw args, one value per occurrence split on spaces, repeatable: `--llama-args "-ctk q8_0 -fa on"`. |
 | `--llama-load-timeout <SECS>` | auto | — | Per-attempt health and CUDA warm-up deadline: `60 + 8 per GiB` across all GGUF shards. |

@@ -169,16 +169,19 @@ pub fn parse_list_devices(out: &str) -> Vec<LlamaDevice> {
 /// The accelerator a cascadia `--device` value names on its own:
 /// `CUDA.0` -> CUDA, `SYCL1` -> SYCL, `CPU` -> CPU. `GPU`/`GPU.N` name none.
 fn accelerator_of_device(device: &str) -> Option<Accelerator> {
-    if device.eq_ignore_ascii_case("cpu") {
+    if device.eq_ignore_ascii_case("cpu") || device.eq_ignore_ascii_case("none") {
         return Some(Accelerator::Cpu);
     }
     let stem = device.split(['.', ',']).next().unwrap_or(device);
-    Accelerator::of_llama_device(stem)
+    Accelerator::of_llama_device(stem).or_else(|| {
+        stem.eq_ignore_ascii_case("metal")
+            .then_some(Accelerator::Metal)
+    })
 }
 
 /// Turn the requested accelerator into the one the child will use.
 ///
-/// - `--device CPU` always means CPU; a device that names an API
+/// - `--device CPU` requires `auto` or `cpu`; a device that names an API
 ///   (`CUDA.0`, `SYCL1`) decides `auto`.
 /// - `auto` takes the first API in [`AUTO_ORDER`] the build lists a device
 ///   for. A build that lists no device is CPU-only. When the listing could
@@ -193,6 +196,15 @@ pub fn resolve_accelerator(
     nvidia_present: bool,
 ) -> Result<Accelerator, String> {
     let from_device = accelerator_of_device(device);
+    if requested != Accelerator::Auto
+        && device
+            .split(',')
+            .any(|d| accelerator_of_device(d).is_some_and(|api| api != requested))
+    {
+        return Err(format!(
+            "--accelerator {requested} conflicts with --device {device}; use --device GPU for GPU acceleration"
+        ));
+    }
     if from_device == Some(Accelerator::Cpu) || requested == Accelerator::Cpu {
         return Ok(Accelerator::Cpu);
     }
@@ -210,7 +222,7 @@ pub fn resolve_accelerator(
                 Some(_) => AUTO_ORDER
                     .into_iter()
                     .find(|a| has(*a))
-                    .unwrap_or(Accelerator::Cpu),
+                    .ok_or("no supported GPU API in --list-devices; use --accelerator cpu for CPU inference")?,
                 None if nvidia_present => Accelerator::Cuda,
                 None => Accelerator::Sycl,
             });
@@ -640,6 +652,21 @@ Available devices:
         assert_eq!(
             resolve_accelerator(auto, "CPU", Some(&both), true),
             Ok(Accelerator::Cpu)
+        );
+    }
+
+    #[test]
+    fn explicit_accelerator_cannot_silently_run_on_another_backend() {
+        let both = [dev("CUDA0"), dev("Vulkan0")];
+        for device in ["CPU", "Vulkan0", "CUDA0,Vulkan0"] {
+            assert!(resolve_accelerator(Accelerator::Cuda, device, Some(&both), true).is_err());
+        }
+        assert!(
+            resolve_accelerator(Accelerator::Auto, "GPU", Some(&[dev("Other0")]), false).is_err()
+        );
+        assert_eq!(
+            resolve_accelerator(Accelerator::Auto, "Metal.0", None, false),
+            Ok(Accelerator::Metal)
         );
     }
 

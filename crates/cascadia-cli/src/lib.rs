@@ -290,9 +290,13 @@ pub struct WorkerArgs {
     #[arg(long)]
     pub max_seq: Option<usize>,
 
-    /// GPU layers for the spawned llama-server (-ngl). Default 999 = every
-    /// layer, whatever the model's depth. llama-cpp only.
-    #[arg(long, default_value_t = 999)]
+    /// GPU layers for the spawned llama-server (-ngl). The sycl-llama
+    /// alias keeps the historical default of 99.
+    #[arg(
+        long,
+        default_value_t = 999,
+        default_value_if("engine", "sycl-llama", "99")
+    )]
     pub llama_ngl: u32,
 
     /// GPU API of the llama-server build: auto, cuda, vulkan, metal, sycl,
@@ -1004,9 +1008,13 @@ pub struct RunArgs {
     #[arg(long)]
     pub max_seq: Option<usize>,
 
-    /// GPU layers for the spawned llama-server (-ngl). Default 999 = every
-    /// layer. llama-cpp only.
-    #[arg(long, default_value_t = 999)]
+    /// GPU layers for the spawned llama-server (-ngl). The sycl-llama
+    /// alias keeps the historical default of 99.
+    #[arg(
+        long,
+        default_value_t = 999,
+        default_value_if("engine", "sycl-llama", "99")
+    )]
     pub llama_ngl: u32,
 
     /// GPU API of the llama-server build: auto, cuda, vulkan, metal, sycl,
@@ -2557,7 +2565,15 @@ fn build_builder(args: &WorkerArgs, prefix_cache_bytes: usize) -> Result<Box<dyn
                 !nvidia.is_empty(),
             )
             .map_err(|e| anyhow!("{} ({})", e, bin.display()))?;
-            let (dev_args, ngl) = llama_device_args(&args.device, accelerator, args.llama_ngl);
+            let (mut dev_args, ngl) = llama_device_args(&args.device, accelerator, args.llama_ngl);
+            if let Some(devices) = listed
+                .as_deref()
+                .filter(|_| accelerator != Accelerator::Cpu)
+            {
+                dev_args[1] =
+                    cascadia_engine_llamacpp::listed_device(&dev_args[1], accelerator, devices)
+                        .map_err(anyhow::Error::msg)?;
+            }
             let first_dev = dev_args[1].as_str();
             let free_mib = listed
                 .iter()
@@ -2617,7 +2633,7 @@ fn build_builder(args: &WorkerArgs, prefix_cache_bytes: usize) -> Result<Box<dyn
             Ok(Box::new(LlamaCppBuilder::new(LlamaCppConfig {
                 llama_bin: bin,
                 model: args.model.clone().into(),
-                device: args.device.clone(),
+                device: dev_args[1].clone(),
                 accelerator,
                 ctx: args.llama_ctx,
                 parallel,
@@ -6167,6 +6183,7 @@ mod sycl_llama_flag_tests {
         let legacy = run_args(&["cascadia", "run", "m.gguf", "--engine", "sycl-llama"]);
         assert_eq!(legacy.engine, EngineKind::SyclLlama);
         assert_eq!(legacy.llama_parallel, Parallel::Slots(1));
+        assert_eq!(legacy.llama_ngl, 99);
         assert_eq!(engine_name(legacy.engine), "sycl-llama");
         for bad in [
             &["--accelerator", "opencl"][..],
