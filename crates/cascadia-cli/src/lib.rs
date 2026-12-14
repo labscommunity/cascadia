@@ -11,8 +11,9 @@ use std::sync::Arc;
 use anyhow::{anyhow, Context, Result};
 use cascadia_engine::Builder;
 use cascadia_engine_llamacpp::{
-    probe_stream_weights, resolve_llama_bin, validate_extra_args, ElasticVram, LlamaCppBuilder,
-    LlamaCppConfig, StreamWeightsSupport,
+    auto_parallel, gguf_kv_bytes_per_token, gguf_model_bytes, llama_device_args,
+    probe_stream_weights, resolve_accelerator, resolve_llama_bin, validate_extra_args, Accelerator,
+    ElasticVram, LlamaCppBuilder, LlamaCppConfig, Parallel, StreamWeightsSupport,
 };
 use cascadia_engine_mock::MockBuilder;
 use cascadia_engine_openvino::{
@@ -45,7 +46,9 @@ use run_placement::{cmd_run_placement, RunPlacementArgs};
 
 /// String form of an engine kind, used in NodeInfo.engines for discovery
 /// and in the dashboard's "Engines" pill list. Stable wire format —
-/// matches the strings `cascadia engines` already prints.
+/// matches the strings `cascadia engines` already prints. The llama.cpp
+/// engine keeps advertising `sycl-llama` (its CLI name is now `llama-cpp`)
+/// so nodes of mixed versions report the same engine.
 fn engine_name(kind: EngineKind) -> &'static str {
     match kind {
         EngineKind::Mock => "mock",
@@ -229,11 +232,14 @@ pub enum EngineKind {
     /// docs/architectures/qwen36-moe-support.md and qwen3.8.md).
     #[value(name = "qwen35", alias = "qwen36-moe")]
     Qwen36Moe,
-    /// External llama.cpp SYCL engine: spawns a llama-server child and
-    /// proxies its OpenAI API. Single-stage, batch=1. On this engine,
-    /// `--elastic` maps to GGML_STREAM_WEIGHTS=1 on the child — device-side
-    /// weight streaming (disk-tier O1), orthogonal to the host interposer.
-    #[value(name = "sycl-llama")]
+    /// External llama.cpp engine (`llama-cpp`; `sycl-llama` kept as an
+    /// alias): spawns a llama-server child of any GPU API (see
+    /// `--accelerator`) and proxies its OpenAI API. Single-stage; serves
+    /// `--llama-parallel` requests at once.
+    /// On this engine, `--elastic` maps to GGML_STREAM_WEIGHTS=1 on the
+    /// child — device-side weight streaming (disk-tier O1), orthogonal to
+    /// the host interposer.
+    #[value(name = "llama-cpp", alias = "sycl-llama")]
     SyclLlama,
 }
 
@@ -266,7 +272,7 @@ pub struct WorkerArgs {
     #[arg(long)]
     pub model: String,
 
-    /// Path to a llama-server binary — sycl-llama engine only. Optional:
+    /// Path to a llama-server binary — llama-cpp engine only. Optional:
     /// resolved as --llama-bin > $CASCADIA_LLAMA_BIN > `llama-server` on
     /// PATH. With `--elastic` the resolved build is probed for
     /// weight-streaming support (GGML_STREAM_WEIGHTS) and a stock build is
@@ -274,7 +280,7 @@ pub struct WorkerArgs {
     #[arg(long)]
     pub llama_bin: Option<String>,
 
-    /// Context size for the spawned llama-server (-c). sycl-llama only.
+    /// Context size for the spawned llama-server (-c). llama-cpp only.
     #[arg(long, default_value_t = 4096)]
     pub llama_ctx: u32,
 
@@ -284,18 +290,40 @@ pub struct WorkerArgs {
     #[arg(long)]
     pub max_seq: Option<usize>,
 
-    /// GPU layers for the spawned llama-server (-ngl). sycl-llama only.
-    #[arg(long, default_value_t = 99)]
+    /// GPU layers for the spawned llama-server (-ngl). The sycl-llama
+    /// alias keeps the historical default of 99.
+    #[arg(
+        long,
+        default_value_t = 999,
+        default_value_if("engine", "sycl-llama", "99")
+    )]
     pub llama_ngl: u32,
+
+    /// GPU API of the llama-server build: auto, cuda, vulkan, metal, sycl,
+    /// hip or cpu. `auto` asks the binary (`--list-devices`) and takes the
+    /// first of CUDA, HIP, SYCL, Metal, Vulkan it offers; an explicit API
+    /// the binary does not offer is an error. Decides what `--device GPU` /
+    /// `GPU.N` mean (`CUDA0`, `SYCL1`, ...); `--device CUDA.N` also works.
+    /// llama-cpp only.
+    #[arg(long, value_name = "API", default_value_t = Accelerator::Auto)]
+    pub accelerator: Accelerator,
+
+    /// Requests the llama-server decodes at once (`--parallel` slots), each
+    /// with the full `--llama-ctx`. `auto` fits up to 4 slots in the
+    /// device's free memory after the weights (all shards of a split GGUF);
+    /// 1 with `--llama-mtp`, `--elastic`, on CPU, or when free memory, the
+    /// model size or its KV size is unknown. The sycl-llama alias defaults to 1.
+    #[arg(long, value_name = "auto|N", default_value_t = Parallel::Auto, default_value_if("engine", "sycl-llama", "1"))]
+    pub llama_parallel: Parallel,
 
     /// Extra raw arguments appended to the llama-server command line,
     /// verbatim. One value per occurrence, split on spaces — quote args
     /// that contain spaces: `--llama-args "-ctk q8_0 -fa on"`. Repeatable.
-    /// sycl-llama only.
+    /// llama-cpp only.
     #[arg(long, allow_hyphen_values = true, value_delimiter = ' ')]
     pub llama_args: Vec<String>,
 
-    /// Experimental (sycl-llama): regex of layer tensors to keep in pinned
+    /// Experimental (llama-cpp): regex of layer tensors to keep in pinned
     /// host memory that the GPU reads in place, e.g. `blk\.(6[2-4])\..*`.
     /// Needs a llama-server built with patch 0003. Discrete cards: the
     /// overflow is read over the link each token instead of streamed; UMA
@@ -305,13 +333,13 @@ pub struct WorkerArgs {
 
     /// Per-attempt health deadline for the spawned llama-server, in
     /// seconds. Default: auto = 60 + 8 per GiB of model file (300 when the
-    /// file is unreadable). sycl-llama only.
+    /// file is unreadable). llama-cpp only.
     #[arg(long, value_name = "SECS")]
     pub llama_load_timeout: Option<u64>,
 
     /// Extra load attempts when llama-server exits or hangs during load
     /// (xe copy-engine resets intermittently hang the load path; the next
-    /// attempt nearly always succeeds). sycl-llama only.
+    /// attempt nearly always succeeds). llama-cpp only.
     #[arg(long, default_value_t = 1)]
     pub llama_load_retries: u32,
 
@@ -464,7 +492,7 @@ pub struct WorkerArgs {
     pub keep_serving_on_engine_failure: bool,
     /// Output-token limit for a request that sets none (`max_tokens` and
     /// `max_completion_tokens` absent or null). Default: one context window
-    /// (sycl-llama `--llama-ctx`; ov-genai on NPU `--npu-max-prompt-len` +
+    /// (llama-cpp `--llama-ctx`; ov-genai on NPU `--npu-max-prompt-len` +
     /// `--npu-min-response-len`; an ov-runtime NPU export's `static_context`;
     /// staged sparse-moe `--max-seq` or the family's own default; else
     /// `config.json`; else 4096). `256` restores the old cap.
@@ -475,7 +503,7 @@ pub struct WorkerArgs {
     /// model's `generation_config.json`, else 1.0. `0` restores the old
     /// greedy default (and keeps sparse-moe speculative decoding on).
     /// ov-runtime, ov-dist-spec, gemma4 and qwen35 decode greedily and read
-    /// no temperature or top_p. sycl-llama finds no `generation_config.json`
+    /// no temperature or top_p. llama-cpp finds no `generation_config.json`
     /// next to a GGUF file, so without this flag an unset temperature is left
     /// to llama-server's own default.
     #[arg(long, value_name = "T")]
@@ -543,7 +571,7 @@ pub struct WorkerArgs {
     /// the flag parses but reports inactive). The OV knobs cannot substitute:
     /// they cannot disable oneDNN's dirty repacked copies (D-004).
     ///
-    /// On `--engine sycl-llama` this instead maps to GGML_STREAM_WEIGHTS=1
+    /// On `--engine llama-cpp` this instead maps to GGML_STREAM_WEIGHTS=1
     /// on the spawned llama-server (device-side weight streaming — O1
     /// posture); the resolved binary (see --llama-bin) is probed for
     /// streaming support before spawn and a stock build is rejected.
@@ -563,24 +591,24 @@ pub struct WorkerArgs {
     #[arg(long, value_name = "MB", default_value_t = 8192)]
     pub elastic_pool_mb: u32,
 
-    /// Resident-weight VRAM budget for `--elastic` on sycl-llama, in GiB:
+    /// Resident-weight VRAM budget for `--elastic` on llama-cpp, in GiB:
     /// `auto` keeps whatever fits resident on the GPU, `0` streams every
     /// layer (maximum packing). Passed to the child as
-    /// GGML_STREAM_VRAM_MB. sycl-llama only; ignored without `--elastic`.
+    /// GGML_STREAM_VRAM_MB. llama-cpp only; ignored without `--elastic`.
     #[arg(long, value_name = "auto|GiB", default_value_t = ElasticVram::Auto)]
     pub elastic_vram: ElasticVram,
 
-    /// Expected co-tenant count for `--elastic` on sycl-llama: caps the
+    /// Expected co-tenant count for `--elastic` on llama-cpp: caps the
     /// child's automatic resident-weight budget at a 1/N share of the card
     /// (GGML_STREAM_VRAM_SHARE), so N co-loaded instances get an equal
     /// share instead of first-come-takes-all. Only applies to
     /// `--elastic-vram auto`; explicit budgets and
-    /// GGML_STREAM_RESIDENT_LAYERS win. sycl-llama only; ignored without
+    /// GGML_STREAM_RESIDENT_LAYERS win. llama-cpp only; ignored without
     /// `--elastic`.
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
     pub elastic_share: Option<u32>,
 
-    /// sycl-llama: speculative decoding with the model's own MTP (nextn)
+    /// llama-cpp: speculative decoding with the model's own MTP (nextn)
     /// head (`--spec-type draft-mtp`). The target verifies every drafted
     /// token; needs a GGUF with nextn layers (e.g. Qwen3.8-27B). Biggest
     /// gain when `--elastic` streams weights: one pass yields several tokens.
@@ -914,7 +942,7 @@ pub struct RunArgs {
     pub default_max_tokens: Option<u32>,
 
     /// Temperature for a request that sets none (0..=2). Default: the model's
-    /// `generation_config.json`, else 1.0; sycl-llama leaves it to
+    /// `generation_config.json`, else 1.0; llama-cpp leaves it to
     /// llama-server, and ov-runtime, ov-dist-spec, gemma4 and qwen35 decode
     /// greedily. See `cascadia worker --help`.
     #[arg(long, value_name = "T")]
@@ -933,44 +961,44 @@ pub struct RunArgs {
     /// mappings so RAM stays kernel-reclaimable (ramlab exp 198). See
     /// `cascadia worker --help` for `--elastic-min-mb` / `--elastic-pool-mb`
     /// tuning; `run` uses the measured defaults (1 MB threshold, pool on).
-    /// On `--engine sycl-llama` this maps to GGML_STREAM_WEIGHTS=1 on the
+    /// On `--engine llama-cpp` this maps to GGML_STREAM_WEIGHTS=1 on the
     /// spawned llama-server (device-side weight streaming — O1 posture);
     /// the resolved llama-server build is probed for streaming support
     /// first (see --llama-bin).
     #[arg(long)]
     pub elastic: bool,
 
-    /// Resident-weight VRAM budget for `--elastic` on sycl-llama, in GiB:
+    /// Resident-weight VRAM budget for `--elastic` on llama-cpp, in GiB:
     /// `auto` keeps whatever fits resident on the GPU, `0` streams every
     /// layer (maximum packing). Passed to the child as
-    /// GGML_STREAM_VRAM_MB. sycl-llama only; ignored without `--elastic`.
+    /// GGML_STREAM_VRAM_MB. llama-cpp only; ignored without `--elastic`.
     #[arg(long, value_name = "auto|GiB", default_value_t = ElasticVram::Auto)]
     pub elastic_vram: ElasticVram,
 
-    /// Expected co-tenant count for `--elastic` on sycl-llama: caps the
+    /// Expected co-tenant count for `--elastic` on llama-cpp: caps the
     /// child's automatic resident-weight budget at a 1/N share of the card
     /// (GGML_STREAM_VRAM_SHARE), so N co-loaded instances get an equal
     /// share instead of first-come-takes-all. Only applies to
     /// `--elastic-vram auto`; explicit budgets and
-    /// GGML_STREAM_RESIDENT_LAYERS win. sycl-llama only; ignored without
+    /// GGML_STREAM_RESIDENT_LAYERS win. llama-cpp only; ignored without
     /// `--elastic`.
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
     pub elastic_share: Option<u32>,
 
-    /// sycl-llama: speculative decoding with the model's own MTP (nextn)
+    /// llama-cpp: speculative decoding with the model's own MTP (nextn)
     /// head (`--spec-type draft-mtp`). The target verifies every drafted
     /// token; needs a GGUF with nextn layers (e.g. Qwen3.8-27B). Biggest
     /// gain when `--elastic` streams weights: one pass yields several tokens.
     #[arg(long)]
     pub llama_mtp: bool,
 
-    /// Path to a llama-server binary — sycl-llama engine only. Optional:
+    /// Path to a llama-server binary — llama-cpp engine only. Optional:
     /// resolved as --llama-bin > $CASCADIA_LLAMA_BIN > `llama-server` on
     /// PATH. See `cascadia worker --help`.
     #[arg(long)]
     pub llama_bin: Option<String>,
 
-    /// Context size for the spawned llama-server (-c). sycl-llama only.
+    /// Context size for the spawned llama-server (-c). llama-cpp only.
     #[arg(long, default_value_t = 4096)]
     pub llama_ctx: u32,
 
@@ -980,28 +1008,43 @@ pub struct RunArgs {
     #[arg(long)]
     pub max_seq: Option<usize>,
 
-    /// GPU layers for the spawned llama-server (-ngl). sycl-llama only.
-    #[arg(long, default_value_t = 99)]
+    /// GPU layers for the spawned llama-server (-ngl). The sycl-llama
+    /// alias keeps the historical default of 99.
+    #[arg(
+        long,
+        default_value_t = 999,
+        default_value_if("engine", "sycl-llama", "99")
+    )]
     pub llama_ngl: u32,
+
+    /// GPU API of the llama-server build: auto, cuda, vulkan, metal, sycl,
+    /// hip or cpu. See `cascadia worker --help`. llama-cpp only.
+    #[arg(long, value_name = "API", default_value_t = Accelerator::Auto)]
+    pub accelerator: Accelerator,
+
+    /// Requests decoded at once (`auto` or a slot count; sycl-llama defaults to 1). See
+    /// `cascadia worker --help`. llama-cpp only.
+    #[arg(long, value_name = "auto|N", default_value_t = Parallel::Auto, default_value_if("engine", "sycl-llama", "1"))]
+    pub llama_parallel: Parallel,
 
     /// Extra raw arguments for the spawned llama-server. One value per
     /// occurrence, split on spaces: `--llama-args "-ctk q8_0 -fa on"`.
-    /// Repeatable. sycl-llama only.
+    /// Repeatable. llama-cpp only.
     #[arg(long, allow_hyphen_values = true, value_delimiter = ' ')]
     pub llama_args: Vec<String>,
 
-    /// Experimental (sycl-llama): regex of layer tensors kept in pinned host
+    /// Experimental (llama-cpp): regex of layer tensors kept in pinned host
     /// memory the GPU reads in place (needs patch 0003; see --llama-args).
     #[arg(long, value_name = "REGEX")]
     pub llama_host_layers: Option<String>,
 
     /// Per-attempt llama-server health deadline (seconds). Default: auto =
-    /// 60 + 8 per GiB of model file. sycl-llama only.
+    /// 60 + 8 per GiB of model file. llama-cpp only.
     #[arg(long, value_name = "SECS")]
     pub llama_load_timeout: Option<u64>,
 
     /// Extra load attempts when llama-server exits or hangs during load.
-    /// sycl-llama only.
+    /// llama-cpp only.
     #[arg(long, default_value_t = 1)]
     pub llama_load_retries: u32,
 }
@@ -1108,7 +1151,9 @@ impl WorkerArgs {
             llama_bin: None,
             llama_ctx: 4096,
             max_seq: None,
-            llama_ngl: 99,
+            llama_ngl: 999,
+            accelerator: Accelerator::Auto,
+            llama_parallel: Parallel::Auto,
             llama_args: Vec::new(),
             llama_host_layers: None,
             llama_load_timeout: None,
@@ -1390,6 +1435,8 @@ fn worker_from_run(args: RunArgs) -> WorkerArgs {
     worker.llama_ctx = args.llama_ctx;
     worker.max_seq = args.max_seq;
     worker.llama_ngl = args.llama_ngl;
+    worker.accelerator = args.accelerator;
+    worker.llama_parallel = args.llama_parallel;
     worker.llama_args = args.llama_args;
     worker.llama_host_layers = args.llama_host_layers;
     worker.llama_load_timeout = args.llama_load_timeout;
@@ -1425,7 +1472,7 @@ fn cmd_engines() -> Result<()> {
     println!("  ov-dist-spec   multi-stage spec decode (mask-based KV rewind); v5 shards");
     println!("  gemma4         Gemma 4 multi-stage (per-layer-type attn, KV-sharing, PLI, sliding window); gemma4_cached_v1.x shards");
     println!("  sparse-moe     sparse mixture-of-experts on CPU: Kimi K2.6 (AVX-512 int4 GEMM), MiniMax-M2 (OV-IR shells), GLM-5 / DeepSeek-V4 / Inkling / Qwen4-MoE (Rust shells + int4 mmap experts, N-rank pipeline)");
-    println!("  sycl-llama     external llama.cpp SYCL server (GGUF, spawned subprocess); bin via --llama-bin / CASCADIA_LLAMA_BIN / PATH; --elastic = GGML_STREAM_WEIGHTS device-side streaming (needs a streaming build, scripts/build-llama-stream.sh)");
+    println!("  llama-cpp      external llama.cpp server (GGUF, spawned subprocess; CUDA/HIP/SYCL/Metal/Vulkan/CPU via --accelerator; alias and discovery name sycl-llama); bin via --llama-bin / CASCADIA_LLAMA_BIN / PATH; --elastic = GGML_STREAM_WEIGHTS device-side streaming (needs a streaming build, scripts/build-llama-stream.sh)");
     println!("  qwen35         Qwen3.5-family staged chain (GatedDeltaNet; 3.5/3.6 MoE or 3.8 dense); qwen3_5* IR-surgery shards (alias: qwen36-moe)");
     Ok(())
 }
@@ -2506,11 +2553,90 @@ fn build_builder(args: &WorkerArgs, prefix_cache_bytes: usize) -> Result<Box<dyn
                 .cloned()
                 .collect();
             validate_extra_args(&extra_args, args.llama_mtp).map_err(|e| anyhow!("{e}"))?;
+            // What the binary and the host offer decide the GPU API that
+            // `--device GPU` / `GPU.N` map to and, for `--llama-parallel
+            // auto`, how many requests fit at once.
+            let listed = doctor::llama_list_devices(&bin);
+            let nvidia = doctor::probe_nvidia_gpus();
+            let accelerator = resolve_accelerator(
+                args.accelerator,
+                &args.device,
+                listed.as_deref(),
+                !nvidia.is_empty(),
+            )
+            .map_err(|e| anyhow!("{} ({})", e, bin.display()))?;
+            let (mut dev_args, ngl) = llama_device_args(&args.device, accelerator, args.llama_ngl);
+            if let Some(devices) = listed
+                .as_deref()
+                .filter(|_| accelerator != Accelerator::Cpu)
+            {
+                dev_args[1] =
+                    cascadia_engine_llamacpp::listed_device(&dev_args[1], accelerator, devices)
+                        .map_err(anyhow::Error::msg)?;
+            }
+            let first_dev = dev_args[1].as_str();
+            let free_mib = listed
+                .iter()
+                .flatten()
+                .find(|d| d.name == first_dev)
+                .map(|d| d.free_mib)
+                .or_else(|| {
+                    // Driver indices need not match CUDA ordinals on a
+                    // multi-GPU host or when visibility is restricted.
+                    match nvidia.as_slice() {
+                        [gpu] if first_dev == "CUDA0" && gpu.index == 0 => {
+                            Some(gpu.memory_free_mib)
+                        }
+                        _ => None,
+                    }
+                });
+            let parallel = match args.llama_parallel {
+                Parallel::Slots(n) => n,
+                // MTP draft state per slot, streamed weights, and the CPU
+                // all keep the historical single slot unless asked
+                Parallel::Auto
+                    if args.llama_mtp || args.elastic || ngl == 0 || free_mib.is_none() =>
+                {
+                    1
+                }
+                Parallel::Auto => {
+                    let model = std::path::Path::new(&args.model);
+                    auto_parallel(
+                        free_mib,
+                        gguf_model_bytes(model),
+                        gguf_kv_bytes_per_token(model),
+                        args.llama_ctx,
+                    )
+                }
+            };
+            if args.llama_ctx == 0 && parallel > 1 {
+                return Err(anyhow!(
+                    "--llama-parallel > 1 requires a nonzero --llama-ctx per slot"
+                ));
+            }
+            if u64::from(args.llama_ctx) * u64::from(parallel) > i32::MAX as u64 {
+                return Err(anyhow!(
+                    "--llama-ctx times --llama-parallel exceeds llama-server's context limit"
+                ));
+            }
+            info!(
+                %accelerator,
+                device = %dev_args[1],
+                ngl,
+                listed = ?listed.as_ref().map(|l| l.iter().map(|d| d.name.as_str()).collect::<Vec<_>>()),
+                nvidia_gpus = nvidia.len(),
+                free_mib = ?free_mib,
+                parallel,
+                ctx_per_slot = args.llama_ctx,
+                "llama-cpp: device and slots resolved"
+            );
             Ok(Box::new(LlamaCppBuilder::new(LlamaCppConfig {
                 llama_bin: bin,
                 model: args.model.clone().into(),
-                device: args.device.clone(),
+                device: dev_args[1].clone(),
+                accelerator,
                 ctx: args.llama_ctx,
+                parallel,
                 ngl: args.llama_ngl,
                 elastic: args.elastic,
                 elastic_vram: args.elastic_vram,
@@ -6014,6 +6140,58 @@ mod sycl_llama_flag_tests {
         match cli.cmd {
             Command::Worker(args) => args,
             _ => panic!("expected worker subcommand"),
+        }
+    }
+
+    #[test]
+    fn llama_cpp_engine_and_accelerator_parse_on_run_and_worker() {
+        let r = run_args(&[
+            "cascadia",
+            "run",
+            "m.gguf",
+            "--engine",
+            "llama-cpp",
+            "--accelerator",
+            "cuda",
+            "--llama-parallel",
+            "4",
+            "--device",
+            "CUDA.0",
+        ]);
+        assert_eq!(r.engine, EngineKind::SyclLlama);
+        assert_eq!(r.accelerator, Accelerator::Cuda);
+        assert_eq!(r.llama_parallel, Parallel::Slots(4));
+        assert_eq!(r.llama_ngl, 999);
+        // defaults: auto API, every layer offloaded
+        let w = worker_args(&[
+            "cascadia",
+            "worker",
+            "--rank",
+            "0",
+            "--total",
+            "1",
+            "--model",
+            "m.gguf",
+            "--engine",
+            "llama-cpp",
+        ]);
+        assert_eq!(w.accelerator, Accelerator::Auto);
+        assert_eq!(w.llama_parallel, Parallel::Auto);
+        assert_eq!(w.llama_ngl, 999);
+        // the historical name still selects the same engine, and discovery
+        // keeps advertising it under that name
+        let legacy = run_args(&["cascadia", "run", "m.gguf", "--engine", "sycl-llama"]);
+        assert_eq!(legacy.engine, EngineKind::SyclLlama);
+        assert_eq!(legacy.llama_parallel, Parallel::Slots(1));
+        assert_eq!(legacy.llama_ngl, 99);
+        assert_eq!(engine_name(legacy.engine), "sycl-llama");
+        for bad in [
+            &["--accelerator", "opencl"][..],
+            &["--llama-parallel", "0"][..],
+        ] {
+            let mut argv = vec!["cascadia", "run", "m.gguf", "--engine", "llama-cpp"];
+            argv.extend_from_slice(bad);
+            assert!(Cli::try_parse_from(argv).is_err(), "{bad:?}");
         }
     }
 

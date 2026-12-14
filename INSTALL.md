@@ -9,7 +9,7 @@ Choose an installation path for your engine:
 | Build real inference yourself | **OpenVINO mode** build | Rust + C++ toolchain + OpenVINO GenAI SDK + (Linux) GPU runtime |
 | Run GGUF models on Intel GPUs | **SYCL llama.cpp build** (below) | Rust + Intel oneAPI + patched `llama-server` + Intel GPU driver |
 
-After any install, run **`cascadia doctor`**. Its OpenVINO and sycl-llama sections check their separate runtime prerequisites.
+After any install, run **`cascadia doctor`**. Its OpenVINO and llama-cpp sections check their separate runtime prerequisites.
 
 ---
 

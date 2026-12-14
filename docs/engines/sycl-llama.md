@@ -1,10 +1,13 @@
-# sycl-llama — external llama.cpp SYCL engine
+# llama-cpp (sycl-llama) — external llama.cpp engine
 
-`sycl-llama` runs GGUF models on Intel GPUs through llama.cpp: instead of
-loading weights in-process, cascadia spawns a `llama-server` child on a
-loopback port and proxies its OpenAI SSE endpoints through the normal engine
-contract. It is single-stage and batch=1 — a way to put GGUF/SYCL models
-behind the same `/v1/*` API as every other engine.
+`llama-cpp` (alias `sycl-llama`, the name discovery still advertises) runs
+GGUF models through llama.cpp on any GPU API the `llama-server` build drives:
+SYCL on Intel GPUs, CUDA on NVIDIA, HIP, Metal or Vulkan (`--accelerator`,
+default `auto`). Instead of loading weights in-process, cascadia spawns a
+`llama-server` child on a loopback port and proxies its OpenAI SSE endpoints
+through the normal engine contract. It is single-stage and serves up to
+`--llama-parallel` requests at once, one llama-server slot each — a way to
+put GGUF models behind the same `/v1/*` API as every other engine.
 
 ## When to use `--elastic`
 
@@ -141,18 +144,20 @@ one-GPU box.
 
 | Flag / env | Default | Meaning |
 |---|---|---|
-| `--engine sycl-llama` | — | Select this engine. |
+| `--engine llama-cpp` | — | Select this engine (`sycl-llama` still works). |
+| `--accelerator` | `auto` | GPU API of the build: `auto`, `cuda`, `vulkan`, `metal`, `sycl`, `hip`, `cpu`. `auto` reads `llama-server --list-devices` and takes the first of CUDA, HIP, SYCL, Metal, Vulkan; a build that lists no device is CPU-only; when the list cannot be read, an NVIDIA GPU (`nvidia-smi`) means CUDA, else SYCL. An explicit API the build does not list fails at startup. |
 | `--elastic` | off | `GGML_STREAM_WEIGHTS=1` on the child. Before spawn, the resolved binary (and `libggml-base*` next to it) is probed for the `GGML_STREAM_WEIGHTS` marker — a stock build fails fast with an error instead of silently running resident. The host `--elastic` interposer is NOT activated for this engine and is scrubbed from the child's environment (see below). With the default `--elastic-vram auto`, a model that fits runs at stock speed (streaming turns itself off). |
 | `--elastic-vram` | `auto` | Resident-weight VRAM budget in GiB for `--elastic`, passed as `GGML_STREAM_VRAM_MB`. `auto` = free device memory − non-streamed weights − 2× largest layer − `GGML_STREAM_RESERVE_MB`; `0` = stream every layer (maximum packing). If the whole model fits, that model streams nothing; fused ops and SYCL graphs come back on once no loaded model streams. The decision is per load: a draft model (`--llama-args "-md draft.gguf"`) that fits does not change the main model's budget, and the reverse. |
 | `--elastic-share` | — | Expected co-tenant count, forwarded as `GGML_STREAM_VRAM_SHARE` when `--elastic` is on and `--elastic-vram` is `auto`. The child then caps its automatic resident-weight budget at `min(free − overhead, (total − overhead) / N)` so N instances loaded in sequence each target a 1/N share of the card. Warns when combined with an explicit `--elastic-vram` or set without `--elastic`; `GGML_STREAM_RESIDENT_LAYERS` still wins. This is a load-time weight cap only — it does not rebalance KV cache, expert caches, or running instances. |
 | `--llama-mtp` | off | Speculative decoding with the model's own MTP (nextn) head: `--spec-type draft-mtp` on the child. The draft runs against the already loaded weights (no second model). Needs a GGUF with nextn layers; a model without them fails at load. See "Faster decode and prefill". |
-| `--device` | `GPU` (run) / `CPU` (worker) | Device mapping: `GPU` → `SYCL0`, `GPU.N` → `SYCLN`, `CPU` → `--device none` + `-ngl 0`; anything else (`SYCL1`, `Vulkan0`, `SYCL0,SYCL1`) is passed verbatim. |
+| `--device` | `GPU` (run) / `CPU` (worker) | Device mapping for the resolved accelerator: `GPU` → `<API>0`, `GPU.N` and `<API>.N` → `<API>N` (`CUDA.1` → `CUDA1`; prefixes `CUDA`, `ROCm`, `SYCL`, `MTL`, `Vulkan`), `CPU` → `--device none` + `-ngl 0`; anything else (`SYCL1`, `Vulkan0`, `CUDA0,CUDA1`) is passed verbatim. |
 | `--llama-bin` | auto | `llama-server` path. Resolution: flag > `CASCADIA_LLAMA_BIN` > `llama-server` (`llama-server.exe`) on `PATH`. |
 | `CASCADIA_LLAMA_BIN` | — | Env fallback for `--llama-bin`. |
-| `--llama-ctx` | `4096` | Context size (`-c`). |
-| `--llama-ngl` | `99` | GPU layers (`-ngl`); forced to 0 on `--device CPU`. |
-| `--llama-args` | — | Raw args appended verbatim; one value per occurrence, split on spaces, repeatable: `--llama-args "-ctk q8_0 -fa on"`. Reserved flags the engine owns are rejected at startup — `-m`/`--model`/`-mu`/`--model-url`/`-hf`/`-hfr`/`--hf-repo` (use the positional MODEL), `--host`/`--port` (engine picks loopback), `--device`/`-dev` (use `--device`), `-ngl`/`--gpu-layers`/`--n-gpu-layers` (use `--llama-ngl`), `-c`/`--ctx-size` (use `--llama-ctx`). llama-server's parser is last-wins, so without the check a stray `--port` or `-m` would silently shadow the engine's own. |
-| `--llama-load-timeout` | auto | Per-attempt `/health` deadline in seconds. Auto = 60 + 8 per GiB of model file. |
+| `--llama-ctx` | `4096` | Context per request slot. The child gets `-c` = `--llama-ctx` × slots, which llama-server splits evenly, so every request keeps the full window. |
+| `--llama-parallel` | `auto` (`1` with `sycl-llama`) | Concurrent requests (1–256). Extra requests queue. Cancel closes only that connection. `auto` estimates up to 4 slots from free memory minus all GGUF shards and a 1 GiB reserve, with f16 attention KV per slot. It keeps 1 for MTP, elastic streaming, CPU, multiple devices or unknown inputs. More than one slot requires a nonzero context. |
+| `--llama-ngl` | `999` (`99` with `sycl-llama`) | GPU layers (`-ngl`); forced to 0 on CPU. A GPU accelerator conflicts with `--device CPU`, the `worker` default. Pass `--device GPU` on GPU workers. |
+| `--llama-args` | — | Raw args appended verbatim; one value per occurrence, split on spaces, repeatable: `--llama-args "-ctk q8_0 -fa on"`. Reserved flags the engine owns are rejected at startup — `-m`/`--model`/`-mu`/`--model-url`/`-hf`/`-hfr`/`--hf-repo` (use the positional MODEL), `--host`/`--port` (engine picks loopback), `--device`/`-dev` (use `--device`), `-ngl`/`--gpu-layers`/`--n-gpu-layers` (use `--llama-ngl`), `-c`/`--ctx-size` (use `--llama-ctx`), `-np`/`--parallel` (use `--llama-parallel`). llama-server's parser is last-wins, so without the check a stray `--port` or `-m` would silently shadow the engine's own. |
+| `--llama-load-timeout` | auto | Per-attempt deadline in seconds for `/health` and warm-up. Auto = 60 + 8 per GiB across all shards. CUDA offload with at least 1024 tokens per slot sends one ~200-token prompt to move first-use graph capture to load time. |
 | `--llama-load-retries` | `1` | Extra spawn attempts when the child exits or never becomes healthy; each retry uses a fresh port after a 3 s pause. |
 | `GGML_STREAM_MIN_KB` | `256` | (child env, patched build) minimum layer-tensor size that is streamed rather than uploaded. |
 | `GGML_STREAM_VRAM_MB` | set by `--elastic-vram` | (child env) resident-weight budget in MiB, or `auto`. |
@@ -288,10 +293,10 @@ runs within 2.5% of the median). Chart: [fig17](../perf/sycl-elastic/fig17_mtp.p
   between the 3 runs of the same arm in 5 of 8 arms (plain and MTP), so
   run-to-run noise and batched verification are both candidates.
 - MTP also costs VRAM: the draft context's KV and compute buffers add
-  0.5-1.1 GiB on top of the budget, so leave that headroom. The engine
-  starts llama-server with `--parallel 1` (it serves one task at a time);
-  llama-server's own default opens 4 slots, which cost an extra 2.0 GiB
-  with `--llama-mtp` (resident 17.9 → 15.9 GiB) and 0.4 GiB without.
+  0.5-1.1 GiB on top of the budget, so leave that headroom. With
+  `--llama-mtp`, `--llama-parallel auto` keeps one slot: 4 slots cost an
+  extra 2.0 GiB with `--llama-mtp` (resident 17.9 → 15.9 GiB) and 0.4 GiB
+  without.
 - **GPU and CPU through `cascadia run`**
   ([fig19](../perf/sycl-elastic/fig19_mtp_cpu_gpu.png); client-side t/s,
   which includes prefill; median of 3 runs):
@@ -333,8 +338,10 @@ runs within 2.5% of the median). Chart: [fig17](../perf/sycl-elastic/fig17_mtp.p
 
 ## Limitations
 
-- Single-stage only (`--total 1`), one request at a time (batch=1).
-- SYCL backend only; the streaming patch is a SYCL backend feature.
+- Single-stage only (`--total 1`); at most `--llama-parallel` requests
+  decode at once.
+- Only SYCL supports the weight-streaming patch. Resident inference can use other backends.
+- Slot sizing estimates attention KV, not recurrent state, draft models, or other GPU users that start later. Pin `--llama-parallel 1` on tight budgets.
 - Fused ops and SYCL graphs are disabled while any loaded model streams
   (correctness requirement of streaming); a process whose models all fit
   keeps them.
@@ -390,11 +397,12 @@ from the child's fragments) at the end; they include a final usage event when
 
 ## Doctor
 
-`cascadia doctor` has a `sycl-llama` section: it resolves the binary (a
+`cascadia doctor` has a `llama-cpp` section: it resolves the binary (a
 miss is informational, with the build-script hint), runs `--version` with
 a 10 s timeout (a `shared libraries` failure points at the missing
 oneAPI runtime), reports the weight-streaming preflight result, and lists
-`--list-devices` output.
+the `--list-devices` devices with their total and free memory. An `NVIDIA`
+section lists the GPUs `nvidia-smi` reports, as `CUDA.N`.
 
 ## Troubleshooting
 

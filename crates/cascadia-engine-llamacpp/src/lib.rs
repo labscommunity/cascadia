@@ -1,13 +1,15 @@
 //! External llama.cpp engine — subprocess-backed.
 //!
 //! Cascadia's other engines load weights in-process. This one spawns a
-//! `llama-server` child (GGUF, SYCL backend) and proxies its OpenAI API
-//! through the [`Engine`] contract:
+//! `llama-server` child (GGUF; CUDA, HIP, SYCL, Metal, Vulkan or CPU build,
+//! see [`Accelerator`]) and proxies its OpenAI API through the [`Engine`]
+//! contract:
 //!
 //! - `Builder::load`   -> spawn child, poll `/health` until ready
 //! - `Engine::submit`  -> queue the task
-//! - `Engine::step`    -> drive one SSE completion stream, emit Chunks
-//! - `Engine::cancel`  -> mark the active task dead; `close` kills the child
+//! - `Engine::step`    -> keep up to `--parallel` SSE streams in flight,
+//!   emit their Chunks
+//! - `Engine::cancel`  -> close that request's stream; `close` kills the child
 //!
 //! Elastic posture (paper contract, obligations O1-O4):
 //! `--elastic` on this engine maps to `GGML_STREAM_WEIGHTS=1` on the child —
@@ -21,14 +23,14 @@
 //! decode scales as ~8.1 GB/s / model_GB; KV is still reserved (O2 open);
 //! fused ops and SYCL graphs are disabled while streaming; single-device.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -39,6 +41,13 @@ use cascadia_types::{
     TaskId,
 };
 use futures::stream;
+
+mod accel;
+pub use accel::{
+    auto_parallel, gguf_kv_bytes_per_token, gguf_model_bytes, parse_list_devices, parse_nvidia_smi,
+    resolve_accelerator, Accelerator, LlamaDevice, NvidiaGpu, Parallel, AUTO_PARALLEL_MAX,
+    NVIDIA_SMI_ARGS,
+};
 
 /// VRAM budget for `--elastic` partial weight streaming, mapped to the
 /// child's `GGML_STREAM_VRAM_MB` env: `auto` = keep whatever fits resident,
@@ -85,11 +94,20 @@ pub struct LlamaCppConfig {
     pub llama_bin: PathBuf,
     /// GGUF model file.
     pub model: PathBuf,
-    /// SYCL device name passed to `--device` (e.g. "SYCL0", "SYCL1").
+    /// Cascadia device: `GPU`, `GPU.N`, `CUDA.N`, `CPU`, or a raw
+    /// llama.cpp device name (`SYCL1`, `Vulkan0`); see [`llama_device_args`].
     pub device: String,
-    /// Context size (-c).
+    /// The GPU API the child drives, already resolved (never `Auto`): it
+    /// decides what `GPU`/`GPU.N` map to.
+    pub accelerator: Accelerator,
+    /// Context per request slot. The child gets `ctx * parallel` (`-c`),
+    /// which llama-server splits evenly across its slots.
     pub ctx: u32,
-    /// GPU layers (-ngl). Default 99 = full offload.
+    /// Request slots on the child (`--parallel`): how many requests decode
+    /// at once. The engine keeps at most this many in flight and queues
+    /// the rest. Resolved, at least 1.
+    pub parallel: u32,
+    /// GPU layers (-ngl). Default 999 = full offload.
     pub ngl: u32,
     /// Elastic posture: GGML_STREAM_WEIGHTS=1 on the child.
     pub elastic: bool,
@@ -481,24 +499,65 @@ pub fn llama_spec_args(mtp: bool) -> Vec<String> {
 }
 
 /// Map a cascadia `--device` value to llama.cpp `--device` args + the ngl
-/// actually in force. `GPU` -> `SYCL0`, `GPU.N` -> `SYCLN`, `CPU` (any case)
-/// -> `--device none` with ngl forced to 0; anything else (SYCL1, Vulkan0,
-/// `SYCL0,SYCL1`, ...) passes verbatim.
-pub fn llama_device_args(device: &str, ngl: u32) -> (Vec<String>, u32) {
+/// actually in force, for the resolved `accel`. `GPU` -> `<API>0`, `GPU.N`
+/// and `<API>.N` (`CUDA.1`, `SYCL.0`) -> `<API>N` where `<API>` is the
+/// accelerator's llama.cpp prefix (`CUDA`, `SYCL`, `Vulkan`, `MTL`,
+/// `ROCm`). `CPU` (any case) or a CPU accelerator -> `--device none` with
+/// ngl forced to 0; anything else (`SYCL1`, `Vulkan0`, `CUDA0,CUDA1`, ...)
+/// passes verbatim.
+pub fn llama_device_args(device: &str, accel: Accelerator, ngl: u32) -> (Vec<String>, u32) {
+    let Some(prefix) = accel.llama_prefix() else {
+        return (vec!["--device".into(), "none".into()], 0);
+    };
     if device.eq_ignore_ascii_case("cpu") {
         return (vec!["--device".into(), "none".into()], 0);
     }
-    let mapped = if device == "GPU" {
-        Some("SYCL0".to_string())
-    } else if let Some(idx) = device.strip_prefix("GPU.") {
-        idx.parse::<u32>().ok().map(|n| format!("SYCL{n}"))
-    } else {
-        None
+    // `<label>` -> 0, `<label>.N` -> N, case-insensitive
+    let index = |label: &str| -> Option<u32> {
+        let head = device.get(..label.len())?;
+        if !head.eq_ignore_ascii_case(label) {
+            return None;
+        }
+        match &device[label.len()..] {
+            "" => Some(0),
+            rest => rest.strip_prefix('.')?.parse().ok(),
+        }
     };
+    let mapped = index("GPU")
+        .or_else(|| index(prefix))
+        .or_else(|| match accel {
+            Accelerator::Hip => index("HIP"),
+            Accelerator::Metal => index("Metal"),
+            _ => None,
+        })
+        .map(|n| format!("{prefix}{n}"));
     (
         vec!["--device".into(), mapped.unwrap_or_else(|| device.into())],
         ngl,
     )
+}
+
+/// Resolve the actual child spelling before using the device for placement.
+pub fn listed_device(
+    device: &str,
+    accel: Accelerator,
+    listed: &[LlamaDevice],
+) -> Result<String, String> {
+    let mut names = Vec::new();
+    for name in device.split(',') {
+        let found = listed
+            .iter()
+            .find(|d| d.name.eq_ignore_ascii_case(name))
+            .or_else(|| {
+                let index = name.strip_prefix("ROCm")?;
+                listed.iter().find(|d| {
+                    accel == Accelerator::Hip && d.name.strip_prefix("HIP") == Some(index)
+                })
+            })
+            .ok_or_else(|| format!("llama-server does not list device {name}"))?;
+        names.push(found.name.as_str());
+    }
+    Ok(names.join(","))
 }
 
 /// Result of probing a llama-server build for weight-streaming support.
@@ -606,22 +665,23 @@ pub fn probe_expert_streaming(bin: &Path) -> bool {
 /// Auto load deadline: 60 s + 8 s per GiB of model file; 300 s when the
 /// metadata is unreadable (a spawn error will surface the real cause).
 fn auto_load_timeout(model: &Path) -> Duration {
-    match std::fs::metadata(model) {
-        Ok(m) => Duration::from_secs(60 + 8 * (m.len() >> 30)),
-        Err(_) => Duration::from_secs(300),
+    match gguf_model_bytes(model) {
+        Some(bytes) => Duration::from_secs(60 + 8 * (bytes >> 30)),
+        None => Duration::from_secs(300),
     }
 }
 
 /// Minimal HTTP health probe — a GET /health against 127.0.0.1:port is a
 /// success when the status line reads 200. Deliberately not reqwest: this
 /// is called from `load()` on a tokio worker.
-fn health_ok(port: u16) -> bool {
-    let mut s = match TcpStream::connect(("127.0.0.1", port)) {
+fn health_ok(port: u16, remaining: Duration) -> bool {
+    let probe = remaining.min(Duration::from_secs(2));
+    let mut s = match TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), probe) {
         Ok(s) => s,
         Err(_) => return false,
     };
-    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
-    let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
+    let _ = s.set_read_timeout(Some(probe));
+    let _ = s.set_write_timeout(Some(probe));
     if s.write_all(b"GET /health HTTP/1.0\r\nHost: x\r\n\r\n")
         .is_err()
     {
@@ -631,6 +691,78 @@ fn health_ok(port: u16) -> bool {
     let n = s.read(&mut buf).unwrap_or(0);
     let status = String::from_utf8_lossy(&buf[..n]);
     status.starts_with("HTTP/1.1 200") || status.starts_with("HTTP/1.0 200")
+}
+
+/// Pairs of words in the load-time warm-up prompt.
+const WARMUP_WORDS: usize = 100;
+
+/// Move the first large CUDA graph capture off the request path. The
+/// prompt fits even with byte tokenization, with room for BOS and output.
+fn needs_warm_up(cfg: &LlamaCppConfig) -> bool {
+    cfg.accelerator == Accelerator::Cuda && cfg.ngl > 0 && cfg.ctx >= 1024
+}
+
+fn warm_up(port: u16, timeout: Duration, abort: &AtomicBool) -> Result<Duration, String> {
+    let t0 = Instant::now();
+    let remaining = || {
+        if abort.load(Ordering::Relaxed) {
+            return Err("warm-up: load aborted");
+        }
+        timeout
+            .checked_sub(t0.elapsed())
+            .filter(|d| !d.is_zero())
+            .ok_or("warm-up: load timeout")
+    };
+    let body = serde_json::json!({
+        "prompt": "warm up ".repeat(WARMUP_WORDS),
+        "n_predict": 1,
+        "cache_prompt": false,
+    })
+    .to_string();
+    let mut s = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), remaining()?)
+        .map_err(|e| format!("warm-up: {e}"))?;
+    s.set_write_timeout(Some(remaining()?))
+        .map_err(|e| format!("warm-up: {e}"))?;
+    // HTTP/1.0: one response, then the child closes. Its status line only
+    // goes out once the completion has run.
+    let req = format!(
+        "POST /completion HTTP/1.0\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    s.write_all(req.as_bytes())
+        .map_err(|e| format!("warm-up: {e}"))?;
+    let mut status = Vec::new();
+    let mut reader = BufReader::new(s);
+    loop {
+        reader
+            .get_ref()
+            .set_read_timeout(Some(remaining()?.min(Duration::from_millis(100))))
+            .map_err(|e| format!("warm-up: {e}"))?;
+        match reader.read_until(b'\n', &mut status) {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                continue
+            }
+            Err(e) => return Err(format!("warm-up: {e}")),
+            Ok(_) => break,
+        }
+    }
+    remaining()?;
+    let status = String::from_utf8_lossy(&status);
+    if !(status.starts_with("HTTP/1.1 ") || status.starts_with("HTTP/1.0 "))
+        || status.split_whitespace().nth(1) != Some("200")
+        || !status.ends_with('\n')
+    {
+        return Err(format!(
+            "warm-up: llama-server answered {:?}",
+            status.trim()
+        ));
+    }
+    Ok(t0.elapsed())
 }
 
 /// Last lines of child stderr, kept for error messages. The forwarding
@@ -672,6 +804,8 @@ const RESERVED_LLAMA_ARGS: &[(&str, &str)] = &[
     ("--n-gpu-layers", "use --llama-ngl instead"),
     ("-c", "use --llama-ctx instead"),
     ("--ctx-size", "use --llama-ctx instead"),
+    ("-np", "use --llama-parallel instead"),
+    ("--parallel", "use --llama-parallel instead"),
 ];
 
 /// Reject `extra_args` tokens that shadow engine-owned flags — a token equal
@@ -735,15 +869,18 @@ impl SpawnedChild {
         slines: &StreamLines,
     ) -> Result<Self, String> {
         let port = pick_port().map_err(|e| e.to_string())?;
-        let (dev_args, ngl) = llama_device_args(&cfg.device, cfg.ngl);
+        let (dev_args, ngl) = llama_device_args(&cfg.device, cfg.accelerator, cfg.ngl);
+        let parallel = cfg.parallel.max(1);
         let mut cmd = Command::new(&cfg.llama_bin);
         cmd.arg("-m")
             .arg(&cfg.model)
             .args(&dev_args)
             .arg("-ngl")
             .arg(ngl.to_string())
+            // llama-server splits -c evenly across its slots, so each
+            // request keeps the full per-slot context
             .arg("-c")
-            .arg(cfg.ctx.to_string())
+            .arg((u64::from(cfg.ctx) * u64::from(parallel)).to_string())
             .arg("--host")
             .arg("127.0.0.1")
             .arg("--port")
@@ -751,12 +888,11 @@ impl SpawnedChild {
             // tool calls only render through the jinja chat template; a
             // --no-jinja in --llama-args still wins (last flag applies)
             .arg("--jinja")
-            // the engine runs one task at a time; llama-server's default
-            // (-1 = auto) opens 4 slots, and with --llama-mtp each slot's
-            // draft state costs VRAM no request can use. --llama-args
-            // "-np N" still wins (the last flag applies)
+            // one slot per request the engine keeps in flight; an explicit
+            // count instead of llama-server's auto (-1) so the engine's
+            // in-flight bound and the child's slots always agree
             .arg("--parallel")
-            .arg("1")
+            .arg(parallel.to_string())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
         scrub_child_env(&mut cmd, cfg.elastic, cfg.elastic_share);
@@ -863,10 +999,11 @@ impl SpawnedChild {
             if let Ok(Some(st)) = self.child.try_wait() {
                 return Err(format!("llama-server exited during load: {st}"));
             }
-            if health_ok(port) {
+            let remaining = timeout.saturating_sub(t0.elapsed());
+            if !remaining.is_zero() && health_ok(port, remaining) && t0.elapsed() < timeout {
                 return Ok(());
             }
-            if t0.elapsed() > timeout {
+            if t0.elapsed() >= timeout {
                 return Err(format!("llama-server health timeout ({timeout:?})"));
             }
             // 2 s between probes, in steps so an abort lands within 100 ms
@@ -874,7 +1011,11 @@ impl SpawnedChild {
                 if abort.load(Ordering::Relaxed) {
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(100));
+                let left = timeout.saturating_sub(t0.elapsed());
+                if left.is_zero() {
+                    break;
+                }
+                std::thread::sleep(left.min(Duration::from_millis(100)));
             }
         }
     }
@@ -948,9 +1089,21 @@ fn spawn_and_healthy(
             );
             std::thread::sleep(Duration::from_secs(3));
         }
+        let started = Instant::now();
         match SpawnedChild::spawn(cfg, tail, slines)
-            .and_then(|mut s| s.wait_healthy(timeout, abort).map(|()| s))
-        {
+            .and_then(|mut s| {
+                s.wait_healthy(timeout.saturating_sub(started.elapsed()), abort)
+                    .map(|()| s)
+            })
+            .and_then(|s| {
+                // only measured on CUDA, where the first large batch costs
+                // seconds; elsewhere a warm-up would only add load time
+                if needs_warm_up(cfg) {
+                    let took = warm_up(s.port, timeout.saturating_sub(started.elapsed()), abort)?;
+                    tracing::info!(ms = took.as_millis() as u64, "llama-server warmed up");
+                }
+                Ok(s)
+            }) {
             Ok(s) => {
                 tracing::info!(port = s.port, "llama-server ready");
                 return Ok(s);
@@ -1010,7 +1163,7 @@ impl Builder for LlamaCppBuilder {
     }
 
     async fn load(&mut self, _shard: ShardSpec) -> EngineResult<LoadStream> {
-        if self.cfg.elastic && self.cfg.device.eq_ignore_ascii_case("cpu") {
+        if self.cfg.elastic && self.cfg.accelerator == Accelerator::Cpu {
             tracing::warn!(
                 "sycl-llama --elastic on a CPU device: GGML_STREAM_WEIGHTS \
                  streams weights only on the device path — it does nothing \
@@ -1055,20 +1208,7 @@ impl Builder for LlamaCppBuilder {
 
     fn build(mut self: Box<Self>) -> EngineResult<Box<dyn Engine>> {
         let spawned = self.spawned.take().ok_or(EngineError::NotLoaded)?;
-        Ok(Box::new(LlamaCppEngine {
-            base: format!("http://127.0.0.1:{}", spawned.port),
-            cfg: self.cfg.clone(),
-            proc: spawned,
-            pending: Vec::new(),
-            active: None,
-            active_retry: None,
-            rx: None,
-            respawn: None,
-            closing: Arc::new(AtomicBool::new(false)),
-            last_chunk_at: Instant::now(),
-            cancelled: Arc::new(AtomicBool::new(false)),
-            socket: None,
-        }))
+        Ok(Box::new(LlamaCppEngine::new(self.cfg.clone(), spawned)))
     }
 
     fn close(&mut self) {
@@ -1083,36 +1223,93 @@ impl Drop for LlamaCppBuilder {
     }
 }
 
-/// Live engine: one queued task at a time against the child server.
-/// A blocking SSE reader thread converts the stream into Chunks; step()
-/// drains whatever has arrived.
+/// What a request's SSE reader thread reports, tagged with the request's
+/// task id and stream sequence number (see [`InFlight::seq`]).
+// `Closed` goes out once per stream and `Item` once per token: boxing the
+// common variant to shrink the rare one would cost an allocation per token.
+#[allow(clippy::large_enum_variant)]
+enum StreamMsg {
+    Item(EngineResult<(TaskId, Chunk)>),
+    /// The reader thread ended. After a final chunk this is noise; without
+    /// one, the stream broke off.
+    Closed,
+}
+
+type StreamEnvelope = (TaskId, u64, StreamMsg);
+
+/// One request decoding on the child: its own connection and reader thread.
+struct InFlight {
+    /// Stream sequence number. Messages carry it, so a reader that outlives
+    /// its request (cancelled, or a task id reused after cancel) can never
+    /// deliver into another request's stream.
+    seq: u64,
+    /// The request, kept until its first child response so a request sent
+    /// to a child that died just before pickup can be retried on the
+    /// respawned child. Cleared once anything arrives from the child.
+    retry: Option<GenerationTask>,
+    socket: Option<TcpStream>,
+    cancelled: Arc<AtomicBool>,
+    /// When this request last produced a real chunk (or started): the
+    /// 300 s stall limit is measured against this, not against one blocking
+    /// receive, so `step()` can poll briefly and let the runtime thread go.
+    last_chunk_at: Instant,
+}
+
+impl InFlight {
+    /// Stop the reader: flag it and shut the socket down so it wakes from
+    /// `read_line()` now instead of at the read timeout. llama-server sees
+    /// the closed connection and frees the slot.
+    fn abort(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+        if let Some(s) = self.socket.take() {
+            let _ = s.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
+/// Live engine: up to `cfg.parallel` requests decode at once on the child,
+/// one slot each; the rest wait in `pending`. Every request has its own
+/// connection and blocking SSE reader thread; all readers feed one channel
+/// that `step()` drains.
 pub struct LlamaCppEngine {
     base: String,
     /// Kept so a crashed child can be respawned (see `start_respawn`).
     cfg: Arc<LlamaCppConfig>,
     proc: SpawnedChild,
-    pending: Vec<GenerationTask>,
-    active: Option<TaskId>,
-    /// The request behind `active`, kept until its first child response so a
-    /// request sent to a child that died just before pickup can be retried
-    /// on the respawned child. Cleared once anything arrives from the child.
-    active_retry: Option<GenerationTask>,
-    rx: Option<Receiver<EngineResult<(TaskId, Chunk)>>>,
-    /// A child reload running on a helper thread after a crash. The next
-    /// queued task gets progress markers until it resolves.
+    pending: VecDeque<GenerationTask>,
+    in_flight: HashMap<TaskId, InFlight>,
+    next_seq: u64,
+    tx: Sender<StreamEnvelope>,
+    rx: Receiver<StreamEnvelope>,
+    /// A child reload running on a helper thread after a crash. Queued
+    /// tasks get progress markers until it resolves.
     respawn: Option<Receiver<Result<SpawnedChild, String>>>,
     /// Set by `close()`: an in-flight respawn stops loading and its child
     /// is killed instead of running on after the engine is gone.
     closing: Arc<AtomicBool>,
-    /// When the active task last produced a real chunk (or started): the
-    /// 300 s stall limit is measured against this, not against one blocking
-    /// receive, so `step()` can poll briefly and let the runtime thread go.
-    last_chunk_at: Instant,
-    cancelled: Arc<AtomicBool>,
-    socket: Option<TcpStream>,
 }
 
 impl LlamaCppEngine {
+    fn new(cfg: Arc<LlamaCppConfig>, proc: SpawnedChild) -> Self {
+        let (tx, rx) = channel();
+        Self {
+            base: format!("http://127.0.0.1:{}", proc.port),
+            cfg,
+            proc,
+            pending: VecDeque::new(),
+            in_flight: HashMap::new(),
+            next_seq: 0,
+            tx,
+            rx,
+            respawn: None,
+            closing: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn slots(&self) -> usize {
+        self.cfg.parallel.max(1) as usize
+    }
+
     /// The child process has exited (also reaps the zombie).
     fn child_dead(&mut self) -> bool {
         self.proc.exited()
@@ -1134,25 +1331,47 @@ impl LlamaCppEngine {
         }
     }
 
-    /// Put the unanswered active request back at the head of the queue and
-    /// reload the child; the request waits on progress markers meanwhile.
-    fn requeue_unstarted(&mut self) -> Vec<(TaskId, Chunk)> {
-        let task = self.active_retry.take().expect("requeue without a request");
-        let tid = task.task_id.clone();
-        self.active = None;
-        self.rx = None;
-        if let Some(s) = self.socket.take() {
-            let _ = s.shutdown(std::net::Shutdown::Both);
+    /// Retire a request: drop it from the in-flight map and stop its reader.
+    fn finish(&mut self, tid: &TaskId) {
+        if let Some(mut f) = self.in_flight.remove(tid) {
+            f.abort();
         }
-        self.pending.insert(0, task);
-        self.start_respawn();
-        vec![(tid.clone(), Chunk::progress(tid))]
+    }
+
+    /// The child is gone. Requests it never answered go back to the head
+    /// of the queue (in their original order) and wait on progress markers
+    /// for a respawned child; requests with output already sent fail.
+    fn on_child_death(&mut self) -> Vec<(TaskId, Chunk)> {
+        let mut out = Vec::new();
+        let mut requeue = Vec::new();
+        for (tid, mut f) in self.in_flight.drain() {
+            f.abort();
+            match f.retry.take() {
+                Some(task) => requeue.push((f.seq, task)),
+                None => {
+                    let mut c = Chunk::token(tid.clone(), 0, "");
+                    c.is_final = true;
+                    c.error = Some("llama-server exited mid-task".into());
+                    out.push((tid, c));
+                }
+            }
+        }
+        requeue.sort_by_key(|(seq, _)| *seq);
+        for (_, task) in requeue.into_iter().rev() {
+            let tid = task.task_id.clone();
+            out.push((tid.clone(), Chunk::progress(tid)));
+            self.pending.push_front(task);
+        }
+        if !self.pending.is_empty() && self.respawn.is_none() {
+            self.start_respawn();
+        }
+        out
     }
 
     /// Reload the model into a fresh child on a helper thread — the load
     /// retry loop can take the full health timeout, far past what a
     /// runtime poll may block. `step()` polls the receiver and feeds the
-    /// queued task progress markers meanwhile. The old child's drainer is
+    /// queued tasks progress markers meanwhile. The old child's drainer is
     /// detached: it exits on its own at the corpse's stderr EOF.
     fn start_respawn(&mut self) {
         self.proc.stderr_drain = None;
@@ -1169,11 +1388,21 @@ impl LlamaCppEngine {
             .expect("spawn llamacpp respawn thread");
     }
 
+    /// Progress markers for every task waiting on the engine, so no
+    /// stream sees an empty step while work is outstanding.
+    fn progress_all(&self) -> Vec<(TaskId, Chunk)> {
+        self.in_flight
+            .keys()
+            .chain(self.pending.iter().map(|t| &t.task_id))
+            .map(|tid| (tid.clone(), Chunk::progress(tid.clone())))
+            .collect()
+    }
+
     /// Start the SSE reader for `task` against the child's completion API.
     /// Raw TcpStream + manual chunked decode: reqwest::blocking cannot be
     /// trusted anywhere near a process that also runs a tokio runtime (its
     /// inner runtime panics on ambient-runtime detection).
-    fn start_stream(&mut self, task: GenerationTask) {
+    fn start_stream(&mut self, task: GenerationTask) -> InFlight {
         let tid = task.task_id.clone();
         let port: u16 = self
             .base
@@ -1181,11 +1410,21 @@ impl LlamaCppEngine {
             .next()
             .and_then(|p| p.parse().ok())
             .unwrap_or(0);
-        let cancelled = self.cancelled.clone();
-        cancelled.store(false, Ordering::Relaxed);
-        let (tx, rx) = channel();
-        self.rx = Some(rx);
-        self.last_chunk_at = Instant::now();
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut flight = InFlight {
+            seq,
+            retry: Some(task.clone()),
+            socket: None,
+            cancelled: cancelled.clone(),
+            last_chunk_at: Instant::now(),
+        };
+        let out = self.tx.clone();
+        let item_tid = tid.clone();
+        let tx = move |r: EngineResult<(TaskId, Chunk)>| {
+            let _ = out.send((item_tid.clone(), seq, StreamMsg::Item(r)));
+        };
 
         // Structured chat turns go to the child's chat endpoint so
         // llama-server renders the model's own (GGUF) chat template.
@@ -1247,8 +1486,8 @@ impl LlamaCppEngine {
             // malformed one; this guards other callers and fails the task
             // as a final error chunk, like a connect failure below.
             if let Err(e) = apply_tool_choice(&mut body, task.tool_choice.as_ref()) {
-                let _ = tx.send(Err(EngineError::InvalidConfig(e)));
-                return;
+                tx(Err(EngineError::InvalidConfig(e)));
+                return flight;
             }
             ("/v1/chat/completions", body)
         };
@@ -1264,17 +1503,25 @@ impl LlamaCppEngine {
         let mut s = match TcpStream::connect(("127.0.0.1", port)) {
             Ok(s) => s,
             Err(e) => {
-                let _ = tx.send(Err(EngineError::Backend(format!("connect: {e}"))));
-                return;
+                tx(Err(EngineError::Backend(format!("connect: {e}"))));
+                return flight;
             }
         };
         let _ = s.set_read_timeout(Some(Duration::from_secs(300)));
-        self.socket = s.try_clone().ok();
+        match s.try_clone() {
+            Ok(socket) => flight.socket = Some(socket),
+            Err(e) => {
+                tx(Err(EngineError::Backend(format!(
+                    "clone stream for cancellation: {e}"
+                ))));
+                return flight;
+            }
+        }
 
-        std::thread::spawn(move || {
-            let send = |r: EngineResult<(TaskId, Chunk)>| {
-                let _ = tx.send(r);
-            };
+        let closed = self.tx.clone();
+        let closed_tid = tid.clone();
+        let read = move || {
+            let send = |r: EngineResult<(TaskId, Chunk)>| tx(r);
             let req = format!(
                 "POST {} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
                 endpoint,
@@ -1375,7 +1622,27 @@ impl LlamaCppEngine {
                     Chunk::token(tid.clone(), st.token_id, block).with_n_tokens(n),
                 )));
             }
-        });
+        };
+        if let Err(e) = std::thread::Builder::new().spawn(move || {
+            // sent on every exit, a panic included, so a reader that dies
+            // without a final chunk is noticed now rather than at the stall
+            // limit
+            struct OnExit(Sender<StreamEnvelope>, TaskId, u64);
+            impl Drop for OnExit {
+                fn drop(&mut self) {
+                    let _ = self.0.send((self.1.clone(), self.2, StreamMsg::Closed));
+                }
+            }
+            let _on_exit = OnExit(closed, closed_tid, seq);
+            read();
+        }) {
+            let _ = self.tx.send((
+                task.task_id,
+                seq,
+                StreamMsg::Item(Err(EngineError::Backend(format!("start SSE reader: {e}")))),
+            ));
+        }
+        flight
     }
 }
 
@@ -1713,19 +1980,19 @@ impl Engine for LlamaCppEngine {
     fn warmup(&mut self) {}
 
     fn submit(&mut self, task: GenerationTask) -> EngineResult<()> {
-        if self.pending.iter().any(|t| t.task_id == task.task_id)
-            || self.active.as_ref() == Some(&task.task_id)
+        if self.in_flight.contains_key(&task.task_id)
+            || self.pending.iter().any(|t| t.task_id == task.task_id)
         {
             return Ok(());
         }
-        self.pending.push(task);
+        self.pending.push_back(task);
         Ok(())
     }
 
     fn step(&mut self) -> EngineResult<Vec<(TaskId, Chunk)>> {
         // A child respawn in flight gates task pickup. The reload runs on a
-        // helper thread (it may take the full load timeout); the queue head
-        // gets progress markers so its stream stays alive meanwhile.
+        // helper thread (it may take the full load timeout); queued tasks
+        // get progress markers so their streams stay alive meanwhile.
         if let Some(rrx) = &self.respawn {
             // wait briefly like the normal path does: returning at once
             // would make the runtime re-poll step() in a hot loop
@@ -1739,26 +2006,18 @@ impl Engine for LlamaCppEngine {
                 Ok(Err(e)) => {
                     self.respawn = None;
                     // fail the head task; the next one gets a fresh attempt
-                    if let Some(task) = self.pending.first() {
-                        let tid = task.task_id.clone();
-                        self.pending.remove(0);
-                        return Ok(vec![(
-                            tid.clone(),
-                            Chunk::error(tid, format!("llama-server respawn failed: {e}")),
-                        )]);
-                    }
-                    return Ok(vec![]);
-                }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    let tid = self
-                        .active
-                        .clone()
-                        .or_else(|| self.pending.first().map(|t| t.task_id.clone()));
-                    return Ok(match tid {
-                        Some(tid) => vec![(tid.clone(), Chunk::progress(tid))],
+                    return Ok(match self.pending.pop_front() {
+                        Some(task) => {
+                            let tid = task.task_id;
+                            vec![(
+                                tid.clone(),
+                                Chunk::error(tid, format!("llama-server respawn failed: {e}")),
+                            )]
+                        }
                         None => vec![],
                     });
                 }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return Ok(self.progress_all()),
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     // respawn thread died before answering; a task pickup
                     // below starts a fresh attempt
@@ -1766,151 +2025,136 @@ impl Engine for LlamaCppEngine {
                 }
             }
         }
-        // Pick up a task if idle.
-        if self.active.is_none() {
-            if let Some(task) = self.pending.first().cloned() {
-                if self.child_dead() {
+        // Fill free slots from the queue.
+        if self.in_flight.len() < self.slots() && !self.pending.is_empty() {
+            if self.child_dead() {
+                if self.in_flight.is_empty() {
                     // the child crashed between tasks: respawn it and park
-                    // the task on progress markers until it is healthy
+                    // the queue on progress markers until it is healthy
                     self.start_respawn();
-                    let tid = task.task_id.clone();
-                    return Ok(vec![(tid.clone(), Chunk::progress(tid))]);
+                    return Ok(self.progress_all());
                 }
-                self.active = Some(task.task_id.clone());
-                self.active_retry = Some(task.clone());
-                self.pending.remove(0);
-                self.start_stream(task);
+                // requests still in flight: the death check below handles it
             } else {
-                return Ok(vec![]);
+                while self.in_flight.len() < self.slots() {
+                    let Some(task) = self.pending.pop_front() else {
+                        break;
+                    };
+                    let tid = task.task_id.clone();
+                    let flight = self.start_stream(task);
+                    self.in_flight.insert(tid, flight);
+                }
             }
         }
-        // Wait briefly for the next chunk. `step()` runs on a runtime thread
-        // (the runner's ChunkStream polls it there), so it must not block for
-        // the child's whole prefill or inter-token gap: poll for STEP_POLL and
-        // hand back a progress marker when nothing arrived — the runner's
-        // no-progress watchdog counts it as work and the API sends nothing
-        // for it — while the real stall limit is a wall clock since the last
-        // chunk.
+        if self.in_flight.is_empty() {
+            return Ok(vec![]);
+        }
+        // Wait briefly for the next chunk from any request. `step()` runs on
+        // a runtime thread (the runner's ChunkStream polls it there), so it
+        // must not block for a prefill or inter-token gap: poll for
+        // STEP_POLL and hand back progress markers when nothing arrived —
+        // the runner's no-progress watchdog counts them as work and the API
+        // sends nothing for them — while the real stall limit is a wall
+        // clock per request since its last chunk.
+        let mut msgs = Vec::new();
+        if let Ok(m) = self.rx.recv_timeout(STEP_POLL) {
+            msgs.push(m);
+            msgs.extend(self.rx.try_iter());
+        }
         let mut out = Vec::new();
-        let mut done = false;
-        // A request failure before the child answered anything; decided after
-        // the receiver borrow ends (see below).
-        let mut unstarted_failure = None;
-        if let Some(rx) = &self.rx {
-            match rx.recv_timeout(STEP_POLL) {
-                Ok(Err(e)) if self.active_retry.is_some() => unstarted_failure = Some(e),
-                Ok(item) => {
-                    self.active_retry = None;
-                    self.last_chunk_at = Instant::now();
-                    // A reader-thread failure becomes a final error chunk on
-                    // the active task (the API maps it to a 5xx) rather than
-                    // an orphaned step() error.
-                    let err_chunk = |e: EngineError, active: &Option<TaskId>| {
-                        let tid = active.clone().unwrap_or_default();
-                        (tid.clone(), Chunk::error(tid, e.to_string()))
-                    };
-                    let (tid, chunk) = item.unwrap_or_else(|e| err_chunk(e, &self.active));
-                    if chunk.is_final {
-                        done = true;
-                    }
-                    out.push((tid.clone(), chunk));
-                    // drain anything else already buffered for this task
-                    while let Ok(item) = rx.try_recv() {
-                        let (tid, chunk) = item.unwrap_or_else(|e| err_chunk(e, &self.active));
-                        if chunk.is_final {
-                            done = true;
-                        }
-                        out.push((tid, chunk));
+        // Request failures before the child answered anything; decided after
+        // the batch (see below).
+        let mut unstarted: Vec<(TaskId, EngineError)> = Vec::new();
+        for (tid, seq, msg) in msgs {
+            // a stale reader (cancelled or finished request) is dropped here:
+            // the sequence number, not the task id, decides ownership
+            let Some(f) = self.in_flight.get_mut(&tid).filter(|f| f.seq == seq) else {
+                continue;
+            };
+            match msg {
+                StreamMsg::Item(Err(e)) if f.retry.is_some() => unstarted.push((tid, e)),
+                StreamMsg::Item(item) => {
+                    f.retry = None;
+                    f.last_chunk_at = Instant::now();
+                    // A reader failure becomes a final error chunk on its
+                    // own request (the API maps it to a 5xx) rather than an
+                    // orphaned step() error.
+                    let (ctid, chunk) = item.unwrap_or_else(|e| {
+                        (tid.clone(), Chunk::error(tid.clone(), e.to_string()))
+                    });
+                    let is_final = chunk.is_final;
+                    out.push((ctid, chunk));
+                    if is_final {
+                        self.finish(&tid);
                     }
                 }
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    let tid = self.active.take().unwrap();
+                StreamMsg::Closed if f.retry.is_some() => {
+                    if !unstarted.iter().any(|(t, _)| *t == tid) {
+                        unstarted.push((
+                            tid,
+                            EngineError::Backend("completion stream ended without [DONE]".into()),
+                        ));
+                    }
+                }
+                StreamMsg::Closed => {
                     let mut c = Chunk::token(tid.clone(), 0, "");
                     c.is_final = true;
                     c.error = Some("completion stream ended without [DONE]".into());
-                    out.push((tid, c));
-                    done = true;
-                }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    if self.last_chunk_at.elapsed() >= STALL_LIMIT {
-                        let tid = self.active.take().unwrap();
-                        let mut c = Chunk::token(tid.clone(), 0, "");
-                        c.is_final = true;
-                        c.error = Some(format!(
-                            "completion stream stalled >{}s",
-                            STALL_LIMIT.as_secs()
-                        ));
-                        out.push((tid, c));
-                        done = true;
-                    } else if let Some(tid) = self.active.clone() {
-                        out.push((tid.clone(), Chunk::progress(tid)));
-                    }
+                    out.push((tid.clone(), c));
+                    self.finish(&tid);
                 }
             }
         }
-        if let Some(e) = unstarted_failure {
-            // Nothing has reached the client and the child is gone: the
-            // request hit a dying child between the death check at pickup
-            // and the connect. Requeue it for the respawn instead of failing
-            // a request that never started.
+        if !unstarted.is_empty() {
+            // Nothing has reached these clients. If the child is gone the
+            // requests hit a dying child between the death check at pickup
+            // and the connect: requeue them for the respawn instead of
+            // failing requests that never started.
             if self.child_died_soon() {
-                return Ok(self.requeue_unstarted());
-            }
-            self.active_retry = None;
-            let tid = self.active.clone().unwrap_or_default();
-            out.push((tid.clone(), Chunk::error(tid, e.to_string())));
-            done = true;
-        }
-        if done {
-            self.active = None;
-            self.active_retry = None;
-            self.rx = None;
-            // Shut the request socket down so the SSE reader thread wakes
-            // from read_line() now instead of lingering until the child's
-            // own read timeout fires (300s) after a stall-side abort.
-            if let Some(s) = self.socket.take() {
-                let _ = s.shutdown(std::net::Shutdown::Both);
-            }
-        }
-        // Child died mid-stream? A request it never answered is retried on
-        // the respawned child; one with output already sent fails.
-        if self.active.is_some() && self.proc.exited() {
-            if self.active_retry.is_some() {
-                out.extend(self.requeue_unstarted());
+                out.extend(self.on_child_death());
                 return Ok(out);
             }
-            let tid = self.active.take().unwrap();
+            for (tid, e) in unstarted {
+                out.push((tid.clone(), Chunk::error(tid.clone(), e.to_string())));
+                self.finish(&tid);
+            }
+        }
+        let stalled: Vec<TaskId> = self
+            .in_flight
+            .iter()
+            .filter(|(_, f)| f.last_chunk_at.elapsed() >= STALL_LIMIT)
+            .map(|(tid, _)| tid.clone())
+            .collect();
+        for tid in stalled {
             let mut c = Chunk::token(tid.clone(), 0, "");
             c.is_final = true;
-            c.error = Some("llama-server exited mid-task".into());
-            out.push((tid, c));
-            self.rx = None;
-            // wake the SSE reader now rather than at its read timeout
-            if let Some(s) = self.socket.take() {
-                let _ = s.shutdown(std::net::Shutdown::Both);
-            }
+            c.error = Some(format!(
+                "completion stream stalled >{}s",
+                STALL_LIMIT.as_secs()
+            ));
+            out.push((tid.clone(), c));
+            self.finish(&tid);
+        }
+        // Child died mid-stream? Requests it never answered are retried on
+        // the respawned child; ones with output already sent fail.
+        if !self.in_flight.is_empty() && self.proc.exited() {
+            out.extend(self.on_child_death());
+        }
+        if out.is_empty() {
+            out = self.progress_all();
         }
         Ok(out)
     }
 
     fn cancel(&mut self, task_id: &TaskId) {
         self.pending.retain(|t| &t.task_id != task_id);
-        if self.active.as_ref() == Some(task_id) {
-            self.cancelled.store(true, Ordering::Relaxed);
-            if let Some(s) = self.socket.take() {
-                let _ = s.shutdown(std::net::Shutdown::Both);
-            }
-            self.active = None;
-            self.active_retry = None;
-            self.rx = None;
-        }
+        self.finish(task_id);
     }
 
     fn close(&mut self) {
         self.closing.store(true, Ordering::Relaxed);
-        self.cancelled.store(true, Ordering::Relaxed);
-        if let Some(s) = self.socket.take() {
-            let _ = s.shutdown(std::net::Shutdown::Both);
+        for (_, mut f) in self.in_flight.drain() {
+            f.abort();
         }
         self.proc.kill();
     }
@@ -2515,21 +2759,156 @@ mod tests {
 
     #[test]
     fn llama_device_args_maps_cascadia_devices() {
-        let (a, ngl) = llama_device_args("GPU", 99);
+        let sycl = Accelerator::Sycl;
+        let (a, ngl) = llama_device_args("GPU", sycl, 99);
         assert_eq!(a, ["--device", "SYCL0"]);
         assert_eq!(ngl, 99);
-        let (a, ngl) = llama_device_args("GPU.1", 99);
+        let (a, ngl) = llama_device_args("GPU.1", sycl, 99);
         assert_eq!(a, ["--device", "SYCL1"]);
         assert_eq!(ngl, 99);
         for cpu in ["CPU", "cpu", "Cpu"] {
-            let (a, ngl) = llama_device_args(cpu, 99);
+            let (a, ngl) = llama_device_args(cpu, sycl, 99);
             assert_eq!(a, ["--device", "none"], "{cpu}");
             assert_eq!(ngl, 0, "{cpu}");
         }
         for verbatim in ["SYCL1", "Vulkan0", "SYCL0,SYCL1", "GPU.x"] {
-            let (a, ngl) = llama_device_args(verbatim, 12);
+            let (a, ngl) = llama_device_args(verbatim, sycl, 12);
             assert_eq!(a, ["--device", verbatim], "{verbatim}");
             assert_eq!(ngl, 12, "{verbatim}");
+        }
+    }
+
+    #[test]
+    fn listed_device_checks_each_index_and_uses_the_builds_hip_prefix() {
+        let devices = parse_list_devices("HIP0: AMD (8192 MiB, 7000 MiB free)");
+        let (args, _) = llama_device_args("HIP.0", Accelerator::Hip, 999);
+        assert_eq!(
+            listed_device(&args[1], Accelerator::Hip, &devices).unwrap(),
+            "HIP0"
+        );
+        assert!(listed_device("HIP0,HIP1", Accelerator::Hip, &devices).is_err());
+        assert_eq!(
+            llama_device_args("Metal.1", Accelerator::Metal, 999).0[1],
+            "MTL1"
+        );
+    }
+
+    #[test]
+    fn llama_device_args_follow_the_accelerator() {
+        let cuda = Accelerator::Cuda;
+        for (dev, want) in [
+            ("GPU", "CUDA0"),
+            ("GPU.1", "CUDA1"),
+            ("CUDA", "CUDA0"),
+            ("CUDA.0", "CUDA0"),
+            ("cuda.2", "CUDA2"),
+            ("CUDA0", "CUDA0"),
+            ("CUDA0,CUDA1", "CUDA0,CUDA1"),
+        ] {
+            assert_eq!(
+                llama_device_args(dev, cuda, 999).0,
+                ["--device", want],
+                "{dev}"
+            );
+        }
+        assert_eq!(
+            llama_device_args("GPU", Accelerator::Vulkan, 999).0[1],
+            "Vulkan0"
+        );
+        assert_eq!(
+            llama_device_args("GPU.1", Accelerator::Metal, 999).0[1],
+            "MTL1"
+        );
+        assert_eq!(
+            llama_device_args("GPU", Accelerator::Hip, 999).0[1],
+            "ROCm0"
+        );
+        // a CPU accelerator keeps every layer on the host whatever --device says
+        assert_eq!(
+            llama_device_args("GPU", Accelerator::Cpu, 999),
+            (vec!["--device".to_string(), "none".to_string()], 0)
+        );
+    }
+
+    /// The warm-up sends one ~200-token prompt for a single token and
+    /// succeeds only on a 200; anything else fails the load attempt.
+    #[test]
+    fn warm_up_sends_one_long_prompt_and_needs_a_200() {
+        for (reply, ok) in [
+            ("HTTP/1.1 200 OK", true),
+            ("HTTP/1.1 503 Loading", false),
+            ("HTTP/1.1 503 retry in 200 ms", false),
+        ] {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = l.local_addr().unwrap().port();
+            let server = std::thread::spawn(move || {
+                let (s, _) = l.accept().unwrap();
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut len = 0usize;
+                let mut head = String::new();
+                loop {
+                    let mut line = String::new();
+                    r.read_line(&mut line).unwrap();
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap();
+                    }
+                    head.push_str(&line);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let mut body = vec![0u8; len];
+                r.read_exact(&mut body).unwrap();
+                let mut s = s;
+                s.write_all(format!("{reply}\r\n\r\n{{}}").as_bytes())
+                    .unwrap();
+                (
+                    head,
+                    serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                )
+            });
+            let got = warm_up(port, Duration::from_secs(5), &AtomicBool::new(false));
+            let (head, body) = server.join().unwrap();
+            assert!(head.starts_with("POST /completion "), "{head}");
+            assert_eq!(body["n_predict"], 1);
+            assert_eq!(
+                body["prompt"].as_str().unwrap().split_whitespace().count(),
+                2 * WARMUP_WORDS
+            );
+            assert_eq!(got.is_ok(), ok, "{reply}: {got:?}");
+        }
+    }
+
+    #[test]
+    fn warm_up_obeys_deadline_and_abort_while_waiting_for_status() {
+        for cancel in [false, true] {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = l.local_addr().unwrap().port();
+            let abort = Arc::new(AtomicBool::new(false));
+            let flag = abort.clone();
+            let server = std::thread::spawn(move || {
+                let (mut s, _) = l.accept().unwrap();
+                let mut buf = [0; 1024];
+                s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                assert!(s.read(&mut buf).unwrap() > 0);
+                flag.store(cancel, Ordering::Relaxed);
+                while let Ok(n) = s.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                }
+            });
+            let timeout = if cancel {
+                Duration::from_secs(5)
+            } else {
+                Duration::from_millis(250)
+            };
+            let err = warm_up(port, timeout, &abort).unwrap_err();
+            assert!(
+                err.contains(if cancel { "aborted" } else { "timeout" }),
+                "{err}"
+            );
+            server.join().unwrap();
         }
     }
 
@@ -2625,6 +3004,14 @@ mod tests {
         let f = std::fs::File::create(&model).unwrap();
         f.set_len(2 << 30).unwrap(); // 2 GiB sparse
         assert_eq!(auto_load_timeout(&model), Duration::from_secs(60 + 16));
+        let first = dir.path().join("m-00001-of-00002.gguf");
+        for part in [&first, &dir.path().join("m-00002-of-00002.gguf")] {
+            std::fs::File::create(part)
+                .unwrap()
+                .set_len(1 << 30)
+                .unwrap();
+        }
+        assert_eq!(auto_load_timeout(&first), Duration::from_secs(76));
         // unreadable metadata -> fixed 300 s
         assert_eq!(
             auto_load_timeout(Path::new("/nonexistent/m.gguf")),
@@ -2648,6 +3035,8 @@ mod tests {
             "--gpu-layers",
             "-c",
             "--ctx-size",
+            "-np",
+            "--parallel",
         ] {
             let err = validate_extra_args(&[arg.to_string()], false).unwrap_err();
             assert!(err.contains(arg), "{err}");
@@ -2745,26 +3134,37 @@ mod unix_tests {
     }
 
     fn test_engine(port: u16) -> LlamaCppEngine {
-        LlamaCppEngine {
-            base: format!("http://127.0.0.1:{port}"),
-            cfg: Arc::new(cfg_for(PathBuf::from("/bin/true"), 0)),
-            proc: SpawnedChild {
+        test_engine_with_slots(port, 1)
+    }
+
+    #[test]
+    fn warm_up_skips_small_or_unknown_windows_and_cpu_offload() {
+        let mut cfg = cfg_for(PathBuf::from("/bin/true"), 0);
+        cfg.accelerator = Accelerator::Cuda;
+        cfg.ngl = 999;
+        for ctx in [0, 128, 256] {
+            cfg.ctx = ctx;
+            assert!(!needs_warm_up(&cfg));
+        }
+        cfg.ctx = 4096;
+        assert!(needs_warm_up(&cfg));
+        cfg.ngl = 0;
+        assert!(!needs_warm_up(&cfg));
+    }
+
+    fn test_engine_with_slots(port: u16, parallel: u32) -> LlamaCppEngine {
+        let mut cfg = cfg_for(PathBuf::from("/bin/true"), 0);
+        cfg.parallel = parallel;
+        LlamaCppEngine::new(
+            Arc::new(cfg),
+            SpawnedChild {
                 port,
                 child: Command::new("sleep").arg("60").spawn().unwrap(),
                 stderr_drain: None,
                 #[cfg(windows)]
                 _job: None,
             },
-            pending: Vec::new(),
-            active: None,
-            active_retry: None,
-            rx: None,
-            respawn: None,
-            closing: Arc::new(AtomicBool::new(false)),
-            last_chunk_at: Instant::now(),
-            cancelled: Arc::new(AtomicBool::new(false)),
-            socket: None,
-        }
+        )
     }
 
     fn chat_task() -> GenerationTask {
@@ -3043,6 +3443,236 @@ mod unix_tests {
         server.join().unwrap();
     }
 
+    /// Multi-connection mock of llama-server: every connection streams
+    /// `tokens` SSE deltas `"<k>:<i> "`, `gap` apart, where `k` comes from
+    /// the request's `req-<k>` user message. Tracks the peak number of
+    /// open streams and which streams the client hung up on.
+    struct MultiServer {
+        port: u16,
+        peak: Arc<std::sync::atomic::AtomicUsize>,
+        hung_up: Arc<Mutex<Vec<u32>>>,
+    }
+
+    fn multi_server(requests: usize, tokens: usize, gap: Duration) -> MultiServer {
+        use std::sync::atomic::AtomicUsize;
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let live = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let hung_up = Arc::new(Mutex::new(Vec::new()));
+        let (p, h) = (peak.clone(), hung_up.clone());
+        std::thread::spawn(move || {
+            for conn in l.incoming().take(requests) {
+                let Ok(mut s) = conn else { return };
+                let (live, peak, hung_up) = (live.clone(), p.clone(), h.clone());
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(s.try_clone().unwrap());
+                    let mut len = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                            len = v.trim().parse().unwrap();
+                        }
+                        if line == "\r\n" {
+                            break;
+                        }
+                    }
+                    let mut body = vec![0u8; len];
+                    reader.read_exact(&mut body).unwrap();
+                    let body = String::from_utf8(body).unwrap();
+                    let at = body.find("req-").unwrap() + 4;
+                    let k: u32 = body[at..]
+                        .chars()
+                        .take_while(char::is_ascii_digit)
+                        .collect::<String>()
+                        .parse()
+                        .unwrap();
+                    let now = live.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    let mut send = |b: &[u8]| s.write_all(b).and_then(|()| s.flush());
+                    let mut ok =
+                        send(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n").is_ok();
+                    for i in 0..tokens {
+                        if !ok {
+                            break;
+                        }
+                        std::thread::sleep(gap);
+                        let ev = format!(
+                            "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{k}:{i} \"}}}}]}}\n\n"
+                        );
+                        ok = send(ev.as_bytes()).is_ok();
+                    }
+                    if ok {
+                        ok = send(b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n").is_ok();
+                    }
+                    if !ok {
+                        hung_up.lock().unwrap().push(k);
+                    }
+                    live.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+        MultiServer {
+            port,
+            peak,
+            hung_up,
+        }
+    }
+
+    fn numbered_task(k: u32) -> GenerationTask {
+        let mut t = GenerationTask::new(format!("task-{k}"), "ignored");
+        t.messages = vec![ChatTurn {
+            role: "user".into(),
+            content: format!("req-{k}"),
+            ..Default::default()
+        }];
+        t
+    }
+
+    /// Step until every task in `want` has a final chunk (or `deadline`),
+    /// asserting no chunk ever lands on a task it does not belong to.
+    fn drain_all(
+        engine: &mut LlamaCppEngine,
+        want: &[u32],
+        mut on_step: impl FnMut(&mut LlamaCppEngine, &[(TaskId, Chunk)]),
+    ) -> HashMap<TaskId, String> {
+        let mut text: HashMap<TaskId, String> = HashMap::new();
+        let mut finals = std::collections::HashSet::new();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while finals.len() < want.len() {
+            assert!(Instant::now() < deadline, "timed out; finals {finals:?}");
+            let batch = engine.step().unwrap();
+            assert!(!batch.is_empty(), "empty step with work outstanding");
+            for (tid, c) in &batch {
+                assert_eq!(tid, &c.task_id, "chunk routed to the wrong task");
+                assert!(c.error.is_none(), "{tid}: {:?}", c.error);
+                if !c.text.is_empty() {
+                    let k = tid.strip_prefix("task-").unwrap();
+                    // zero cross-request leakage: every token names its own request
+                    assert!(
+                        c.text.starts_with(&format!("{k}:")),
+                        "{tid} got {:?}",
+                        c.text
+                    );
+                    text.entry(tid.clone()).or_default().push_str(&c.text);
+                }
+                if c.is_final {
+                    assert!(finals.insert(tid.clone()), "{tid} finished twice");
+                }
+            }
+            on_step(engine, &batch);
+        }
+        text
+    }
+
+    /// C=4 on 4 slots: all four requests stream at once (the server sees
+    /// four open streams), each gets exactly its own tokens in order.
+    #[test]
+    fn engine_serves_four_overlapped_requests_without_leakage() {
+        let srv = multi_server(4, 12, Duration::from_millis(15));
+        let mut engine = test_engine_with_slots(srv.port, 4);
+        for k in 0..4 {
+            engine.submit(numbered_task(k)).unwrap();
+        }
+        let text = drain_all(&mut engine, &[0, 1, 2, 3], |_, _| {});
+        assert_eq!(
+            srv.peak.load(Ordering::SeqCst),
+            4,
+            "streams did not overlap"
+        );
+        for k in 0..4u32 {
+            let want: String = (0..12).map(|i| format!("{k}:{i} ")).collect();
+            assert_eq!(text[&format!("task-{k}")], want);
+        }
+        assert!(engine.in_flight.is_empty());
+    }
+
+    /// More requests than slots: the engine never opens more streams than
+    /// `--parallel`, and the queued requests start as slots free up.
+    #[test]
+    fn engine_queues_requests_beyond_its_slots() {
+        let srv = multi_server(5, 4, Duration::from_millis(10));
+        let mut engine = test_engine_with_slots(srv.port, 2);
+        for k in 0..5 {
+            engine.submit(numbered_task(k)).unwrap();
+        }
+        let text = drain_all(&mut engine, &[0, 1, 2, 3, 4], |e, _| {
+            assert!(e.in_flight.len() <= 2, "{} in flight", e.in_flight.len());
+        });
+        assert_eq!(srv.peak.load(Ordering::SeqCst), 2);
+        assert_eq!(text.len(), 5);
+    }
+
+    /// Cancelling one of four overlapped requests ends only that stream:
+    /// no chunk for it after `cancel`, the child sees the hang-up (and
+    /// frees the slot), the other three finish intact.
+    #[test]
+    fn engine_cancel_one_of_four_stops_only_that_stream() {
+        let srv = multi_server(4, 60, Duration::from_millis(10));
+        let mut engine = test_engine_with_slots(srv.port, 4);
+        for k in 0..4 {
+            engine.submit(numbered_task(k)).unwrap();
+        }
+        let victim = "task-2".to_string();
+        let mut cancelled = false;
+        let text = drain_all(&mut engine, &[0, 1, 3], |e, batch| {
+            if cancelled {
+                assert!(
+                    batch.iter().all(|(tid, _)| tid != &victim),
+                    "chunk for a cancelled task"
+                );
+            } else if batch
+                .iter()
+                .any(|(tid, c)| tid == &victim && !c.text.is_empty())
+            {
+                e.cancel(&victim);
+                cancelled = true;
+                assert!(!e.in_flight.contains_key(&victim));
+            }
+        });
+        assert!(cancelled);
+        for k in [0u32, 1, 3] {
+            let want: String = (0..60).map(|i| format!("{k}:{i} ")).collect();
+            assert_eq!(text[&format!("task-{k}")], want);
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !srv.hung_up.lock().unwrap().contains(&2) {
+            assert!(Instant::now() < deadline, "server never saw the cancel");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(*srv.hung_up.lock().unwrap(), vec![2]);
+    }
+
+    #[test]
+    fn stale_reader_cannot_finish_a_reused_task_id() {
+        let srv = multi_server(2, 4, Duration::from_millis(10));
+        let mut engine = test_engine(srv.port);
+        let task = numbered_task(0);
+        let tid = task.task_id.clone();
+        engine.submit(task.clone()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !engine
+            .step()
+            .unwrap()
+            .iter()
+            .any(|(_, c)| !c.text.is_empty())
+        {
+            assert!(Instant::now() < deadline, "no token before cancellation");
+        }
+        let seq = engine.in_flight[&tid].seq;
+        engine.cancel(&tid);
+        engine
+            .tx
+            .send((tid.clone(), seq, StreamMsg::Closed))
+            .unwrap();
+        engine.submit(task).unwrap();
+        let text = drain_all(&mut engine, &[0], |_, _| {});
+        assert_eq!(text[&tid], "0:0 0:1 0:2 0:3 ");
+    }
+
     /// A quiet child (prefill, a long inter-token gap) must not hold the
     /// runtime thread: `step()` returns within a poll interval with a
     /// progress marker (no text, `n_tokens` 0, not final) so the runner's
@@ -3083,9 +3713,9 @@ mod unix_tests {
             assert_eq!(out[0].0, tid);
             assert!(out[0].1.is_progress(), "{:?}", out[0].1);
         }
-        assert!(engine.active.is_some());
+        assert!(engine.in_flight.contains_key(&tid));
         // Past the stall limit since the last real chunk: a final error.
-        engine.last_chunk_at = Instant::now() - STALL_LIMIT;
+        engine.in_flight.get_mut(&tid).unwrap().last_chunk_at = Instant::now() - STALL_LIMIT;
         let out = engine.step().unwrap();
         assert_eq!(out.len(), 1);
         assert!(out[0].1.is_final);
@@ -3094,7 +3724,7 @@ mod unix_tests {
             "{:?}",
             out[0].1
         );
-        assert!(engine.active.is_none());
+        assert!(engine.in_flight.is_empty());
         drop(engine);
         server.join().unwrap();
     }
@@ -3263,7 +3893,9 @@ mod unix_tests {
             llama_bin: bin,
             model: PathBuf::from("/nonexistent.gguf"),
             device: "GPU".into(),
+            accelerator: Accelerator::Sycl,
             ctx: 128,
+            parallel: 1,
             ngl: 0,
             elastic: false,
             elastic_vram: ElasticVram::Auto,
