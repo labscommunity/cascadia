@@ -2,7 +2,8 @@
 //!
 //! Two build modes:
 //!
-//! * default — compile-time stub. All operations return [`Error::Stub`].
+//! * default — compile-time stub. All operations return [`Error::Stub`]
+//!   ([`Runtime::recreate_request`] returns an [`Error::Native`] that names the call).
 //!   Use this on platforms without OpenVINO installed (Mac dev, CI).
 //! * `--features openvino` — link the real C++ shim and call into the
 //!   OV GenAI library. Requires `INTEL_OPENVINO_DIR` set at build time.
@@ -1448,8 +1449,11 @@ impl Runtime {
     /// request that is busy or cancelled (releasing it could block forever in OpenVINO's
     /// destructor). A failed create keeps the old request.
     pub fn recreate_request(&mut self) -> Result<()> {
+        // Not `Error::Stub`: the engines' tests tell this call from `reset_state` by the text.
         #[cfg(not(feature = "openvino"))]
-        return Err(Error::Stub);
+        return Err(Error::Native(
+            "recreate_request: openvino shim built without --features openvino".into(),
+        ));
         #[cfg(feature = "openvino")]
         unsafe {
             let rc = sys::cascadia_runtime_recreate_request(self.handle);
