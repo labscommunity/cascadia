@@ -673,4 +673,63 @@ mod tests {
             panic!("to_bf16 differs from half for f32 bits {x:#010x} (first mismatch)");
         }
     }
+
+    /// Debug CI skips the exhaustive test above. This test runs in debug.
+    /// It checks fixed edge cases and a strided sample of all 2^32 patterns.
+    #[test]
+    fn to_bf16_matches_half_on_edge_cases_and_sample() {
+        let fixed: &[u32] = &[
+            // Ties: kept bit 0 rounds down, kept bit 1 rounds up.
+            0x3F80_8000,
+            0x3F81_8000,
+            0xBF80_8000,
+            0xBF81_8000,
+            // Just below and just above a tie.
+            0x3F80_7FFF,
+            0x3F80_8001,
+            0x3F81_7FFF,
+            0x3F81_8001,
+            // Largest finite f32, and values that round up to inf.
+            0x7F7F_7FFF,
+            0x7F7F_8000,
+            0x7F7F_FFFF,
+            0xFF7F_FFFF,
+            // Infinities and zeros.
+            0x7F80_0000,
+            0xFF80_0000,
+            0x0000_0000,
+            0x8000_0000,
+            // Smallest and largest subnormals.
+            0x0000_0001,
+            0x8000_0001,
+            0x007F_FFFF,
+            0x807F_FFFF,
+            0x0000_8000,
+            0x0001_8000,
+            // Quiet NaNs.
+            0x7FC0_0000,
+            0xFFC0_0000,
+            0x7FC0_0001,
+            0x7FFF_FFFF,
+            0xFFFF_FFFF,
+            0x7FD2_3456,
+            // Signalling NaNs: payload in high bits, in low bits only.
+            0x7F80_0001,
+            0xFF80_0001,
+            0x7F80_FFFF,
+            0x7FA0_0000,
+            0xFFBF_FFFF,
+            0x7F81_0000,
+        ];
+        // An odd prime stride walks about 65,550 patterns.
+        let sample = (0..1u64 << 32).step_by(65_521).map(|x| x as u32);
+        for x in fixed.iter().copied().chain(sample) {
+            let v = f32::from_bits(x);
+            assert_eq!(
+                to_bf16(v).to_bits(),
+                half::bf16::from_f32(v).to_f32().to_bits(),
+                "to_bf16 differs from half for f32 bits {x:#010x}"
+            );
+        }
+    }
 }
