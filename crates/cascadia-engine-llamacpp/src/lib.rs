@@ -518,11 +518,39 @@ pub fn llama_device_args(device: &str, accel: Accelerator, ngl: u32) -> (Vec<Str
     };
     let mapped = index("GPU")
         .or_else(|| index(prefix))
+        .or_else(|| match accel {
+            Accelerator::Hip => index("HIP"),
+            Accelerator::Metal => index("Metal"),
+            _ => None,
+        })
         .map(|n| format!("{prefix}{n}"));
     (
         vec!["--device".into(), mapped.unwrap_or_else(|| device.into())],
         ngl,
     )
+}
+
+/// Resolve the actual child spelling before using the device for placement.
+pub fn listed_device(
+    device: &str,
+    accel: Accelerator,
+    listed: &[LlamaDevice],
+) -> Result<String, String> {
+    let mut names = Vec::new();
+    for name in device.split(',') {
+        let found = listed
+            .iter()
+            .find(|d| d.name.eq_ignore_ascii_case(name))
+            .or_else(|| {
+                let index = name.strip_prefix("ROCm")?;
+                listed.iter().find(|d| {
+                    accel == Accelerator::Hip && d.name.strip_prefix("HIP") == Some(index)
+                })
+            })
+            .ok_or_else(|| format!("llama-server does not list device {name}"))?;
+        names.push(found.name.as_str());
+    }
+    Ok(names.join(","))
 }
 
 /// Result of probing a llama-server build for weight-streaming support.
@@ -1034,7 +1062,7 @@ impl Builder for LlamaCppBuilder {
     }
 
     async fn load(&mut self, _shard: ShardSpec) -> EngineResult<LoadStream> {
-        if self.cfg.elastic && self.cfg.device.eq_ignore_ascii_case("cpu") {
+        if self.cfg.elastic && self.cfg.accelerator == Accelerator::Cpu {
             tracing::warn!(
                 "sycl-llama --elastic on a CPU device: GGML_STREAM_WEIGHTS \
                  streams weights only on the device path — it does nothing \
@@ -2556,6 +2584,21 @@ mod tests {
             assert_eq!(a, ["--device", verbatim], "{verbatim}");
             assert_eq!(ngl, 12, "{verbatim}");
         }
+    }
+
+    #[test]
+    fn listed_device_checks_each_index_and_uses_the_builds_hip_prefix() {
+        let devices = parse_list_devices("HIP0: AMD (8192 MiB, 7000 MiB free)");
+        let (args, _) = llama_device_args("HIP.0", Accelerator::Hip, 999);
+        assert_eq!(
+            listed_device(&args[1], Accelerator::Hip, &devices).unwrap(),
+            "HIP0"
+        );
+        assert!(listed_device("HIP0,HIP1", Accelerator::Hip, &devices).is_err());
+        assert_eq!(
+            llama_device_args("Metal.1", Accelerator::Metal, 999).0[1],
+            "MTL1"
+        );
     }
 
     #[test]

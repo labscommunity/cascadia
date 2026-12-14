@@ -255,8 +255,9 @@ fn check_llama_cpp(r: &mut Report) {
 pub(crate) fn llama_list_devices(bin: &std::path::Path) -> Option<Vec<LlamaDevice>> {
     // CUDA/SYCL init on a cold driver can take several seconds
     let out = run_capturing(bin, &["--list-devices"], 30).ok()?;
-    out.contains("Available devices")
-        .then(|| parse_list_devices(&out))
+    let (_, rows) = out.split_once("Available devices:")?;
+    let devices = parse_list_devices(rows);
+    (rows.trim().is_empty() || !devices.is_empty()).then_some(devices)
 }
 
 /// NVIDIA GPUs from `nvidia-smi`: on PATH (Linux, and System32 on current
