@@ -5382,7 +5382,7 @@ mod tests {
         let (mut client, mut peer) = connected_pair().await;
         let owed = std::sync::atomic::AtomicU32::new(0);
         owe_a_late_ack(&mut client, &mut peer, &owed).await;
-        until_readable(&client).await;
+        until_readable(&mut client).await;
         assert!(!super::drain_late_replies(&mut client, &owed, &mut false)
             .await
             .unwrap());
@@ -6255,6 +6255,7 @@ mod tests {
             prompt_window: None,
             tokenizer: None,
             eos_token_ids: Vec::new(),
+            grammar_factory: structured::LazyGrammarFactory::unavailable("no tokenizer"),
             upstream,
             downstream,
             runtime_handle: tokio::runtime::Handle::current(),
@@ -6273,6 +6274,15 @@ mod tests {
             step_warn: StepWarnLimiter::default(),
             control_acks_owed: Default::default(),
             failure: Default::default(),
+            grammar_warn: StepWarnLimiter::default(),
+            grammar_failure: None,
+            mask_latch: MaskLatch::default(),
+            mask_send: MaskSendCache::default(),
+            mask_recv: MaskRecvCache::default(),
+            owed_late_ack: OwedLateAck::default(),
+            below_masks: false,
+            mask_probe_timeout: MASK_PROBE_TIMEOUT,
+            stages_below: u32::from(!is_last),
             #[cfg(feature = "kv_coord")]
             kv: crate::kv_coordination::OvKvCache::default(),
             #[cfg(feature = "kv_coord")]
@@ -6297,6 +6307,7 @@ mod tests {
             t_alpha_compute: std::time::Duration::ZERO,
             t_wire: std::time::Duration::ZERO,
             kv_seq: new_sequence_id(),
+            grammar: None,
         }
     }
 
@@ -7522,7 +7533,7 @@ mod tests {
 
     /// Until the runtime has seen bytes on `c`, so a drain that looks
     /// without waiting finds them however loaded the machine is.
-    async fn until_readable(c: &ActivationClient) {
+    async fn until_readable(c: &mut ActivationClient) {
         tokio::time::timeout(Duration::from_secs(30), c.wait_readable())
             .await
             .expect("the reply reached this end")
@@ -7687,7 +7698,7 @@ mod tests {
             .send(&encode_masked_reply(StageReply::Nack))
             .await
             .unwrap();
-        until_readable(&client).await;
+        until_readable(&mut client).await;
         assert!(drain_unowed(&mut client, &Default::default())
             .await
             .unwrap());
@@ -8223,7 +8234,7 @@ mod tests {
             .send(&encode_masked_reply(StageReply::Token(5)))
             .await
             .unwrap();
-        until_readable(&down).await;
+        until_readable(&mut down).await;
         let words = ok_words();
         let (hidden, shape) = sample_hidden();
         let (tags, cross) = sample_cross();
@@ -8279,7 +8290,7 @@ mod tests {
             .send(&encode_masked_reply(StageReply::Token(5)))
             .await
             .unwrap();
-        until_readable(&client).await;
+        until_readable(&mut client).await;
         let words = ok_words();
         let tail = tokio::spawn(async move {
             new_tail_step(&mut server).await;
@@ -8663,7 +8674,7 @@ mod tests {
         assert!(nothing.is_err(), "no step went down while a reply is owed");
 
         // Once the late reply is in, the next step drains it and is served.
-        until_readable(&head).await;
+        until_readable(&mut head).await;
         let mut frames = sample_frames(Some(&words));
         let ((w, late_ack), ()) = tokio::join!(
             masked_round(
@@ -8834,7 +8845,7 @@ mod tests {
 
         // Once the late reply is in, the middle drains it; the next step is
         // served.
-        until_readable(&mid_down).await;
+        until_readable(&mut mid_down).await;
         let mut frames = sample_frames(Some(&words));
         let ((w, _), mid_reply, _) = tokio::join!(
             masked_round(
@@ -9526,7 +9537,7 @@ mod tests {
             up.send(&encode_masked_reply(StageReply::ProbeOk))
                 .await
                 .unwrap();
-            until_readable(&head).await;
+            until_readable(&mut head).await;
             assert!(
                 drain_unowed(&mut head, &Default::default()).await.unwrap(),
                 "{i}: the late answer"

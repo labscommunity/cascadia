@@ -29,8 +29,8 @@ use tokenizers::Tokenizer;
 use tokio::sync::Mutex as TokioMutex;
 use tracing::{info, warn};
 
-use crate::dist::{close_injected_links_on_latch, reattach_target};
 use crate::constrained::{activate, commit, unconfirmed_step, GrammarSlot, StageMasks};
+use crate::dist::{close_injected_links_on_latch, reattach_target};
 use crate::dist::{
     forward_reset, recv_forward_batch_body_server, recv_forward_body_server, recv_key_body_server,
     recv_kind_server, recv_stream_close_body_server, recv_stream_tokens_body_client,
@@ -13229,6 +13229,8 @@ mod tests {
             next: 3,
             prompt_ids: vec![1],
             tenant: String::new(),
+            grammar: None,
+            grammar_finished: false,
         }
     }
 
@@ -13248,6 +13250,8 @@ mod tests {
             pos: 2,
             prompt_ids: vec![1],
             tenant: String::new(),
+            grammar: None,
+            grammar_finished: false,
         }
     }
 

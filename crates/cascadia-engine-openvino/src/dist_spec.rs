@@ -5648,6 +5648,7 @@ mod tests {
             tokenizer: Arc::new(tiny_tokenizer()),
             prompt_window: None,
             eos_token_ids: Vec::new(),
+            grammar_factory: structured::LazyGrammarFactory::unavailable("no tokenizer"),
             k: 1,
             pending: Vec::new(),
             active: None,
@@ -5687,6 +5688,8 @@ mod tests {
             d_last_logit: Vec::new(),
             stats: SpecDecodeStats::default(),
             initialized: true,
+            grammar: None,
+            first_end: None,
         });
         let (fresh, fresh_far) = tokio::io::duplex(1 << 16);
         let err = e
@@ -6033,6 +6036,8 @@ mod tests {
             d_last_logit: one_hot(1),
             stats: SpecDecodeStats::default(),
             initialized: false,
+            grammar: None,
+            first_end: None,
         }
     }
 

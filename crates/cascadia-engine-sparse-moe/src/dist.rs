@@ -3832,7 +3832,7 @@ impl MaskRecvLink {
 /// a frame sent on it then answers that frame. Waits up to 1 ms for the
 /// runtime to see what is already on the socket.
 async fn link_idle(down: &Mutex<ActivationClient>) -> bool {
-    let c = down.lock().await;
+    let mut c = down.lock().await;
     tokio::time::timeout(std::time::Duration::from_millis(1), c.wait_readable())
         .await
         .is_err()
@@ -3841,7 +3841,7 @@ async fn link_idle(down: &Mutex<ActivationClient>) -> bool {
 /// [`link_idle`] without the wait: only what the runtime has already seen
 /// on the socket (a middle's check, inside rank 0's probe wait).
 async fn link_idle_now(down: &Mutex<ActivationClient>) -> bool {
-    let c = down.lock().await;
+    let mut c = down.lock().await;
     let mut readable = std::pin::pin!(c.wait_readable());
     std::future::poll_fn(|cx| {
         std::task::Poll::Ready(std::future::Future::poll(readable.as_mut(), cx).is_pending())
@@ -5649,7 +5649,7 @@ mod mask_probe_tests {
     /// Waits (up to 5 s) until bytes written on loopback are readable on
     /// `cli`'s socket.
     async fn readable(cli: &Mutex<ActivationClient>) {
-        let c = cli.lock().await;
+        let mut c = cli.lock().await;
         // An error is a closed socket: readable too, as EOF.
         let _ = tokio::time::timeout(Duration::from_secs(5), c.wait_readable())
             .await

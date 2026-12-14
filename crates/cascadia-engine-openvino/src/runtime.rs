@@ -12142,6 +12142,7 @@ mod tests {
             tokenizer: None,
             prompt_window: None,
             eos_token_ids: Vec::new(),
+            grammar_factory: structured::LazyGrammarFactory::unavailable("no tokenizer"),
             upstream,
             downstream,
             runtime_handle: tokio::runtime::Handle::current(),
@@ -12161,6 +12162,9 @@ mod tests {
             inbound_seq: None,
             consecutive_token_timeouts: 0,
             control_acks_owed: Default::default(),
+            mask_link: MaskLink::default(),
+            mask_recv: MaskRecvCache::default(),
+            mask_probe_timeout: MASK_PROBE_TIMEOUT,
             #[cfg(feature = "kv_coord")]
             kv: crate::kv_coordination::OvKvCache::default(),
             #[cfg(feature = "kv_coord")]
@@ -12457,7 +12461,9 @@ mod tests {
             Box::new(up_far),
         )));
         let hidden = WireTensor::new(WireDType::F16, [1, 1, 4], vec![0; 8]);
-        send_hidden_frames(&prev, 7, Some(0), hidden).await.unwrap();
+        send_hidden_frames(&prev, 7, Some(0), None, hidden)
+            .await
+            .unwrap();
 
         let err = e.step_middle().unwrap_err();
         assert!(
@@ -12541,6 +12547,11 @@ mod tests {
         match recv_token_seq_checked(&client, 3, false, &OwedAcks::default()).await {
             Err(TokenWaitFailure::Other(_)) => {}
             Err(TokenWaitFailure::TimedOut(e)) => panic!("expected a hard reject, got timeout {e}"),
+            Err(
+                TokenWaitFailure::AckedNack(e)
+                | TokenWaitFailure::NoAck(e)
+                | TokenWaitFailure::MaskMiss(e),
+            ) => panic!("an unmasked wait failed as a masked step: {e}"),
             Ok(tok) => panic!("a control ack was skipped and token {tok} accepted"),
         }
     }

@@ -11426,6 +11426,7 @@ mod tests {
             retry_source: None,
             retried: false,
             retry_resumed: 0,
+            grammar: None,
         });
 
         let (mut far2, near2) = tokio::io::duplex(1 << 16);
@@ -11577,7 +11578,10 @@ mod tests {
             far2.read_exact(&mut hb).await.unwrap();
             parse_header(&hb).0
         });
-        e.pending.push(GenerationTask::new("t1", "hi"));
+        e.pending.push(PendingTask {
+            task: GenerationTask::new("t1", "hi"),
+            grammar: None,
+        });
         let out = e.step().unwrap();
         assert_eq!(
             peer.await.unwrap(),
@@ -11735,7 +11739,7 @@ mod tests {
         e.epoch = 3;
         e.reset_exchange().expect("RESET on the fresh link");
         let (tok, _) = e
-            .send_forward_recv_token(one_row(&e), 1, 0)
+            .send_forward_recv_token(one_row(&e), 1, 0, None)
             .expect("FORWARD on the fresh link");
         assert_eq!(tok, 42);
         assert!(e.engine_failed.is_none() && e.failure().reason().is_none());
