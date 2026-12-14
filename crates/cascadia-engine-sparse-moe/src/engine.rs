@@ -10523,7 +10523,7 @@ mod tests {
         );
         // Dirty, post-outage state.
         eng.peer_disconnected = true;
-        eng.prefix_index.push((vec![1, 2, 3], 7));
+        eng.prefix_index.push(((String::new(), vec![1, 2, 3]), 7));
         drop(far); // old link dead (contract item 3)
 
         let (near2, far2) = tokio::io::duplex(1 << 16);
