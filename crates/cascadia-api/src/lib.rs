@@ -17211,6 +17211,33 @@ level={{ effort_map[eff] }}";
         }
     }
 
+    /// The same answer with its calls streamed: the call pieces carry no
+    /// tokens and the final chunk carries them, so the guard lets every call
+    /// through with the child's finish reason.
+    #[tokio::test]
+    async fn window_guard_keeps_the_streamed_tool_calls_of_a_finished_sycl_llama_answer() {
+        for reason in [FinishReason::Stop, FinishReason::Length] {
+            let chunks = vec![
+                Chunk::token("t", 0, "Let me check.")
+                    .with_n_tokens(10)
+                    .with_prompt_tokens(300),
+                Chunk::token("t", 1, "<tool_call>{\"name\":\"a\",\"arguments\":{}")
+                    .with_n_tokens(0),
+                Chunk::token("t", 2, "}</tool_call>").with_n_tokens(0),
+                Chunk::token("t", 3, "<tool_call>{\"name\":\"b\",\"arguments\":{}")
+                    .with_n_tokens(0),
+                Chunk::final_marker("t", "}</tool_call>")
+                    .with_n_tokens(140)
+                    .with_finish_reason(reason)
+                    .with_prompt_tokens(300)
+                    .with_completion_tokens(150),
+            ];
+            let (out, dropped, _) = run_guard(chunks.clone(), Some(400)).await;
+            assert_eq!(out, chunks);
+            assert!(!dropped);
+        }
+    }
+
     #[tokio::test]
     async fn window_guard_without_a_prompt_count_ends_when_the_answer_fills_the_window() {
         let (out, dropped, _) = run_guard(tokens(10), Some(4)).await;

@@ -1836,12 +1836,13 @@ impl SseState {
 
     /// The final chunk of a complete answer. Any assembled tool calls are
     /// its text, so the API's tool-call machinery sees them in-order, and it
-    /// carries the tokens they took. Sent ahead of it on a chunk of their
-    /// own, those tokens could reach the API's context window, and its cut
-    /// there would drop the later calls and the real finish reason.
+    /// carries the tokens they took, also those of the calls that streamed
+    /// (their pieces carry none). Sent ahead of it on a chunk of their own,
+    /// those tokens could reach the API's context window, and its cut there
+    /// would drop the later calls and the real finish reason.
     fn final_chunk(&mut self, tid: &TaskId) -> Chunk {
         let calls = self.tool_call_blocks().concat();
-        let n = if calls.is_empty() {
+        let n = if calls.is_empty() && self.streamed.is_empty() {
             0
         } else {
             self.take_uncounted()
@@ -1930,10 +1931,13 @@ fn handle_sse_line(
         .or(v["choices"][0]["text"].as_str())
         .unwrap_or("");
     // Content first: it ends a streamed call (it is not part of the block).
-    let mut texts: Vec<String> = Vec::new();
+    // Each text says whether it takes the tokens counted so far: content
+    // does; call text does not, so a call's tokens ride the final chunk,
+    // which the API's window cut does not end (see `SseState::final_chunk`).
+    let mut texts: Vec<(String, bool)> = Vec::new();
     if !text.is_empty() {
-        texts.extend(st.close_open_call());
-        texts.push(text.to_string());
+        texts.extend(st.close_open_call().map(|t| (t, false)));
+        texts.push((text.to_string(), true));
     }
     // Structured tool calls arrive as OpenAI delta.tool_calls fragments
     // (index + id + function.name + function.arguments pieces, usually
@@ -1945,11 +1949,15 @@ fn handle_sse_line(
         for call in calls {
             let idx = call["index"].as_u64().unwrap_or(0);
             let f = call.get("function");
-            texts.extend(st.tool_call_piece(
-                idx,
-                f.and_then(|f| f["name"].as_str()),
-                f.and_then(|f| f["arguments"].as_str()),
-            ));
+            texts.extend(
+                st.tool_call_piece(
+                    idx,
+                    f.and_then(|f| f["name"].as_str()),
+                    f.and_then(|f| f["arguments"].as_str()),
+                )
+                .into_iter()
+                .map(|t| (t, false)),
+            );
         }
     }
     // reasoning_content deltas carry no visible text but prove the child is
@@ -1982,10 +1990,11 @@ fn handle_sse_line(
         return true;
     }
     // One event can send several chunks (a streamed call's close, content,
-    // call pieces): the first carries the tokens counted since the last
-    // chunk and, once per stream, the prompt count; the rest carry none.
-    for t in texts {
-        let n = st.take_uncounted();
+    // call pieces): content carries the tokens counted since the last chunk
+    // and call text none; the first chunk of the stream carries the prompt
+    // count.
+    for (t, counts) in texts {
+        let n = if counts { st.take_uncounted() } else { 0 };
         let mut c = Chunk::token(tid.clone(), st.token_id, t).with_n_tokens(n);
         // the prompt count on the first token, as the token-streaming engines
         // send it, so the API's window cut counts the prompt too
@@ -2597,13 +2606,12 @@ mod tests {
         );
     }
 
-    /// A streamed call's pieces carry the per-token timings count like
-    /// content does: the first chunk takes the tokens counted since the last
-    /// one (reasoning included) and the prompt count, a chunk sent in the
-    /// same event as another takes none, and the chunks add up to the total
-    /// the final reports.
+    /// A streamed call's pieces carry no tokens: the next content chunk (or
+    /// the final) takes the per-token timings count since the last counted
+    /// chunk (reasoning and the call included). The first chunk carries the
+    /// prompt count, and the chunks add up to the total the final reports.
     #[test]
-    fn sse_streamed_call_pieces_carry_the_timings_count() {
+    fn sse_streamed_call_pieces_leave_the_timings_count_to_content() {
         let tid = "t".to_string();
         let mut st = SseState::default();
         let mut got = Vec::new();
@@ -2631,10 +2639,10 @@ mod tests {
         assert_eq!(
             tokens,
             [
-                (r#"<tool_call>{"name":"f","arguments":{"x""#, 5, Some(10)),
-                (":1}", 2, None),
-                ("}</tool_call>", 2, None),
-                (" ok", 0, None),
+                (r#"<tool_call>{"name":"f","arguments":{"x""#, 0, Some(10)),
+                (":1}", 0, None),
+                ("}</tool_call>", 0, None),
+                (" ok", 9, None),
             ]
         );
         let mut count = 0;
@@ -3565,14 +3573,13 @@ mod unix_tests {
         server.join().unwrap();
     }
 
-    /// Tool calls reach the API when llama-server has ended the answer, so
-    /// they and the tokens they took ride the final chunk: on a chunk of its
-    /// own, a call could make the API's context-window cut end the answer
-    /// there, without the calls after it and the real finish reason. The
-    /// total stays what llama-server reports, with a `[DONE]` line and
-    /// without one.
+    /// Tool calls stream as text, but the tokens they took ride the final
+    /// chunk: on a call chunk, they could make the API's context-window cut
+    /// end the answer there, without the calls after it and the real finish
+    /// reason. The total stays what llama-server reports, with a `[DONE]`
+    /// line and without one.
     #[test]
-    fn engine_sends_whole_tool_calls_on_the_final_chunk() {
+    fn engine_sends_the_tokens_of_tool_calls_on_the_final_chunk() {
         for (done, finish, want) in [
             (true, "tool_calls", FinishReason::Stop),
             (true, "length", FinishReason::Length),
@@ -3616,11 +3623,14 @@ mod unix_tests {
                 .collect();
             let case = format!("done={done} {finish}: {chunks:?}");
             let counts: Vec<u32> = chunks.iter().map(Chunk::token_count).collect();
-            assert_eq!(counts, [10, 140], "{case}");
-            let last = &chunks[1];
+            assert_eq!(counts, [10, 0, 0, 0, 140], "{case}");
+            let last = chunks.last().unwrap();
             assert!(last.is_final, "{case}");
+            let text: String = chunks.iter().map(|c| c.text.as_str()).collect();
             assert!(
-                last.text.contains("Paris") && last.text.contains("Rome"),
+                text.ends_with(
+                    r#"<tool_call>{"name":"get_weather","arguments":{"city":"Paris"}}</tool_call><tool_call>{"name":"get_weather","arguments":{"city":"Rome"}}</tool_call>"#
+                ),
                 "{case}"
             );
             assert_eq!(last.finish_reason, Some(want), "{case}");

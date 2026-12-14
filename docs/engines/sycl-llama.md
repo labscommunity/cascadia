@@ -387,8 +387,11 @@ runs within 2.5% of the median). Chart: [fig17](../perf/sycl-elastic/fig17_mtp.p
   `length`, never `tool_calls`, and a non-streamed reply returns the text as
   written (`<tool_call>` included) in `content`, as for any engine. A call
   whose arguments do not open an object (or are empty), and any call after
-  one, is re-assembled and sent whole before the final chunk, its arguments
-  as a string when they are not JSON. Streaming and non-streaming clients get
+  one, is re-assembled and sent whole on the final chunk, its arguments
+  as a string when they are not JSON. A streamed call's pieces carry no
+  tokens: the tokens of the calls ride the next content chunk or the final
+  chunk, which the API's context-window cut does not end, so a finished
+  answer keeps all its calls and its real finish reason. Streaming and non-streaming clients get
   the same structured `tool_calls` the API produces for other engines, and a
   streamed call's arguments arrive in pieces.
   Whether a call can be drafted inside reasoning depends on the child's
