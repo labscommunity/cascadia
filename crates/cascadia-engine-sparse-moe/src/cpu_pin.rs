@@ -67,6 +67,46 @@ pub(crate) fn select_fast(cpus: &[CpuSet]) -> Option<FastSet> {
     })
 }
 
+/// Why [`decide_pin`] does not pin the rayon pool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PinSkip {
+    /// `CASCADIA_RAYON_PIN` turns pinning off.
+    OffByEnv,
+    /// The CPU is not an Intel x86_64 CPU.
+    NotIntel,
+    /// [`select_fast`] found no fast-core set.
+    NoFastSet,
+    /// The process affinity does not include every fast core.
+    AffinityExcludes { mask: u64, process: u64 },
+    /// The process affinity could not be read.
+    AffinityUnreadable,
+}
+
+/// The fast-core set to pin the rayon pool to, or why not to pin.
+/// `init_thread_pool` and the benches both use this decision. The
+/// closures read the CPU sets and the process affinity only when the
+/// decision needs them.
+pub(crate) fn decide_pin(
+    pin_allowed: bool,
+    is_intel: bool,
+    cpus: impl FnOnce() -> Vec<CpuSet>,
+    process_mask: impl FnOnce() -> Option<u64>,
+) -> Result<FastSet, PinSkip> {
+    if !pin_allowed {
+        return Err(PinSkip::OffByEnv);
+    }
+    if !is_intel {
+        return Err(PinSkip::NotIntel);
+    }
+    let fast = select_fast(&cpus()).ok_or(PinSkip::NoFastSet)?;
+    let mask = fast.mask();
+    match process_mask() {
+        Some(process) if mask & !process == 0 => Ok(fast),
+        Some(process) => Err(PinSkip::AffinityExcludes { mask, process }),
+        None => Err(PinSkip::AffinityUnreadable),
+    }
+}
+
 /// Whether the CPU is an Intel one (`cpuid` leaf 0 vendor `GenuineIntel`).
 /// Pinning is gated on this: the "keep the CPUs sharing the fastest cores'
 /// last-level cache" rule was measured only on Intel's LP E-core island, and on
@@ -347,8 +387,8 @@ mod tests {
     #[test]
     fn strix_point_shape_would_pin_to_the_4_zen5_cores() {
         // AMD Strix Point: 4 Zen5 on one L3, 8 Zen5c on another. `select_fast`
-        // alone keeps only the 4 Zen5 cores; the `is_intel` gate at the call
-        // site is what keeps this layout on the full physical-core pool.
+        // alone keeps only the 4 Zen5 cores; the `is_intel` gate in
+        // `decide_pin` is what keeps this layout on the full physical-core pool.
         let cpus: Vec<CpuSet> = (0..12)
             .map(|i| {
                 if i < 4 {
@@ -361,6 +401,103 @@ mod tests {
         let f = select_fast(&cpus).expect("select_fast alone would pin");
         assert_eq!(f.lps, vec![0, 1, 2, 3]);
         assert_eq!(f.cores, 4);
+    }
+
+    /// 4 P-cores on one cache and 4 LP E-cores on another (Core Ultra 7 258V).
+    fn lunar_lake_258v() -> Vec<CpuSet> {
+        (0..8)
+            .map(|i| {
+                if i < 4 {
+                    cpu(i, i, 0, 1)
+                } else {
+                    cpu(i, i, 4, 0)
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn decide_pins_the_258v_p_cores() {
+        let f = decide_pin(true, true, lunar_lake_258v, || Some(0xFF)).expect("pin");
+        assert_eq!(f.cores, 4);
+        assert_eq!(f.mask(), 0xF);
+    }
+
+    #[test]
+    fn decide_pins_when_the_affinity_equals_the_fast_cores() {
+        let f = decide_pin(true, true, lunar_lake_258v, || Some(0xF)).expect("pin");
+        assert_eq!(f.mask(), 0xF);
+    }
+
+    #[test]
+    fn decide_env_opt_out_does_not_pin_or_read_the_cpus() {
+        let r = decide_pin(
+            false,
+            true,
+            || panic!("cpu sets read"),
+            || panic!("affinity read"),
+        );
+        assert_eq!(r, Err(PinSkip::OffByEnv));
+    }
+
+    #[test]
+    fn decide_non_intel_strix_point_does_not_pin() {
+        let strix = || {
+            (0..12)
+                .map(|i| {
+                    if i < 4 {
+                        cpu(i, i, 0, 1)
+                    } else {
+                        cpu(i, i, 1, 0)
+                    }
+                })
+                .collect()
+        };
+        assert_eq!(
+            decide_pin(true, false, strix, || Some(0xFFF)),
+            Err(PinSkip::NotIntel)
+        );
+    }
+
+    #[test]
+    fn decide_non_hybrid_does_not_pin() {
+        let flat = || (0..8).map(|i| cpu(i, i, 0, 0)).collect();
+        assert_eq!(
+            decide_pin(true, true, flat, || Some(0xFF)),
+            Err(PinSkip::NoFastSet)
+        );
+    }
+
+    #[test]
+    fn decide_affinity_that_excludes_a_fast_core_does_not_pin() {
+        // The process may run on lps 1..=7: lp 0, a fast core, is missing.
+        assert_eq!(
+            decide_pin(true, true, lunar_lake_258v, || Some(0xFE)),
+            Err(PinSkip::AffinityExcludes {
+                mask: 0xF,
+                process: 0xFE
+            })
+        );
+    }
+
+    #[test]
+    fn decide_affinity_inside_the_fast_cores_does_not_pin() {
+        // The process may run only on lps 0..=1, a strict subset of the fast cores.
+        assert_eq!(
+            decide_pin(true, true, lunar_lake_258v, || Some(0x3)),
+            Err(PinSkip::AffinityExcludes {
+                mask: 0xF,
+                process: 0x3
+            })
+        );
+    }
+
+    #[test]
+    fn decide_unreadable_affinity_does_not_pin() {
+        assert_eq!(
+            decide_pin(true, true, lunar_lake_258v, || None),
+            Err(PinSkip::AffinityUnreadable)
+        );
     }
 
     /// One `SYSTEM_CPU_SET_INFORMATION` entry of `size` bytes (at least 19).

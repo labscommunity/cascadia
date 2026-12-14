@@ -1241,23 +1241,23 @@ pub(crate) mod tests {
     /// The pin mask the server's `init_thread_pool` would use on this host,
     /// or `None` and why not.
     pub(crate) fn bench_pin_mask() -> (Option<u64>, String) {
-        use crate::cpu_pin;
-        if std::env::var_os("CASCADIA_RAYON_PIN").is_some()
-            && !crate::glm::env_flag("CASCADIA_RAYON_PIN")
-        {
-            return (None, "off_by_CASCADIA_RAYON_PIN".into());
-        }
-        if !cpu_pin::is_intel() {
-            return (None, "not_intel_or_not_x86".into());
-        }
-        let Some(fast) = cpu_pin::select_fast(&cpu_pin::read_cpu_sets()) else {
-            return (None, "no_fast_core_set".into());
-        };
-        let mask = fast.mask();
-        match cpu_pin::process_affinity_mask() {
-            Some(p) if mask & !p == 0 => (Some(mask), format!("fast_cores={}", fast.cores)),
-            Some(p) => (None, format!("process_affinity_{p:#x}_excludes_{mask:#x}")),
-            None => (None, "process_affinity_unreadable".into()),
+        use crate::cpu_pin::{self, PinSkip};
+        let pin = std::env::var_os("CASCADIA_RAYON_PIN").is_none()
+            || crate::glm::env_flag("CASCADIA_RAYON_PIN");
+        match cpu_pin::decide_pin(
+            pin,
+            cpu_pin::is_intel(),
+            cpu_pin::read_cpu_sets,
+            cpu_pin::process_affinity_mask,
+        ) {
+            Ok(fast) => (Some(fast.mask()), format!("fast_cores={}", fast.cores)),
+            Err(PinSkip::OffByEnv) => (None, "off_by_CASCADIA_RAYON_PIN".into()),
+            Err(PinSkip::NotIntel) => (None, "not_intel_or_not_x86".into()),
+            Err(PinSkip::NoFastSet) => (None, "no_fast_core_set".into()),
+            Err(PinSkip::AffinityExcludes { mask, process: p }) => {
+                (None, format!("process_affinity_{p:#x}_excludes_{mask:#x}"))
+            }
+            Err(PinSkip::AffinityUnreadable) => (None, "process_affinity_unreadable".into()),
         }
     }
 

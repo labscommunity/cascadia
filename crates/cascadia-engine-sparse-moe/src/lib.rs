@@ -89,47 +89,50 @@ pub fn init_thread_pool() {
         }
         let pin =
             std::env::var_os("CASCADIA_RAYON_PIN").is_none() || glm::env_flag("CASCADIA_RAYON_PIN");
-        let fast = if pin && cpu_pin::is_intel() {
-            cpu_pin::select_fast(&cpu_pin::read_cpu_sets())
-        } else {
-            None
-        };
-        if let Some(fast) = fast {
-            let threads = fast.cores;
-            let mask = fast.mask();
-            match cpu_pin::process_affinity_mask() {
-                Some(process) if mask & !process == 0 => {
-                    if rayon::ThreadPoolBuilder::new()
-                        .num_threads(threads)
-                        .start_handler(move |i| {
-                            if !cpu_pin::set_current_thread_affinity(mask) {
-                                tracing::warn!(
-                                    worker = i,
-                                    mask = format!("{mask:#x}"),
-                                    "rayon worker could not be pinned to the fast cores"
-                                );
-                            }
-                        })
-                        .build_global()
-                        .is_ok()
-                    {
-                        tracing::info!(
-                            threads,
-                            mask = format!("{mask:#x}"),
-                            "rayon pool pinned to the fast cores"
-                        );
-                    }
-                    return;
+        match cpu_pin::decide_pin(
+            pin,
+            cpu_pin::is_intel(),
+            cpu_pin::read_cpu_sets,
+            cpu_pin::process_affinity_mask,
+        ) {
+            Ok(fast) => {
+                let threads = fast.cores;
+                let mask = fast.mask();
+                if rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .start_handler(move |i| {
+                        if !cpu_pin::set_current_thread_affinity(mask) {
+                            tracing::warn!(
+                                worker = i,
+                                mask = format!("{mask:#x}"),
+                                "rayon worker could not be pinned to the fast cores"
+                            );
+                        }
+                    })
+                    .build_global()
+                    .is_ok()
+                {
+                    tracing::info!(
+                        threads,
+                        mask = format!("{mask:#x}"),
+                        "rayon pool pinned to the fast cores"
+                    );
                 }
-                Some(process) => tracing::info!(
-                    mask = format!("{mask:#x}"),
-                    process = format!("{process:#x}"),
-                    "rayon pinning skipped: process affinity excludes the fast cores"
-                ),
-                None => {
-                    tracing::info!("rayon pinning skipped: could not read the process affinity")
-                }
+                return;
             }
+            Err(cpu_pin::PinSkip::AffinityExcludes { mask, process }) => tracing::info!(
+                mask = format!("{mask:#x}"),
+                process = format!("{process:#x}"),
+                "rayon pinning skipped: process affinity excludes the fast cores"
+            ),
+            Err(cpu_pin::PinSkip::AffinityUnreadable) => {
+                tracing::info!("rayon pinning skipped: could not read the process affinity")
+            }
+            Err(
+                cpu_pin::PinSkip::OffByEnv
+                | cpu_pin::PinSkip::NotIntel
+                | cpu_pin::PinSkip::NoFastSet,
+            ) => {}
         }
         let phys = num_cpus::get_physical();
         if phys == 0 {
