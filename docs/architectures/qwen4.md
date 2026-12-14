@@ -97,7 +97,9 @@ serving via Cascadia's `sparse-moe` engine (`--engine sparse-moe`).
   `CASCADIA_QWEN4_PREFIX_CACHE=0` turns it off. An empty value counts as
   unset (the default above); any other value that is not a whole number
   (`off`, `false`) turns the cache off and logs a warning. The engine's
-  `prefix_cache_depth` setting, when given, wins over the variable.
+  `prefix_cache_depth` setting, when given, wins over the variable. The
+  `--kv-prefix-cache-size` flag is a different cache and does not change
+  this one.
   To use it in a pipeline, set the same value on every rank and upgrade
   every rank together: a downstream rank that lacks a state rank 0 asks it
   to restore drops its links ("kv-prefix cache diverged from rank 0") and
