@@ -154,10 +154,10 @@ one-GPU box.
 | `--llama-bin` | auto | `llama-server` path. Resolution: flag > `CASCADIA_LLAMA_BIN` > `llama-server` (`llama-server.exe`) on `PATH`. |
 | `CASCADIA_LLAMA_BIN` | — | Env fallback for `--llama-bin`. |
 | `--llama-ctx` | `4096` | Context per request slot. The child gets `-c` = `--llama-ctx` × slots, which llama-server splits evenly, so every request keeps the full window. |
-| `--llama-parallel` | `auto` | Requests decoded at once (`--parallel` on the child, 1–256). The engine keeps at most this many streams in flight and queues the rest; cancelling a request closes only its connection, and llama-server frees that slot. `auto` fits up to 4 slots in the device's free memory (from `--list-devices`, else `nvidia-smi`) after the weights (every shard of a split GGUF) and a 1 GiB reserve, at one f16 KV cache of `--llama-ctx` tokens each (from the GGUF's attention metadata). `auto` keeps 1 slot with `--llama-mtp`, `--elastic`, on CPU, or when any of those inputs is unknown. |
+| `--llama-parallel` | `auto` (`1` with `sycl-llama`) | Concurrent requests (1–256). Extra requests queue. Cancel closes only that connection. `auto` estimates up to 4 slots from free memory minus all GGUF shards and a 1 GiB reserve, with f16 attention KV per slot. It keeps 1 for MTP, elastic streaming, CPU, multiple devices or unknown inputs. More than one slot requires a nonzero context. |
 | `--llama-ngl` | `999` | GPU layers (`-ngl`); the default offloads every layer. Forced to 0 on `--device CPU`. |
 | `--llama-args` | — | Raw args appended verbatim; one value per occurrence, split on spaces, repeatable: `--llama-args "-ctk q8_0 -fa on"`. Reserved flags the engine owns are rejected at startup — `-m`/`--model`/`-mu`/`--model-url`/`-hf`/`-hfr`/`--hf-repo` (use the positional MODEL), `--host`/`--port` (engine picks loopback), `--device`/`-dev` (use `--device`), `-ngl`/`--gpu-layers`/`--n-gpu-layers` (use `--llama-ngl`), `-c`/`--ctx-size` (use `--llama-ctx`), `-np`/`--parallel` (use `--llama-parallel`). llama-server's parser is last-wins, so without the check a stray `--port` or `-m` would silently shadow the engine's own. |
-| `--llama-load-timeout` | auto | Per-attempt `/health` deadline in seconds. Auto = 60 + 8 per GiB of model file. On CUDA the load also sends one ~200-token warm-up completion (same deadline): a fresh CUDA llama-server pays a one-time 3-15 s on its first prompt batch over ~100 tokens (RTX 5060 Laptop, b13269), which would otherwise land on the first real request. |
+| `--llama-load-timeout` | auto | Per-attempt deadline in seconds for `/health` and warm-up. Auto = 60 + 8 per GiB across all shards. CUDA offload with at least 1024 tokens per slot sends one ~200-token prompt to move first-use graph capture to load time. |
 | `--llama-load-retries` | `1` | Extra spawn attempts when the child exits or never becomes healthy; each retry uses a fresh port after a 3 s pause. |
 | `GGML_STREAM_MIN_KB` | `256` | (child env, patched build) minimum layer-tensor size that is streamed rather than uploaded. |
 | `GGML_STREAM_VRAM_MB` | set by `--elastic-vram` | (child env) resident-weight budget in MiB, or `auto`. |
@@ -340,7 +340,8 @@ runs within 2.5% of the median). Chart: [fig17](../perf/sycl-elastic/fig17_mtp.p
 
 - Single-stage only (`--total 1`); at most `--llama-parallel` requests
   decode at once.
-- SYCL backend only; the streaming patch is a SYCL backend feature.
+- Only SYCL supports the weight-streaming patch. Resident inference can use other backends.
+- Slot sizing estimates attention KV, not recurrent state, draft models, or other GPU users that start later. Pin `--llama-parallel 1` on tight budgets.
 - Fused ops and SYCL graphs are disabled while any loaded model streams
   (correctness requirement of streaming); a process whose models all fit
   keeps them.

@@ -308,8 +308,8 @@ pub struct WorkerArgs {
     /// with the full `--llama-ctx`. `auto` fits up to 4 slots in the
     /// device's free memory after the weights (all shards of a split GGUF);
     /// 1 with `--llama-mtp`, `--elastic`, on CPU, or when free memory, the
-    /// model size or its KV size is unknown. llama-cpp only.
-    #[arg(long, value_name = "auto|N", default_value_t = Parallel::Auto)]
+    /// model size or its KV size is unknown. The sycl-llama alias defaults to 1.
+    #[arg(long, value_name = "auto|N", default_value_t = Parallel::Auto, default_value_if("engine", "sycl-llama", "1"))]
     pub llama_parallel: Parallel,
 
     /// Extra raw arguments appended to the llama-server command line,
@@ -1014,9 +1014,9 @@ pub struct RunArgs {
     #[arg(long, value_name = "API", default_value_t = Accelerator::Auto)]
     pub accelerator: Accelerator,
 
-    /// Requests decoded at once (`auto` or a slot count). See
+    /// Requests decoded at once (`auto` or a slot count; sycl-llama defaults to 1). See
     /// `cascadia worker --help`. llama-cpp only.
-    #[arg(long, value_name = "auto|N", default_value_t = Parallel::Auto)]
+    #[arg(long, value_name = "auto|N", default_value_t = Parallel::Auto, default_value_if("engine", "sycl-llama", "1"))]
     pub llama_parallel: Parallel,
 
     /// Extra raw arguments for the spawned llama-server. One value per
@@ -2558,25 +2558,28 @@ fn build_builder(args: &WorkerArgs, prefix_cache_bytes: usize) -> Result<Box<dyn
             )
             .map_err(|e| anyhow!("{} ({})", e, bin.display()))?;
             let (dev_args, ngl) = llama_device_args(&args.device, accelerator, args.llama_ngl);
-            let first_dev = dev_args[1].split(',').next().unwrap_or_default();
+            let first_dev = dev_args[1].as_str();
             let free_mib = listed
                 .iter()
                 .flatten()
                 .find(|d| d.name == first_dev)
                 .map(|d| d.free_mib)
                 .or_else(|| {
-                    let i: u32 = first_dev.strip_prefix("CUDA")?.parse().ok()?;
-                    nvidia
-                        .iter()
-                        .find(|g| g.index == i)
-                        .map(|g| g.memory_free_mib)
+                    // Driver indices need not match CUDA ordinals on a
+                    // multi-GPU host or when visibility is restricted.
+                    match nvidia.as_slice() {
+                        [gpu] if first_dev == "CUDA0" && gpu.index == 0 => {
+                            Some(gpu.memory_free_mib)
+                        }
+                        _ => None,
+                    }
                 });
             let parallel = match args.llama_parallel {
                 Parallel::Slots(n) => n,
                 // MTP draft state per slot, streamed weights, and the CPU
                 // all keep the historical single slot unless asked
                 Parallel::Auto
-                    if args.llama_mtp || args.elastic || accelerator == Accelerator::Cpu =>
+                    if args.llama_mtp || args.elastic || ngl == 0 || free_mib.is_none() =>
                 {
                     1
                 }
@@ -2590,6 +2593,16 @@ fn build_builder(args: &WorkerArgs, prefix_cache_bytes: usize) -> Result<Box<dyn
                     )
                 }
             };
+            if args.llama_ctx == 0 && parallel > 1 {
+                return Err(anyhow!(
+                    "--llama-parallel > 1 requires a nonzero --llama-ctx per slot"
+                ));
+            }
+            if u64::from(args.llama_ctx) * u64::from(parallel) > i32::MAX as u64 {
+                return Err(anyhow!(
+                    "--llama-ctx times --llama-parallel exceeds llama-server's context limit"
+                ));
+            }
             info!(
                 %accelerator,
                 device = %dev_args[1],
@@ -6153,6 +6166,7 @@ mod sycl_llama_flag_tests {
         // keeps advertising it under that name
         let legacy = run_args(&["cascadia", "run", "m.gguf", "--engine", "sycl-llama"]);
         assert_eq!(legacy.engine, EngineKind::SyclLlama);
+        assert_eq!(legacy.llama_parallel, Parallel::Slots(1));
         assert_eq!(engine_name(legacy.engine), "sycl-llama");
         for bad in [
             &["--accelerator", "opencl"][..],

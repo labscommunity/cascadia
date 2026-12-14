@@ -279,9 +279,8 @@ impl std::fmt::Display for Parallel {
 /// Slots that fit: free device memory, minus the weights (see
 /// [`gguf_model_bytes`]) and a fixed reserve, divided by one slot's f16 KV
 /// cache (`ctx` tokens), clamped to `1..=AUTO_PARALLEL_MAX`. Any unknown
-/// input gives 1, the engine's historical value. KV is sized for every
-/// layer at f16, so a hybrid or sliding-window model or a quantized cache
-/// only makes the estimate conservative.
+/// input gives 1, the engine's historical value. This estimates attention
+/// KV only, not recurrent state or extra draft models.
 pub fn auto_parallel(
     free_mib: Option<u64>,
     model_bytes: Option<u64>,
@@ -292,7 +291,12 @@ pub fn auto_parallel(
     else {
         return 1;
     };
-    let slot_mib = (kv * u64::from(ctx)).div_ceil(1 << 20).max(1);
+    if ctx == 0 || kv == 0 || model_bytes == 0 {
+        return 1;
+    }
+    // llama.cpp pads the per-sequence cache to a multiple of 256.
+    let padded = u64::from(ctx).next_multiple_of(256);
+    let slot_mib = kv.saturating_mul(padded).div_ceil(1 << 20);
     let spare = free.saturating_sub(model_bytes.div_ceil(1 << 20) + AUTO_PARALLEL_RESERVE_MIB);
     (spare / slot_mib).clamp(1, u64::from(AUTO_PARALLEL_MAX)) as u32
 }
@@ -302,22 +306,32 @@ pub fn auto_parallel(
 /// and loads every shard, so all of them count. `None` when the file or
 /// any shard is unreadable.
 pub fn gguf_model_bytes(path: &Path) -> Option<u64> {
-    let len = |p: &Path| std::fs::metadata(p).ok().map(|m| m.len());
+    let len = |p: &Path| {
+        std::fs::metadata(p)
+            .ok()
+            .filter(|m| m.is_file() && m.len() > 0)
+            .map(|m| m.len())
+    };
     let name = path.file_name()?.to_str()?;
     // `<stem>-NNNNN-of-MMMMM.gguf`: 5-digit shard index and count
     let split = name.strip_suffix(".gguf").and_then(|rest| {
         let (head, count) = rest.rsplit_once("-of-")?;
         let (stem, index) = head.rsplit_once('-')?;
         let digits = |t: &str| t.len() == 5 && t.bytes().all(|b| b.is_ascii_digit());
-        (digits(index) && digits(count)).then_some((stem, count))
+        (digits(index) && digits(count)).then_some((stem, index, count))
     });
-    let Some((stem, count)) = split else {
+    let Some((stem, index, count)) = split else {
         return len(path);
     };
     let n: u32 = count.parse().ok()?;
-    (1..=n)
-        .map(|i| len(&path.with_file_name(format!("{stem}-{i:05}-of-{count}.gguf"))))
-        .sum()
+    if !(1..=n).contains(&index.parse().ok()?) {
+        return None;
+    }
+    (1..=n).try_fold(0u64, |sum, i| {
+        sum.checked_add(len(
+            &path.with_file_name(format!("{stem}-{i:05}-of-{count}.gguf"))
+        )?)
+    })
 }
 
 /// f16 KV cache bytes per token from a GGUF's attention metadata:
@@ -327,27 +341,31 @@ pub fn gguf_model_bytes(path: &Path) -> Option<u64> {
 pub fn gguf_kv_bytes_per_token(path: &Path) -> Option<u64> {
     let meta = read_gguf_ints(path).ok()?;
     let arch = meta.arch.as_deref()?;
-    let get = |k: &str| meta.ints.get(&format!("{arch}.{k}")).cloned();
-    let layers = *get("block_count")?.first()?;
-    let head_dim = || -> Option<u64> {
-        let embd = *get("embedding_length")?.first()?;
-        let heads = *get("attention.head_count")?.first()?;
-        (heads > 0).then(|| embd / heads)
+    let get = |k: &str| meta.ints.get(&format!("{arch}.{k}"));
+    let scalar = |k: &str| match get(k)?.as_slice() {
+        [x] if *x > 0 => Some(*x),
+        _ => None,
     };
-    let k = get("attention.key_length")
-        .and_then(|v| v.first().copied())
-        .or_else(head_dim)?;
+    let layers = scalar("block_count")?;
+    let head_dim = || -> Option<u64> {
+        let embd = scalar("embedding_length")?;
+        let heads = scalar("attention.head_count")?;
+        (embd % heads == 0).then_some(embd / heads)
+    };
+    let k =
+        get("attention.key_length").map_or_else(head_dim, |_| scalar("attention.key_length"))?;
     let v = get("attention.value_length")
-        .and_then(|v| v.first().copied())
-        .unwrap_or(k);
+        .map_or_else(|| Some(k), |_| scalar("attention.value_length"))?;
     let kv_heads = get("attention.head_count_kv").or_else(|| get("attention.head_count"))?;
     // per-layer arrays (hybrid models) sum; a scalar applies to every layer
-    let total_heads: u64 = if kv_heads.len() == 1 {
-        kv_heads[0] * layers
-    } else {
-        kv_heads.iter().sum()
+    let total_heads = match kv_heads.as_slice() {
+        [heads] => heads.checked_mul(layers)?,
+        heads if heads.len() as u64 == layers => {
+            heads.iter().copied().try_fold(0u64, u64::checked_add)?
+        }
+        _ => return None,
     };
-    let bytes = total_heads * (k + v) * 2;
+    let bytes = total_heads.checked_mul(k.checked_add(v)?)?.checked_mul(2)?;
     (bytes > 0).then_some(bytes)
 }
 
@@ -366,6 +384,9 @@ fn read_gguf_ints(path: &Path) -> std::io::Result<GgufInts> {
     use std::io::{Error, ErrorKind};
     let bad = |m: &str| Error::new(ErrorKind::InvalidData, m.to_string());
     let mut r = BufReader::new(std::fs::File::open(path)?);
+    let skip = |r: &mut BufReader<std::fs::File>, n: u64| {
+        r.seek_relative(i64::try_from(n).map_err(|_| bad("invalid GGUF length"))?)
+    };
     let mut u32b = [0u8; 4];
     let mut u64b = [0u8; 8];
     let mut rd_u32 = |r: &mut BufReader<std::fs::File>| -> std::io::Result<u32> {
@@ -379,8 +400,8 @@ fn read_gguf_ints(path: &Path) -> std::io::Result<GgufInts> {
     if rd_u32(&mut r)? != u32::from_le_bytes(*b"GGUF") {
         return Err(bad("not a GGUF file"));
     }
-    if rd_u32(&mut r)? < 2 {
-        return Err(bad("GGUF v1 is not supported"));
+    if !matches!(rd_u32(&mut r)?, 2 | 3) {
+        return Err(bad("unsupported GGUF version"));
     }
     let _tensors = rd_u64(&mut r, &mut u64b)?;
     let kv_count = rd_u64(&mut r, &mut u64b)?;
@@ -433,7 +454,7 @@ fn read_gguf_ints(path: &Path) -> std::io::Result<GgufInts> {
                     r.read_exact(&mut s)?;
                     out.arch = Some(String::from_utf8_lossy(&s).into_owned());
                 } else {
-                    r.seek_relative(n as i64)?;
+                    skip(&mut r, n)?;
                 }
             }
             9 => {
@@ -442,7 +463,7 @@ fn read_gguf_ints(path: &Path) -> std::io::Result<GgufInts> {
                 if et == 8 {
                     for _ in 0..n {
                         let sl = rd_u64(&mut r, &mut u64b)?;
-                        r.seek_relative(sl as i64)?;
+                        skip(&mut r, sl)?;
                     }
                 } else if matches!(et, 0..=5 | 10 | 11) && n <= 4096 {
                     let mut vals = Vec::with_capacity(n as usize);
@@ -452,7 +473,11 @@ fn read_gguf_ints(path: &Path) -> std::io::Result<GgufInts> {
                     out.ints.insert(key, vals);
                 } else {
                     let w = width(et).ok_or_else(|| bad("nested GGUF array"))?;
-                    r.seek_relative((n * w) as i64)?;
+                    skip(
+                        &mut r,
+                        n.checked_mul(w)
+                            .ok_or_else(|| bad("invalid GGUF array length"))?,
+                    )?;
                 }
             }
             _ => match read_int(&mut r, t)? {
@@ -653,6 +678,17 @@ Available devices:
     }
 
     #[test]
+    fn unknown_or_oversized_windows_never_open_extra_slots() {
+        for (kv, ctx) in [(1024, 0), (0, 4096), (u64::MAX, 4096)] {
+            assert_eq!(auto_parallel(Some(8192), Some(1024), Some(kv), ctx), 1);
+        }
+        assert_eq!(
+            auto_parallel(Some(1024 + 1 + 512), Some(1), Some(1 << 20), 257),
+            1
+        );
+    }
+
+    #[test]
     fn auto_parallel_fits_slots_in_free_memory() {
         const MIB: u64 = 1 << 20;
         // Qwen3-4B Q4_K_M on an 8 GB RTX 5060: 36 layers * 8 kv heads *
@@ -692,6 +728,14 @@ Available devices:
         shard(2, 2000);
         let last = shard(3, 1000);
         assert_eq!(gguf_model_bytes(&first), Some(5000 * MIB));
+        assert_eq!(
+            gguf_model_bytes(&dir.path().join("m-00004-of-00003.gguf")),
+            None
+        );
+        assert_eq!(
+            gguf_model_bytes(&dir.path().join("m-00001-of-00000.gguf")),
+            None
+        );
         // whichever shard is named, the whole model counts
         assert_eq!(gguf_model_bytes(&last), Some(5000 * MIB));
         // 7043 MiB free, 576 MiB per slot: one shard alone (2000 MiB) leaves
@@ -767,6 +811,25 @@ Available devices:
         Str(&'static str),
         StrArr(Vec<&'static str>),
         I32Arr(Vec<i32>),
+    }
+
+    #[test]
+    fn malformed_attention_metadata_does_not_underbudget_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("m.gguf");
+        for heads in [Value::I32Arr(vec![1, 2]), Value::U32(u32::MAX)] {
+            std::fs::write(
+                &p,
+                gguf(&[
+                    ("general.architecture", Value::Str("h")),
+                    ("h.block_count", Value::U32(4)),
+                    ("h.attention.key_length", Value::U32(u32::MAX)),
+                    ("h.attention.head_count_kv", heads),
+                ]),
+            )
+            .unwrap();
+            assert_eq!(gguf_kv_bytes_per_token(&p), None);
+        }
     }
 
     #[test]

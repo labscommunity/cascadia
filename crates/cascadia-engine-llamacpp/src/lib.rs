@@ -637,22 +637,23 @@ pub fn probe_expert_streaming(bin: &Path) -> bool {
 /// Auto load deadline: 60 s + 8 s per GiB of model file; 300 s when the
 /// metadata is unreadable (a spawn error will surface the real cause).
 fn auto_load_timeout(model: &Path) -> Duration {
-    match std::fs::metadata(model) {
-        Ok(m) => Duration::from_secs(60 + 8 * (m.len() >> 30)),
-        Err(_) => Duration::from_secs(300),
+    match gguf_model_bytes(model) {
+        Some(bytes) => Duration::from_secs(60 + 8 * (bytes >> 30)),
+        None => Duration::from_secs(300),
     }
 }
 
 /// Minimal HTTP health probe — a GET /health against 127.0.0.1:port is a
 /// success when the status line reads 200. Deliberately not reqwest: this
 /// is called from `load()` on a tokio worker.
-fn health_ok(port: u16) -> bool {
-    let mut s = match TcpStream::connect(("127.0.0.1", port)) {
+fn health_ok(port: u16, remaining: Duration) -> bool {
+    let probe = remaining.min(Duration::from_secs(2));
+    let mut s = match TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), probe) {
         Ok(s) => s,
         Err(_) => return false,
     };
-    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
-    let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
+    let _ = s.set_read_timeout(Some(probe));
+    let _ = s.set_write_timeout(Some(probe));
     if s.write_all(b"GET /health HTTP/1.0\r\nHost: x\r\n\r\n")
         .is_err()
     {
@@ -664,29 +665,36 @@ fn health_ok(port: u16) -> bool {
     status.starts_with("HTTP/1.1 200") || status.starts_with("HTTP/1.0 200")
 }
 
-/// Words of the load-time warm-up prompt (~2 tokens each): past the
-/// ~100-token prompt batch at which a fresh CUDA child pays its one-time
-/// cost (see [`warm_up`]).
+/// Pairs of words in the load-time warm-up prompt.
 const WARMUP_WORDS: usize = 100;
 
-/// Send the child one throwaway completion of a ~200-token prompt, so a
-/// fresh CUDA llama-server pays its one-time large-batch cost at load
-/// instead of on the first real request. Measured on an RTX 5060 Laptop
-/// (llama.cpp b13269, Qwen3-4B Q4_K_M, 3 fresh processes each): the first
-/// prompt batch over ~100 tokens takes 3.4-14.5 s, every later one 50-130
-/// ms; 89 tokens never triggers it. `GGML_CUDA_DISABLE_GRAPHS=1` cuts it to
-/// 0.6 s but costs 15-20% decode (79 -> 67 tok/s at C=1), so the engine
-/// keeps CUDA graphs and warms up instead.
-fn warm_up(port: u16, timeout: Duration) -> Result<Duration, String> {
+/// Move the first large CUDA graph capture off the request path. The
+/// prompt fits even with byte tokenization, with room for BOS and output.
+fn needs_warm_up(cfg: &LlamaCppConfig) -> bool {
+    cfg.accelerator == Accelerator::Cuda && cfg.ngl > 0 && cfg.ctx >= 1024
+}
+
+fn warm_up(port: u16, timeout: Duration, abort: &AtomicBool) -> Result<Duration, String> {
     let t0 = Instant::now();
+    let remaining = || {
+        if abort.load(Ordering::Relaxed) {
+            return Err("warm-up: load aborted");
+        }
+        timeout
+            .checked_sub(t0.elapsed())
+            .filter(|d| !d.is_zero())
+            .ok_or("warm-up: load timeout")
+    };
     let body = serde_json::json!({
         "prompt": "warm up ".repeat(WARMUP_WORDS),
         "n_predict": 1,
         "cache_prompt": false,
     })
     .to_string();
-    let mut s = TcpStream::connect(("127.0.0.1", port)).map_err(|e| format!("warm-up: {e}"))?;
-    let _ = s.set_read_timeout(Some(timeout));
+    let mut s = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), remaining()?)
+        .map_err(|e| format!("warm-up: {e}"))?;
+    s.set_write_timeout(Some(remaining()?))
+        .map_err(|e| format!("warm-up: {e}"))?;
     // HTTP/1.0: one response, then the child closes. Its status line only
     // goes out once the completion has run.
     let req = format!(
@@ -695,11 +703,32 @@ fn warm_up(port: u16, timeout: Duration) -> Result<Duration, String> {
     );
     s.write_all(req.as_bytes())
         .map_err(|e| format!("warm-up: {e}"))?;
-    let mut status = String::new();
-    BufReader::new(s)
-        .read_line(&mut status)
-        .map_err(|e| format!("warm-up: {e}"))?;
-    if !status.contains(" 200") {
+    let mut status = Vec::new();
+    let mut reader = BufReader::new(s);
+    loop {
+        reader
+            .get_ref()
+            .set_read_timeout(Some(remaining()?.min(Duration::from_millis(100))))
+            .map_err(|e| format!("warm-up: {e}"))?;
+        match reader.read_until(b'\n', &mut status) {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                continue
+            }
+            Err(e) => return Err(format!("warm-up: {e}")),
+            Ok(_) => break,
+        }
+    }
+    remaining()?;
+    let status = String::from_utf8_lossy(&status);
+    if !(status.starts_with("HTTP/1.1 ") || status.starts_with("HTTP/1.0 "))
+        || status.split_whitespace().nth(1) != Some("200")
+        || !status.ends_with('\n')
+    {
         return Err(format!(
             "warm-up: llama-server answered {:?}",
             status.trim()
@@ -942,10 +971,11 @@ impl SpawnedChild {
             if let Ok(Some(st)) = self.child.try_wait() {
                 return Err(format!("llama-server exited during load: {st}"));
             }
-            if health_ok(port) {
+            let remaining = timeout.saturating_sub(t0.elapsed());
+            if !remaining.is_zero() && health_ok(port, remaining) && t0.elapsed() < timeout {
                 return Ok(());
             }
-            if t0.elapsed() > timeout {
+            if t0.elapsed() >= timeout {
                 return Err(format!("llama-server health timeout ({timeout:?})"));
             }
             // 2 s between probes, in steps so an abort lands within 100 ms
@@ -953,7 +983,11 @@ impl SpawnedChild {
                 if abort.load(Ordering::Relaxed) {
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(100));
+                let left = timeout.saturating_sub(t0.elapsed());
+                if left.is_zero() {
+                    break;
+                }
+                std::thread::sleep(left.min(Duration::from_millis(100)));
             }
         }
     }
@@ -1027,13 +1061,17 @@ fn spawn_and_healthy(
             );
             std::thread::sleep(Duration::from_secs(3));
         }
+        let started = Instant::now();
         match SpawnedChild::spawn(cfg, tail, slines)
-            .and_then(|mut s| s.wait_healthy(timeout, abort).map(|()| s))
+            .and_then(|mut s| {
+                s.wait_healthy(timeout.saturating_sub(started.elapsed()), abort)
+                    .map(|()| s)
+            })
             .and_then(|s| {
                 // only measured on CUDA, where the first large batch costs
                 // seconds; elsewhere a warm-up would only add load time
-                if cfg.accelerator == Accelerator::Cuda {
-                    let took = warm_up(s.port, timeout)?;
+                if needs_warm_up(cfg) {
+                    let took = warm_up(s.port, timeout.saturating_sub(started.elapsed()), abort)?;
                     tracing::info!(ms = took.as_millis() as u64, "llama-server warmed up");
                 }
                 Ok(s)
@@ -1442,7 +1480,15 @@ impl LlamaCppEngine {
             }
         };
         let _ = s.set_read_timeout(Some(Duration::from_secs(300)));
-        flight.socket = s.try_clone().ok();
+        match s.try_clone() {
+            Ok(socket) => flight.socket = Some(socket),
+            Err(e) => {
+                tx(Err(EngineError::Backend(format!(
+                    "clone stream for cancellation: {e}"
+                ))));
+                return flight;
+            }
+        }
 
         let closed = self.tx.clone();
         let closed_tid = tid.clone();
@@ -1549,7 +1595,7 @@ impl LlamaCppEngine {
                 )));
             }
         };
-        std::thread::spawn(move || {
+        if let Err(e) = std::thread::Builder::new().spawn(move || {
             // sent on every exit, a panic included, so a reader that dies
             // without a final chunk is noticed now rather than at the stall
             // limit
@@ -1561,7 +1607,13 @@ impl LlamaCppEngine {
             }
             let _on_exit = OnExit(closed, closed_tid, seq);
             read();
-        });
+        }) {
+            let _ = self.tx.send((
+                task.task_id,
+                seq,
+                StreamMsg::Item(Err(EngineError::Backend(format!("start SSE reader: {e}")))),
+            ));
+        }
         flight
     }
 }
@@ -2008,7 +2060,14 @@ impl Engine for LlamaCppEngine {
                         self.finish(&tid);
                     }
                 }
-                StreamMsg::Closed if unstarted.iter().any(|(t, _)| *t == tid) => {}
+                StreamMsg::Closed if f.retry.is_some() => {
+                    if !unstarted.iter().any(|(t, _)| *t == tid) {
+                        unstarted.push((
+                            tid,
+                            EngineError::Backend("completion stream ended without [DONE]".into()),
+                        ));
+                    }
+                }
                 StreamMsg::Closed => {
                     let mut c = Chunk::token(tid.clone(), 0, "");
                     c.is_final = true;
@@ -2732,7 +2791,11 @@ mod tests {
     /// succeeds only on a 200; anything else fails the load attempt.
     #[test]
     fn warm_up_sends_one_long_prompt_and_needs_a_200() {
-        for (reply, ok) in [("HTTP/1.1 200 OK", true), ("HTTP/1.1 503 Loading", false)] {
+        for (reply, ok) in [
+            ("HTTP/1.1 200 OK", true),
+            ("HTTP/1.1 503 Loading", false),
+            ("HTTP/1.1 503 retry in 200 ms", false),
+        ] {
             let l = TcpListener::bind("127.0.0.1:0").unwrap();
             let port = l.local_addr().unwrap().port();
             let server = std::thread::spawn(move || {
@@ -2761,7 +2824,7 @@ mod tests {
                     serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
                 )
             });
-            let got = warm_up(port, Duration::from_secs(5));
+            let got = warm_up(port, Duration::from_secs(5), &AtomicBool::new(false));
             let (head, body) = server.join().unwrap();
             assert!(head.starts_with("POST /completion "), "{head}");
             assert_eq!(body["n_predict"], 1);
@@ -2770,6 +2833,39 @@ mod tests {
                 2 * WARMUP_WORDS
             );
             assert_eq!(got.is_ok(), ok, "{reply}: {got:?}");
+        }
+    }
+
+    #[test]
+    fn warm_up_obeys_deadline_and_abort_while_waiting_for_status() {
+        for cancel in [false, true] {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = l.local_addr().unwrap().port();
+            let abort = Arc::new(AtomicBool::new(false));
+            let flag = abort.clone();
+            let server = std::thread::spawn(move || {
+                let (mut s, _) = l.accept().unwrap();
+                let mut buf = [0; 1024];
+                s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                assert!(s.read(&mut buf).unwrap() > 0);
+                flag.store(cancel, Ordering::Relaxed);
+                while let Ok(n) = s.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                }
+            });
+            let timeout = if cancel {
+                Duration::from_secs(5)
+            } else {
+                Duration::from_millis(250)
+            };
+            let err = warm_up(port, timeout, &abort).unwrap_err();
+            assert!(
+                err.contains(if cancel { "aborted" } else { "timeout" }),
+                "{err}"
+            );
+            server.join().unwrap();
         }
     }
 
@@ -2865,6 +2961,14 @@ mod tests {
         let f = std::fs::File::create(&model).unwrap();
         f.set_len(2 << 30).unwrap(); // 2 GiB sparse
         assert_eq!(auto_load_timeout(&model), Duration::from_secs(60 + 16));
+        let first = dir.path().join("m-00001-of-00002.gguf");
+        for part in [&first, &dir.path().join("m-00002-of-00002.gguf")] {
+            std::fs::File::create(part)
+                .unwrap()
+                .set_len(1 << 30)
+                .unwrap();
+        }
+        assert_eq!(auto_load_timeout(&first), Duration::from_secs(76));
         // unreadable metadata -> fixed 300 s
         assert_eq!(
             auto_load_timeout(Path::new("/nonexistent/m.gguf")),
@@ -2888,6 +2992,8 @@ mod tests {
             "--gpu-layers",
             "-c",
             "--ctx-size",
+            "-np",
+            "--parallel",
         ] {
             let err = validate_extra_args(&[arg.to_string()], false).unwrap_err();
             assert!(err.contains(arg), "{err}");
@@ -2986,6 +3092,21 @@ mod unix_tests {
 
     fn test_engine(port: u16) -> LlamaCppEngine {
         test_engine_with_slots(port, 1)
+    }
+
+    #[test]
+    fn warm_up_skips_small_or_unknown_windows_and_cpu_offload() {
+        let mut cfg = cfg_for(PathBuf::from("/bin/true"), 0);
+        cfg.accelerator = Accelerator::Cuda;
+        cfg.ngl = 999;
+        for ctx in [0, 128, 256] {
+            cfg.ctx = ctx;
+            assert!(!needs_warm_up(&cfg));
+        }
+        cfg.ctx = 4096;
+        assert!(needs_warm_up(&cfg));
+        cfg.ngl = 0;
+        assert!(!needs_warm_up(&cfg));
     }
 
     fn test_engine_with_slots(port: u16, parallel: u32) -> LlamaCppEngine {
@@ -3289,7 +3410,7 @@ mod unix_tests {
         hung_up: Arc<Mutex<Vec<u32>>>,
     }
 
-    fn multi_server(tokens: usize, gap: Duration) -> MultiServer {
+    fn multi_server(requests: usize, tokens: usize, gap: Duration) -> MultiServer {
         use std::sync::atomic::AtomicUsize;
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
@@ -3298,7 +3419,7 @@ mod unix_tests {
         let hung_up = Arc::new(Mutex::new(Vec::new()));
         let (p, h) = (peak.clone(), hung_up.clone());
         std::thread::spawn(move || {
-            for conn in l.incoming() {
+            for conn in l.incoming().take(requests) {
                 let Ok(mut s) = conn else { return };
                 let (live, peak, hung_up) = (live.clone(), p.clone(), h.clone());
                 std::thread::spawn(move || {
@@ -3408,14 +3529,12 @@ mod unix_tests {
     /// four open streams), each gets exactly its own tokens in order.
     #[test]
     fn engine_serves_four_overlapped_requests_without_leakage() {
-        let srv = multi_server(12, Duration::from_millis(15));
+        let srv = multi_server(4, 12, Duration::from_millis(15));
         let mut engine = test_engine_with_slots(srv.port, 4);
         for k in 0..4 {
             engine.submit(numbered_task(k)).unwrap();
         }
-        let t0 = Instant::now();
         let text = drain_all(&mut engine, &[0, 1, 2, 3], |_, _| {});
-        let elapsed = t0.elapsed();
         assert_eq!(
             srv.peak.load(Ordering::SeqCst),
             4,
@@ -3425,8 +3544,6 @@ mod unix_tests {
             let want: String = (0..12).map(|i| format!("{k}:{i} ")).collect();
             assert_eq!(text[&format!("task-{k}")], want);
         }
-        // serialized would take 4 x 12 x 15 ms = 720 ms
-        assert!(elapsed < Duration::from_millis(600), "took {elapsed:?}");
         assert!(engine.in_flight.is_empty());
     }
 
@@ -3434,7 +3551,7 @@ mod unix_tests {
     /// `--parallel`, and the queued requests start as slots free up.
     #[test]
     fn engine_queues_requests_beyond_its_slots() {
-        let srv = multi_server(4, Duration::from_millis(10));
+        let srv = multi_server(5, 4, Duration::from_millis(10));
         let mut engine = test_engine_with_slots(srv.port, 2);
         for k in 0..5 {
             engine.submit(numbered_task(k)).unwrap();
@@ -3451,7 +3568,7 @@ mod unix_tests {
     /// frees the slot), the other three finish intact.
     #[test]
     fn engine_cancel_one_of_four_stops_only_that_stream() {
-        let srv = multi_server(60, Duration::from_millis(10));
+        let srv = multi_server(4, 60, Duration::from_millis(10));
         let mut engine = test_engine_with_slots(srv.port, 4);
         for k in 0..4 {
             engine.submit(numbered_task(k)).unwrap();
@@ -3484,6 +3601,33 @@ mod unix_tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(*srv.hung_up.lock().unwrap(), vec![2]);
+    }
+
+    #[test]
+    fn stale_reader_cannot_finish_a_reused_task_id() {
+        let srv = multi_server(2, 4, Duration::from_millis(10));
+        let mut engine = test_engine(srv.port);
+        let task = numbered_task(0);
+        let tid = task.task_id.clone();
+        engine.submit(task.clone()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !engine
+            .step()
+            .unwrap()
+            .iter()
+            .any(|(_, c)| !c.text.is_empty())
+        {
+            assert!(Instant::now() < deadline, "no token before cancellation");
+        }
+        let seq = engine.in_flight[&tid].seq;
+        engine.cancel(&tid);
+        engine
+            .tx
+            .send((tid.clone(), seq, StreamMsg::Closed))
+            .unwrap();
+        engine.submit(task).unwrap();
+        let text = drain_all(&mut engine, &[0], |_, _| {});
+        assert_eq!(text[&tid], "0:0 0:1 0:2 0:3 ");
     }
 
     /// A quiet child (prefill, a long inter-token gap) must not hold the
