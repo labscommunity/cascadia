@@ -257,7 +257,9 @@ def check_stream(text, *, kind="chat", include_usage, continuous=False, finishes
                     problems.append("chunk %d: usage %s, want an object (continuous_usage_stats)" % (i, short(u)))
                     continue
                 n = u.get("completion_tokens")
-                if not isinstance(n, int) or n < prev:
+                # The finish chunk carries the engine's final count, which can be lower.
+                finish = any(ch.get("finish_reason") is not None for ch in c.get("choices") or [])
+                if not isinstance(n, int) or (n < prev and not finish):
                     problems.append("chunk %d: running completion_tokens %s after %s" % (i, short(n), prev))
                 else:
                     prev = n
@@ -599,6 +601,12 @@ def self_test():
     ev[2]["usage"] = {"prompt_tokens": 2, "completion_tokens": 2, "total_tokens": 4}
     expect("self-test: a running completion count that drops fails",
            check_stream(sse(*ev), include_usage=True, continuous=True)[0], True)
+    ev = good_chat_events()
+    ev[0]["usage"] = {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3}
+    ev[1]["usage"] = {"prompt_tokens": 2, "completion_tokens": 3, "total_tokens": 5}
+    ev[2]["usage"] = {"prompt_tokens": 2, "completion_tokens": 2, "total_tokens": 4}
+    expect("self-test: a final count lower on the finish chunk passes",
+           check_stream(sse(*ev), include_usage=True, continuous=True)[0], False)
     expect("self-test: error event fails",
            check_stream(sse({"id": "x", "object": "error", "error": {"message": "boom"}}), include_usage=False)[0], True)
 
