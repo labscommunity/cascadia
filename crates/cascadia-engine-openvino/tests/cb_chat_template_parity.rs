@@ -234,3 +234,54 @@ fn cb_prompt_starting_with_the_bos_text_gets_one_bos() {
         );
     }
 }
+
+// On a VLM-layout export the CB string add_request does honour
+// apply_chat_template: GenAI templates once and encodes the result without
+// special tokens. A prompt that the shim renders itself, with the flag
+// cleared, is encoded with special tokens. For a template that emits BOS text
+// (Gemma3) that gives two BOS tokens. VLMPipeline is the reference: it takes
+// the same flag through the same inputs embedder. Needs a VLM-layout IR
+// (`openvino_language_model.xml`) whose chat template emits the BOS text:
+//
+//   CASCADIA_CB_VLM_TEMPLATE_MODEL=<ir-dir> cargo test -p cascadia-engine-openvino \
+//     --features openvino --test cb_chat_template_parity -- --nocapture vlm
+#[test]
+fn vlm_cb_matches_vlm_pipeline_with_the_chat_template() {
+    let Ok(model) = std::env::var("CASCADIA_CB_VLM_TEMPLATE_MODEL") else {
+        eprintln!("CASCADIA_CB_VLM_TEMPLATE_MODEL not set; skipping");
+        return;
+    };
+    let device = std::env::var("CASCADIA_CB_TEMPLATE_DEVICE").unwrap_or_else(|_| "CPU".into());
+    let cb = CbPipeline::new(
+        &model,
+        &device,
+        &CbSchedulerConfig::default(),
+        &PluginConfig::new(),
+    )
+    .expect("cb pipeline");
+    let prompts = ["What is the capital of France?"]
+        .into_iter()
+        .chain(BOS_PROMPTS)
+        .collect::<Vec<_>>();
+    let cb_texts: Vec<String> = prompts
+        .iter()
+        .enumerate()
+        .map(|(i, p)| cb_generate(&cb, i as u64, p, /*skip=*/ false))
+        .collect();
+    drop(cb);
+
+    let vlm = LlmPipeline::vlm(&model, &device, false, false, &PluginConfig::new())
+        .expect("vlm pipeline");
+    for (prompt, cb_text) in prompts.iter().zip(&cb_texts) {
+        let vlm_text = vlm
+            .generate(prompt, &cfg(false))
+            .expect("vlm generate")
+            .text;
+        eprintln!("{prompt:?}\n  cb  templated: {cb_text:?}\n  vlm templated: {vlm_text:?}");
+        assert_eq!(
+            *cb_text, vlm_text,
+            "{prompt:?}: VLM CB and VLMPipeline disagree WITH the chat template; \
+             the CB prompt is not tokenizing the same way (a second BOS?)"
+        );
+    }
+}

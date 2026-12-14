@@ -913,13 +913,19 @@ int32_t cascadia_cb_add_request(
         // The request's config plus the model's stop tokens (see merge_genconfig).
         const auto eff_cfg = merge_genconfig(handle->pipe->get_config(), cfg);
         if (handle->is_vlm_layout) {
-            const std::string req_prompt = render_single_turn_template(
-                *handle->tok, std::string(prompt), eff_cfg.apply_chat_template);
-            // Clear apply_chat_template so OV GenAI never double-templates the
-            // already-rendered string if a future release honours the flag here.
+            // Unlike the LLM string overload, the VLM CB path honours
+            // apply_chat_template (GenAI 2026.2 pipeline_base.cpp
+            // add_request -> set_apply_chat_template_status). It then
+            // templates once and encodes with add_special_tokens=false
+            // (inputs_embedder.cpp apply_chat_template_tokenize). Do not
+            // pre-render here: a rendered prompt with the flag cleared is
+            // encoded with special tokens, which gives a second BOS.
+            // Keep the flag only when a template exists: GenAI asserts on
+            // an empty template, and the old path ignored the flag then.
             auto req_cfg = eff_cfg;
-            req_cfg.apply_chat_template = false;
-            h->handle = handle->pipe->add_request(request_id, req_prompt, req_cfg);
+            req_cfg.apply_chat_template = engine_templates(eff_cfg, *handle->tok);
+            h->handle =
+                handle->pipe->add_request(request_id, std::string(prompt), req_cfg);
         } else if (auto enc = cb_request_inputs(
                        *handle->tok, std::string(prompt), eff_cfg.apply_chat_template)) {
             h->handle = handle->pipe->add_request(request_id, enc->input_ids, eff_cfg);
@@ -1118,9 +1124,17 @@ int32_t cascadia_cb_count_request_tokens(
         const std::string prompt(text);
         ov::Tensor ids;
         if (handle->is_vlm_layout) {
-            const std::string rendered = render_single_turn_template(
-                *handle->tok, prompt, apply_chat_template != 0);
-            ids = handle->tok->encode(rendered).input_ids;
+            // Count what the VLM CB path enrolls (see cascadia_cb_add_request):
+            // GenAI's template encoded without special tokens, or the plain
+            // string encoded with them.
+            if (apply_chat_template != 0 && !handle->tok->get_chat_template().empty()) {
+                const std::string rendered = render_single_turn_template(
+                    *handle->tok, prompt, /*apply_chat_template=*/true);
+                ids = handle->tok->encode(rendered, ov::AnyMap{{"add_special_tokens", false}})
+                          .input_ids;
+            } else {
+                ids = handle->tok->encode(prompt).input_ids;
+            }
         } else {
             auto enc = cb_request_inputs(*handle->tok, prompt, apply_chat_template != 0);
             // nullopt: add_request takes the string overload, which encodes like this.
