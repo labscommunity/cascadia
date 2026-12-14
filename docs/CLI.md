@@ -426,12 +426,13 @@ ending with `data: [DONE]`) or not:
 - `stream_options.include_usage: true` adds a closing chunk with
   `choices: []` and the usage, and every chunk before it carries
   `usage: null` (chat and completions alike). Without it no chunk has a
-  `usage` key. The usage chunk is sent once the choice has finished and the
-  engine has reported the prompt's token count; it is never sent after an
-  error or an unexplained end. A stream that finishes before any prompt count
-  arrived (a `/v1/cancel`, or a stop sequence matched, before an engine that
-  reports the count only on its final chunk, such as llama.cpp, sent it) ends
-  without a usage chunk rather than with `prompt_tokens: 0`. OpenAI's reference
+  `usage` key. A complete answer (the choice closed on the engine's final
+  chunk) always gets its usage chunk, with `prompt_tokens: 0` when the engine
+  sent no prompt count. The usage chunk is never sent after an error or an
+  unexplained end. A cancel or an early cut that finishes before any prompt
+  count arrived (a `/v1/cancel`, or a stop sequence matched, before an engine
+  that reports the count only on its final chunk, such as llama.cpp, sent it)
+  ends without a usage chunk rather than with `prompt_tokens: 0`. OpenAI's reference
   allows the same: "If the stream is interrupted or cancelled, you may not
   receive the final usage chunk".
 - `stream_options.continuous_usage_stats: true` (vLLM's extension; it needs

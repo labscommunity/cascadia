@@ -3935,6 +3935,7 @@ async fn stream_text_completion(
         completion: std::sync::atomic::AtomicU32::new(0),
         prompt_tokens: None,
         finished: false,
+        engine_final: false,
         phase: ToolStreamPhase::Streaming,
         live: state.live_streams.register(&task_id),
         meta: stream_meta(&state, task_id, model, usage),
@@ -4005,6 +4006,7 @@ async fn stream_completion(
             completion: std::sync::atomic::AtomicU32::new(0),
             prompt_tokens: None,
             finished: false,
+            engine_final: false,
             phase: ToolStreamPhase::Streaming,
             live: state.live_streams.register(&task_id),
             meta: stream_meta(&state, task_id, model, usage),
@@ -4052,6 +4054,7 @@ async fn stream_completion(
         completion: std::sync::atomic::AtomicU32::new(0),
         prompt_tokens: None,
         finished: false,
+        engine_final: false,
         phase: ToolStreamPhase::Streaming,
         live: state.live_streams.register(&task_id),
         meta: stream_meta(&state, task_id, model, usage),
@@ -4570,6 +4573,9 @@ struct TextStream {
     /// The choice closed with a finish (a complete answer, a stop match or
     /// a cancel), not a failure: gates the usage frame.
     finished: bool,
+    /// The engine's final chunk arrived: the answer is complete, so the
+    /// usage frame goes out also without a prompt count.
+    engine_final: bool,
     phase: ToolStreamPhase,
     meta: stream_shape::StreamMeta,
     /// This stream's entry in [`AppState::live_streams`].
@@ -4648,6 +4654,7 @@ impl TextStream {
             }
             if chunk.is_final {
                 self.finished = true;
+                self.engine_final = true;
             }
             // Special-token framing (Inkling) → textual delimiters, same
             // translation as the non-streaming path.
@@ -4735,11 +4742,15 @@ impl TextStream {
     }
 
     /// The usage chunk goes out when the client asked for it, the choice
-    /// closed with a finish, and an engine chunk carried the prompt count:
-    /// without one (a cancel or an early cut before llama.cpp's final chunk)
-    /// the usage is left out rather than sent with `prompt_tokens: 0`.
+    /// closed with a finish, and either the engine's final chunk arrived (a
+    /// complete answer; `prompt_tokens` is 0 when no count came) or an
+    /// engine chunk carried the prompt count. A cancel or an early cut
+    /// before any count (such as before llama.cpp's final chunk) leaves the
+    /// usage out rather than sending `prompt_tokens: 0`.
     fn usage_due(&self) -> bool {
-        self.meta.usage.include && self.finished && self.prompt_tokens.is_some()
+        self.meta.usage.include
+            && self.finished
+            && (self.engine_final || self.prompt_tokens.is_some())
     }
 
     fn tail(&self) -> Bytes {
@@ -4796,6 +4807,9 @@ struct ToolStream {
     /// The choice closed with a finish (a complete answer, a stop match or
     /// a cancel), not a failure: gates the usage frame.
     finished: bool,
+    /// The engine's final chunk arrived: the answer is complete, so the
+    /// usage frame goes out also without a prompt count.
+    engine_final: bool,
     phase: ToolStreamPhase,
     meta: stream_shape::StreamMeta,
     /// Answer a `functions` request: `delta.function_call`.
@@ -4889,6 +4903,9 @@ impl ToolStream {
             // Latest count from any chunk, before the stop check.
             if let Some(n) = chunk.prompt_tokens {
                 self.prompt_tokens = Some(n);
+            }
+            if chunk.is_final {
+                self.engine_final = true;
             }
             let translated = self.marker.as_mut().map(|f| {
                 let mut t = f.feed(&chunk);
@@ -5070,11 +5087,15 @@ impl ToolStream {
     }
 
     /// The usage chunk goes out when the client asked for it, the choice
-    /// closed with a finish, and an engine chunk carried the prompt count:
-    /// without one (a cancel or an early cut before llama.cpp's final chunk)
-    /// the usage is left out rather than sent with `prompt_tokens: 0`.
+    /// closed with a finish, and either the engine's final chunk arrived (a
+    /// complete answer; `prompt_tokens` is 0 when no count came) or an
+    /// engine chunk carried the prompt count. A cancel or an early cut
+    /// before any count (such as before llama.cpp's final chunk) leaves the
+    /// usage out rather than sending `prompt_tokens: 0`.
     fn usage_due(&self) -> bool {
-        self.meta.usage.include && self.finished && self.prompt_tokens.is_some()
+        self.meta.usage.include
+            && self.finished
+            && (self.engine_final || self.prompt_tokens.is_some())
     }
 
     /// OpenAI `include_usage` frame (successful completions only) + `[DONE]`.
@@ -16533,6 +16554,7 @@ level={{ effort_map[eff] }}";
             completion: std::sync::atomic::AtomicU32::new(0),
             prompt_tokens: None,
             finished: false,
+            engine_final: false,
             phase: ToolStreamPhase::Streaming,
             meta: unit_meta(id),
             live: live.register(id),
@@ -16556,6 +16578,7 @@ level={{ effort_map[eff] }}";
             completion: std::sync::atomic::AtomicU32::new(0),
             prompt_tokens: None,
             finished: false,
+            engine_final: false,
             phase: ToolStreamPhase::Streaming,
             meta: unit_meta(id),
             legacy_functions: false,
@@ -16616,6 +16639,106 @@ level={{ effort_map[eff] }}";
     /// Appends one SSE frame to `body`.
     fn push_frame(body: &mut String, frame: &Bytes) {
         body.push_str(std::str::from_utf8(frame).unwrap());
+    }
+
+    /// A channel with the given chunks, then closed.
+    fn chunk_channel(chunks: Vec<Chunk>) -> EngineChunks {
+        let (tx, rx) = tokio::sync::mpsc::channel(chunks.len().max(1));
+        for chunk in chunks {
+            tx.try_send(chunk).unwrap();
+        }
+        EngineChunks {
+            rx,
+            early: Arc::new(std::sync::OnceLock::new()),
+        }
+    }
+
+    /// The SSE body of a chat text stream (`tools` false) or a tools stream
+    /// (`tools` true) over `chunks`, with `include_usage` on.
+    async fn unit_stream_body(tools: bool, id: &str, chunks: Vec<Chunk>) -> String {
+        let live = stream_shape::LiveStreams::default();
+        let mut body = String::new();
+        if tools {
+            let mut s = unit_tool_stream(chunk_channel(chunks), &live, id);
+            while let Some(frame) = s.next_frame().await {
+                push_frame(&mut body, &frame);
+            }
+        } else {
+            let mut s = unit_text_stream(TextStreamKind::Chat, chunk_channel(chunks), &live, id);
+            while let Some(frame) = s.next_frame().await {
+                push_frame(&mut body, &frame);
+            }
+        }
+        body
+    }
+
+    /// A complete answer (the choice closed on the engine's final chunk)
+    /// gets its usage chunk also when no engine chunk carried the prompt
+    /// count: `prompt_tokens` is 0. The chat text and tools paths do the
+    /// same.
+    #[tokio::test]
+    async fn complete_answer_without_prompt_count_sends_usage_chunk() {
+        for tools in [false, true] {
+            let id = "task-no-count";
+            let tid: cascadia_types::TaskId = id.into();
+            let body = unit_stream_body(
+                tools,
+                id,
+                vec![
+                    Chunk::token(&tid, 0, "hello "),
+                    Chunk::final_marker(&tid, "world")
+                        .with_n_tokens(2)
+                        .with_finish_reason(cascadia_types::FinishReason::Stop),
+                ],
+            )
+            .await;
+            let events = sse_events(&body);
+            assert_eq!(finish_reasons(&events), ["stop"], "tools={tools}: {body}");
+            let last = events.last().unwrap();
+            assert_eq!(
+                last["choices"],
+                serde_json::json!([]),
+                "tools={tools}: {body}"
+            );
+            let usage = &last["usage"];
+            assert_eq!(usage["prompt_tokens"], 0, "tools={tools}: {body}");
+            assert!(usage["completion_tokens"].as_u64().unwrap() > 0, "{body}");
+            assert_eq!(
+                usage["total_tokens"], usage["completion_tokens"],
+                "tools={tools}: {body}"
+            );
+            assert!(body.ends_with("data: [DONE]\n\n"), "{body}");
+        }
+    }
+
+    /// A stop match that cuts the answer before the engine's final chunk,
+    /// with no prompt count yet, ends with no usage chunk rather than with
+    /// `prompt_tokens: 0`. The chat text and tools paths do the same.
+    #[tokio::test]
+    async fn early_cut_before_prompt_count_sends_no_usage_chunk() {
+        for tools in [false, true] {
+            let id = "task-cut-no-count";
+            let tid: cascadia_types::TaskId = id.into();
+            let body = unit_stream_body(
+                tools,
+                id,
+                vec![
+                    Chunk::token(&tid, 0, "hello STOP"),
+                    Chunk::final_marker(&tid, "never sent")
+                        .with_n_tokens(2)
+                        .with_finish_reason(cascadia_types::FinishReason::Stop),
+                ],
+            )
+            .await;
+            let events = sse_events(&body);
+            assert_eq!(finish_reasons(&events), ["stop"], "tools={tools}: {body}");
+            assert_eq!(streamed_content(&events), "hello ", "tools={tools}: {body}");
+            assert!(
+                events.iter().all(|e| e["usage"].is_null()),
+                "tools={tools}: no prompt count, so no usage chunk: {body}"
+            );
+            assert!(body.ends_with("data: [DONE]\n\n"), "{body}");
+        }
     }
 
     /// An engine stream that ends with no final chunk and was not cancelled
