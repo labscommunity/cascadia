@@ -664,6 +664,50 @@ fn health_ok(port: u16) -> bool {
     status.starts_with("HTTP/1.1 200") || status.starts_with("HTTP/1.0 200")
 }
 
+/// Words of the load-time warm-up prompt (~2 tokens each): past the
+/// ~100-token prompt batch at which a fresh CUDA child pays its one-time
+/// cost (see [`warm_up`]).
+const WARMUP_WORDS: usize = 100;
+
+/// Send the child one throwaway completion of a ~200-token prompt, so a
+/// fresh CUDA llama-server pays its one-time large-batch cost at load
+/// instead of on the first real request. Measured on an RTX 5060 Laptop
+/// (llama.cpp b13269, Qwen3-4B Q4_K_M, 3 fresh processes each): the first
+/// prompt batch over ~100 tokens takes 3.4-14.5 s, every later one 50-130
+/// ms; 89 tokens never triggers it. `GGML_CUDA_DISABLE_GRAPHS=1` cuts it to
+/// 0.6 s but costs 15-20% decode (79 -> 67 tok/s at C=1), so the engine
+/// keeps CUDA graphs and warms up instead.
+fn warm_up(port: u16, timeout: Duration) -> Result<Duration, String> {
+    let t0 = Instant::now();
+    let body = serde_json::json!({
+        "prompt": "warm up ".repeat(WARMUP_WORDS),
+        "n_predict": 1,
+        "cache_prompt": false,
+    })
+    .to_string();
+    let mut s = TcpStream::connect(("127.0.0.1", port)).map_err(|e| format!("warm-up: {e}"))?;
+    let _ = s.set_read_timeout(Some(timeout));
+    // HTTP/1.0: one response, then the child closes. Its status line only
+    // goes out once the completion has run.
+    let req = format!(
+        "POST /completion HTTP/1.0\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    s.write_all(req.as_bytes())
+        .map_err(|e| format!("warm-up: {e}"))?;
+    let mut status = String::new();
+    BufReader::new(s)
+        .read_line(&mut status)
+        .map_err(|e| format!("warm-up: {e}"))?;
+    if !status.contains(" 200") {
+        return Err(format!(
+            "warm-up: llama-server answered {:?}",
+            status.trim()
+        ));
+    }
+    Ok(t0.elapsed())
+}
+
 /// Last lines of child stderr, kept for error messages. The forwarding
 /// thread pushes every line; the engine reads it when a load attempt fails.
 type StderrTail = Arc<Mutex<VecDeque<String>>>;
@@ -985,7 +1029,15 @@ fn spawn_and_healthy(
         }
         match SpawnedChild::spawn(cfg, tail, slines)
             .and_then(|mut s| s.wait_healthy(timeout, abort).map(|()| s))
-        {
+            .and_then(|s| {
+                // only measured on CUDA, where the first large batch costs
+                // seconds; elsewhere a warm-up would only add load time
+                if cfg.accelerator == Accelerator::Cuda {
+                    let took = warm_up(s.port, timeout)?;
+                    tracing::info!(ms = took.as_millis() as u64, "llama-server warmed up");
+                }
+                Ok(s)
+            }) {
             Ok(s) => {
                 tracing::info!(port = s.port, "llama-server ready");
                 return Ok(s);
@@ -2674,6 +2726,51 @@ mod tests {
             llama_device_args("GPU", Accelerator::Cpu, 999),
             (vec!["--device".to_string(), "none".to_string()], 0)
         );
+    }
+
+    /// The warm-up sends one ~200-token prompt for a single token and
+    /// succeeds only on a 200; anything else fails the load attempt.
+    #[test]
+    fn warm_up_sends_one_long_prompt_and_needs_a_200() {
+        for (reply, ok) in [("HTTP/1.1 200 OK", true), ("HTTP/1.1 503 Loading", false)] {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = l.local_addr().unwrap().port();
+            let server = std::thread::spawn(move || {
+                let (s, _) = l.accept().unwrap();
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut len = 0usize;
+                let mut head = String::new();
+                loop {
+                    let mut line = String::new();
+                    r.read_line(&mut line).unwrap();
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap();
+                    }
+                    head.push_str(&line);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let mut body = vec![0u8; len];
+                r.read_exact(&mut body).unwrap();
+                let mut s = s;
+                s.write_all(format!("{reply}\r\n\r\n{{}}").as_bytes())
+                    .unwrap();
+                (
+                    head,
+                    serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                )
+            });
+            let got = warm_up(port, Duration::from_secs(5));
+            let (head, body) = server.join().unwrap();
+            assert!(head.starts_with("POST /completion "), "{head}");
+            assert_eq!(body["n_predict"], 1);
+            assert_eq!(
+                body["prompt"].as_str().unwrap().split_whitespace().count(),
+                2 * WARMUP_WORDS
+            );
+            assert_eq!(got.is_ok(), ok, "{reply}: {got:?}");
+        }
     }
 
     #[test]
