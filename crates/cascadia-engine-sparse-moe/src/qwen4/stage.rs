@@ -1194,4 +1194,34 @@ mod tests {
         assert_eq!(r.restore_prefix(0xA), Some(0));
         assert!(hint(&r), "a restored request must hint expert 3 again");
     }
+
+    /// A hit must not move the key to most-recently-used: every rank and the
+    /// rank-0 token index evict in insertion order, so they drop the same key.
+    #[test]
+    fn restore_prefix_does_not_refresh_the_lru_order() {
+        let mut r = tiny_runner(2);
+        r.cache_prefix(0xA);
+        r.cache_prefix(0xB);
+        assert_eq!(r.restore_prefix(0xA), Some(0));
+        r.cache_prefix(0xC);
+        assert!(r.prefix_cache.get(0xA).is_none(), "A is the oldest entry");
+        assert!(r.prefix_cache.get(0xB).is_some());
+        assert!(r.prefix_cache.get(0xC).is_some());
+    }
+
+    /// A snapshot that `restore_state` rejects is removed from the cache.
+    #[test]
+    fn restore_prefix_drops_a_rejected_snapshot() {
+        let mut r = tiny_runner(2);
+        let bad = StageStateSnapshot {
+            pos: 0,
+            ple: None,
+            layers: Vec::new(),
+        };
+        r.prefix_cache.insert(0xA, bad);
+        r.cache_prefix(0xB);
+        assert_eq!(r.restore_prefix(0xA), None);
+        assert!(r.prefix_cache.get(0xA).is_none(), "rejected entry removed");
+        assert_eq!(r.restore_prefix(0xB), Some(0), "other entries stay");
+    }
 }
