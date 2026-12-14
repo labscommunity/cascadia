@@ -11508,6 +11508,7 @@ mod tests {
             retried: false,
             retry_resumed: 0,
             grammar: None,
+            best_effort: None,
         });
 
         let (mut far2, near2) = tokio::io::duplex(1 << 16);

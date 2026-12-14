@@ -12322,6 +12322,7 @@ mod tests {
             rotary,
             hidden_size: 4,
             tokenizer: None,
+            tool_markers: Vec::new(),
             prompt_window: None,
             eos_token_ids: Vec::new(),
             grammar_factory: structured::LazyGrammarFactory::unavailable("no tokenizer"),

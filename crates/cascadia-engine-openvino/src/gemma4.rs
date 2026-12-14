@@ -6396,6 +6396,7 @@ mod tests {
             runtime: OvRuntime {},
             prompt_window: None,
             tokenizer: None,
+            tool_markers: Vec::new(),
             eos_token_ids: Vec::new(),
             grammar_factory: structured::LazyGrammarFactory::unavailable("no tokenizer"),
             upstream,

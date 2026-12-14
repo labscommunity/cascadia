@@ -13449,6 +13449,7 @@ mod tests {
             tenant: String::new(),
             grammar: None,
             grammar_finished: false,
+            best_effort: BestEffort::default(),
         }
     }
 
@@ -13470,6 +13471,7 @@ mod tests {
             tenant: String::new(),
             grammar: None,
             grammar_finished: false,
+            best_effort: BestEffort::default(),
         }
     }
 
