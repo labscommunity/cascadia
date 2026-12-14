@@ -80,6 +80,13 @@ serving via Cascadia's `sparse-moe` engine (`--engine sparse-moe`).
   model) and `eager` otherwise (tiny test fixtures). The engine's
   `experts_mode` setting, when given, wins over the variable. `bf16_st`
   exports ignore it.
+- `CASCADIA_QWEN4_PREPACK=1|0` (default `1`): at load, keep a second copy of
+  every INT4 shell matrix in the layout the single-token decode kernel reads
+  fastest. It costs memory (about 761 MiB for all 40 layers of
+  Qwen4-35B-A3B; the load logs `qwen4 decode prepack … extra_mib=`) and
+  gives the same bits as the row-major path. It is built only on x86_64
+  hosts with AVX2 or a VNNI kernel and with `CASCADIA_QWEN4_Q8_ACT` on;
+  `0` skips the copy and decode reads the row-major bytes.
 - `CASCADIA_QWEN4_PREFIX_CACHE=<n>`: how many hybrid stage states each rank's
   `SliceHybridCache` keeps for prefix reuse (the oldest saved state is evicted
   first; restoring one does not refresh it, so rank 0's index and every rank
