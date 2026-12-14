@@ -346,7 +346,7 @@ impl PrefetchGate {
 
     /// Whether expert `eid` should be hinted now: true only on its first use
     /// since the last [`PrefetchGate::forget`]. Records the hint.
-    fn should_hint(&self, eid: usize) -> bool {
+    pub(crate) fn should_hint(&self, eid: usize) -> bool {
         !self.hinted[eid].swap(true, Ordering::Relaxed)
     }
 

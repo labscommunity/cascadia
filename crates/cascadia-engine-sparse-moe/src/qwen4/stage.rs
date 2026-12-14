@@ -928,6 +928,13 @@ impl StagedRunner for Qwen4Runner {
             // A snapshot this stage rejects is dropped, as before.
             self.prefix_cache.take(key);
         }
+        if restored.is_some() {
+            // A single-stage hit does not call `reset`, so start the new
+            // request for the read-ahead hints here. Hints only: no output change.
+            for layer in &self.model.layers {
+                layer.moe.prefetch_gate.forget();
+            }
+        }
         restored
     }
 
@@ -1087,5 +1094,104 @@ mod tests {
         let ctx_16g = recommended_max_seq(&m, 0, 20, Some(10 * 1024 * 1024 * 1024));
         assert!(ctx_16g >= 450_000, "expected >= 450K, got {ctx_16g}");
         assert!(ctx_16g <= 1_048_576);
+    }
+
+    /// A one-stage runner with one tiny GDN layer and a slice cache of `cap`
+    /// entries. It has no expert weights: the tests below only restore state
+    /// and read the prefetch gate, and do not run a forward pass.
+    fn tiny_runner(cap: usize) -> Qwen4Runner {
+        use super::super::gdn::{GdnLayer, GdnWeights};
+        use super::super::hc::HcBlock;
+        use super::super::loader::Qwen4Layer;
+        use super::super::math::RopeCache;
+        use super::super::moe::{PrefetchGate, Qwen4Moe};
+        use super::super::qlinear::QLinear;
+
+        let (hidden, n_exp) = (4, 8);
+        let lin =
+            |o: usize, i: usize| QLinear::from_bf16_vec(vec![0; o * i], o, i, ShellQuant::Bf16);
+        let hc = || HcBlock {
+            hc_norm: vec![1.0; hidden],
+            down: vec![0; hidden],
+            up: vec![0; hidden],
+            inject: None,
+            hc_count: 1,
+            hidden_size: hidden,
+            lowrank: 1,
+            eps: 1e-6,
+        };
+        let gdn = GdnWeights {
+            in_proj_qkv: lin(3 * 2, hidden),
+            in_proj_z: lin(2, hidden),
+            in_proj_a: lin(1, hidden),
+            in_proj_b: lin(1, hidden),
+            conv1d_w: vec![0.0; 3 * 2 * 2],
+            a_log: vec![0.0],
+            dt_bias: vec![0.0],
+            norm: vec![1.0; 2],
+            out_proj: lin(hidden, 2),
+            hidden_size: hidden,
+            hk: 1,
+            dk: 2,
+            hv: 1,
+            dv: 2,
+            conv_k: 2,
+            eps: 1e-6,
+        };
+        let moe = Qwen4Moe {
+            router: lin(n_exp, hidden),
+            shared_expert_gate: vec![0; hidden],
+            shared_wg: lin(1, hidden),
+            shared_wu: lin(1, hidden),
+            shared_wd: lin(hidden, 1),
+            experts: Vec::new(),
+            hidden_size: hidden,
+            moe_inter: 1,
+            shared_inter: 1,
+            top_k: 1,
+            prefetch_gate: PrefetchGate::new(n_exp),
+        };
+        let layer = Qwen4Layer {
+            layer_idx: 0,
+            attn_hc: hc(),
+            attn: AttnKind::Gdn(GdnLayer::new(gdn)),
+            mlp_hc: hc(),
+            moe,
+        };
+        Qwen4Runner {
+            model: Qwen4StageModel {
+                manifest: qwen4_35b_manifest(),
+                lo: 0,
+                hi: 1,
+                shell_quant: ShellQuant::Bf16,
+                embed: None,
+                ple: None,
+                layers: vec![layer],
+                head: None,
+                rope: RopeCache::new(16, 2, 10_000.0),
+            },
+            eos: Vec::new(),
+            hidden_wire: hidden,
+            max_seq: 16,
+            pos: 0,
+            prefix_cache: SliceHybridCache::new(cap),
+            rank: 0,
+            total: 1,
+        }
+    }
+
+    /// A single-stage prefix-cache hit restores the snapshot and does not call
+    /// `reset`. The restore must still start a new request for the prefetch
+    /// gate, so decode hints an expert that the earlier request hinted.
+    #[test]
+    fn restore_prefix_hit_forgets_prefetch_hints() {
+        let mut r = tiny_runner(2);
+        r.cache_prefix(0xA);
+        let hint = |r: &Qwen4Runner| r.model.layers[0].moe.prefetch_gate.should_hint(3);
+        // The earlier request hinted expert 3.
+        assert!(hint(&r));
+        assert!(!hint(&r));
+        assert_eq!(r.restore_prefix(0xA), Some(0));
+        assert!(hint(&r), "a restored request must hint expert 3 again");
     }
 }
