@@ -27,6 +27,13 @@ struct JsonStub {
     width: usize,
     slots: Vec<Option<usize>>,
     batched: bool,
+    /// A KV-prefix cache with prompt-end saves (qwen4's single-stage shape):
+    /// each cached key remembers how many positions the runner held.
+    prefix: bool,
+    held: usize,
+    cached: HashMap<u64, usize>,
+    /// Positions forwarded one by one since the last reset or restore.
+    forwarded: Vec<usize>,
 }
 
 impl JsonStub {
@@ -35,6 +42,10 @@ impl JsonStub {
             width: VOCAB,
             slots: Vec::new(),
             batched: false,
+            prefix: false,
+            held: 0,
+            cached: HashMap::new(),
+            forwarded: Vec::new(),
         }
     }
 
@@ -60,12 +71,32 @@ impl StagedRunner for JsonStub {
     fn eos_token_ids(&self) -> &[u32] {
         &[EOS]
     }
-    fn reset(&mut self) {}
+    fn reset(&mut self) {
+        self.held = 0;
+        self.forwarded.clear();
+    }
     fn embed_token(&self, token: u32) -> Vec<f32> {
         vec![token as f32; 4]
     }
-    fn forward_layers(&mut self, hidden: Vec<f32>, _pos: usize, _token: Option<u32>) -> Vec<f32> {
+    fn forward_layers(&mut self, hidden: Vec<f32>, pos: usize, _token: Option<u32>) -> Vec<f32> {
+        self.held = pos + 1;
+        self.forwarded.push(pos);
         hidden
+    }
+    fn prefix_cache_enabled(&self) -> bool {
+        self.prefix
+    }
+    fn save_prompt_end_prefix(&self) -> bool {
+        self.prefix
+    }
+    fn restore_prefix(&mut self, key: u64) -> Option<usize> {
+        let held = *self.cached.get(&key)?;
+        self.held = held;
+        self.forwarded.clear();
+        Some(held)
+    }
+    fn cache_prefix(&mut self, key: u64) {
+        self.cached.insert(key, self.held);
     }
     fn head_logits(&self, _hidden: &[f32]) -> Vec<f32> {
         preferences(self.width)
@@ -231,6 +262,65 @@ fn single_stage_json_task_finishing_at_exactly_max_tokens_is_stop() {
         final_chunk(&out["b"]).finish_reason,
         Some(FinishReason::Stop)
     );
+}
+
+/// One machine with the KV-prefix cache on: a JSON task whose prompt starts
+/// with an earlier prompt restores that prompt's state and prefills only the
+/// rest, and its answer is the same schema-valid JSON a cold run gives.
+#[test]
+fn single_stage_json_task_reuses_a_cached_prompt_prefix() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let mut runner = JsonStub::new();
+    runner.prefix = true;
+    let mut eng = PipelineEngine::new(
+        runner,
+        Some(test_env::tokenizer()),
+        StageTransport {
+            upstream: None,
+            downstream: None,
+        },
+        rt.handle().clone(),
+        0,
+        1,
+        Some(4),
+    );
+    eng.set_grammar_slot(GrammarSlot::from_factory(test_env::factory()));
+    let follow_up = |id: &str| {
+        let mut t = GenerationTask::new(id, "hi there").with_max_tokens(400);
+        t.grammar = Some(test_env::spec(WEATHER));
+        t
+    };
+    eng.submit(json_task("a", 400)).unwrap();
+    assert_schema_valid(&drive(&mut eng, &["a"])["a"]);
+    let prompt_len = test_env::tokenizer()
+        .encode("hi", true)
+        .unwrap()
+        .get_ids()
+        .len();
+
+    eng.submit(follow_up("b")).unwrap();
+    let out = drive(&mut eng, &["b"]);
+    assert_eq!(
+        eng.runner.forwarded.first(),
+        Some(&prompt_len),
+        "the follow-up must prefill from the end of the cached prompt"
+    );
+    assert_schema_valid(&out["b"]);
+    assert_eq!(
+        final_chunk(&out["b"]).finish_reason,
+        Some(FinishReason::Stop)
+    );
+    let mut indexed: Vec<u64> = eng.prefix_index.iter().map(|(_, k)| *k).collect();
+    let mut held: Vec<u64> = eng.runner.cached.keys().copied().collect();
+    indexed.sort_unstable();
+    held.sort_unstable();
+    assert_eq!(indexed, held, "index and runner cache in lockstep");
+
+    let mut cold = rig(JsonStub::new(), 1, 0);
+    cold.eng.submit(follow_up("b")).unwrap();
+    assert_eq!(out["b"].tokens, drive(&mut cold.eng, &["b"])["b"].tokens);
 }
 
 #[test]
