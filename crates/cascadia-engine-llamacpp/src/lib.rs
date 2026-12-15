@@ -3233,6 +3233,63 @@ mod tests {
         );
     }
 
+    /// Each chunk's text with the tokens it carries; a progress ping is `.`
+    /// and the final is `|`.
+    fn counted(chunks: &[Chunk]) -> Vec<(String, u32)> {
+        texts(chunks)
+            .into_iter()
+            .zip(chunks.iter().map(Chunk::token_count))
+            .collect()
+    }
+
+    /// With `reasoning_as_text` and per-token timings, reasoning text takes
+    /// the tokens counted since the last chunk. The `<think>` markers and
+    /// held blank content take none, and the answer takes the rest.
+    #[test]
+    fn sse_reasoning_as_text_counts_reasoning_tokens_from_timings() {
+        let think_1 = r#"data: {"choices":[{"delta":{"reasoning_content":"17 times 3"}}],"timings":{"prompt_n":4,"predicted_n":2}}"#;
+        let think_2 = r#"data: {"choices":[{"delta":{"reasoning":" is 51"}}],"timings":{"prompt_n":4,"predicted_n":4}}"#;
+        let blank = r#"data: {"choices":[{"delta":{"content":"\n\n"}}],"timings":{"prompt_n":4,"predicted_n":5}}"#;
+        let answer = r#"data: {"choices":[{"delta":{"content":"51"}}],"timings":{"prompt_n":4,"predicted_n":7}}"#;
+        let stop = r#"data: {"choices":[{"delta":{},"finish_reason":"stop"}],"timings":{"prompt_n":4,"predicted_n":7}}"#;
+        let chunks = stream(
+            &mut as_text(),
+            &[think_1, think_2, blank, answer, stop],
+            true,
+        );
+        let want: Vec<(String, u32)> = [
+            ("<think>", 0),
+            ("17 times 3", 2),
+            (" is 51", 2),
+            (".", 0),
+            ("</think>", 0),
+            ("\n\n", 0),
+            ("51", 3),
+            ("|", 0),
+        ]
+        .into_iter()
+        .map(|(t, n)| (t.to_owned(), n))
+        .collect();
+        assert_eq!(counted(&chunks), want);
+    }
+
+    /// A held partial tag sent at the stream's end, at `[DONE]` or at a
+    /// clean EOF, is reasoning: it takes the tokens counted since the last
+    /// chunk.
+    #[test]
+    fn sse_reasoning_as_text_held_tag_at_the_end_takes_the_count() {
+        let tail = r#"data: {"choices":[{"delta":{"reasoning_content":"x <"}}],"timings":{"prompt_n":4,"predicted_n":2}}"#;
+        let stop = r#"data: {"choices":[{"delta":{},"finish_reason":"stop"}],"timings":{"prompt_n":4,"predicted_n":3}}"#;
+        for done in [true, false] {
+            let chunks = stream(&mut as_text(), &[tail, stop], done);
+            let want: Vec<(String, u32)> = [("<think>", 0), ("x ", 2), ("<", 1), ("|", 0)]
+                .into_iter()
+                .map(|(t, n)| (t.to_owned(), n))
+                .collect();
+            assert_eq!(counted(&chunks), want, "done: {done}");
+        }
+    }
+
     /// Without the flag, reasoning is only a liveness ping, as before.
     #[test]
     fn sse_reasoning_without_the_flag_is_a_ping() {
