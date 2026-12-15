@@ -1439,18 +1439,24 @@ impl LlamaCppEngine {
                         send(Err(e));
                         return;
                     }
-                    // Any other 4xx means the child refused this request
-                    // itself (e.g. a schema its grammar converter rejects):
-                    // resending it fails the same way, so it reaches the
-                    // client as a 400 with the child's reason. Timeouts and
-                    // rate limits are not the request's fault and stay
-                    // backend errors like a 5xx.
+                    // A 400, 413 or 422 means the child refused this
+                    // request itself (e.g. a schema its grammar converter
+                    // rejects): resending it fails the same way, so it
+                    // reaches the client as a 400 with the child's reason.
                     if code.is_some_and(is_request_rejection) {
                         let reason = format!(
                             "llama-server rejected the request: {}",
                             child_error_message(body.as_bytes())
                         );
                         send(Ok((tid.clone(), Chunk::rejected(tid.clone(), reason))));
+                        return;
+                    }
+                    // Any other 4xx but a timeout or a rate limit (a 401,
+                    // 403 or 404: an `--api-key` or `--api-prefix` in the
+                    // child's args) is how the node set the child up, not
+                    // the request: a node fault, as invalid configuration.
+                    if !code.is_some_and(|c| c == 408 || c == 429) {
+                        send(Err(child_setup_refusal(&status, &body)));
                         return;
                     }
                 }
@@ -1640,10 +1646,29 @@ fn status_code(status_line: &str) -> Option<u16> {
     status_line.split_whitespace().nth(1)?.parse().ok()
 }
 
-/// A 4xx other than 408 (timeout) and 429 (rate limit): the child refused
-/// the request as such.
+/// A client-fault 4xx: the child refused the request as such. llama-server
+/// answers a bad schema, grammar or `tool_choice` 400 (its
+/// `invalid_request_error`), and its HTTP layer an oversize body 413; a 422
+/// is a body the server understood and refused. Other 4xx are not the
+/// request's fault: 401, 403 and 404 come from the child's setup
+/// ([`child_setup_refusal`]), 408 and 429 stay backend errors.
 fn is_request_rejection(code: u16) -> bool {
-    (400..500).contains(&code) && code != 408 && code != 429
+    matches!(code, 400 | 413 | 422)
+}
+
+/// A 4xx that says how the child was set up rather than what was asked
+/// (an `--api-key` gives 401, an `--api-prefix` 404): invalid configuration
+/// with the child's own message, which the API answers 503 (`server_error`
+/// on a stream).
+fn child_setup_refusal(status: &str, body: &str) -> EngineError {
+    let v: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+    let err = v.get("error").filter(|e| e.is_object()).unwrap_or(&v);
+    let message = err
+        .get("message")
+        .and_then(|m| m.as_str())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("llama-server refused the request: {status}"));
+    EngineError::InvalidConfig(message)
 }
 
 /// The reason in a child's error body: `error.message` when the body is
@@ -4043,6 +4068,43 @@ mod unix_tests {
         }
     }
 
+    /// A 401, 403 or 404 comes from how the child was set up (an
+    /// `--api-key` or `--api-prefix` in its args), not from the request: it
+    /// stays a node fault (invalid configuration, which the API answers 503,
+    /// or `server_error` on a stream), never a rejected request.
+    #[test]
+    fn child_401_403_and_404_are_setup_faults_not_rejected_requests() {
+        for (status, body, want) in [
+            (
+                "401 Unauthorized",
+                r#"{"error":{"message":"Invalid API Key","type":"authentication_error","code":401}}"#,
+                "invalid configuration: Invalid API Key",
+            ),
+            (
+                "403 Forbidden",
+                "{}",
+                "invalid configuration: llama-server refused the request: HTTP/1.1 403 Forbidden",
+            ),
+            (
+                "404 Not Found",
+                r#"{"error":{"message":"File Not Found","type":"not_found_error","code":404}}"#,
+                "invalid configuration: File Not Found",
+            ),
+        ] {
+            let head: &'static str = Box::leak(
+                format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                )
+                .into_boxed_str(),
+            );
+            let c = final_chunk_for_reply(head, body);
+            assert!(c.is_final, "{status}: {c:?}");
+            assert!(!c.invalid_request, "{status}: {c:?}");
+            assert_eq!(c.error.as_deref(), Some(want), "{status}");
+        }
+    }
+
     #[test]
     fn child_error_message_prefers_error_message_and_caps_raw_text() {
         assert_eq!(
@@ -4551,7 +4613,7 @@ mod unix_tests {
         assert_eq!(read_error_body(&mut r, true, None), big);
     }
 
-    /// Any other 4xx from the child is a request it refused, with the
+    /// Any other 400 from the child is a request it refused, with the
     /// child's own message (the API answers it 400).
     #[test]
     fn child_other_400_is_a_rejected_request() {
