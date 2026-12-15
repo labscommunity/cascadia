@@ -35,6 +35,13 @@ use tokio::sync::Semaphore;
 use tracing::{info, warn};
 use uuid::Uuid;
 
+mod structured;
+pub use structured::{
+    check_pointer_refs_only, grammar_for, parse_response_format, unenforced_keywords,
+    unsatisfiable_bound, ResponseFormat, SchemaCheckError, SchemaCompileCheck, JSON_OBJECT_SCHEMA,
+    MAX_SCHEMA_BYTES, MAX_SCHEMA_COUNT, MAX_SCHEMA_COUNT_TOTAL, MAX_SCHEMA_DEPTH,
+};
+
 /// Maximum HTTP request body the chat-completions endpoint accepts. 64
 /// KiB is plenty for any legitimate chat completion (prompt + system +
 /// few past turns); 1 MiB-class adversarial bodies are rejected with
@@ -183,6 +190,27 @@ pub struct AppState {
     /// Idle time after which a stream sends an SSE keep-alive comment. See
     /// [`SSE_KEEPALIVE_INTERVAL`].
     pub sse_keepalive: Duration,
+    /// The engine can enforce or forward `response_format`. When false, a
+    /// JSON `response_format` is a 400 unless the request offers callable
+    /// tools.
+    pub structured_output: bool,
+    /// The engine's name, for error messages. Empty when unknown.
+    pub engine_name: String,
+    /// The engine constrains output with OpenVINO GenAI's xgrammar backend:
+    /// log the schema keywords that backend does not enforce.
+    pub xgrammar_keyword_log: bool,
+    /// How the engine's grammar backend resolves a `$ref`; see
+    /// [`RefResolver`]. A ref it would turn into "any" is a 400.
+    pub ref_resolver: RefResolver,
+    /// Builds every enforced `response_format` schema once, off the engine,
+    /// before the request is queued; see [`SchemaCompileCheck`]. Runs only
+    /// when [`AppState::schema_build_check`] is set.
+    pub schema_check: SchemaCompileCheck,
+    /// The engine builds its grammars with llguidance, whose build time
+    /// [`SchemaCompileCheck`] bounds: run that check before queuing. Off for
+    /// engines whose backend builds grammars another way (ov-genai's
+    /// xgrammar), where llguidance's time and verdict say nothing.
+    pub schema_build_check: bool,
     /// Decision models (`decision.json` next to the weights): serves `/v1/systemone`. `None` for a
     /// plain chat model, which answers decision routes with 501.
     pub decisions: Option<Arc<decisions::DecisionService>>,
@@ -330,6 +358,24 @@ pub const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 /// The SSE keep-alive comment line (see [`SSE_KEEPALIVE_INTERVAL`]).
 const SSE_KEEPALIVE_COMMENT: &str = ": keep-alive\n\n";
 
+/// How an engine's grammar backend resolves a schema's `$ref`s.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RefResolver {
+    /// llguidance: resolves refs within the document, embedded `$id`s
+    /// included, and fails on one it can't (or the engine builds no grammar).
+    #[default]
+    Full,
+    /// OpenVINO GenAI's xgrammar: `#` and `#/...` only; any other ref the
+    /// converter reaches becomes "any JSON".
+    Xgrammar,
+    /// llama-server's converter, which can give a ref the wrong shape
+    /// without failing: the engine sends it every schema with its refs
+    /// replaced by their targets (`cascadia_grammar::inline_refs`).
+    /// `no_jinja`: llama-server runs without `--jinja`, where a recursive
+    /// schema's hoisted copies could take another rule's name.
+    LlamaServer { no_jinja: bool },
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ChatTemplateConfig {
     pub template: Option<String>,
@@ -371,14 +417,24 @@ pub struct Config {
     /// Stop writing the dump once a request's lines would take it past this many bytes; no later
     /// request is written either (`None`: unlimited).
     pub decision_dump_max_bytes: Option<u64>,
+    /// See [`AppState::structured_output`].
+    pub structured_output: bool,
+    /// The engine's CLI name (e.g. `ov-genai`): see [`AppState::engine_name`],
+    /// and one input of [`AppState::system_fingerprint`]. Empty by default.
+    pub engine_name: String,
+    /// See [`AppState::xgrammar_keyword_log`]. Set by the CLI for ov-genai.
+    pub xgrammar_keyword_log: bool,
+    /// See [`AppState::ref_resolver`]. Set by the CLI per engine.
+    pub ref_resolver: RefResolver,
+    /// See [`AppState::schema_check`].
+    pub schema_check: SchemaCompileCheck,
+    /// See [`AppState::schema_build_check`]. Set by the CLI per engine.
+    pub schema_build_check: bool,
     /// What a request that leaves `max_tokens`/`temperature`/`top_p` unset
     /// gets. See [`GenerationDefaults`]; the CLI resolves it per model.
     pub generation_defaults: GenerationDefaults,
     /// See [`AppState::sse_keepalive`]; [`SSE_KEEPALIVE_INTERVAL`] by default.
     pub sse_keepalive: Duration,
-    /// The engine's CLI name (e.g. `ov-genai`); one input of
-    /// [`AppState::system_fingerprint`]. Empty by default.
-    pub engine_name: String,
 }
 
 /// Output-token limit for a request that sets none, when the model's context
@@ -455,7 +511,12 @@ impl Default for Config {
             decision_dump_max_bytes: None,
             generation_defaults: GenerationDefaults::default(),
             sse_keepalive: SSE_KEEPALIVE_INTERVAL,
+            structured_output: false,
             engine_name: String::new(),
+            xgrammar_keyword_log: false,
+            ref_resolver: RefResolver::Full,
+            schema_check: SchemaCompileCheck::default(),
+            schema_build_check: false,
         }
     }
 }
@@ -892,6 +953,12 @@ fn make_router_with_live(
         decision_dump,
         generation_defaults: cfg.generation_defaults,
         sse_keepalive: cfg.sse_keepalive,
+        structured_output: cfg.structured_output,
+        engine_name: cfg.engine_name.clone(),
+        xgrammar_keyword_log: cfg.xgrammar_keyword_log,
+        ref_resolver: cfg.ref_resolver,
+        schema_check: cfg.schema_check.clone(),
+        schema_build_check: cfg.schema_build_check,
     };
     let state = AppState {
         effort_words: state
@@ -993,11 +1060,34 @@ async fn metrics() -> impl IntoResponse {
 #[derive(Clone, Copy)]
 struct PreEngineFailure;
 
+/// Marks a 5xx from a planned, brief pause of a healthy engine (an ov-genai
+/// pipeline rebuild: [`EngineError::Unavailable`], or a request the
+/// rebuild's drain cut), so [`track_pipeline_health`] does not read it as the
+/// pipeline failing. Same asymmetry as [`PreEngineFailure`]: latching it
+/// would pull the node from a load balancer gating on `/health` for a pause
+/// that ends by itself, and keep it out after.
+///
+/// [`EngineError::Unavailable`]: cascadia_engine::EngineError::Unavailable
+#[derive(Clone, Copy)]
+struct PlannedPause;
+
+/// Marks a 503 from a pipeline stage's structured-output decline
+/// ([`is_stage_decline`]: a later stage that can't apply masks, is still
+/// answering an earlier step, or failed this step), so
+/// [`track_pipeline_health`] does not read it as the pipeline failing
+/// (a decline inside another failure is not one: [`is_own_decline`]). The
+/// pipeline is alive and serving plain requests; it can't serve this JSON
+/// step now. Marking the worker unready would pull a node whose plain
+/// traffic works from a load balancer gating on `/health`.
+#[derive(Clone, Copy)]
+struct StageDecline;
+
 /// Response middleware: for completion routes, flip `AppState.ready` from the
 /// response status (5xx → not ready, 2xx → ready) so `/health` reflects whether
 /// the pipeline is actually serving. Non-completion routes don't touch it.
-/// 5xx responses tagged [`PreEngineFailure`] are excluded — they say nothing
-/// about the pipeline.
+/// 5xx responses tagged [`PreEngineFailure`], [`PlannedPause`] or
+/// [`StageDecline`] are excluded — they say nothing about the pipeline
+/// failing.
 async fn track_pipeline_health(
     axum::extract::State(state): axum::extract::State<AppState>,
     req: axum::extract::Request,
@@ -1008,7 +1098,11 @@ async fn track_pipeline_health(
     let resp = next.run(req).await;
     if is_completion {
         let s = resp.status();
-        if s.is_server_error() && resp.extensions().get::<PreEngineFailure>().is_none() {
+        if s.is_server_error()
+            && resp.extensions().get::<PreEngineFailure>().is_none()
+            && resp.extensions().get::<PlannedPause>().is_none()
+            && resp.extensions().get::<StageDecline>().is_none()
+        {
             state.ready.store(false, Ordering::Relaxed);
         } else if s.is_success() {
             state.ready.store(true, Ordering::Relaxed);
@@ -1261,6 +1355,12 @@ pub struct ChatCompletionRequest {
     pub tools: Option<Vec<Tool>>,
     #[serde(default)]
     pub tool_choice: Option<serde_json::Value>,
+    /// OpenAI `response_format`, kept as the client's JSON text and parsed
+    /// by [`parse_response_format`]: a malformed value is a 400 naming the
+    /// field rather than a generic deserialization error, and the schema text
+    /// reaches the engine exactly as the client wrote it.
+    #[serde(default)]
+    pub response_format: Option<Box<serde_json::value::RawValue>>,
     /// Deprecated `functions` (bare function definitions): moved onto `tools`
     /// by [`ChatCompletionRequest::apply_legacy_functions`].
     #[serde(default)]
@@ -1556,10 +1656,15 @@ impl ChatCompletionRequest {
     /// make "caller chose max" indistinguishable from "caller said nothing"
     /// at the Rust type level.
     fn effective_reasoning_effort(&self) -> &'static str {
-        match self.reasoning_effort.as_deref() {
-            Some("xhigh") | Some("max") => "max",
-            _ => "high",
-        }
+        map_reasoning_effort(self.reasoning_effort.as_deref())
+    }
+}
+
+/// The mapping table of [`ChatCompletionRequest::effective_reasoning_effort`].
+fn map_reasoning_effort(word: Option<&str>) -> &'static str {
+    match word {
+        Some("xhigh") | Some("max") => "max",
+        _ => "high",
     }
 }
 
@@ -3320,6 +3425,22 @@ pub fn render_chat_prompt(
     ChatPromptRenderer::new(cfg).render(messages)
 }
 
+/// The schema keywords to log as unenforced for a constrained task. Only
+/// OpenVINO GenAI's xgrammar backend leaves these keywords unenforced, so
+/// other engines log nothing.
+fn keywords_to_log(
+    xgrammar_keyword_log: bool,
+    constrained: bool,
+    rf: &ResponseFormat,
+) -> Vec<&'static str> {
+    match rf {
+        ResponseFormat::JsonSchema { schema, .. } if xgrammar_keyword_log && constrained => {
+            unenforced_keywords(schema)
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// The engine-side structured turns from a chat request: tool fields travel
 /// as the OpenAI wire JSON a downstream chat server (llama-server's jinja)
 /// expects verbatim.
@@ -3363,7 +3484,168 @@ async fn chat_completions(
         )
             .into_response();
     }
-    let enable_thinking = req.effective_enable_thinking();
+    let response_format =
+        match parse_response_format(req.response_format.as_deref().map(|r| r.get())) {
+            Ok(rf) => rf,
+            Err(msg) => {
+                count_rejected("invalid_request");
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": format!("invalid response_format: {msg}") })),
+                )
+                    .into_response();
+            }
+        };
+    if let ResponseFormat::JsonSchema { raw, schema, .. } = &response_format {
+        if state.ref_resolver == RefResolver::Xgrammar {
+            if let Err(msg) = structured::check_pointer_refs_only(
+                raw,
+                schema,
+                &state.engine_name,
+                state.ref_resolver,
+            ) {
+                count_rejected("invalid_request");
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": format!("invalid response_format: {msg}") })),
+                )
+                    .into_response();
+            }
+        }
+    }
+    // sycl-llama sends the `response_format` schema and each tool's
+    // `parameters` with their refs inlined (`cascadia_grammar::inline_refs`),
+    // under one budget for the request: what it can't inline is refused here.
+    if let RefResolver::LlamaServer { no_jinja } = state.ref_resolver {
+        let mut budget = cascadia_grammar::Budget::default();
+        // Only what is sent counts: no response_format while tools are
+        // callable, and only the tools `tool_choice` leaves.
+        let tools_callable = req.tools.as_ref().is_some_and(|t| !t.is_empty())
+            && req.tool_choice.as_ref().and_then(|c| c.as_str()) != Some("none");
+        if let (ResponseFormat::JsonSchema { schema, .. }, false) =
+            (&response_format, tools_callable)
+        {
+            if let Err(msg) = structured::inline_for_llama_server(schema, no_jinja, &mut budget) {
+                count_rejected("invalid_request");
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": format!("invalid response_format: {msg}") })),
+                )
+                    .into_response();
+            }
+        }
+        if let Some(serde_json::Value::Array(tools)) = chat_tools(&req) {
+            let sent =
+                cascadia_grammar::tools_llama_server_receives(&tools, req.tool_choice.as_ref());
+            for i in sent {
+                let Some(params) = tools[i].pointer("/function/parameters") else {
+                    continue;
+                };
+                if !cascadia_grammar::has_ref(params) {
+                    continue;
+                }
+                if let Err(e) = cascadia_grammar::inline_refs_with(
+                    params,
+                    &format!("t{i}"),
+                    !no_jinja,
+                    &mut budget,
+                ) {
+                    count_rejected("invalid_request");
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({
+                            "error": format!("invalid tools: tools[{i}].function.parameters: {e}")
+                        })),
+                    )
+                        .into_response();
+                }
+            }
+        }
+    }
+    let tools_callable = req.tools.as_ref().is_some_and(|t| !t.is_empty())
+        && req.tool_choice.as_ref().and_then(|c| c.as_str()) != Some("none");
+    let json = response_format.is_json();
+    // Engines that cannot enforce a JSON format answer 400 rather than
+    // silently ignoring the field. A request that offers callable tools is
+    // let through: the model may answer with a tool call, which the format
+    // does not constrain.
+    if json && !tools_callable && !state.structured_output {
+        count_rejected("invalid_request");
+        let engine = if state.engine_name.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", state.engine_name)
+        };
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": format!(
+                "structured output (response_format {}) is not supported by \
+                 this server's engine{engine}",
+                response_format.type_name()
+            ) })),
+        )
+            .into_response();
+    }
+    let structured = json && state.structured_output;
+    let grammar = if structured && !tools_callable {
+        grammar_for(&response_format)
+    } else {
+        None
+    };
+    // The engine builds the grammar inside its submit, under the engine
+    // lock: a schema that takes too long to build is refused here first.
+    if let Some(spec) = grammar.as_ref().filter(|_| state.schema_build_check) {
+        if let Err(e) = state.schema_check.check(spec).await {
+            let (status, reason, msg) = match e {
+                SchemaCheckError::Busy => (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "capacity",
+                    "busy compiling response_format schemas; retry shortly".to_owned(),
+                ),
+                SchemaCheckError::TooComplex => (
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "invalid response_format: response_format schema is too complex to compile"
+                        .to_owned(),
+                ),
+            };
+            count_rejected(reason);
+            return (status, Json(serde_json::json!({ "error": msg }))).into_response();
+        }
+    }
+    // A JSON answer has no room for a reasoning preamble: thinking is off.
+    // With callable tools the format is not enforced and the model may want
+    // to reason before a tool call, so thinking stays as requested, except
+    // where the engine refuses thinking with tools when it renders the
+    // template itself (ov-genai: `defer_template_on_thinking`).
+    let thinking_off = structured && (!tools_callable || state.defer_template_on_thinking);
+    let enable_thinking = if thinking_off {
+        false
+    } else {
+        req.effective_enable_thinking()
+    };
+    // Thinking off reaches the template the same way a bare
+    // `reasoning_effort: "none"` does, so a template that switches thinking
+    // through its effort words renders thinking off too.
+    let effort = if thinking_off {
+        EffortArgs {
+            mapped: Some(map_reasoning_effort(Some("none"))),
+            // `None` on purpose: the caller never sent this word, so a
+            // template that rejects it must not become a 400 for them. The
+            // template then sees "none" first if it speaks the effort words,
+            // then the mapped "high", then undefined (its default).
+            raw: None,
+            explicit_thinking: false,
+            template_words: state.effort_words,
+        }
+    } else {
+        EffortArgs {
+            mapped: Some(req.effective_reasoning_effort()),
+            raw: req.reasoning_effort.as_deref(),
+            explicit_thinking: req.enable_thinking.is_some(),
+            template_words: state.effort_words,
+        }
+    };
     // effective_reasoning_effort() hardcodes GLM's high/max vocabulary and is
     // applied to every model this server serves, not just GLM-5. A template
     // with its own scale (Qwen3.8: xhigh/medium/low) rejects the mapped word;
@@ -3375,12 +3657,7 @@ async fn chat_completions(
         &state,
         &req.messages,
         enable_thinking,
-        EffortArgs {
-            mapped: Some(req.effective_reasoning_effort()),
-            raw: req.reasoning_effort.as_deref(),
-            explicit_thinking: req.enable_thinking.is_some(),
-            template_words: state.effort_words,
-        },
+        effort,
         req.tools.as_deref(),
     ) {
         Ok(p) => p,
@@ -3500,7 +3777,26 @@ async fn chat_completions(
         // rescue path sets it, engine-side of this API.
         resume_token_ids: None,
         decision: None,
+        grammar,
     };
+    let keywords = keywords_to_log(
+        state.xgrammar_keyword_log,
+        task.grammar.is_some(),
+        &response_format,
+    );
+    if !keywords.is_empty() {
+        info!(
+            task = %task_id,
+            keywords = ?keywords,
+            "response_format schema uses keywords the output constraint does not enforce"
+        );
+    }
+    if json && tools_callable {
+        info!(
+            task = %task_id,
+            "response_format not enforced: the request offers tools the model may call"
+        );
+    }
 
     // Acquire a request slot before touching the engine. Contended streams
     // no longer block a tokio worker (#122: they park on a failed `try_lock`,
@@ -3577,12 +3873,7 @@ async fn chat_completions(
         // loud with a 5xx instead (e.g. a sharded chain poisoned by a
         // handshake/manifest mismatch).
         if let Some(reason) = &chunk.error {
-            warn!(task = %task_id, reason = %reason, "engine failed task; returning 503");
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(serde_json::json!({ "error": reason })),
-            )
-                .into_response();
+            return failed_task_response(&task_id, reason, chunk.invalid_request);
         }
         // Count every chunk, but replace the running sum when the final
         // carries authoritative usage (including hidden thinking/tools).
@@ -3757,6 +4048,7 @@ async fn completions(
         // Never client-settable; see the chat endpoint's note.
         resume_token_ids: None,
         decision: None,
+        grammar: None,
     };
 
     let permit = match state.permits.clone().try_acquire_owned() {
@@ -3811,12 +4103,7 @@ async fn completions(
     let mut stop = StopMatcher::new(&stops);
     while let Some(chunk) = chunk_stream.next().await {
         if let Some(reason) = &chunk.error {
-            warn!(task = %task_id, reason = %reason, "engine failed task; returning 503");
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(serde_json::json!({ "error": reason })),
-            )
-                .into_response();
+            return failed_task_response(&task_id, reason, chunk.invalid_request);
         }
         let text = match marker.as_mut() {
             Some(f) => {
@@ -4534,12 +4821,15 @@ fn usage_tail(
 /// SSE `data:` frame for an engine error. The 200 headers are already on the
 /// wire, so the failure travels as an explicit error event: a prompt over the
 /// engine's window as the caller's fault on `prompt_param` (`messages` or
-/// `prompt`), anything else as a server fault.
-fn error_frame(task_id: &str, reason: &str, prompt_param: &str) -> Bytes {
-    Bytes::from(stream_shape::error_frame(
-        task_id,
-        &stream_shape::classify_chunk_error(reason, prompt_param),
-    ))
+/// `prompt`), anything else as a server fault. A task the backend refused as
+/// invalid (`invalid_request`, see [`failed_task_response`]'s 400) is the
+/// caller's fault too: its `type` is `invalid_request_error`.
+fn error_frame(task_id: &str, reason: &str, prompt_param: &str, invalid_request: bool) -> Bytes {
+    let mut err = stream_shape::classify_chunk_error(client_reason(reason), prompt_param);
+    if invalid_request {
+        err.kind = "invalid_request_error";
+    }
+    Bytes::from(stream_shape::error_frame(task_id, &err))
 }
 
 /// Which wire shape a [`TextStream`] sends.
@@ -4645,7 +4935,12 @@ impl TextStream {
                     TextStreamKind::Chat => "messages",
                     TextStreamKind::Completion { .. } => "prompt",
                 };
-                return Some(error_frame(&self.meta.id, reason, param));
+                return Some(error_frame(
+                    &self.meta.id,
+                    reason,
+                    param,
+                    chunk.invalid_request,
+                ));
             }
             record_stream_tokens(&chunk, &self.stats, &self.completion);
             // Latest count from any chunk, before the stop check.
@@ -4897,7 +5192,12 @@ impl ToolStream {
                 warn!(task = %self.meta.id, reason = %reason, "engine failed tool task mid-stream; SSE error");
                 self.phase = ToolStreamPhase::Tail;
                 tokio::task::yield_now().await;
-                return Some(error_frame(&self.meta.id, reason, "messages"));
+                return Some(error_frame(
+                    &self.meta.id,
+                    reason,
+                    "messages",
+                    chunk.invalid_request,
+                ));
             }
             record_stream_tokens(&chunk, &self.stats, &self.completion);
             // Latest count from any chunk, before the stop check.
@@ -5105,6 +5405,97 @@ impl ToolStream {
     }
 }
 
+/// The `cascadia_grammar` constants a pipeline stage's structured-output
+/// decline carries: the upgrade-every-stage refusal, and the retryable
+/// ones (a later stage still answering an earlier step, or a step a later
+/// stage failed).
+const STAGE_DECLINES: [&str; 3] = [
+    cascadia_grammar::STAGE_UPGRADE_MESSAGE,
+    cascadia_grammar::STAGE_STILL_ANSWERING_MESSAGE,
+    cascadia_grammar::STAGE_STEP_FAILED_MESSAGE,
+];
+
+/// A pipeline stage's structured-output decline ([`STAGE_DECLINES`]). This
+/// node can't serve the request now; a retry, here or on another node, may
+/// succeed: a 503.
+fn is_stage_decline(reason: &str) -> bool {
+    STAGE_DECLINES.iter().any(|m| reason.contains(m))
+}
+
+/// The text after one error wrapper an engine puts in front of a decline on
+/// its way to a task's reason: `EngineError::Task` ("task <id>: "),
+/// `Backend`, `BatchAborted`, or a packed batch aborted on another error.
+fn strip_error_wrapper(reason: &str) -> Option<&str> {
+    [
+        "backend error: ",
+        "batch aborted: ",
+        "the packed step failed: ",
+    ]
+    .iter()
+    .find_map(|p| reason.strip_prefix(p))
+    .or_else(|| {
+        let (id, rest) = reason.strip_prefix("task ")?.split_once(": ")?;
+        (!id.is_empty() && !id.contains(char::is_whitespace)).then_some(rest)
+    })
+}
+
+/// What a client is told for a failed task: the engine's reason as is, except
+/// that a stage's decline ([`is_stage_decline`]) loses the error wrappers in
+/// front of it, in whatever order they came ([`strip_error_wrapper`]). Only
+/// those: what follows is kept whole, so a cause or hedge before the
+/// constant (sparse-moe's "likely cause: ", gemma4's reason) and another
+/// failure around a decline (the runner's "engine wedged …") reach the
+/// client.
+fn client_reason(reason: &str) -> &str {
+    if !is_stage_decline(reason) {
+        return reason;
+    }
+    let mut text = reason;
+    while let Some(rest) = strip_error_wrapper(text) {
+        text = rest;
+    }
+    text
+}
+
+/// Whether a decline's text is the decline itself, once its error wrappers
+/// are off ([`client_reason`]), rather than another failure that carries
+/// one: the runner's [`cascadia_runner::ENGINE_WEDGED`], when it fails a
+/// healthy stream because the engine keeps re-failing another task, is an
+/// engine malfunction whatever the error it re-emits. Only a decline itself
+/// is tagged [`StageDecline`].
+fn is_own_decline(reason: &str) -> bool {
+    !client_reason(reason).starts_with(cascadia_runner::ENGINE_WEDGED)
+}
+
+/// The reply to a non-streaming request whose task failed: 400 when the
+/// backend refused the request as invalid (resending it fails the same way),
+/// else 503.
+fn failed_task_response(
+    task_id: &str,
+    reason: &str,
+    invalid_request: bool,
+) -> axum::response::Response {
+    let status = if invalid_request {
+        warn!(task = %task_id, reason = %reason, "backend refused the request; returning 400");
+        StatusCode::BAD_REQUEST
+    } else {
+        warn!(task = %task_id, reason = %reason, "engine failed task; returning 503");
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    let mut resp = (
+        status,
+        Json(serde_json::json!({ "error": client_reason(reason) })),
+    )
+        .into_response();
+    if reason == cascadia_engine::PIPELINE_REBUILD_INTERRUPTED {
+        resp.extensions_mut().insert(PlannedPause);
+    }
+    if !invalid_request && is_stage_decline(reason) && is_own_decline(reason) {
+        resp.extensions_mut().insert(StageDecline);
+    }
+    resp
+}
+
 fn engine_error_response(err: cascadia_engine::EngineError) -> axum::response::Response {
     use cascadia_engine::EngineError;
     // An engine-queue-full 503 is the same "at capacity" experience as the
@@ -5131,6 +5522,9 @@ fn engine_error_response(err: cascadia_engine::EngineError) -> axum::response::R
     // to a healthy idle one on every metric here.
     count_rejected(match &err {
         EngineError::QueueFull { .. } => "capacity",
+        // A planned, brief pause (an ov-genai pipeline rebuild): not capacity,
+        // and not a failing worker either.
+        EngineError::Unavailable(_) => "temporarily_unavailable",
         EngineError::PromptTooLong(_) => "prompt_over_window",
         EngineError::NotLoaded | EngineError::NotConnected => "engine_unavailable",
         EngineError::Backend(_)
@@ -5142,8 +5536,18 @@ fn engine_error_response(err: cascadia_engine::EngineError) -> axum::response::R
         | EngineError::ShardRejected(_)
         | EngineError::ModelNotFound(_) => "invalid_request",
     });
+    // A pipeline stage's structured-output decline (a later stage that
+    // can't apply a grammar mask, is still answering an earlier step, or
+    // failed this step): this node can't serve the request now, a retry may
+    // (the same 503 a client gets when the decline arrives mid-task).
+    let decline = matches!(
+        err,
+        EngineError::Backend(_) | EngineError::BatchAborted(_) | EngineError::Task { .. }
+    ) && is_stage_decline(&err.to_string());
     let status = match &err {
+        _ if decline => StatusCode::SERVICE_UNAVAILABLE,
         EngineError::QueueFull { .. } => StatusCode::SERVICE_UNAVAILABLE,
+        EngineError::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
         EngineError::NotLoaded | EngineError::NotConnected => StatusCode::SERVICE_UNAVAILABLE,
         // Permanent for this request: retrying sends the identical prompt into
         // the identical window. 413 is what every SDK treats as non-retryable.
@@ -5160,7 +5564,20 @@ fn engine_error_response(err: cascadia_engine::EngineError) -> axum::response::R
         // this node's to explain, like any other engine failure.
         EngineError::BatchAborted(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
-    (status, Json(serde_json::json!({"error": err.to_string()}))).into_response()
+    let planned = matches!(err, EngineError::Unavailable(_));
+    let reason = err.to_string();
+    let mut resp = (
+        status,
+        Json(serde_json::json!({"error": client_reason(&reason)})),
+    )
+        .into_response();
+    if planned {
+        resp.extensions_mut().insert(PlannedPause);
+    }
+    if decline && is_own_decline(&reason) {
+        resp.extensions_mut().insert(StageDecline);
+    }
+    resp
 }
 
 async fn cancel(State(state): State<AppState>, Path(task_id): Path<String>) -> impl IntoResponse {
@@ -5250,6 +5667,10 @@ mod tests {
         // (error, expected reason) — one per arm of the classifier.
         let cases: Vec<(EngineError, &str)> = vec![
             (EngineError::QueueFull { queued: 8, cap: 8 }, "capacity"),
+            (
+                EngineError::Unavailable("x".into()),
+                "temporarily_unavailable",
+            ),
             (EngineError::PromptTooLong("x".into()), "prompt_over_window"),
             (EngineError::NotLoaded, "engine_unavailable"),
             (EngineError::NotConnected, "engine_unavailable"),
@@ -8187,6 +8608,716 @@ mod tests {
         )
     }
 
+    /// Fails every task as a request its backend refused.
+    struct RejectingEngine {
+        pending: Option<cascadia_types::TaskId>,
+    }
+
+    impl cascadia_engine::Engine for RejectingEngine {
+        fn warmup(&mut self) {}
+        fn submit(&mut self, task: GenerationTask) -> cascadia_engine::EngineResult<()> {
+            self.pending = Some(task.task_id);
+            Ok(())
+        }
+        fn step(&mut self) -> cascadia_engine::EngineResult<Vec<(cascadia_types::TaskId, Chunk)>> {
+            Ok(self
+                .pending
+                .take()
+                .map(|id| {
+                    let c = Chunk::rejected(&id, "llama-server rejected the request: bad grammar");
+                    vec![(id, c)]
+                })
+                .unwrap_or_default())
+        }
+    }
+
+    struct RejectingBuilder;
+
+    #[::async_trait::async_trait]
+    impl cascadia_engine::Builder for RejectingBuilder {
+        async fn connect(&mut self, _peers: PeerLayout) -> cascadia_engine::EngineResult<()> {
+            Ok(())
+        }
+        async fn load(
+            &mut self,
+            _shard: ShardSpec,
+        ) -> cascadia_engine::EngineResult<cascadia_engine::LoadStream> {
+            Ok(Box::pin(stream::empty()))
+        }
+        fn build(
+            self: Box<Self>,
+        ) -> cascadia_engine::EngineResult<Box<dyn cascadia_engine::Engine>> {
+            Ok(Box::new(RejectingEngine { pending: None }))
+        }
+    }
+
+    async fn rejecting_app() -> Router {
+        let runner = Runner::new(Box::new(RejectingBuilder));
+        runner
+            .start(
+                PeerLayout::single_stage(),
+                ShardSpec::single_stage("mock-model", "CPU"),
+            )
+            .await
+            .unwrap();
+        let cfg = Config {
+            chat_template: ChatTemplateConfig {
+                template: Some(
+                    "{% if tools %}{{ tools | tojson }}{% endif %}\
+                     {% for m in messages %}{{ m.content }}{% endfor %}"
+                        .into(),
+                ),
+                bos_token: None,
+                eos_token: None,
+            },
+            ..Config::default()
+        };
+        make_router_with_config(Arc::new(runner), "mock-model", cfg)
+    }
+
+    /// POST a streaming request and return the SSE body.
+    async fn post_stream(app: Router, uri: &str, payload: serde_json::Value) -> String {
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 65536).await.unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    /// A head whose pipeline can't apply masks: it refuses the task at
+    /// `submit`, or fails it on its first step with the error's own text
+    /// (`EngineError::Backend(..).to_string()`, as the OpenVINO heads do).
+    struct UpgradeEngine {
+        at_submit: bool,
+        pending: Option<cascadia_types::TaskId>,
+        /// The refusal it raises.
+        error: fn() -> cascadia_engine::EngineError,
+        /// The failed task's reason, when it is not the refusal's own text
+        /// (the runner's words around one, say).
+        reason: Option<fn() -> String>,
+    }
+
+    fn upgrade_error() -> cascadia_engine::EngineError {
+        cascadia_engine::EngineError::Backend(format!(
+            "{} (the mask-support probe got no acknowledged answer)",
+            cascadia_grammar::STAGE_UPGRADE_MESSAGE
+        ))
+    }
+
+    impl cascadia_engine::Engine for UpgradeEngine {
+        fn warmup(&mut self) {}
+        fn submit(&mut self, task: GenerationTask) -> cascadia_engine::EngineResult<()> {
+            if self.at_submit {
+                return Err((self.error)());
+            }
+            self.pending = Some(task.task_id);
+            Ok(())
+        }
+        fn step(&mut self) -> cascadia_engine::EngineResult<Vec<(cascadia_types::TaskId, Chunk)>> {
+            Ok(self
+                .pending
+                .take()
+                .map(|id| {
+                    let reason = match self.reason {
+                        Some(reason) => reason(),
+                        None => (self.error)().to_string(),
+                    };
+                    let c = Chunk::error(id.clone(), reason);
+                    vec![(id, c)]
+                })
+                .unwrap_or_default())
+        }
+    }
+
+    struct UpgradeBuilder(
+        bool,
+        fn() -> cascadia_engine::EngineError,
+        Option<fn() -> String>,
+    );
+
+    #[::async_trait::async_trait]
+    impl cascadia_engine::Builder for UpgradeBuilder {
+        async fn connect(&mut self, _peers: PeerLayout) -> cascadia_engine::EngineResult<()> {
+            Ok(())
+        }
+        async fn load(
+            &mut self,
+            _shard: ShardSpec,
+        ) -> cascadia_engine::EngineResult<cascadia_engine::LoadStream> {
+            Ok(Box::pin(stream::empty()))
+        }
+        fn build(
+            self: Box<Self>,
+        ) -> cascadia_engine::EngineResult<Box<dyn cascadia_engine::Engine>> {
+            Ok(Box::new(UpgradeEngine {
+                at_submit: self.0,
+                pending: None,
+                error: self.1,
+                reason: self.2,
+            }))
+        }
+    }
+
+    async fn upgrade_app(at_submit: bool) -> Router {
+        decline_app(at_submit, upgrade_error).await
+    }
+
+    /// The retryable declines a structured-output head raises: a stage still
+    /// answering an earlier step (`Backend`), and a step a later stage failed
+    /// (`Backend` on gemma4, `BatchAborted` on ov-runtime).
+    fn still_answering_error() -> cascadia_engine::EngineError {
+        cascadia_engine::EngineError::Backend(
+            cascadia_grammar::STAGE_STILL_ANSWERING_MESSAGE.into(),
+        )
+    }
+    fn step_failed_error() -> cascadia_engine::EngineError {
+        cascadia_engine::EngineError::Backend(cascadia_grammar::STAGE_STEP_FAILED_MESSAGE.into())
+    }
+    fn step_failed_batch_error() -> cascadia_engine::EngineError {
+        cascadia_engine::EngineError::BatchAborted(format!(
+            "{} (downstream stage NACKed this generation; the pipeline link stays aligned)",
+            cascadia_grammar::STAGE_STEP_FAILED_MESSAGE
+        ))
+    }
+    /// The same declines as the real heads raise them: attributed to their
+    /// task (`EngineError::Task`, which reads "task <id>: backend error: …"),
+    /// so a failed task's reason carries both prefixes.
+    fn still_answering_task_error() -> cascadia_engine::EngineError {
+        still_answering_error().for_task("chatcmpl-1".into())
+    }
+    fn step_failed_task_error() -> cascadia_engine::EngineError {
+        step_failed_error().for_task("chatcmpl-1".into())
+    }
+    fn step_failed_batch_task_error() -> cascadia_engine::EngineError {
+        step_failed_batch_error().for_task("chatcmpl-1".into())
+    }
+    fn upgrade_task_error() -> cascadia_engine::EngineError {
+        upgrade_error().for_task("chatcmpl-1".into())
+    }
+    /// A packed head that fails its step on a non-`BatchAborted` decline
+    /// aborts the batch with "the packed step failed: …" around it.
+    fn still_answering_packed_error() -> cascadia_engine::EngineError {
+        cascadia_engine::EngineError::BatchAborted(format!(
+            "the packed step failed: {}",
+            still_answering_error()
+        ))
+    }
+    /// sparse-moe's unacknowledged masked step (`unconfirmed_step`): a cause
+    /// and a hedge before the upgrade constant.
+    fn sparse_moe_unconfirmed_text() -> String {
+        format!(
+            "structured output: the pipeline did not acknowledge the masked step (no \
+             reply within 30s); likely cause: {}",
+            cascadia_grammar::STAGE_UPGRADE_MESSAGE
+        )
+    }
+    fn sparse_moe_unconfirmed_error() -> cascadia_engine::EngineError {
+        cascadia_engine::EngineError::Backend(sparse_moe_unconfirmed_text())
+            .for_task("chatcmpl-1".into())
+    }
+    /// gemma4's upgrade refusal: "{why}; {upgrade}".
+    fn gemma4_upgrade_text() -> String {
+        format!(
+            "the reply to a structured-output step did not acknowledge the mask; {}",
+            cascadia_grammar::STAGE_UPGRADE_MESSAGE
+        )
+    }
+    fn gemma4_upgrade_error() -> cascadia_engine::EngineError {
+        cascadia_engine::EngineError::Backend(gemma4_upgrade_text()).for_task("chatcmpl-1".into())
+    }
+    /// A decline, and the exact text a client is told for it: the engine's
+    /// words with only the wrappers in front taken off.
+    type Decline = (fn() -> cascadia_engine::EngineError, fn() -> String);
+    const DECLINES: [Decline; 11] = [
+        (still_answering_error, || {
+            cascadia_grammar::STAGE_STILL_ANSWERING_MESSAGE.into()
+        }),
+        (step_failed_error, || {
+            cascadia_grammar::STAGE_STEP_FAILED_MESSAGE.into()
+        }),
+        (step_failed_batch_error, || {
+            format!(
+                "{} (downstream stage NACKed this generation; the pipeline link stays aligned)",
+                cascadia_grammar::STAGE_STEP_FAILED_MESSAGE
+            )
+        }),
+        (upgrade_error, || {
+            format!(
+                "{} (the mask-support probe got no acknowledged answer)",
+                cascadia_grammar::STAGE_UPGRADE_MESSAGE
+            )
+        }),
+        (still_answering_task_error, || {
+            cascadia_grammar::STAGE_STILL_ANSWERING_MESSAGE.into()
+        }),
+        (step_failed_task_error, || {
+            cascadia_grammar::STAGE_STEP_FAILED_MESSAGE.into()
+        }),
+        (step_failed_batch_task_error, || {
+            format!(
+                "{} (downstream stage NACKed this generation; the pipeline link stays aligned)",
+                cascadia_grammar::STAGE_STEP_FAILED_MESSAGE
+            )
+        }),
+        (upgrade_task_error, || {
+            format!(
+                "{} (the mask-support probe got no acknowledged answer)",
+                cascadia_grammar::STAGE_UPGRADE_MESSAGE
+            )
+        }),
+        (still_answering_packed_error, || {
+            cascadia_grammar::STAGE_STILL_ANSWERING_MESSAGE.into()
+        }),
+        (sparse_moe_unconfirmed_error, sparse_moe_unconfirmed_text),
+        (gemma4_upgrade_error, gemma4_upgrade_text),
+    ];
+
+    async fn decline_app(at_submit: bool, error: fn() -> cascadia_engine::EngineError) -> Router {
+        decline_reason_app(at_submit, error, None).await
+    }
+
+    async fn decline_reason_app(
+        at_submit: bool,
+        error: fn() -> cascadia_engine::EngineError,
+        reason: Option<fn() -> String>,
+    ) -> Router {
+        let runner = Runner::new(Box::new(UpgradeBuilder(at_submit, error, reason)));
+        runner
+            .start(
+                PeerLayout::single_stage(),
+                ShardSpec::single_stage("mock-model", "CPU"),
+            )
+            .await
+            .unwrap();
+        let cfg = Config {
+            chat_template: ChatTemplateConfig {
+                template: Some("{% for m in messages %}{{ m.content }}{% endfor %}".into()),
+                bos_token: None,
+                eos_token: None,
+            },
+            ..Config::default()
+        };
+        make_router_with_config(Arc::new(runner), "mock-model", cfg)
+    }
+
+    /// The upgrade-every-stage refusal reaches people as the engine's own
+    /// words: a 503 whose error starts with them, with no "backend error: "
+    /// in front, whether the engine refused at submit or failed the task.
+    #[tokio::test]
+    async fn the_upgrade_503_carries_the_engines_words() {
+        for at_submit in [true, false] {
+            for uri in ["/v1/chat/completions", "/v1/completions"] {
+                let payload = serde_json::json!({"model": "mock-model", "stream": false,
+                    "messages": [{"role": "user", "content": "hi"}], "prompt": "hi"});
+                let resp = upgrade_app(at_submit)
+                    .await
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri(uri)
+                            .header("content-type", "application/json")
+                            .body(Body::from(payload.to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    resp.status(),
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "{at_submit} {uri}"
+                );
+                let bytes = to_bytes(resp.into_body(), 65536).await.unwrap();
+                let body: Value = serde_json::from_slice(&bytes).unwrap();
+                let e = body["error"].as_str().unwrap_or_default();
+                assert!(
+                    e.starts_with("a later pipeline stage"),
+                    "{at_submit} {uri}: {body}"
+                );
+            }
+        }
+    }
+
+    /// A stage's decline (a stage still answering an earlier step, a step a
+    /// later stage failed, or an older stage) is a 503 whose error starts
+    /// with its constant, whatever wraps it ("task <id>: ", "backend error: ",
+    /// "batch aborted: "), whether the engine refused at submit or failed the
+    /// task: the text says retry, so the status must too.
+    #[tokio::test]
+    async fn a_retryable_decline_is_a_503_with_the_engines_words() {
+        for (error, words) in DECLINES {
+            let words = words();
+            for at_submit in [true, false] {
+                for uri in ["/v1/chat/completions", "/v1/completions"] {
+                    let payload = serde_json::json!({"model": "mock-model", "stream": false,
+                        "messages": [{"role": "user", "content": "hi"}], "prompt": "hi"});
+                    let resp = decline_app(at_submit, error)
+                        .await
+                        .oneshot(
+                            Request::builder()
+                                .method("POST")
+                                .uri(uri)
+                                .header("content-type", "application/json")
+                                .body(Body::from(payload.to_string()))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    let status = resp.status();
+                    let bytes = to_bytes(resp.into_body(), 65536).await.unwrap();
+                    let body: Value = serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(
+                        status,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "{at_submit} {uri}: {body}"
+                    );
+                    let e = body["error"].as_str().unwrap_or_default();
+                    assert_eq!(e, words, "{at_submit} {uri}: {body}");
+                }
+            }
+        }
+    }
+
+    /// The same declines on a stream that has started: the error event's
+    /// message starts with the engine's words, on every stream path.
+    #[tokio::test]
+    async fn a_streamed_retryable_decline_carries_the_engines_words() {
+        let tools = serde_json::json!([{"type": "function", "function": {"name": "x"}}]);
+        let msgs = serde_json::json!([{"role": "user", "content": "hi"}]);
+        let cases = [
+            (
+                "/v1/chat/completions",
+                serde_json::json!({"model": "mock-model", "stream": true, "messages": msgs}),
+            ),
+            (
+                "/v1/completions",
+                serde_json::json!({"model": "mock-model", "stream": true, "prompt": "hi"}),
+            ),
+            (
+                "/v1/chat/completions",
+                serde_json::json!({"model": "mock-model", "stream": true, "messages": msgs,
+                    "tool_choice": "auto", "tools": tools}),
+            ),
+        ];
+        for (error, words) in DECLINES {
+            let words = words();
+            for (uri, payload) in &cases {
+                let body = post_stream(decline_app(false, error).await, uri, payload.clone()).await;
+                let event: Value = body
+                    .lines()
+                    .filter_map(|l| l.strip_prefix("data: "))
+                    .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+                    .find(|v| v["object"] == "error")
+                    .unwrap_or_else(|| panic!("{uri} {payload}: no error event: {body}"));
+                let e = event["error"]["message"].as_str().unwrap_or_default();
+                assert_eq!(e, words, "{uri} {payload}: {body}");
+                assert_eq!(event["error"]["type"], "server_error", "{body}");
+            }
+        }
+    }
+
+    fn generic_backend_error() -> cascadia_engine::EngineError {
+        cascadia_engine::EngineError::Backend("x".into())
+    }
+
+    /// The status of each completion request a stage decline's engine
+    /// answers, then whether `/health` is still ready: non-stream and
+    /// streamed, refused at submit and failed as a task.
+    async fn health_after_declines(
+        error: fn() -> cascadia_engine::EngineError,
+    ) -> (Vec<StatusCode>, StatusCode) {
+        let msgs = serde_json::json!([{"role": "user", "content": "hi"}]);
+        let mut statuses = Vec::new();
+        let mut health = StatusCode::OK;
+        for at_submit in [true, false] {
+            let app = decline_app(at_submit, error).await;
+            for stream in [false, true] {
+                for (uri, payload) in [
+                    (
+                        "/v1/chat/completions",
+                        serde_json::json!({"model": "mock-model", "stream": stream,
+                            "messages": msgs}),
+                    ),
+                    (
+                        "/v1/completions",
+                        serde_json::json!({"model": "mock-model", "stream": stream,
+                            "prompt": "hi"}),
+                    ),
+                ] {
+                    let resp = app
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .method("POST")
+                                .uri(uri)
+                                .header("content-type", "application/json")
+                                .body(Body::from(payload.to_string()))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    statuses.push(resp.status());
+                    let _ = to_bytes(resp.into_body(), 65536).await.unwrap();
+                }
+            }
+            let now = app
+                .oneshot(
+                    Request::builder()
+                        .uri("/health")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status();
+            if now != StatusCode::OK {
+                health = now;
+            }
+        }
+        (statuses, health)
+    }
+
+    /// A stage's decline (upgrade every stage, still answering, step failed)
+    /// says the pipeline is alive and serving plain requests: it leaves
+    /// `/health` ready on every path that answers it with a 503 — non-stream
+    /// or streamed refused at submit, and a non-stream task failed with it —
+    /// so a load balancer keeps a node whose plain traffic works. Any other
+    /// engine 5xx still marks the worker degraded.
+    #[tokio::test]
+    async fn a_stage_decline_leaves_health_ready() {
+        for (error, _) in DECLINES {
+            let (statuses, health) = health_after_declines(error).await;
+            assert!(
+                statuses.contains(&StatusCode::SERVICE_UNAVAILABLE),
+                "{statuses:?}"
+            );
+            assert_eq!(health, StatusCode::OK, "{}: {statuses:?}", error());
+        }
+        let (statuses, health) = health_after_declines(generic_backend_error).await;
+        assert!(
+            statuses.contains(&StatusCode::INTERNAL_SERVER_ERROR),
+            "{statuses:?}"
+        );
+        assert_eq!(health, StatusCode::SERVICE_UNAVAILABLE, "{statuses:?}");
+    }
+
+    /// The runner's words when the engine keeps re-failing another task with
+    /// a decline and it fails a healthy stream to get out (cascadia-runner).
+    fn wedged_on_a_decline() -> String {
+        format!(
+            "engine wedged re-failing task chatcmpl-9 for 8 consecutive steps: {}",
+            still_answering_task_error()
+        )
+    }
+
+    /// A wedged engine is a malfunction even when the failure it keeps
+    /// re-emitting is a stage's decline: the client gets a 503 with the whole
+    /// text, and `/health` goes degraded, as for any other wedge.
+    #[tokio::test]
+    async fn a_wedge_on_a_decline_degrades_health() {
+        let app = decline_reason_app(false, still_answering_error, Some(wedged_on_a_decline)).await;
+        let (status, body) = post_chat(
+            app.clone(),
+            serde_json::json!({
+                "model": "mock-model",
+                "messages": [{"role": "user", "content": "hi"}],
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(body["error"], wedged_on_a_decline().as_str(), "{body}");
+        let health = app
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(health, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    /// A decline inside another failure keeps that failure's words: the
+    /// runner's "engine wedged …" text, which it sends to a healthy stream
+    /// when the engine keeps failing another task with a decline, reaches the
+    /// client whole (a 503, since a decline is in it).
+    #[tokio::test]
+    async fn a_decline_inside_another_failure_keeps_its_words() {
+        let wedged = format!(
+            "engine wedged re-failing task chatcmpl-9 for 8 consecutive steps: {}",
+            still_answering_task_error()
+        );
+        assert_eq!(client_reason(&wedged), wedged);
+        let resp = failed_task_response("chatcmpl-1", &wedged, false);
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let bytes = to_bytes(resp.into_body(), 65536).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"], wedged.as_str(), "{body}");
+    }
+
+    /// The same refusal on a stream that has started: the error event's
+    /// message starts with the engine's words, on every stream path.
+    #[tokio::test]
+    async fn a_streamed_upgrade_refusal_carries_the_engines_words() {
+        let tools = serde_json::json!([{"type": "function", "function": {"name": "x"}}]);
+        let msgs = serde_json::json!([{"role": "user", "content": "hi"}]);
+        let cases = [
+            (
+                "/v1/chat/completions",
+                serde_json::json!({"model": "mock-model", "stream": true, "messages": msgs}),
+            ),
+            (
+                "/v1/completions",
+                serde_json::json!({"model": "mock-model", "stream": true, "prompt": "hi"}),
+            ),
+            (
+                "/v1/chat/completions",
+                serde_json::json!({"model": "mock-model", "stream": true, "messages": msgs,
+                    "tool_choice": "auto", "tools": tools}),
+            ),
+        ];
+        for (uri, payload) in cases {
+            let body = post_stream(upgrade_app(false).await, uri, payload.clone()).await;
+            let event: Value = body
+                .lines()
+                .filter_map(|l| l.strip_prefix("data: "))
+                .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+                .find(|v| v["object"] == "error")
+                .unwrap_or_else(|| panic!("{uri} {payload}: no error event: {body}"));
+            let e = event["error"]["message"].as_str().unwrap_or_default();
+            assert!(
+                e.starts_with("a later pipeline stage"),
+                "{uri} {payload}: {body}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_streamed_refusal_is_an_invalid_request_error_on_every_stream_path() {
+        let tools = serde_json::json!([{"type": "function", "function": {"name": "x"}}]);
+        let cases = [
+            (
+                "/v1/chat/completions",
+                serde_json::json!({"model": "mock-model", "stream": true,
+                    "messages": [{"role": "user", "content": "hi"}]}),
+            ),
+            (
+                "/v1/completions",
+                serde_json::json!({"model": "mock-model", "stream": true, "prompt": "hi"}),
+            ),
+            (
+                "/v1/chat/completions",
+                serde_json::json!({"model": "mock-model", "stream": true,
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "tool_choice": "auto", "tools": tools}),
+            ),
+        ];
+        for (uri, payload) in cases {
+            let body = post_stream(rejecting_app().await, uri, payload.clone()).await;
+            assert!(
+                body.contains(r#""type":"invalid_request_error""#),
+                "{uri} {payload}: {body}"
+            );
+            assert!(!body.contains("server_error"), "{uri} {payload}: {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_streamed_engine_failure_stays_a_server_error_on_every_stream_path() {
+        let tools = serde_json::json!([{"type": "function", "function": {"name": "x"}}]);
+        let msgs = serde_json::json!([{"role": "user", "content": "__engine_error__"}]);
+        let cases = [
+            (
+                "/v1/chat/completions",
+                serde_json::json!({"model": "mock-model", "stream": true, "messages": msgs}),
+            ),
+            (
+                "/v1/completions",
+                serde_json::json!({"model": "mock-model", "stream": true,
+                    "prompt": "__engine_error__"}),
+            ),
+            (
+                "/v1/chat/completions",
+                serde_json::json!({"model": "mock-model", "stream": true, "messages": msgs,
+                    "tool_choice": "auto", "tools": tools}),
+            ),
+        ];
+        for (uri, payload) in cases {
+            let body = post_stream(make_tool_app().await, uri, payload.clone()).await;
+            assert!(
+                body.contains(r#""type":"server_error""#),
+                "{uri} {payload}: {body}"
+            );
+            assert!(
+                !body.contains("invalid_request_error"),
+                "{uri} {payload}: {body}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_the_backend_refused_is_a_400_with_its_reason() {
+        let want = serde_json::json!({"error": "llama-server rejected the request: bad grammar"});
+        let (status, v) = post_chat(
+            rejecting_app().await,
+            serde_json::json!({
+                "model": "mock-model",
+                "messages": [{"role": "user", "content": "hi"}],
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+        assert_eq!(v, want);
+        let (status, v) = post_completions(
+            rejecting_app().await,
+            serde_json::json!({"model": "mock-model", "prompt": "hi"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+        assert_eq!(v, want);
+    }
+
+    #[tokio::test]
+    async fn a_streamed_request_the_backend_refused_carries_its_reason() {
+        // The SSE headers are sent before the engine answers, so the refusal
+        // arrives as the stream's error event.
+        let response = rejecting_app()
+            .await
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "model": "mock-model", "stream": true,
+                            "messages": [{"role": "user", "content": "hi"}],
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 65536).await.unwrap();
+        let body = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(
+            body.contains(r#""message":"llama-server rejected the request: bad grammar""#),
+            "{body}"
+        );
+    }
+
     #[tokio::test]
     async fn authoritative_usage_reaches_chat_legacy_tools_and_stats() {
         for (legacy, tool, streaming) in [
@@ -9956,10 +11087,9 @@ mod tests {
         // minijinja's builtin writes `{"a":1}` and escapes `'`/`<`/`&` into
         // \uXXXX for HTML safety. json.dumps does neither, so the builtin puts
         // tool schemas on the wire in bytes no model was trained on.
-        // Keys are written alphabetically here so the expectation isolates
-        // separators and escaping: `serde_json::Value` is a BTreeMap, which
-        // re-sorts client key order independently of this filter. See
-        // `tool_schema_key_order_is_alphabetical_not_client_order`.
+        // Client key order is kept independently of this filter (see
+        // `tool_schema_keeps_client_key_order`); this test isolates separators
+        // and escaping.
         let out = tojson_of(
             serde_json::json!([{
                 "function": {
@@ -10092,7 +11222,7 @@ mod tests {
             .expect("tojson(ensure_ascii=False) must render");
         assert_eq!(
             out,
-            r#"{"description": "user's city", "name": "get_weather"}"#
+            r#"{"name": "get_weather", "description": "user's city"}"#
         );
     }
 
@@ -10660,9 +11790,14 @@ level={{ effort_map[eff] }}";
             }
             out.push_str(&piece);
         }
+        // compare the JSON, not its text: object key order is not part of the contract
+        let inner = out
+            .strip_prefix("<tool_call>")
+            .and_then(|s| s.strip_suffix("</tool_call>"))
+            .expect("one Hermes block");
         assert_eq!(
-            out,
-            "<tool_call>{\"arguments\":{\"city\":\"Paris\"},\"name\":\"get_weather\"}</tool_call>"
+            serde_json::from_str::<serde_json::Value>(inner).unwrap(),
+            serde_json::json!({"name": "get_weather", "arguments": {"city": "Paris"}})
         );
         let calls = parse_tool_calls(&out).expect("Hermes block parses");
         assert_eq!(calls[0].function.name, "get_weather");
@@ -11064,13 +12199,38 @@ level={{ effort_map[eff] }}";
     }
 
     #[test]
-    fn tool_schema_key_order_is_alphabetical_not_client_order() {
-        // Pins a known divergence rather than hiding it. `Tool.function` is a
-        // `serde_json::Value`, whose map is a BTreeMap without the
-        // `preserve_order` feature, so a client's `{name, description}` reaches
-        // the prompt as `{description, name}`. transformers and vLLM preserve
-        // client order. This test fails the day that feature is enabled, which
-        // is the point — the goldens above must be regenerated with it.
+    fn a_pipeline_that_cannot_mask_is_a_503() {
+        let resp = engine_error_response(cascadia_engine::EngineError::Backend(format!(
+            "task t1: {}",
+            cascadia_grammar::STAGE_UPGRADE_MESSAGE
+        )));
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        // The retryable declines, however the engine raised them.
+        for (error, _) in DECLINES {
+            assert_eq!(
+                engine_error_response(error()).status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{}",
+                error()
+            );
+            let attributed = error().for_task("t1".into());
+            assert_eq!(
+                engine_error_response(attributed).status(),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+        }
+        let resp = engine_error_response(cascadia_engine::EngineError::Backend("boom".into()));
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let resp = engine_error_response(cascadia_engine::EngineError::BatchAborted("x".into()));
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[test]
+    fn tool_schema_keeps_client_key_order() {
+        // A client's `{name, description}` reaches the prompt in that order,
+        // as transformers and vLLM render it. Both `serde_json` (the
+        // `Tool.function` value) and minijinja (the template's map) are built
+        // with `preserve_order`; without either one the keys come out sorted.
         let tools = vec![Tool {
             r#type: "function".into(),
             function: serde_json::json!({"name": "b", "description": "a"}),
@@ -11084,7 +12244,7 @@ level={{ effort_map[eff] }}";
             tool_call_id: None,
         }];
         let out = render_with_chat_env(&env, &msgs, "", "", true, None, Some(&tools)).unwrap();
-        assert_eq!(out, r#"{"description": "a", "name": "b"}"#);
+        assert_eq!(out, r#"{"name": "b", "description": "a"}"#);
     }
 
     #[test]
@@ -13247,6 +14407,222 @@ level={{ effort_map[eff] }}";
         );
     }
 
+    /// Engine that refuses every request with a 5xx at submit, as ov-genai
+    /// does once a pipeline rebuild failed and it has no pipeline.
+    struct NoPipelineEngine;
+
+    impl cascadia_engine::Engine for NoPipelineEngine {
+        fn warmup(&mut self) {}
+        fn submit(
+            &mut self,
+            _task: cascadia_types::GenerationTask,
+        ) -> Result<(), cascadia_engine::EngineError> {
+            Err(cascadia_engine::EngineError::Backend(
+                "ov-genai pipeline rebuild failed: device lost; this worker serves no requests \
+                 until it is restarted"
+                    .into(),
+            ))
+        }
+        fn step(
+            &mut self,
+        ) -> Result<Vec<(cascadia_types::TaskId, Chunk)>, cascadia_engine::EngineError> {
+            Ok(Vec::new())
+        }
+    }
+
+    struct NoPipelineBuilder;
+
+    #[::async_trait::async_trait]
+    impl cascadia_engine::Builder for NoPipelineBuilder {
+        async fn connect(
+            &mut self,
+            _peers: PeerLayout,
+        ) -> Result<(), cascadia_engine::EngineError> {
+            Ok(())
+        }
+        async fn load(
+            &mut self,
+            _shard: ShardSpec,
+        ) -> Result<cascadia_engine::LoadStream, cascadia_engine::EngineError> {
+            Ok(Box::pin(futures::stream::empty()))
+        }
+        fn build(
+            self: Box<Self>,
+        ) -> Result<Box<dyn cascadia_engine::Engine>, cascadia_engine::EngineError> {
+            Ok(Box::new(NoPipelineEngine))
+        }
+    }
+
+    /// How [`RebuildingEngine`] answers: at submit, or with an error chunk.
+    #[derive(Clone, Copy)]
+    enum RebuildAnswer {
+        /// Submit refuses: the pipeline drains for a rebuild.
+        Draining,
+        /// The task fails: the rebuild's drain cut it.
+        Interrupted,
+    }
+
+    /// Engine that answers every request the way an ov-genai engine draining
+    /// for a pipeline rebuild does.
+    struct RebuildingEngine {
+        answer: RebuildAnswer,
+        pending: Vec<cascadia_types::TaskId>,
+    }
+
+    impl cascadia_engine::Engine for RebuildingEngine {
+        fn warmup(&mut self) {}
+        fn submit(
+            &mut self,
+            task: cascadia_types::GenerationTask,
+        ) -> Result<(), cascadia_engine::EngineError> {
+            match self.answer {
+                RebuildAnswer::Draining => Err(cascadia_engine::EngineError::Unavailable(
+                    cascadia_engine::PIPELINE_REBUILDING.into(),
+                )),
+                RebuildAnswer::Interrupted => {
+                    self.pending.push(task.task_id);
+                    Ok(())
+                }
+            }
+        }
+        fn step(
+            &mut self,
+        ) -> Result<Vec<(cascadia_types::TaskId, Chunk)>, cascadia_engine::EngineError> {
+            Ok(self
+                .pending
+                .drain(..)
+                .map(|id| {
+                    let chunk =
+                        Chunk::error(id.clone(), cascadia_engine::PIPELINE_REBUILD_INTERRUPTED);
+                    (id, chunk)
+                })
+                .collect())
+        }
+    }
+
+    struct RebuildingBuilder(RebuildAnswer);
+
+    #[::async_trait::async_trait]
+    impl cascadia_engine::Builder for RebuildingBuilder {
+        async fn connect(
+            &mut self,
+            _peers: PeerLayout,
+        ) -> Result<(), cascadia_engine::EngineError> {
+            Ok(())
+        }
+        async fn load(
+            &mut self,
+            _shard: ShardSpec,
+        ) -> Result<cascadia_engine::LoadStream, cascadia_engine::EngineError> {
+            Ok(Box::pin(futures::stream::empty()))
+        }
+        fn build(
+            self: Box<Self>,
+        ) -> Result<Box<dyn cascadia_engine::Engine>, cascadia_engine::EngineError> {
+            Ok(Box::new(RebuildingEngine {
+                answer: self.0,
+                pending: Vec::new(),
+            }))
+        }
+    }
+
+    /// A planned pause is not a failing worker: the 503s an ov-genai
+    /// pipeline rebuild gives (a request refused during its drain, and one
+    /// its drain cut) leave `/health` ready, so a load balancer keeps the
+    /// node and the traffic that follows the rebuild reaches it.
+    #[tokio::test]
+    async fn a_pipeline_rebuild_drain_leaves_health_ready() {
+        for (answer, want) in [
+            (
+                RebuildAnswer::Draining,
+                format!(
+                    "temporarily unavailable: {}",
+                    cascadia_engine::PIPELINE_REBUILDING
+                ),
+            ),
+            (
+                RebuildAnswer::Interrupted,
+                cascadia_engine::PIPELINE_REBUILD_INTERRUPTED.to_owned(),
+            ),
+        ] {
+            let runner = Runner::new(Box::new(RebuildingBuilder(answer)));
+            runner
+                .start(
+                    PeerLayout::single_stage(),
+                    ShardSpec::single_stage("rebuild-model", "CPU"),
+                )
+                .await
+                .unwrap();
+            let app = make_router(Arc::new(runner), "rebuild-model");
+            let (status, body) = post_chat(
+                app.clone(),
+                serde_json::json!({
+                    "model": "rebuild-model",
+                    "messages": [{"role": "user", "content": "hi"}],
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+            assert_eq!(body["error"], want);
+            let health = app
+                .oneshot(
+                    Request::builder()
+                        .uri("/health")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status();
+            assert_eq!(health, StatusCode::OK, "{want}");
+        }
+    }
+
+    /// A worker whose engine refuses every request at submit with a 5xx (an
+    /// ov-genai pipeline rebuild that failed) reports degraded on `/health`
+    /// from the first refused request on, and stays so: nothing succeeds to
+    /// clear it.
+    #[tokio::test]
+    async fn an_engine_refusing_every_submit_degrades_health_for_good() {
+        let runner = Runner::new(Box::new(NoPipelineBuilder));
+        runner
+            .start(
+                PeerLayout::single_stage(),
+                ShardSpec::single_stage("nopipe-model", "CPU"),
+            )
+            .await
+            .unwrap();
+        let app = make_router(Arc::new(runner), "nopipe-model");
+        let health = |app: Router| async move {
+            app.oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+        };
+        assert_eq!(health(app.clone()).await, StatusCode::OK);
+        for _ in 0..2 {
+            let (status, body) = post_chat(
+                app.clone(),
+                serde_json::json!({
+                    "model": "nopipe-model",
+                    "messages": [{"role": "user", "content": "hi"}],
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+            assert!(
+                body.to_string().contains("pipeline rebuild failed"),
+                "{body}"
+            );
+            assert_eq!(health(app.clone()).await, StatusCode::SERVICE_UNAVAILABLE);
+        }
+    }
+
     /// Engine that emits a token every step and NEVER finishes. Only
     /// `Runner::close()` can end a generation from it, which is what makes
     /// the teardown test deterministic: the no-progress wedge guard trips
@@ -14551,14 +15927,14 @@ level={{ effort_map[eff] }}";
         let (status, body) = post_text(make_app().await, "/v1/chat/completions", &chat).await;
         assert_eq!(status, StatusCode::OK);
         sse_events(&body);
-        assert_eq!(norm(&body), "data: {\"choices\":[{\"delta\":{\"content\":\"alpha \",\"role\":\"assistant\"},\"finish_reason\":null,\"index\":0,\"logprobs\":null}],\"created\":0,\"id\":\"ID\",\"model\":\"mock-model\",\"object\":\"chat.completion.chunk\",\"system_fingerprint\":\"FP\",\"usage\":null}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"bravo \"},\"finish_reason\":null,\"index\":0,\"logprobs\":null}],\"created\":0,\"id\":\"ID\",\"model\":\"mock-model\",\"object\":\"chat.completion.chunk\",\"system_fingerprint\":\"FP\",\"usage\":null}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"\"},\"finish_reason\":\"stop\",\"index\":0,\"logprobs\":null}],\"created\":0,\"id\":\"ID\",\"model\":\"mock-model\",\"object\":\"chat.completion.chunk\",\"system_fingerprint\":\"FP\",\"usage\":null}\n\ndata: {\"choices\":[],\"created\":0,\"id\":\"ID\",\"model\":\"mock-model\",\"object\":\"chat.completion.chunk\",\"system_fingerprint\":\"FP\",\"usage\":{\"completion_tokens\":2,\"completion_tokens_details\":{},\"prompt_tokens\":2,\"prompt_tokens_details\":{},\"total_tokens\":4}}\n\ndata: [DONE]\n\n", "chat");
+        assert_eq!(norm(&body), "data: {\"id\":\"ID\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"mock-model\",\"system_fingerprint\":\"FP\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"alpha \",\"role\":\"assistant\"},\"logprobs\":null,\"finish_reason\":null}],\"usage\":null}\n\ndata: {\"id\":\"ID\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"mock-model\",\"system_fingerprint\":\"FP\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"bravo \"},\"logprobs\":null,\"finish_reason\":null}],\"usage\":null}\n\ndata: {\"id\":\"ID\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"mock-model\",\"system_fingerprint\":\"FP\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\"},\"logprobs\":null,\"finish_reason\":\"stop\"}],\"usage\":null}\n\ndata: {\"id\":\"ID\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"mock-model\",\"system_fingerprint\":\"FP\",\"choices\":[],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":2,\"total_tokens\":4,\"prompt_tokens_details\":{},\"completion_tokens_details\":{}}}\n\ndata: [DONE]\n\n", "chat");
         let text = serde_json::json!({"model": "mock-model", "prompt": "alpha bravo",
             "max_tokens": 8, "stream": true, "echo": true,
             "stream_options": {"include_usage": true}});
         let (status, body) = post_text(make_app().await, "/v1/completions", &text).await;
         assert_eq!(status, StatusCode::OK);
         sse_events(&body);
-        assert_eq!(norm(&body), "data: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"logprobs\":null,\"text\":\"alpha bravoalpha \"}],\"created\":0,\"id\":\"ID\",\"model\":\"mock-model\",\"object\":\"text_completion\",\"system_fingerprint\":\"FP\",\"usage\":null}\n\ndata: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"logprobs\":null,\"text\":\"bravo \"}],\"created\":0,\"id\":\"ID\",\"model\":\"mock-model\",\"object\":\"text_completion\",\"system_fingerprint\":\"FP\",\"usage\":null}\n\ndata: {\"choices\":[{\"finish_reason\":\"stop\",\"index\":0,\"logprobs\":null,\"text\":\"\"}],\"created\":0,\"id\":\"ID\",\"model\":\"mock-model\",\"object\":\"text_completion\",\"system_fingerprint\":\"FP\",\"usage\":null}\n\ndata: {\"choices\":[],\"created\":0,\"id\":\"ID\",\"model\":\"mock-model\",\"object\":\"text_completion\",\"system_fingerprint\":\"FP\",\"usage\":{\"completion_tokens\":2,\"completion_tokens_details\":{},\"prompt_tokens\":2,\"prompt_tokens_details\":{},\"total_tokens\":4}}\n\ndata: [DONE]\n\n", "completions");
+        assert_eq!(norm(&body), "data: {\"id\":\"ID\",\"object\":\"text_completion\",\"created\":0,\"model\":\"mock-model\",\"system_fingerprint\":\"FP\",\"choices\":[{\"index\":0,\"text\":\"alpha bravoalpha \",\"logprobs\":null,\"finish_reason\":null}],\"usage\":null}\n\ndata: {\"id\":\"ID\",\"object\":\"text_completion\",\"created\":0,\"model\":\"mock-model\",\"system_fingerprint\":\"FP\",\"choices\":[{\"index\":0,\"text\":\"bravo \",\"logprobs\":null,\"finish_reason\":null}],\"usage\":null}\n\ndata: {\"id\":\"ID\",\"object\":\"text_completion\",\"created\":0,\"model\":\"mock-model\",\"system_fingerprint\":\"FP\",\"choices\":[{\"index\":0,\"text\":\"\",\"logprobs\":null,\"finish_reason\":\"stop\"}],\"usage\":null}\n\ndata: {\"id\":\"ID\",\"object\":\"text_completion\",\"created\":0,\"model\":\"mock-model\",\"system_fingerprint\":\"FP\",\"choices\":[],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":2,\"total_tokens\":4,\"prompt_tokens_details\":{},\"completion_tokens_details\":{}}}\n\ndata: [DONE]\n\n", "completions");
     }
 
     /// Emits the chunks `script` builds for the task, one per step.
@@ -17941,6 +19317,1259 @@ level={{ effort_map[eff] }}";
                 .with_label_values(&[MODEL])
                 .get(),
             1
+        );
+    }
+
+    // ---- response_format ----
+
+    const MINIMAL_TEMPLATE: &str = "{% for m in messages %}{{ m.content }}{% endfor %}";
+
+    fn template(src: &str) -> ChatTemplateConfig {
+        ChatTemplateConfig {
+            template: Some(src.into()),
+            bos_token: None,
+            eos_token: None,
+        }
+    }
+
+    /// Router over the mock engine, which answers a constrained task with a
+    /// minimal instance of its schema.
+    async fn so_app(structured: bool) -> Router {
+        let runner = Runner::new(Box::new(MockBuilder::new()));
+        runner
+            .start(
+                PeerLayout::single_stage(),
+                ShardSpec::single_stage("mock-model", "CPU"),
+            )
+            .await
+            .unwrap();
+        let cfg = Config {
+            structured_output: structured,
+            engine_name: "mock".into(),
+            chat_template: template(MINIMAL_TEMPLATE),
+            ..Config::default()
+        };
+        make_router_with_config(Arc::new(runner), "mock-model", cfg)
+    }
+
+    type Captured = Arc<std::sync::Mutex<Vec<GenerationTask>>>;
+
+    /// Records every submitted task and answers `{"ok":true}`, or refuses the
+    /// submit with `reject` as an `InvalidConfig` error.
+    struct SchemaCaptureEngine {
+        seen: Captured,
+        reject: Option<String>,
+        pending: Option<(cascadia_types::TaskId, bool)>,
+    }
+
+    impl cascadia_engine::Engine for SchemaCaptureEngine {
+        fn warmup(&mut self) {}
+        fn submit(&mut self, task: GenerationTask) -> cascadia_engine::EngineResult<()> {
+            if let Some(msg) = &self.reject {
+                return Err(cascadia_engine::EngineError::InvalidConfig(msg.clone()));
+            }
+            self.pending = Some((task.task_id.clone(), false));
+            self.seen.lock().unwrap().push(task);
+            Ok(())
+        }
+        fn step(&mut self) -> cascadia_engine::EngineResult<Vec<(cascadia_types::TaskId, Chunk)>> {
+            let Some((id, sent)) = self.pending.take() else {
+                return Ok(Vec::new());
+            };
+            if !sent {
+                let chunk = Chunk::token(&id, 0, "{\"ok\":true}".to_owned());
+                self.pending = Some((id.clone(), true));
+                return Ok(vec![(id, chunk)]);
+            }
+            let last = Chunk::final_marker(&id, "")
+                .with_finish_reason(cascadia_types::FinishReason::Stop)
+                .with_prompt_tokens(3)
+                .with_completion_tokens(1);
+            Ok(vec![(id, last)])
+        }
+    }
+
+    struct SchemaCaptureBuilder(SchemaCaptureEngine);
+
+    #[::async_trait::async_trait]
+    impl cascadia_engine::Builder for SchemaCaptureBuilder {
+        async fn connect(&mut self, _peers: PeerLayout) -> cascadia_engine::EngineResult<()> {
+            Ok(())
+        }
+        async fn load(
+            &mut self,
+            _shard: ShardSpec,
+        ) -> cascadia_engine::EngineResult<cascadia_engine::LoadStream> {
+            Ok(Box::pin(stream::empty()))
+        }
+        fn build(
+            self: Box<Self>,
+        ) -> cascadia_engine::EngineResult<Box<dyn cascadia_engine::Engine>> {
+            Ok(Box::new(self.0))
+        }
+    }
+
+    async fn capture_app_with(
+        structured: bool,
+        cfg: Config,
+        reject: Option<String>,
+    ) -> (Router, Captured) {
+        let seen: Captured = Arc::default();
+        let runner = Runner::new(Box::new(SchemaCaptureBuilder(SchemaCaptureEngine {
+            seen: seen.clone(),
+            reject,
+            pending: None,
+        })));
+        runner
+            .start(
+                PeerLayout::single_stage(),
+                ShardSpec::single_stage("mock-model", "CPU"),
+            )
+            .await
+            .unwrap();
+        let cfg = Config {
+            structured_output: structured,
+            engine_name: "mock".into(),
+            ..cfg
+        };
+        (
+            make_router_with_config(Arc::new(runner), "mock-model", cfg),
+            seen,
+        )
+    }
+
+    async fn capture_app(structured: bool, cfg: Config) -> (Router, Captured) {
+        capture_app_with(structured, cfg, None).await
+    }
+
+    fn minimal_cfg() -> Config {
+        Config {
+            chat_template: template(MINIMAL_TEMPLATE),
+            ..Config::default()
+        }
+    }
+
+    fn last_task(seen: &Captured) -> GenerationTask {
+        seen.lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .expect("engine saw a task")
+    }
+
+    fn nested_schema() -> Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "count": {"type": "integer"},
+                "inner": {"$ref": "#/$defs/Inner"}
+            },
+            "required": ["count", "inner"],
+            "$defs": {
+                "Inner": {
+                    "type": "object",
+                    "properties": {"label": {"type": "string"}},
+                    "required": ["label"]
+                }
+            }
+        })
+    }
+
+    fn json_schema_format(schema: Value) -> Value {
+        serde_json::json!({
+            "type": "json_schema",
+            "json_schema": {"name": "answer", "schema": schema, "strict": true}
+        })
+    }
+
+    fn weather_tools() -> Value {
+        serde_json::json!([{"type":"function","function":{"name":"get_weather"}}])
+    }
+
+    /// [`so_app`] with its own schema compile check, run as for an engine
+    /// whose grammars are built with llguidance.
+    async fn so_app_checked(check: SchemaCompileCheck) -> Router {
+        so_app_with_check(check, true).await
+    }
+
+    async fn so_app_with_check(check: SchemaCompileCheck, schema_build_check: bool) -> Router {
+        let runner = Runner::new(Box::new(MockBuilder::new()));
+        runner
+            .start(
+                PeerLayout::single_stage(),
+                ShardSpec::single_stage("mock-model", "CPU"),
+            )
+            .await
+            .unwrap();
+        let cfg = Config {
+            structured_output: true,
+            engine_name: "mock".into(),
+            chat_template: template(MINIMAL_TEMPLATE),
+            schema_check: check,
+            schema_build_check,
+            ..Config::default()
+        };
+        make_router_with_config(Arc::new(runner), "mock-model", cfg)
+    }
+
+    fn chat_with(format: Option<Value>) -> Value {
+        let mut body = serde_json::json!({
+            "model": "mock-model",
+            "messages": [{"role": "user", "content": "give me the answer"}],
+        });
+        if let Some(f) = format {
+            body["response_format"] = f;
+        }
+        body
+    }
+
+    #[tokio::test]
+    async fn schema_over_the_compile_budget_is_400() {
+        let check = SchemaCompileCheck::new(
+            2,
+            std::time::Duration::from_secs(1),
+            std::time::Duration::from_nanos(1),
+        );
+        let (status, v) = post_chat(
+            so_app_checked(check).await,
+            chat_with(Some(json_schema_format(nested_schema()))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+        assert_eq!(
+            v["error"],
+            "invalid response_format: response_format schema is too complex to compile"
+        );
+    }
+
+    /// A schema whose grammar builds but fails on its first token (here a
+    /// parser row past a lowered cap) is a 400 at the API, not a failure
+    /// mid-generation.
+    #[tokio::test]
+    async fn schema_that_fails_on_its_first_token_is_400() {
+        let check = SchemaCompileCheck::default().with_factory(
+            cascadia_grammar::GrammarFactory::byte_level_with_row_cap_for_tests(2000),
+        );
+        let props: serde_json::Map<String, Value> = (0..600)
+            .map(|i| (format!("p{i}"), serde_json::json!({})))
+            .collect();
+        let schema = serde_json::json!({"type": "object", "properties": props});
+        let (status, v) = post_chat(
+            so_app_checked(check).await,
+            chat_with(Some(json_schema_format(schema))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+        assert_eq!(
+            v["error"],
+            "invalid response_format: response_format schema is too complex to compile"
+        );
+    }
+
+    /// A schema llguidance can't build passes the check and reaches the
+    /// engine, whose refusal names the reason.
+    #[tokio::test]
+    async fn schema_that_does_not_build_reaches_the_engines_refusal() {
+        let refusal = "response_format schema: Unsatisfiable schema: incompatible types";
+        let cfg = Config {
+            schema_build_check: true,
+            ..minimal_cfg()
+        };
+        let (app, _) = capture_app_with(true, cfg, Some(refusal.to_owned())).await;
+        let schema = serde_json::json!({"type": "string", "enum": [1, 2]});
+        let (status, v) = post_chat(app, chat_with(Some(json_schema_format(schema)))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+        assert!(v["error"].as_str().unwrap().contains(refusal), "{v}");
+    }
+
+    /// Schemas whose `$ref` or `$id` llguidance resolves somewhere the
+    /// grammar crate's ref mirror does not look, to an integer whose build
+    /// overflows the stack and aborts the process.
+    fn refs_the_guards_cannot_follow() -> Vec<Value> {
+        let low = serde_json::json!({"type": "integer", "const": i64::MIN});
+        vec![
+            serde_json::json!({
+                "$id": "urn:x", "type": "object",
+                "properties": {"n": {"$ref": "urn:x#/default/x"}}, "required": ["n"],
+                "default": {"x": low},
+            }),
+            serde_json::json!({
+                "type": "object",
+                "properties": {"n": {"$ref": "json-schema:///#/default/x"}}, "required": ["n"],
+                "default": {"x": low},
+            }),
+            serde_json::json!({
+                "type": "object",
+                "properties": {"a": {
+                    "$id": "urn:y", "type": "object",
+                    "properties": {"n": {"$ref": "#/default/x"}}, "required": ["n"],
+                    "default": {"x": low},
+                }},
+                "required": ["a"],
+                "default": {"x": {"type": "integer"}},
+            }),
+            serde_json::json!({"$id": "#/default/x", "type": "object", "default": {"x": low}}),
+            serde_json::json!({"$id": "#/examples/0", "type": "object", "examples": [low]}),
+        ]
+    }
+
+    const REF_CHILD_ENV: &str = "CASCADIA_API_TEST_CHILD_SCHEMA";
+
+    /// Not a test of its own: in a child run it posts one schema to an app
+    /// whose schema check builds it with llguidance, and prints the answer.
+    /// A build that aborts takes only the child down.
+    #[tokio::test]
+    async fn ref_schema_child() {
+        let Ok(schema) = std::env::var(REF_CHILD_ENV) else {
+            return;
+        };
+        let schema: Value = serde_json::from_str(&schema).unwrap();
+        let (status, v) = post_chat(
+            so_app_checked(SchemaCompileCheck::default()).await,
+            chat_with(Some(json_schema_format(schema))),
+        )
+        .await;
+        println!("CHILD-OUTCOME {} {}", status.as_u16(), v["error"]);
+    }
+
+    /// A schema whose integer llguidance reaches where the guards' ref
+    /// mirror does not look never aborts the process: the llguidance build
+    /// check (run in a child: before the fix its build aborted it) ends
+    /// with an answer. The grammar crate refuses each of these builds (the
+    /// mock engine here doesn't build one, so the answer may be 200). A ref
+    /// to a document outside the schema is a 400 naming `response_format`,
+    /// with the check on and off.
+    #[tokio::test]
+    async fn the_schema_check_never_aborts_and_an_outside_ref_is_400() {
+        let outside = serde_json::json!({
+            "type": "object",
+            "properties": {"n": {"$ref": "https://example.com/s.json"}},
+        });
+        let mut schemas = refs_the_guards_cannot_follow();
+        schemas.push(outside.clone());
+        for schema in schemas {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::ref_schema_child",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(REF_CHILD_ENV, schema.to_string())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let outcome = stdout
+                .lines()
+                .find_map(|l| l.split_once("CHILD-OUTCOME ").map(|(_, r)| r.to_owned()))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{schema}: the child died: {} {}",
+                        out.status,
+                        String::from_utf8_lossy(&out.stderr)
+                            .lines()
+                            .rev()
+                            .take(3)
+                            .collect::<Vec<_>>()
+                            .join(" | ")
+                    )
+                });
+            if schema != outside {
+                continue;
+            }
+            assert!(
+                outcome.starts_with("400 ") && outcome.contains("response_format"),
+                "{schema}: {outcome}"
+            );
+
+            let (status, v) = post_chat(
+                so_app_with_check(SchemaCompileCheck::default(), false).await,
+                chat_with(Some(json_schema_format(schema.clone()))),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{schema}: {v}");
+            assert!(
+                v["error"].as_str().unwrap().contains("response_format"),
+                "{v}"
+            );
+        }
+    }
+
+    /// An app over the mock engine configured as an engine whose grammar
+    /// backend resolves `$ref`s as `refs` says.
+    async fn so_app_refs(refs: RefResolver) -> Router {
+        let runner = Runner::new(Box::new(MockBuilder::new()));
+        runner
+            .start(
+                PeerLayout::single_stage(),
+                ShardSpec::single_stage("mock-model", "CPU"),
+            )
+            .await
+            .unwrap();
+        let engine = match refs {
+            RefResolver::Xgrammar => "ov-genai",
+            RefResolver::LlamaServer { .. } => "sycl-llama",
+            RefResolver::Full => "mock",
+        };
+        let cfg = Config {
+            structured_output: true,
+            engine_name: engine.into(),
+            chat_template: template(MINIMAL_TEMPLATE),
+            ref_resolver: refs,
+            ..Config::default()
+        };
+        make_router_with_config(Arc::new(runner), "mock-model", cfg)
+    }
+
+    async fn post_schema(refs: RefResolver, schema: &Value) -> (StatusCode, Value) {
+        post_chat(
+            so_app_refs(refs).await,
+            chat_with(Some(json_schema_format(schema.clone()))),
+        )
+        .await
+    }
+
+    fn assert_ref_refusal(engine: &str, schema: &Value, status: StatusCode, v: &Value) {
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{engine} {schema}: {v}");
+        let err = v["error"].as_str().unwrap();
+        assert!(
+            err.starts_with("invalid response_format: response_format.json_schema.schema: $ref ")
+                && err.contains(engine)
+                && err.contains("`#/...`"),
+            "{err}"
+        );
+    }
+
+    const SYCL: RefResolver = RefResolver::LlamaServer { no_jinja: false };
+    const SYCL_NO_JINJA: RefResolver = RefResolver::LlamaServer { no_jinja: true };
+
+    /// A 400 on sycl-llama for a ref the engine can't inline.
+    fn assert_not_inlinable(schema: &Value, status: StatusCode, v: &Value) {
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{schema}: {v}");
+        let err = v["error"].as_str().unwrap();
+        assert!(
+            err.starts_with("invalid response_format: response_format.json_schema.schema: $ref ")
+                && err.contains("only a reference inside the schema (`#` or `#/...`)"),
+            "{err}"
+        );
+    }
+
+    /// xgrammar (ov-genai) turns a `$ref` that is not `#` or `#/...` into
+    /// "any JSON": on ov-genai such a ref is a 400, never a dropped
+    /// constraint. sycl-llama inlines every ref before llama-server sees
+    /// it, and refuses one it can't inline. Elsewhere (llguidance resolves
+    /// embedded ids) they pass as before; a plain pointer passes everywhere.
+    #[tokio::test]
+    async fn a_ref_the_backend_would_drop_is_400_on_pointer_only_engines() {
+        let dropped = [
+            serde_json::json!({"$id": "urn:x", "type": "object", "properties": {"n": {"$ref": "urn:z"}}, "required": ["n"]}),
+            serde_json::json!({
+                "$id": "urn:x", "type": "object",
+                "properties": {"n": {"$ref": "#/default/t"}}, "required": ["n"],
+                "default": {"t": {"$ref": "https://example.com/t.json"}},
+            }),
+            serde_json::json!({
+                "$defs": {"T": {"$id": "T", "type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"]}},
+                "type": "object", "properties": {"t": {"$ref": "T"}}, "required": ["t"],
+            }),
+        ];
+        for schema in &dropped {
+            let (status, v) = post_schema(RefResolver::Xgrammar, schema).await;
+            assert_ref_refusal("ov-genai", schema, status, &v);
+            let (status, v) = post_schema(SYCL, schema).await;
+            assert_not_inlinable(schema, status, &v);
+            let (status, v) = post_schema(RefResolver::Full, schema).await;
+            assert_eq!(status, StatusCode::OK, "{schema}: {v}");
+        }
+        let plain = serde_json::json!({
+            "$defs": {"X": {"type": "integer"}},
+            "type": "object", "properties": {"x": {"$ref": "#/$defs/X"}},
+            "required": ["x"],
+        });
+        for refs in [
+            RefResolver::Xgrammar,
+            SYCL,
+            SYCL_NO_JINJA,
+            RefResolver::Full,
+        ] {
+            let (status, v) = post_schema(refs, &plain).await;
+            assert_eq!(status, StatusCode::OK, "{refs:?}: {v}");
+        }
+        // `#` alone is the root to xgrammar and llguidance; sycl-llama
+        // sends a copy of the root under a reserved name, which needs
+        // llama-server's chat endpoint (`--jinja`).
+        let root = serde_json::json!({
+            "type": "object",
+            "properties": {"r": {"anyOf": [{"$ref": "#"}, {"type": "null"}]}},
+        });
+        for refs in [RefResolver::Xgrammar, SYCL, RefResolver::Full] {
+            let (status, v) = post_schema(refs, &root).await;
+            assert_eq!(status, StatusCode::OK, "{refs:?}: {v}");
+        }
+        let (status, v) = post_schema(SYCL_NO_JINJA, &root).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+        assert!(
+            v["error"].as_str().unwrap().contains("recursive")
+                && v["error"].as_str().unwrap().contains("--jinja"),
+            "{v}"
+        );
+    }
+
+    /// llama-server reads `$ref`s in places xgrammar's converter never
+    /// reaches (a tuple `items`, every `allOf` member, `properties` beside
+    /// `patternProperties`): sycl-llama inlines them like any other, so one
+    /// it can't inline is a 400 there too. On ov-genai only where the
+    /// converter reaches it (an object `allOf` the API has merged). A ref
+    /// in data (`const`) is left as it is on sycl-llama: it is not a schema.
+    #[tokio::test]
+    async fn every_ref_llama_server_reads_is_checked_on_sycl_llama() {
+        let remote = serde_json::json!({"$ref": "https://example.com/a.json"});
+        for (i, schema) in sycl_probe_schemas(&remote).iter().enumerate() {
+            let (status, v) = post_schema(SYCL, schema).await;
+            assert_not_inlinable(schema, status, &v);
+            let (status, v) = post_schema(RefResolver::Xgrammar, schema).await;
+            if i == 1 {
+                assert_ref_refusal("ov-genai", schema, status, &v);
+            } else {
+                assert!(
+                    !v["error"].as_str().unwrap_or("").contains("$ref"),
+                    "{schema}: {v}"
+                );
+            }
+        }
+        // A ref in `const` data reaches llama-server's ref scan as it is:
+        // one it accepts passes, one it would fail on is a 400 here.
+        for (r, ok) in [
+            (serde_json::json!("https://example.com/a.json"), true),
+            (serde_json::json!("#"), false),
+            (serde_json::json!(5), false),
+            (serde_json::json!("urn:z"), false),
+        ] {
+            let data = serde_json::json!({
+                "$id": "urn:x", "type": "object",
+                "properties": {"k": {"const": {"$ref": r}}},
+            });
+            let (status, v) = post_schema(SYCL, &data).await;
+            if ok {
+                assert_eq!(status, StatusCode::OK, "{r}: {v}");
+            } else {
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{r}: {v}");
+                assert!(
+                    v["error"]
+                        .as_str()
+                        .unwrap()
+                        .contains("llama-server fails on it"),
+                    "{v}"
+                );
+            }
+        }
+    }
+
+    /// Shapes llama-server's own ref resolution got wrong (a ref beside
+    /// another `$ref`, refs whose rule names collide): sycl-llama inlines
+    /// them, so they pass with the right shape. A ref it can't inline is
+    /// still a 400, wherever a pointer reaches it.
+    #[tokio::test]
+    async fn refs_llama_server_would_mix_up_pass_inlined_on_sycl_llama() {
+        let beside = |r: &str| {
+            serde_json::json!({
+                "$defs": {"A": {"$ref": "#/$defs/B", "x": {"$ref": r}}, "B": {"type": "string"}, "C": {"type": "integer"}},
+                "type": "object", "properties": {"p": {"$ref": "#/$defs/A/x"}}, "required": ["p"],
+            })
+        };
+        let collide = serde_json::json!({
+            "$defs": {
+                "a_b": {"type": "object", "properties": {"n": {"type": "integer"}}, "required": ["n"]},
+                "a-b": {"type": "object", "properties": {"s": {"type": "string"}}, "required": ["s"]},
+            },
+            "type": "object",
+            "properties": {"x": {"$ref": "#/$defs/a_b"}, "y": {"$ref": "#/$defs/a-b"}},
+            "required": ["x", "y"],
+        });
+        let property = serde_json::json!({
+            "$defs": {"B": {"enum": ["u", "v"]}},
+            "type": "object",
+            "properties": {"ref-defs-B": {"enum": [1, 2]}, "y": {"$ref": "#/$defs/B"}},
+            "required": ["ref-defs-B", "y"],
+        });
+        let pattern = serde_json::json!({
+            "$defs": {"A": {"type": "string", "pattern": "^[a-z]{3}$"}, "A-1": {"type": "object", "properties": {"s": {"type": "string"}}}},
+            "type": "object", "properties": {"a": {"$ref": "#/$defs/A"}, "b": {"$ref": "#/$defs/A-1"}},
+        });
+        for schema in [beside("#/$defs/C"), beside("#"), collide, property, pattern] {
+            for refs in [SYCL, SYCL_NO_JINJA] {
+                let (status, v) = post_schema(refs, &schema).await;
+                let recursive = schema.to_string().contains(r##""$ref":"#""##);
+                if refs == SYCL_NO_JINJA && recursive {
+                    assert_eq!(status, StatusCode::BAD_REQUEST, "{schema}: {v}");
+                } else {
+                    assert_eq!(status, StatusCode::OK, "{refs:?} {schema}: {v}");
+                }
+            }
+        }
+        let remote = beside("https://example.com/a.json");
+        let (status, v) = post_schema(SYCL, &remote).await;
+        assert_not_inlinable(&remote, status, &v);
+    }
+
+    /// A tool's `parameters` are inlined for sycl-llama too: one with a ref
+    /// it can't inline is a 400 naming the tool, and a recursive one is a
+    /// 400 without `--jinja`.
+    /// One inlining budget covers what a request sends llama-server (its
+    /// `response_format`, or the tools `tool_choice` leaves it), and no
+    /// schema it sends may use a hoisted copy's reserved name (llama-server
+    /// reads them all into one table of refs). What is not sent is not
+    /// checked.
+    #[tokio::test]
+    async fn sycl_llama_checks_a_request_as_a_whole() {
+        let mut defs = serde_json::Map::new();
+        defs.insert(
+            "d0".into(),
+            serde_json::json!({"type": "string", "description": "x".repeat(2000)}),
+        );
+        for i in 1..9 {
+            let prev = format!("#/$defs/d{}", i - 1);
+            defs.insert(format!("d{i}"), serde_json::json!({"type": "object", "properties": {"a": {"$ref": prev}, "b": {"$ref": prev}}}));
+        }
+        let big = serde_json::json!({"$defs": defs, "type": "object", "properties": {"x": {"$ref": "#/$defs/d8"}}});
+        let request = |schema: &Value, tools: Vec<(&str, Value)>, choice: Value| {
+            let mut body = chat_with(Some(json_schema_format(schema.clone())));
+            body["tools"] = tools
+                .into_iter()
+                .map(|(name, params)| serde_json::json!({"type": "function", "function": {"name": name, "parameters": params}}))
+                .collect();
+            body["tool_choice"] = choice;
+            body
+        };
+        let post = |body: Value, refs: RefResolver| async move {
+            post_chat(so_app_refs(refs).await, body).await
+        };
+        let plain = serde_json::json!({"type": "object"});
+        let (status, v) = post_schema(SYCL, &big).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        // Two tools llama-server receives share the budget.
+        let both = request(
+            &plain,
+            vec![("f", big.clone()), ("g", big.clone())],
+            "required".into(),
+        );
+        let (status, v) = post(both, SYCL).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+        assert!(v["error"].as_str().unwrap().contains("bytes"), "{v}");
+        // Only what is sent counts: no tools with "none", the named one
+        // only, and no response_format while tools are callable.
+        for (tools, choice) in [
+            (vec![("f", big.clone())], serde_json::json!("none")),
+            (
+                vec![("f", big.clone()), ("g", big.clone())],
+                serde_json::json!({"type": "function", "function": {"name": "f"}}),
+            ),
+            (vec![("f", big.clone())], serde_json::json!("auto")),
+        ] {
+            let (status, v) = post(request(&big, tools, choice.clone()), SYCL).await;
+            assert_eq!(status, StatusCode::OK, "{choice}: {v}");
+        }
+        let reserved = serde_json::json!({
+            "type": "object", "properties": {"k": {"const": {"$ref": "#/$defs/__cascadia_r0x"}}},
+            "$defs": {"__cascadia_r0x": {"type": "integer"}},
+        });
+        let (status, v) = post(
+            request(&plain, vec![("f", reserved.clone())], "auto".into()),
+            SYCL,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+        assert!(v["error"].as_str().unwrap().contains("reserved"), "{v}");
+        let (status, v) = post(
+            request(&plain, vec![("f", reserved.clone())], "none".into()),
+            SYCL,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let (status, v) = post_schema(SYCL, &reserved).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+        // A recursive tool that is not sent is fine without --jinja too.
+        let list = serde_json::json!({
+            "type": "object", "properties": {"head": {"$ref": "#/$defs/Node"}},
+            "$defs": {"Node": {"type": "object", "properties": {"next": {"anyOf": [{"$ref": "#/$defs/Node"}, {"type": "null"}]}}}},
+        });
+        let (status, v) = post(
+            request(&plain, vec![("f", list.clone())], "none".into()),
+            SYCL_NO_JINJA,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let (status, v) = post(
+            request(&plain, vec![("f", list)], "auto".into()),
+            SYCL_NO_JINJA,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+    }
+
+    #[tokio::test]
+    async fn sycl_llama_tool_parameters_are_checked_like_response_format() {
+        let tool = |params: Value| serde_json::json!([{"type": "function", "function": {"name": "f", "parameters": params}}]);
+        let post = |refs: RefResolver, tools: Value| async move {
+            let mut body = chat_with(None);
+            body["tools"] = tools;
+            post_chat(so_app_refs(refs).await, body).await
+        };
+        let plain = serde_json::json!({"$defs": {"X": {"type": "integer"}}, "type": "object", "properties": {"x": {"$ref": "#/$defs/X"}}});
+        let remote = serde_json::json!({"type": "object", "properties": {"x": {"$ref": "https://example.com/x.json"}}});
+        let list = serde_json::json!({
+            "type": "object", "properties": {"head": {"$ref": "#/$defs/Node"}},
+            "$defs": {"Node": {"type": "object", "properties": {"next": {"anyOf": [{"$ref": "#/$defs/Node"}, {"type": "null"}]}}}},
+        });
+        let (status, v) = post(SYCL, tool(plain.clone())).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let (status, v) = post(SYCL, tool(list.clone())).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let (status, v) = post(SYCL, tool(remote.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+        let err = v["error"].as_str().unwrap();
+        assert!(
+            err.starts_with("invalid tools: tools[0].function.parameters: $ref "),
+            "{err}"
+        );
+        let (status, v) = post(SYCL_NO_JINJA, tool(list)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+        // Other engines are not checked here.
+        let (status, v) = post(RefResolver::Full, tool(remote)).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+    }
+
+    /// The three shapes where llama-server reads a `$ref` xgrammar's
+    /// converter never reaches, each holding `r`, under a `urn:` root id
+    /// (whose refs the outside-ref check leaves to the backend).
+    fn sycl_probe_schemas(r: &Value) -> Vec<Value> {
+        let mut schemas = vec![
+            serde_json::json!({"type": "array", "items": [r], "minItems": 1}),
+            serde_json::json!({
+                "type": "object",
+                "allOf": [{"properties": {"a": r}, "required": ["a"]}, {"properties": {"b": {"type": "string"}}}],
+            }),
+            serde_json::json!({
+                "type": "object",
+                "properties": {"a": r}, "required": ["a"],
+                "patternProperties": {"^x": {"type": "string"}},
+            }),
+        ];
+        for s in &mut schemas {
+            s["$id"] = "urn:x".into();
+        }
+        schemas
+    }
+
+    /// An unknown `$schema` is no `$ref`: ov-genai and sycl-llama ignore it,
+    /// and the outside-ref check must not blame one (llguidance itself
+    /// refuses to build such a schema: its own error, at the engine).
+    #[tokio::test]
+    async fn an_unknown_dollar_schema_is_not_refused_as_a_ref() {
+        for meta in [
+            "http://json-schema.org/schema#",
+            "https://json-schema.org/draft-07/schema#",
+            "https://spec.openapis.org/oas/3.1/dialect/base",
+        ] {
+            let schema = serde_json::json!({
+                "$schema": meta, "type": "object",
+                "properties": {"a": {"type": "string"}}, "required": ["a"],
+            });
+            for refs in [RefResolver::Xgrammar, SYCL, RefResolver::Full] {
+                let (status, v) = post_schema(refs, &schema).await;
+                assert_eq!(status, StatusCode::OK, "{refs:?} {meta}: {v}");
+            }
+        }
+        // A real outside ref is still refused, next to an unknown `$schema` too.
+        let schema = serde_json::json!({
+            "$schema": "http://json-schema.org/schema#", "type": "object",
+            "properties": {"a": {"$ref": "https://example.com/a.json"}},
+        });
+        let (status, v) = post_schema(RefResolver::Full, &schema).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap()
+                .contains("$ref \"https://example.com/a.json\""),
+            "{v}"
+        );
+    }
+
+    #[tokio::test]
+    async fn schema_within_the_compile_budget_passes() {
+        let (status, v) = post_chat(
+            so_app_checked(SchemaCompileCheck::default()).await,
+            chat_with(Some(json_schema_format(nested_schema()))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+    }
+
+    #[tokio::test]
+    async fn no_free_compile_slot_is_503_and_plain_requests_skip_the_check() {
+        // No permit ever frees up: any request that reaches the check waits
+        // out `wait` and is refused.
+        let check = SchemaCompileCheck::new(
+            0,
+            std::time::Duration::from_millis(10),
+            std::time::Duration::from_secs(2),
+        );
+        let app = so_app_checked(check).await;
+        let (status, v) = post_chat(
+            app.clone(),
+            chat_with(Some(json_schema_format(nested_schema()))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+        assert_eq!(
+            v["error"],
+            "busy compiling response_format schemas; retry shortly"
+        );
+        // Plain requests, and json_object (a constant grammar), never build.
+        for format in [
+            None,
+            Some(serde_json::json!({"type": "text"})),
+            Some(serde_json::json!({"type": "json_object"})),
+        ] {
+            let (status, v) = post_chat(app.clone(), chat_with(format)).await;
+            assert_eq!(status, StatusCode::OK, "{v}");
+        }
+    }
+
+    /// An engine whose backend doesn't build grammars with llguidance
+    /// (ov-genai's xgrammar) never runs the check, whose budget and verdict
+    /// are llguidance's.
+    #[tokio::test]
+    async fn the_schema_build_check_runs_only_where_the_engine_uses_it() {
+        let check = SchemaCompileCheck::new(
+            0,
+            std::time::Duration::from_millis(10),
+            std::time::Duration::from_secs(2),
+        );
+        let (status, v) = post_chat(
+            so_app_with_check(check, false).await,
+            chat_with(Some(json_schema_format(nested_schema()))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert!(
+            !Config::default().schema_build_check,
+            "off unless an engine asks"
+        );
+    }
+
+    #[tokio::test]
+    async fn json_schema_answer_validates() {
+        let schema = nested_schema();
+        let (status, v) = post_chat(
+            so_app(true).await,
+            serde_json::json!({
+                "model": "mock-model",
+                "messages": [{"role": "user", "content": "give me the answer"}],
+                "response_format": json_schema_format(schema.clone()),
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let content = v["choices"][0]["message"]["content"].as_str().unwrap();
+        let answer: Value = serde_json::from_str(content).unwrap();
+        let validator = jsonschema::validator_for(&schema).unwrap();
+        assert!(
+            validator.is_valid(&answer),
+            "{answer} does not match the schema"
+        );
+        assert_eq!(v["choices"][0]["finish_reason"], "stop");
+    }
+
+    #[tokio::test]
+    async fn json_schema_stream_concatenates_to_valid_json() {
+        let schema = nested_schema();
+        let resp = so_app(true)
+            .await
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "model": "mock-model",
+                            "messages": [{"role": "user", "content": "give me the answer"}],
+                            "response_format": json_schema_format(schema.clone()),
+                            "stream": true,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        let events = sse_events(std::str::from_utf8(&body).unwrap());
+        let content = streamed_content(&events);
+        let answer: Value = serde_json::from_str(&content).unwrap();
+        let validator = jsonschema::validator_for(&schema).unwrap();
+        assert!(
+            validator.is_valid(&answer),
+            "{answer} does not match the schema"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e["choices"][0]["finish_reason"] == "stop"),
+            "no stop frame in {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn json_object_answers_an_object() {
+        let (status, v) = post_chat(
+            so_app(true).await,
+            serde_json::json!({
+                "model": "mock-model",
+                "messages": [{"role": "user", "content": "give me an object"}],
+                "response_format": {"type": "json_object"},
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let content = v["choices"][0]["message"]["content"].as_str().unwrap();
+        let answer: Value = serde_json::from_str(content).unwrap();
+        assert!(answer.is_object(), "{answer} is not an object");
+        assert_eq!(v["choices"][0]["finish_reason"], "stop");
+    }
+
+    #[tokio::test]
+    async fn malformed_response_format_is_400() {
+        let cases = [
+            serde_json::json!("json"),
+            serde_json::json!({"type": 5}),
+            serde_json::json!({"type": "xml"}),
+            serde_json::json!({"type": "json_schema"}),
+            serde_json::json!({"type": "json_schema", "json_schema": {"schema": "x"}}),
+            serde_json::json!({"type": "json_schema", "json_schema": {"schema": false}}),
+        ];
+        for rf in cases {
+            let (app, seen) = capture_app(true, minimal_cfg()).await;
+            let (status, v) = post_chat(
+                app,
+                serde_json::json!({
+                    "model": "mock-model",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "response_format": rf,
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{rf}: {v}");
+            let err = v["error"].as_str().unwrap_or_default();
+            assert!(
+                err.starts_with("invalid response_format:"),
+                "{rf}: error was {v}"
+            );
+            assert!(
+                seen.lock().unwrap().is_empty(),
+                "{rf}: the engine saw a task"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn text_response_format_is_unchanged() {
+        let base = serde_json::json!({
+            "model": "mock-model",
+            "messages": [
+                {"role": "system", "content": "be brief"},
+                {"role": "user", "content": "hi"}
+            ],
+        });
+        let mut with_text = base.clone();
+        with_text["response_format"] = serde_json::json!({"type": "text"});
+        let mut results = Vec::new();
+        for payload in [base, with_text] {
+            let (app, seen) = capture_app(true, minimal_cfg()).await;
+            let (status, mut v) = post_chat(app, payload).await;
+            assert_eq!(status, StatusCode::OK, "{v}");
+            let obj = v.as_object_mut().unwrap();
+            obj.remove("id");
+            obj.remove("created");
+            let mut task = last_task(&seen);
+            assert_eq!(task.grammar, None);
+            task.task_id = String::new();
+            results.push((v, task));
+        }
+        assert_eq!(results[0].1, results[1].1, "captured tasks differ");
+        assert_eq!(results[0].0, results[1].0, "response bodies differ");
+        assert!(results[0].1.enable_thinking);
+    }
+
+    /// A schema with a keyword (`uniqueItems`) that xgrammar does not
+    /// enforce.
+    fn schema_with_unenforced_keyword() -> ResponseFormat {
+        parse_response_format(Some(
+            r#"{"type":"json_schema","json_schema":{"name":"t","schema":{"type":"array","uniqueItems":true}}}"#,
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn unenforced_keywords_are_logged_only_for_xgrammar_engines() {
+        let rf = schema_with_unenforced_keyword();
+        assert_eq!(keywords_to_log(true, true, &rf), vec!["uniqueItems"]);
+        assert!(keywords_to_log(false, true, &rf).is_empty());
+        assert!(keywords_to_log(true, false, &rf).is_empty());
+        assert!(keywords_to_log(true, true, &ResponseFormat::JsonObject).is_empty());
+    }
+
+    #[test]
+    fn xgrammar_keyword_log_defaults_off() {
+        assert!(!Config::default().xgrammar_keyword_log);
+    }
+
+    #[tokio::test]
+    async fn unsupported_engine_rejects_json_but_not_with_tools() {
+        let (app, seen) = capture_app(false, minimal_cfg()).await;
+        let (status, v) = post_chat(
+            app.clone(),
+            serde_json::json!({
+                "model": "mock-model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "response_format": {"type": "json_object"},
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            v,
+            serde_json::json!({"error": "structured output (response_format json_object) is not supported by this server's engine (mock)"})
+        );
+        assert!(seen.lock().unwrap().is_empty());
+
+        let (status, v) = post_chat(
+            app,
+            serde_json::json!({
+                "model": "mock-model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "response_format": {"type": "json_object"},
+                "tools": weather_tools(),
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(last_task(&seen).grammar, None);
+    }
+
+    fn json_with_tools(extra: Value) -> Value {
+        let mut v = serde_json::json!({
+            "model": "mock-model",
+            "messages": [{"role": "user", "content": "hi"}],
+            "response_format": json_schema_format(nested_schema()),
+            "tools": weather_tools(),
+        });
+        for (k, x) in extra.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        v
+    }
+
+    #[tokio::test]
+    async fn tools_callable_skips_grammar_and_turns_thinking_off_on_ov_genai() {
+        let cfg = Config {
+            defer_template_on_thinking: true,
+            ..minimal_cfg()
+        };
+        let (app, seen) = capture_app(true, cfg).await;
+        let (status, v) = post_chat(app, json_with_tools(serde_json::json!({}))).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let task = last_task(&seen);
+        assert_eq!(task.grammar, None);
+        assert!(!task.enable_thinking);
+    }
+
+    #[tokio::test]
+    async fn tools_callable_keeps_thinking_as_requested_elsewhere() {
+        let (app, seen) = capture_app(true, minimal_cfg()).await;
+        let (status, v) = post_chat(app.clone(), json_with_tools(serde_json::json!({}))).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let with_format = last_task(&seen);
+        assert_eq!(with_format.grammar, None);
+        assert!(with_format.enable_thinking);
+
+        let mut plain = json_with_tools(serde_json::json!({}));
+        plain.as_object_mut().unwrap().remove("response_format");
+        let (status, v) = post_chat(app.clone(), plain).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let without = last_task(&seen);
+        assert_eq!(with_format.prompt, without.prompt);
+        assert_eq!(with_format.enable_thinking, without.enable_thinking);
+
+        let (status, v) = post_chat(
+            app.clone(),
+            json_with_tools(serde_json::json!({"enable_thinking": false})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert!(!last_task(&seen).enable_thinking);
+
+        // With tool_choice "none" no tool is callable: the grammar applies
+        // and thinking is off.
+        let (status, v) = post_chat(
+            app,
+            json_with_tools(serde_json::json!({"tool_choice": "none"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let task = last_task(&seen);
+        assert_eq!(
+            task.grammar,
+            grammar_for(
+                &parse_response_format(Some(&json_schema_format(nested_schema()).to_string()))
+                    .unwrap()
+            )
+        );
+        assert!(task.grammar.is_some());
+        assert!(!task.enable_thinking);
+    }
+
+    #[tokio::test]
+    async fn json_request_renders_with_thinking_off() {
+        let cfg = Config {
+            defer_template_on_thinking: true,
+            chat_template: template(
+                "{% if enable_thinking %}THINK{% else %}NOTHINK{% endif %}\
+                 {% for m in messages %}[{{ m.role }}]{{ m.content }}{% endfor %}",
+            ),
+            ..Config::default()
+        };
+        let (app, seen) = capture_app(true, cfg).await;
+        let base = serde_json::json!({
+            "model": "mock-model",
+            "enable_thinking": true,
+            "messages": [
+                {"role": "system", "content": "be brief"},
+                {"role": "user", "content": "hi"}
+            ],
+        });
+        let mut json = base.clone();
+        json["response_format"] = json_schema_format(nested_schema());
+
+        let (status, v) = post_chat(app.clone(), json).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let task = last_task(&seen);
+        assert!(!task.enable_thinking);
+        assert!(task.prompt.contains("NOTHINK"), "{}", task.prompt);
+        assert!(task.prompt.contains("[system]"), "{}", task.prompt);
+
+        let (status, v) = post_chat(app, base).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let task = last_task(&seen);
+        assert!(task.enable_thinking);
+        assert!(!task.prompt.contains("[system]"), "{}", task.prompt);
+        assert_eq!(
+            task.prompt,
+            render_prompt_legacy(&[
+                ChatMessage {
+                    role: "system".into(),
+                    content: "be brief".into(),
+                    name: None,
+                    tool_calls: None,
+                    tool_call_id: None,
+                },
+                ChatMessage {
+                    role: "user".into(),
+                    content: "hi".into(),
+                    name: None,
+                    tool_calls: None,
+                    tool_call_id: None,
+                }
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn json_request_overrides_effort_words() {
+        let src = "{% if reasoning_effort == 'high' %}EFFORT{% elif reasoning_effort == 'low' %}LOW{% endif %}\
+                   {% for m in messages %}{{ m.content }}{% endfor %}";
+        let env = build_chat_env(src).unwrap();
+        assert!(
+            template_speaks_effort_words(&env, "", ""),
+            "the test template must speak effort words"
+        );
+        let cfg = Config {
+            chat_template: template(src),
+            ..Config::default()
+        };
+        let (app, seen) = capture_app(true, cfg).await;
+        let base = serde_json::json!({
+            "model": "mock-model",
+            "reasoning_effort": "high",
+            "messages": [{"role": "user", "content": "hi"}],
+        });
+        let mut json = base.clone();
+        json["response_format"] = json_schema_format(nested_schema());
+
+        let (status, v) = post_chat(app.clone(), json).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let task = last_task(&seen);
+        assert!(!task.prompt.contains("EFFORT"), "{}", task.prompt);
+
+        let (status, v) = post_chat(app, base).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let task = last_task(&seen);
+        assert!(task.prompt.contains("EFFORT"), "{}", task.prompt);
+    }
+
+    #[tokio::test]
+    async fn grammar_keeps_the_schema_key_order_the_client_sent() {
+        let schema =
+            include_str!("../../cascadia-engine-mock/tests/fixtures/browser_use_schema.json")
+                .trim();
+        let body = format!(
+            r#"{{"model":"mock-model","messages":[{{"role":"user","content":"hi"}}],
+                "response_format":{{"type":"json_schema","json_schema":{{"name":"AgentOutput","schema":{schema}}}}}}}"#
+        );
+        let (app, seen) = capture_app(true, minimal_cfg()).await;
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let grammar = last_task(&seen).grammar.expect("a grammar");
+        assert_eq!(grammar.body, schema);
+        let thinking = grammar.body.find(r#""thinking":"#).unwrap();
+        let action = grammar.body.find(r#""action":"#).unwrap();
+        assert!(thinking < action, "{}", grammar.body);
+    }
+
+    #[tokio::test]
+    async fn engine_schema_rejection_reaches_the_client() {
+        let (app, _seen) = capture_app_with(
+            true,
+            minimal_cfg(),
+            Some("response_format json_schema: x".into()),
+        )
+        .await;
+        let (status, v) = post_chat(
+            app,
+            serde_json::json!({
+                "model": "mock-model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "response_format": json_schema_format(nested_schema()),
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            v,
+            serde_json::json!({"error": "invalid configuration: response_format json_schema: x"})
         );
     }
 }

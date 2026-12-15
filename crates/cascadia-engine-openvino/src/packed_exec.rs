@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use cascadia_engine::{EngineError, EngineResult};
+use cascadia_grammar::GrammarMask;
 use cascadia_ov_genai_shim::{DType as ShimDType, Runtime as OvRuntime};
 use cascadia_types::GenerationTask;
 
@@ -37,6 +38,9 @@ pub(crate) struct PackedSlot {
     pub(crate) last_token: i32,
     pub(crate) started: Instant,
     pub(crate) t_prefill: Duration,
+    /// The grammar matcher of a structured-output request, advanced over
+    /// `generated`. `None` for every other request (unmasked rows).
+    pub(crate) grammar: Option<GrammarMask>,
 }
 
 impl PackedSlot {
@@ -66,6 +70,23 @@ pub(crate) enum PackedStepKind {
     },
     /// One decode row per listed `(row, slot)`.
     Decode { rows: Vec<(usize, usize)> },
+}
+
+impl PackedStepKind {
+    /// The `(row, slot)` pairs whose logits pick a slot's next token: the
+    /// final real row of the chunk that consumed the last prompt token, or
+    /// every decode row. Earlier prefill chunks pick nothing.
+    pub(crate) fn sampled_rows(&self) -> Vec<(usize, usize)> {
+        match self {
+            PackedStepKind::Prefill {
+                slot,
+                last_row,
+                finished_prompt: true,
+            } => vec![(*last_row, *slot)],
+            PackedStepKind::Prefill { .. } => Vec::new(),
+            PackedStepKind::Decode { rows } => rows.clone(),
+        }
+    }
 }
 
 pub(crate) struct PackedState {
@@ -149,8 +170,15 @@ impl PackedState {
     }
 
     /// Place a task into `slot`, reusing `shared` cached prefix tokens and
-    /// clearing only that slot's own KV region.
-    pub(crate) fn admit(&mut self, slot: usize, task: GenerationTask, prompt_ids: Vec<i64>) {
+    /// clearing only that slot's own KV region. `grammar` is the request's
+    /// matcher (structured output only).
+    pub(crate) fn admit(
+        &mut self,
+        slot: usize,
+        task: GenerationTask,
+        prompt_ids: Vec<i64>,
+        grammar: Option<GrammarMask>,
+    ) {
         let shared = self.prefix_reuse(&prompt_ids);
         self.kv.reset_slot_reusing(slot, shared);
         // Nothing cached yet? This request populates the shared prefix.
@@ -171,6 +199,7 @@ impl PackedState {
             last_token: 0,
             started: Instant::now(),
             t_prefill: Duration::ZERO,
+            grammar,
         });
     }
 
@@ -443,5 +472,30 @@ impl PackedState {
             }
         }
         Ok((odt, oshape, obytes))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_finishing_prefill_chunk_and_decode_rows_are_sampled() {
+        let unfinished = PackedStepKind::Prefill {
+            slot: 1,
+            last_row: 3,
+            finished_prompt: false,
+        };
+        assert!(unfinished.sampled_rows().is_empty());
+        let finished = PackedStepKind::Prefill {
+            slot: 1,
+            last_row: 2,
+            finished_prompt: true,
+        };
+        assert_eq!(finished.sampled_rows(), vec![(2, 1)]);
+        let decode = PackedStepKind::Decode {
+            rows: vec![(0, 2), (1, 0)],
+        };
+        assert_eq!(decode.sampled_rows(), vec![(0, 2), (1, 0)]);
     }
 }

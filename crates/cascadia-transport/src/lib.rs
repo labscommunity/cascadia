@@ -1041,7 +1041,7 @@ async fn decode_header_and_recv_body<R: AsyncRead + Unpin>(
 /// least this long. On a live link a 20-byte header plus an 8-byte token body
 /// completes in microseconds, so this only ever absorbs scheduler jitter — the
 /// honest overall bound is `deadline + FRAME_PHASE_GRACE`, not `deadline`.
-const FRAME_PHASE_GRACE: Duration = Duration::from_secs(3);
+pub const FRAME_PHASE_GRACE: Duration = Duration::from_secs(3);
 
 /// Budget left until `deadline_at`, floored at [`FRAME_PHASE_GRACE`].
 fn remaining_with_grace(deadline_at: Instant) -> Duration {
@@ -2538,6 +2538,46 @@ impl ActivationClient {
         let (normalize, sock) = self.link()?;
         let mut buf = vec![0u8; n];
         let res = recv_exact_frame_start(sock, &mut buf)
+            .await
+            .map_err(normalize);
+        self.drop_connection_if_recv_fatal(res.as_ref().err());
+        res?;
+        cascadia_metrics::TRANSPORT_RECV_BYTES_TOTAL
+            .with_label_values(&["raw"])
+            .inc_by(n as u64);
+        Ok(buf)
+    }
+
+    /// Bounded [`recv_raw`](Self::recv_raw), as [`recv_token`](Self::recv_token)
+    /// is a bounded tensor recv: reads the first `n` bytes of a frame,
+    /// waiting at most `frame_start_deadline` for the first byte. If none
+    /// comes it returns the NON-fatal [`TransportError::FrameStartTimeout`],
+    /// having consumed nothing, so the link stays frame-aligned. A zero
+    /// deadline still reads bytes already buffered: it looks without waiting,
+    /// and works on an injected stream, which can't be peeked
+    /// ([`wait_readable`](Self::wait_readable)). Once a byte is read, the
+    /// rest has the same deadline, floored at `FRAME_PHASE_GRACE`; a stall
+    /// there is connection-fatal (alignment lost).
+    ///
+    /// Cancel safety: the method bounds the frame start itself. Dropping the
+    /// future (an outer timeout, a `select!`) is safe only before the first
+    /// byte is read; after it, the bytes already read are lost and the link
+    /// is out of step.
+    pub async fn recv_raw_token(
+        &mut self,
+        n: usize,
+        frame_start_deadline: Duration,
+    ) -> TransportResult<Vec<u8>> {
+        if n > MAX_RAW_BYTES {
+            return Err(TransportError::RawSizeTooLarge(n));
+        }
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let deadline_at = Instant::now() + frame_start_deadline;
+        let (normalize, sock) = self.link()?;
+        let mut buf = vec![0u8; n];
+        let res = recv_exact_frame_start_strict(sock, &mut buf, deadline_at)
             .await
             .map_err(normalize);
         self.drop_connection_if_recv_fatal(res.as_ref().err());
@@ -4970,6 +5010,35 @@ mod tests {
                 "{r:?}"
             );
         }
+    }
+
+    /// A zero-budget bounded raw read on an injected link: with nothing sent
+    /// it times out at the frame start and consumes nothing, so a frame sent
+    /// later reads intact; a frame already written is read whole.
+    #[tokio::test]
+    async fn recv_raw_token_with_zero_budget_reads_only_what_is_there() {
+        use tokio::io::AsyncWriteExt;
+        let (a, mut far) = tokio::io::duplex(1 << 16);
+        let mut client = ActivationClient::from_stream(Box::new(a));
+        let r = client.recv_raw_token(4, Duration::ZERO).await;
+        assert!(
+            matches!(r, Err(TransportError::FrameStartTimeout(_))),
+            "{r:?}"
+        );
+        assert!(
+            client.is_connected(),
+            "a frame-start timeout keeps the link"
+        );
+        far.write_all(&[1, 2, 3, 4, 5, 6, 7, 8]).await.unwrap();
+        assert_eq!(
+            client.recv_raw_token(4, Duration::ZERO).await.unwrap(),
+            [1, 2, 3, 4]
+        );
+        assert_eq!(client.recv_raw(4).await.unwrap(), [5, 6, 7, 8]);
+        assert!(matches!(
+            client.recv_raw_token(4, Duration::ZERO).await,
+            Err(TransportError::FrameStartTimeout(_))
+        ));
     }
 
     #[tokio::test]

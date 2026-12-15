@@ -25,6 +25,7 @@ pub mod qwen36_keepalive;
 pub mod qwen36_profile;
 pub mod rotary;
 pub mod runtime;
+mod structured;
 mod warn_limit;
 
 pub use dist_spec::{

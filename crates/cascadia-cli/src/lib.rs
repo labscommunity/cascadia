@@ -11,8 +11,8 @@ use std::sync::Arc;
 use anyhow::{anyhow, Context, Result};
 use cascadia_engine::Builder;
 use cascadia_engine_llamacpp::{
-    probe_stream_weights, resolve_llama_bin, validate_extra_args, ElasticVram, LlamaCppBuilder,
-    LlamaCppConfig, StreamWeightsSupport,
+    llama_args_disable_jinja, probe_stream_weights, resolve_llama_bin, validate_extra_args,
+    ElasticVram, LlamaCppBuilder, LlamaCppConfig, StreamWeightsSupport,
 };
 use cascadia_engine_mock::MockBuilder;
 use cascadia_engine_openvino::{
@@ -57,6 +57,63 @@ fn engine_name(kind: EngineKind) -> &'static str {
         EngineKind::Qwen36Moe => "qwen35",
         EngineKind::SyclLlama => "sycl-llama",
     }
+}
+
+/// Whether `kind` can constrain its output to a JSON Schema
+/// (`response_format`). The API refuses json requests on the others. Every
+/// engine does today; the exhaustive match makes a new engine decide.
+fn structured_output_for(kind: EngineKind) -> bool {
+    match kind {
+        EngineKind::OvGenai
+        | EngineKind::Mock
+        | EngineKind::SyclLlama
+        | EngineKind::OvRuntime
+        | EngineKind::OvDistSpec
+        | EngineKind::Gemma4
+        | EngineKind::SparseMoe
+        | EngineKind::Qwen36Moe => true,
+    }
+}
+
+/// Whether `kind` builds its grammars with llguidance (`cascadia-grammar`),
+/// so the API bounds each schema's build time before queuing it. The others
+/// build grammars with their own backend, or not at all.
+fn schema_build_check_for(kind: EngineKind) -> bool {
+    match kind {
+        EngineKind::OvRuntime
+        | EngineKind::OvDistSpec
+        | EngineKind::Gemma4
+        | EngineKind::Qwen36Moe
+        | EngineKind::SparseMoe => true,
+        EngineKind::OvGenai | EngineKind::SyclLlama | EngineKind::Mock => false,
+    }
+}
+
+/// How `kind`'s grammar backend resolves `$ref`s: OpenVINO GenAI's
+/// xgrammar turns some into "any" rather than failing, so the API refuses
+/// those; sycl-llama inlines every ref before llama-server sees it, and
+/// needs to know whether `llama_args` turn its jinja template off.
+/// llguidance resolves embedded ids and fails on the rest; the mock builds
+/// no grammar.
+fn ref_resolver_for(kind: EngineKind, llama_args: &[String]) -> cascadia_api::RefResolver {
+    match kind {
+        EngineKind::OvGenai => cascadia_api::RefResolver::Xgrammar,
+        EngineKind::SyclLlama => cascadia_api::RefResolver::LlamaServer {
+            no_jinja: llama_args_disable_jinja(llama_args),
+        },
+        EngineKind::Mock
+        | EngineKind::OvRuntime
+        | EngineKind::OvDistSpec
+        | EngineKind::Gemma4
+        | EngineKind::Qwen36Moe
+        | EngineKind::SparseMoe => cascadia_api::RefResolver::Full,
+    }
+}
+
+/// Whether `kind` constrains output with OpenVINO GenAI's xgrammar backend,
+/// whose unenforced schema keywords the API logs per request.
+fn xgrammar_keyword_log_for(kind: EngineKind) -> bool {
+    matches!(kind, EngineKind::OvGenai)
 }
 
 /// Measure round-trip time to a peer via a 1 s-timeout TCP connect.
@@ -3530,7 +3587,11 @@ async fn cmd_worker(args: WorkerArgs) -> Result<()> {
                 t.placement == cascadia_engine_llamacpp::ReasoningPlacement::Separated;
             cfg.engine_template = t.engine_template;
         }
+        cfg.structured_output = structured_output_for(args.engine);
         cfg.engine_name = engine_name(args.engine).to_owned();
+        cfg.xgrammar_keyword_log = xgrammar_keyword_log_for(args.engine);
+        cfg.ref_resolver = ref_resolver_for(args.engine, &args.llama_args);
+        cfg.schema_build_check = schema_build_check_for(args.engine);
         // Chat's pool and decision admission, sized and checked before the model load.
         cfg.max_concurrent_requests = max_concurrent_requests;
         cfg.max_concurrent_decisions = args.max_decision_requests;
@@ -3697,6 +3758,7 @@ where
             tenant: String::new(), // H.1b: single-tenant CLI path — LOCAL_NS
             resume_token_ids: None,
             decision: None,
+            grammar: None,
         };
         // `generate_async`, not `generate`: this loop runs on the tokio
         // runtime, and the sync path would block a worker on the engine
@@ -5475,6 +5537,86 @@ mod tests {
             load_decisions(&worker("qwen35", unusable.path()), true, 0).is_none(),
             "unusable"
         );
+    }
+
+    #[test]
+    fn structured_output_support_per_engine() {
+        for kind in [
+            EngineKind::OvGenai,
+            EngineKind::Mock,
+            EngineKind::SyclLlama,
+            EngineKind::OvDistSpec,
+            EngineKind::SparseMoe,
+            EngineKind::Qwen36Moe,
+            EngineKind::Gemma4,
+            EngineKind::OvRuntime,
+        ] {
+            assert!(structured_output_for(kind), "{}", engine_name(kind));
+        }
+    }
+
+    #[test]
+    fn schema_build_check_only_for_llguidance_engines() {
+        for kind in [
+            EngineKind::OvRuntime,
+            EngineKind::OvDistSpec,
+            EngineKind::Gemma4,
+            EngineKind::Qwen36Moe,
+            EngineKind::SparseMoe,
+        ] {
+            assert!(schema_build_check_for(kind), "{}", engine_name(kind));
+        }
+        for kind in [EngineKind::OvGenai, EngineKind::SyclLlama, EngineKind::Mock] {
+            assert!(!schema_build_check_for(kind), "{}", engine_name(kind));
+        }
+    }
+
+    #[test]
+    fn ref_resolver_per_engine() {
+        use cascadia_api::RefResolver;
+        assert_eq!(
+            ref_resolver_for(EngineKind::OvGenai, &[]),
+            RefResolver::Xgrammar
+        );
+        assert_eq!(
+            ref_resolver_for(EngineKind::SyclLlama, &[]),
+            RefResolver::LlamaServer { no_jinja: false }
+        );
+        assert_eq!(
+            ref_resolver_for(EngineKind::SyclLlama, &["--no-jinja".to_string()]),
+            RefResolver::LlamaServer { no_jinja: true }
+        );
+        for kind in [
+            EngineKind::Mock,
+            EngineKind::OvRuntime,
+            EngineKind::OvDistSpec,
+            EngineKind::Gemma4,
+            EngineKind::Qwen36Moe,
+            EngineKind::SparseMoe,
+        ] {
+            assert_eq!(
+                ref_resolver_for(kind, &[]),
+                RefResolver::Full,
+                "{}",
+                engine_name(kind)
+            );
+        }
+    }
+
+    #[test]
+    fn xgrammar_keyword_log_only_for_ov_genai() {
+        assert!(xgrammar_keyword_log_for(EngineKind::OvGenai));
+        for kind in [
+            EngineKind::Mock,
+            EngineKind::SyclLlama,
+            EngineKind::OvDistSpec,
+            EngineKind::Qwen36Moe,
+            EngineKind::Gemma4,
+            EngineKind::OvRuntime,
+            EngineKind::SparseMoe,
+        ] {
+            assert!(!xgrammar_keyword_log_for(kind), "{}", engine_name(kind));
+        }
     }
 
     /// Parse a `cascadia shard …` argv into its `ShardArgs` (panics on a

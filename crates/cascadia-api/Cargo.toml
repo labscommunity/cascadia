@@ -11,6 +11,7 @@ description = "OpenAI-compatible HTTP server (axum). Wraps cascadia-runner with 
 [dependencies]
 cascadia-types = { workspace = true }
 cascadia-engine = { workspace = true }
+cascadia-grammar = { workspace = true }
 cascadia-metrics = { workspace = true }
 cascadia-runner = { workspace = true }
 tokio = { workspace = true }
@@ -33,7 +34,7 @@ bytes = { workspace = true }
 # `json` registers the `tojson` filter that Llama-3.1/Qwen tool templates use to
 # serialize tool schemas; without it tool requests error and drop to the legacy
 # formatter, silently stripping tools from the prompt.
-minijinja = { version = "2", default-features = false, features = ["builtins", "serde", "macros", "multi_template", "json", "adjacent_loop_items"] }
+minijinja = { version = "2", default-features = false, features = ["builtins", "serde", "macros", "multi_template", "json", "adjacent_loop_items", "preserve_order"] }
 minijinja-contrib = { version = "2", default-features = false, features = ["pycompat"] }
 indexmap = { version = "2", features = ["serde"] }
 ryu = "1"
@@ -46,6 +47,7 @@ libc = "0.2"
 
 [dev-dependencies]
 tokio = { workspace = true }
+cascadia-grammar = { workspace = true, features = ["test-util"] }
 cascadia-engine-mock = { workspace = true }
 tempfile = { workspace = true }
 # Validates responses against the pinned OpenAI spec subset (src/spec_schema.rs).

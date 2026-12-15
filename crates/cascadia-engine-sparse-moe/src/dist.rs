@@ -53,6 +53,7 @@
 use std::sync::Arc;
 
 use cascadia_engine::{check_reattach_streams, EngineError, EngineResult, LinkShape, StreamLinks};
+use cascadia_grammar::{MaskRecvCache, MaskSendCache, MASK_MISS_TOKEN, REPEAT};
 use cascadia_transport::{
     ActivationClient, ActivationServer, DType, Tensor, TransportError, TransportResult,
     MAX_RAW_BYTES,
@@ -196,6 +197,15 @@ pub enum FrameKind {
     /// Windows travel the pipeline back to back, so rank 1 works on the first
     /// while rank 0 computes the second.
     StreamFeed = 0x534D_4564, // "SME\x64"
+    /// up: `token i64 | tag u32 | status u32` — the reply to a sampling
+    /// frame that carried a structured-output mask (see [`MaskCols`]). Only
+    /// stages that apply masks send it; `tag` echoes the masked row's tag and
+    /// `status` is [`MASK_ACK`] (token `-1` = this step could not be served)
+    /// or [`MASK_UNCONFIRMED`] (a stage further down did not acknowledge).
+    TokenAck = 0x53_4D_45_22, // "SME\x22"
+    /// up: `batch_id u32 | status u32 | rows u32 | (slot u32, token i64) × rows`
+    /// — the reply to a stream frame that carried masks.
+    StreamTokensAck = 0x53_4D_45_65, // "SME\x65"
 }
 
 impl FrameKind {
@@ -228,6 +238,8 @@ impl FrameKind {
             x if x == FrameKind::StreamClose as u32 => Some(FrameKind::StreamClose),
             x if x == FrameKind::StreamTokens as u32 => Some(FrameKind::StreamTokens),
             x if x == FrameKind::StreamFeed as u32 => Some(FrameKind::StreamFeed),
+            x if x == FrameKind::TokenAck as u32 => Some(FrameKind::TokenAck),
+            x if x == FrameKind::StreamTokensAck as u32 => Some(FrameKind::StreamTokensAck),
             _ => None,
         }
     }
@@ -248,7 +260,43 @@ pub async fn recv_kind_server(srv: &Mutex<ActivationServer>) -> TransportResult<
     }
 }
 
+/// Read the next reply frame's kind from downstream, first reading and
+/// dropping any late structured-output reply (`TokenAck`,
+/// `StreamTokensAck`): a masked step that timed out keeps its socket, and
+/// its reply may land in front of any later exchange (token waits, KV
+/// capture/restore acks, batched replies). The waits that own such replies
+/// use [`recv_kind_client_raw`]. A stage that keeps a [`MaskLatch`] uses
+/// [`recv_kind_client_noting`], so a dropped acknowledged reply is noted.
 pub async fn recv_kind_client(cli: &Mutex<ActivationClient>) -> TransportResult<Option<FrameKind>> {
+    recv_kind_client_noting(cli, None).await
+}
+
+/// [`recv_kind_client`], noting each late acknowledged reply it drops in
+/// `latch` (see [`note_stale_ack`]): rank 0's latch clears, a middle stage
+/// owes the news upstream.
+pub async fn recv_kind_client_noting(
+    cli: &Mutex<ActivationClient>,
+    latch: Option<&MaskLatch>,
+) -> TransportResult<Option<FrameKind>> {
+    loop {
+        match recv_kind_client_raw(cli).await? {
+            Some(FrameKind::TokenAck) => {
+                let (stale_token, _, status) = recv_token_ack_body_client(cli).await?;
+                note_stale_ack(latch, status, &[stale_token]);
+            }
+            Some(FrameKind::StreamTokensAck) => {
+                let (_, status, stale_rows) = recv_stream_tokens_ack_body_client(cli).await?;
+                note_stale_ack(latch, status, &rows_tokens(&stale_rows));
+            }
+            other => return Ok(other),
+        }
+    }
+}
+
+/// [`recv_kind_client`] without dropping late acknowledged replies.
+pub async fn recv_kind_client_raw(
+    cli: &Mutex<ActivationClient>,
+) -> TransportResult<Option<FrameKind>> {
     let raw = {
         let mut guard = cli.lock().await;
         guard.recv_raw(4).await
@@ -616,18 +664,48 @@ pub async fn recv_token_body_client(cli: &Mutex<ActivationClient>) -> TransportR
 /// This is the same hazard [`cascadia_transport::ActivationServer`] poisons its
 /// own connection for on a failed reply recv; the deadline here made this the
 /// one reply-wait that kept its socket.
+///
+/// A structured-output step's late acknowledged reply (`TokenAck` /
+/// `StreamTokensAck`, see [`recv_token_reply_masked`]) is read and dropped
+/// first: no unmasked step is ever answered with one.
 pub async fn recv_token_reply(
     down: &Mutex<ActivationClient>,
     deadline: std::time::Duration,
 ) -> Result<i64, String> {
+    recv_token_reply_with(down, deadline, None).await
+}
+
+/// [`recv_token_reply`] that clears rank 0's `latch` when the late reply it
+/// drops was acknowledged (the stage behind is slow, not old).
+pub async fn recv_token_reply_with(
+    down: &Mutex<ActivationClient>,
+    deadline: std::time::Duration,
+    latch: Option<&MaskLatch>,
+) -> Result<i64, String> {
     match tokio::time::timeout(deadline, async {
-        match recv_kind_client(down).await {
-            Ok(Some(FrameKind::Token)) => recv_token_body_client(down)
-                .await
-                .map_err(|e| format!("recv_token: {e}")),
-            Ok(Some(other)) => Err(format!("expected Token reply, got {other:?}")),
-            Ok(None) => Err("downstream closed before Token".into()),
-            Err(e) => Err(format!("recv_kind: {e}")),
+        loop {
+            match recv_kind_client_raw(down).await {
+                Ok(Some(FrameKind::Token)) => {
+                    return recv_token_body_client(down)
+                        .await
+                        .map_err(|e| format!("recv_token: {e}"))
+                }
+                Ok(Some(FrameKind::TokenAck)) => {
+                    let (stale_token, _, status) = recv_token_ack_body_client(down)
+                        .await
+                        .map_err(|e| format!("recv_token_ack: {e}"))?;
+                    note_stale_ack(latch, status, &[stale_token]);
+                }
+                Ok(Some(FrameKind::StreamTokensAck)) => {
+                    let (_, status, stale_rows) = recv_stream_tokens_ack_body_client(down)
+                        .await
+                        .map_err(|e| format!("recv_stream_tokens_ack: {e}"))?;
+                    note_stale_ack(latch, status, &rows_tokens(&stale_rows));
+                }
+                Ok(Some(other)) => return Err(format!("expected Token reply, got {other:?}")),
+                Ok(None) => return Err("downstream closed before Token".into()),
+                Err(e) => return Err(format!("recv_kind: {e}")),
+            }
         }
     })
     .await
@@ -991,10 +1069,15 @@ pub const RESTORE_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 /// Await the RestoreAck verdict for a RESTORE/RESTORE_CARRY just sent on `down`, bounded by
 /// [`RESTORE_ACK_TIMEOUT`]. On timeout the connection is dropped — same hazard
 /// [`recv_token_reply`] documents: the late ack (13 raw bytes, no sequence number) would otherwise
-/// be read as the next exchange's reply on a reused connection.
-pub async fn recv_restore_verdict(down: &Mutex<ActivationClient>) -> Result<bool, String> {
+/// be read as the next exchange's reply on a reused connection. A late
+/// acknowledged reply read on the way is noted in `latch` (rank 0's latch
+/// or a middle's owed record; see [`recv_kind_client_noting`]).
+pub async fn recv_restore_verdict(
+    down: &Mutex<ActivationClient>,
+    latch: Option<&MaskLatch>,
+) -> Result<bool, String> {
     match tokio::time::timeout(RESTORE_ACK_TIMEOUT, async {
-        match recv_kind_client(down).await {
+        match recv_kind_client_noting(down, latch).await {
             Ok(Some(FrameKind::RestoreAck)) => recv_restore_ack_body_client(down)
                 .await
                 .map(|(_, v)| v == 1)
@@ -2524,5 +2607,3616 @@ mod reattach_tests {
         );
         let live = TransportError::FrameStartTimeout(std::time::Duration::from_secs(1));
         assert!(!worker_recv_failure_is_fatal(&live, true), "{live:?}");
+    }
+}
+
+// ───────────────────── structured-output masks on the stage wire ─────────────────────
+//
+// A json request's sampling steps (the last prompt row and every decode row) carry the
+// grammar mask rank 0 computed, so the last stage, which samples but has no grammar, can
+// apply it. Frame kinds and headers stay as they are; only the trailing tensor changes:
+// I32 `[a, b, H + X]` instead of F32 `[a, b, H]`, `rows = a·b`. Its payload is the f32
+// bits of the `rows × H` hidden values, then the mask section
+// `[W, n, n × (row, tag, W mask words)]`, zero-padded to `rows · (H + X)` words, with X
+// the smallest count that fits it (all u32, little-endian, like every tensor payload).
+// Only masked rows are listed, in increasing row order, each under a non-zero tag; an
+// unlisted row has no mask. Bit `i` of a row's words allows token `i`, and tokens past
+// the last word are not allowed.
+//
+// A stage on an older build reads the whole tensor and then fails on its dtype in
+// `tensor_to_hidden`, so the byte stream stays aligned. Such a stage never answers the
+// step; a masked step is only answered by `TokenAck` / `StreamTokensAck`, kinds only
+// stages on this build send. Requests without a grammar send exactly the old bytes: the
+// `*_step` encoders hand an unmasked frame to the original encoder.
+//
+// Repeated masks: a frame with exactly one masked row whose mask equals the
+// last one sent on the link (on the same connection) carries the marker
+// section `[REPEAT, 1, row, tag]` instead, with no words (the W field is the
+// marker, so it is never read as a word count or as the probe's W = 0). The
+// receiver resolves it from the last single-row mask it decoded on the link
+// ([`MaskSendLink`] / [`MaskRecvLink`]); a receiver with none answers that
+// row with the acknowledged mask-miss token. Frames with several masked
+// rows, batched frames and the probe always go full and leave both caches
+// alone.
+
+/// Acknowledgement status: every stage down the chain applied the mask.
+pub const MASK_ACK: u32 = 0x4D41_534B; // "MASK"
+/// Acknowledgement status from a middle stage: its downstream did not
+/// acknowledge the mask (timed out, closed, or replied without an ack).
+pub const MASK_UNCONFIRMED: u32 = 0x4E4F_4D4B; // "NOMK"
+/// Acknowledgement status: the link below the sender failed, or the sender
+/// is dropping its upstream link (it lost a neighbour, or failed a frame).
+/// Sent as `TokenAck(-1, tag, MASK_LINK_DOWN)`, with tag 0 when it answers
+/// no frame, right before a stage on this build closes its upstream, so the
+/// stage above reads a failed link, never a stage that closed the link at
+/// a probe it could not read (only an older build does that).
+pub const MASK_LINK_DOWN: u32 = 0x4C4E_4B44; // "LNKD"
+/// How long a link that could not mask stays refused before the next json
+/// request probes it again.
+pub const MASK_REPROBE: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// The masks of a masked frame's rows: `[tag, mask words…]` for each
+/// masked row, nothing for the others.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MaskCols {
+    rows: usize,
+    words: usize,
+    /// `(row, tag)` of each masked row, in increasing row order; its words
+    /// are at the same index of `data`, `words` per entry.
+    masked: Vec<(usize, u32)>,
+    data: Vec<u32>,
+    /// The repeat marker: one masked row, no words; the link's last mask
+    /// applies (see [`MaskRecvLink::resolve`]).
+    repeat: bool,
+}
+
+impl MaskCols {
+    /// `rows` unmasked rows; a masked row carries `words` mask words.
+    pub fn new(rows: usize, words: usize) -> Self {
+        Self {
+            rows,
+            words,
+            masked: Vec::new(),
+            data: Vec::new(),
+            repeat: false,
+        }
+    }
+
+    /// The repeat marker, unresolved. After [`MaskRecvLink::resolve`] only a
+    /// marker with no mask to repeat (a miss) is still one.
+    pub fn is_repeat(&self) -> bool {
+        self.repeat
+    }
+
+    /// The words of a frame the repeat caches cover: exactly one masked row,
+    /// carrying words. `None` for any other frame (several masked rows, the
+    /// probe, a marker).
+    fn single_words(&self) -> Option<&[u32]> {
+        (!self.repeat && self.masked.len() == 1 && self.words > 0).then_some(&self.data[..])
+    }
+
+    /// The marker standing for this frame's single masked row: same row and
+    /// tag, no words.
+    pub fn to_repeat(&self) -> MaskCols {
+        MaskCols {
+            rows: self.rows,
+            words: 0,
+            masked: self.masked.clone(),
+            data: Vec::new(),
+            repeat: true,
+        }
+    }
+
+    /// Mask `row` with `words` under the non-zero `tag`.
+    pub fn set(&mut self, row: usize, tag: u32, words: &[u32]) {
+        assert_ne!(tag, 0, "tag 0 marks an unmasked row");
+        assert!(row < self.rows, "row {row} of {}", self.rows);
+        assert_eq!(words.len(), self.words, "mask word count");
+        let w = self.words;
+        match self.masked.binary_search_by_key(&row, |&(r, _)| r) {
+            Ok(i) => {
+                self.masked[i].1 = tag;
+                self.data[i * w..(i + 1) * w].copy_from_slice(words);
+            }
+            Err(i) => {
+                self.masked.insert(i, (row, tag));
+                self.data.splice(i * w..i * w, words.iter().copied());
+            }
+        }
+    }
+
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// Columns of a masked row (tag + mask words).
+    pub fn width(&self) -> usize {
+        1 + self.words
+    }
+
+    fn entry(&self, row: usize) -> Option<usize> {
+        self.masked.binary_search_by_key(&row, |&(r, _)| r).ok()
+    }
+
+    /// The row's tag; 0 for an unmasked row.
+    pub fn tag(&self, row: usize) -> u32 {
+        self.entry(row).map_or(0, |i| self.masked[i].1)
+    }
+
+    /// The row's mask words: `None` for an unmasked row, and also for a
+    /// masked row that carries no word (a frame this stage can't serve).
+    pub fn words(&self, row: usize) -> Option<&[u32]> {
+        let i = self.entry(row)?;
+        if self.words == 0 {
+            return None;
+        }
+        Some(&self.data[i * self.words..(i + 1) * self.words])
+    }
+
+    /// Whether any row is masked.
+    pub fn any(&self) -> bool {
+        !self.masked.is_empty()
+    }
+
+    /// The mask section on the wire: `[W, n, n × (row, tag, W words)]`, or
+    /// for the marker `[REPEAT, 1, row, tag]`.
+    fn section(&self) -> Vec<u32> {
+        if self.repeat {
+            let (row, tag) = self.masked[0];
+            return vec![REPEAT, 1, row as u32, tag];
+        }
+        let mut out = Vec::with_capacity(2 + self.masked.len() * (2 + self.words));
+        out.push(self.words as u32);
+        out.push(self.masked.len() as u32);
+        for (i, &(row, tag)) in self.masked.iter().enumerate() {
+            out.push(row as u32);
+            out.push(tag);
+            out.extend_from_slice(&self.data[i * self.words..(i + 1) * self.words]);
+        }
+        out
+    }
+
+    /// Reads a mask section (padding after it is ignored).
+    fn from_section(rows: usize, sec: &[u32]) -> Result<Self, String> {
+        let bad = |why: &str| format!("masked frame: bad mask section ({why})");
+        let (&w, &n) = match sec {
+            [w, n, ..] => (w, n),
+            _ => return Err(bad("too short")),
+        };
+        // The marker first: its W is no word count.
+        if w == REPEAT {
+            let (row, tag) = match sec {
+                [_, 1, row, tag, ..] => (*row as usize, *tag),
+                _ => return Err(bad("a repeat marker lists exactly one row")),
+            };
+            if row >= rows || tag == 0 {
+                return Err(bad("row out of range or tag 0"));
+            }
+            let mut cols = Self::new(rows, 0);
+            cols.masked.push((row, tag));
+            cols.repeat = true;
+            return Ok(cols);
+        }
+        let (w, n) = (w as usize, n as usize);
+        let need = w
+            .checked_add(2)
+            .and_then(|e| e.checked_mul(n))
+            .and_then(|b| b.checked_add(2))
+            .filter(|&need| need <= sec.len())
+            .ok_or_else(|| bad("longer than the tensor"))?;
+        let mut cols = Self::new(rows, w);
+        cols.masked.reserve(n);
+        cols.data.reserve(n * w);
+        for e in sec[2..need].chunks_exact(2 + w) {
+            let (row, tag) = (e[0] as usize, e[1]);
+            if row >= rows || tag == 0 {
+                return Err(bad("row out of range or tag 0"));
+            }
+            if cols.masked.last().is_some_and(|&(r, _)| r >= row) {
+                return Err(bad("rows out of order"));
+            }
+            cols.masked.push((row, tag));
+            cols.data.extend_from_slice(&e[2..]);
+        }
+        Ok(cols)
+    }
+}
+
+/// `hidden` (`shape` = `[a, b, h]`) plus `cols` as one I32 tensor
+/// `[a, b, h + x]` (see the layout above). Refused when it would exceed the
+/// transport's tensor cap.
+fn masked_tensor(hidden: &[f32], shape: [u32; 3], cols: &MaskCols) -> TransportResult<Tensor> {
+    let rows = shape[0] as usize * shape[1] as usize;
+    let h = shape[2] as usize;
+    if hidden.len() != rows * h || cols.rows() != rows || rows == 0 {
+        return Err(TransportError::Io(std::io::Error::other(format!(
+            "masked frame: {} floats and {} mask rows for shape {shape:?}",
+            hidden.len(),
+            cols.rows()
+        ))));
+    }
+    let section = cols.section();
+    let total = h + section.len().div_ceil(rows);
+    let bytes = rows
+        .checked_mul(total)
+        .and_then(|n| n.checked_mul(4))
+        .filter(|&n| n <= cascadia_transport::MAX_TENSOR_BYTES && total <= u32::MAX as usize)
+        .ok_or_else(|| {
+            TransportError::Io(std::io::Error::other(format!(
+                "masked frame of {rows} rows x {total} columns exceeds the tensor cap"
+            )))
+        })?;
+    let mut data = Vec::with_capacity(bytes);
+    for v in hidden {
+        data.extend_from_slice(&v.to_le_bytes());
+    }
+    for w in &section {
+        data.extend_from_slice(&w.to_le_bytes());
+    }
+    data.resize(bytes, 0);
+    Ok(Tensor::new(
+        DType::I32,
+        [shape[0], shape[1], total as u32],
+        data,
+    ))
+}
+
+/// A step tensor's hidden rows, the shape a plain frame would carry, and
+/// the mask columns of a masked frame.
+pub type SplitStep = (Vec<f32>, [u32; 3], Option<MaskCols>);
+
+/// The trailing tensor of a sampling-family frame as this build reads it.
+#[derive(Debug)]
+pub enum StepTensor {
+    /// F32 hidden rows, as every older build sends.
+    Plain(Vec<f32>, [u32; 3]),
+    /// Hidden rows plus mask columns; [`StepTensor::split`] separates them.
+    Masked(Tensor),
+}
+
+fn step_tensor(t: Tensor) -> TransportResult<StepTensor> {
+    match t.dtype {
+        DType::F32 => {
+            let (h, shape) = tensor_to_hidden(&t)?;
+            Ok(StepTensor::Plain(h, shape))
+        }
+        DType::I32 => Ok(StepTensor::Masked(t)),
+        other => Err(TransportError::Io(std::io::Error::other(format!(
+            "expected F32 hidden tensor, got {other:?}"
+        )))),
+    }
+}
+
+impl StepTensor {
+    pub fn is_masked(&self) -> bool {
+        matches!(self, StepTensor::Masked(_))
+    }
+
+    /// Rows of hidden width `h`, the shape a plain frame would have carried,
+    /// and the mask columns of a masked frame. `Err` when a masked frame's
+    /// rows are narrower than `h`.
+    pub fn split(self, h: usize) -> Result<SplitStep, String> {
+        let t = match self {
+            StepTensor::Plain(hidden, shape) => return Ok((hidden, shape, None)),
+            StepTensor::Masked(t) => t,
+        };
+        let [a, b, total] = t.shape;
+        let total = total as usize;
+        if total < h {
+            return Err(format!(
+                "masked frame rows are {total} wide, narrower than the hidden width {h}"
+            ));
+        }
+        let rows = a as usize * b as usize;
+        let Some(len) = rows
+            .checked_mul(total)
+            .filter(|&n| n.checked_mul(4) == Some(t.data.len()))
+        else {
+            return Err(format!(
+                "masked frame of shape {:?} carries {} bytes",
+                t.shape,
+                t.data.len()
+            ));
+        };
+        let word = |i: usize| {
+            let c = &t.data[i * 4..i * 4 + 4];
+            u32::from_le_bytes([c[0], c[1], c[2], c[3]])
+        };
+        let section: Vec<u32> = (rows * h..len).map(word).collect();
+        let cols = MaskCols::from_section(rows, &section)?;
+        let hidden = (0..rows * h).map(|i| f32::from_bits(word(i))).collect();
+        Ok((hidden, [a, b, h as u32], Some(cols)))
+    }
+}
+
+fn forward_header(
+    kind: FrameKind,
+    past_seq_len: u32,
+    sampling: &SamplingConfig,
+    push_history: bool,
+) -> [u8; 8 + SAMPLING_WIRE_BYTES + 1] {
+    let mut header = [0u8; 8 + SAMPLING_WIRE_BYTES + 1];
+    header[0..4].copy_from_slice(&(kind as u32).to_be_bytes());
+    header[4..8].copy_from_slice(&past_seq_len.to_be_bytes());
+    let mut sbytes = [0u8; SAMPLING_WIRE_BYTES];
+    encode_sampling(sampling, &mut sbytes);
+    header[8..8 + SAMPLING_WIRE_BYTES].copy_from_slice(&sbytes);
+    header[8 + SAMPLING_WIRE_BYTES] = u8::from(push_history);
+    header
+}
+
+async fn send_header_and_tensor(
+    cli: &Mutex<ActivationClient>,
+    header: &[u8],
+    tensor: &Tensor,
+) -> TransportResult<()> {
+    let mut guard = cli.lock().await;
+    guard.send_raw(header).await?;
+    guard.send(tensor).await?;
+    Ok(())
+}
+
+/// Writes `header` and the masked tensor of `hidden` + `cols` under the
+/// link's lock. With `link`, a frame with one masked row whose mask equals the
+/// last one written on this connection goes as the marker, and the link
+/// records what went; a failed write clears it.
+async fn send_header_and_masked(
+    cli: &Mutex<ActivationClient>,
+    header: &[u8],
+    hidden: &[f32],
+    shape: [u32; 3],
+    cols: &MaskCols,
+    link: Option<&MaskSendLink>,
+) -> TransportResult<()> {
+    let mut guard = cli.lock().await;
+    let generation = link.map_or(0, MaskSendLink::generation);
+    let single = link.and(cols.single_words());
+    let repeat = match (link, single) {
+        (Some(l), Some(words)) => l.cache().repeats(generation, words),
+        _ => false,
+    };
+    let sent = async {
+        let tensor = if repeat {
+            masked_tensor(hidden, shape, &cols.to_repeat())?
+        } else {
+            masked_tensor(hidden, shape, cols)?
+        };
+        guard.send_raw(header).await?;
+        guard.send(&tensor).await?;
+        Ok(())
+    }
+    .await;
+    if let Some(l) = link {
+        match (&sent, single) {
+            (Err(_), _) => l.clear(),
+            (Ok(()), Some(words)) => {
+                l.cache().record(generation, words);
+                if repeat {
+                    l.markers.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            (Ok(()), None) => {}
+        }
+    }
+    sent
+}
+
+/// A single-row Forward-family frame (`Forward`, `ForwardNoSample`,
+/// `ForwardPrefill`); `cols: None` sends exactly what [`send_forward`] and
+/// its siblings send.
+#[allow(clippy::too_many_arguments)]
+pub async fn send_forward_step(
+    cli: &Mutex<ActivationClient>,
+    kind: FrameKind,
+    past_seq_len: u32,
+    sampling: &SamplingConfig,
+    hidden_f32: &[f32],
+    hidden_shape: [u32; 3],
+    push_history: bool,
+    cols: Option<&MaskCols>,
+    link: Option<&MaskSendLink>,
+) -> TransportResult<()> {
+    let Some(cols) = cols else {
+        return send_forward_kind(
+            cli,
+            kind,
+            past_seq_len,
+            sampling,
+            hidden_f32,
+            hidden_shape,
+            push_history,
+        )
+        .await;
+    };
+    let header = forward_header(kind, past_seq_len, sampling, push_history);
+    send_header_and_masked(cli, &header, hidden_f32, hidden_shape, cols, link).await
+}
+
+/// Body of a Forward-family frame (kind consumed), masked or not:
+/// `(past_seq_len, sampling, push_history, tensor)`. Reads the whole frame
+/// before returning.
+pub async fn recv_forward_step_body_server(
+    srv: &Mutex<ActivationServer>,
+) -> TransportResult<(u32, SamplingConfig, bool, StepTensor)> {
+    let mut guard = srv.lock().await;
+    let raw = guard.recv_raw(4 + SAMPLING_WIRE_BYTES + 1).await?;
+    if raw.len() != 4 + SAMPLING_WIRE_BYTES + 1 {
+        return Err(TransportError::SocketClosed);
+    }
+    let past_seq_len = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    let mut sbytes = [0u8; SAMPLING_WIRE_BYTES];
+    sbytes.copy_from_slice(&raw[4..4 + SAMPLING_WIRE_BYTES]);
+    let sampling = decode_sampling(&sbytes);
+    let push_history = raw[4 + SAMPLING_WIRE_BYTES] != 0;
+    let (tensor, _) = guard.recv().await?;
+    drop(guard);
+    Ok((past_seq_len, sampling, push_history, step_tensor(tensor)?))
+}
+
+/// A batched forward (`ForwardBatch`, `ForwardBatchPrefill`,
+/// `ForwardBatchPrefillNoSample`); `cols: None` sends exactly what
+/// [`send_forward_batch_prefill`] and its siblings send.
+#[allow(clippy::too_many_arguments)]
+pub async fn send_forward_batch_step(
+    kind: FrameKind,
+    cli: &Mutex<ActivationClient>,
+    past_seq_len_start: u32,
+    batch_count: u32,
+    sampling: &SamplingConfig,
+    hidden_f32: &[f32],
+    hidden_shape: [u32; 3],
+    cols: Option<&MaskCols>,
+) -> TransportResult<()> {
+    let Some(cols) = cols else {
+        return send_forward_batch_kind(
+            kind,
+            cli,
+            past_seq_len_start,
+            batch_count,
+            sampling,
+            hidden_f32,
+            hidden_shape,
+        )
+        .await;
+    };
+    if batch_count == 0 || batch_count > MAX_BATCH_COUNT || hidden_shape[1] != batch_count {
+        return Err(TransportError::Io(std::io::Error::other(format!(
+            "send_forward_batch: batch_count {batch_count} (shape {hidden_shape:?}) out of range 1..={MAX_BATCH_COUNT}"
+        ))));
+    }
+    let tensor = masked_tensor(hidden_f32, hidden_shape, cols)?;
+    let mut header = [0u8; 12 + SAMPLING_WIRE_BYTES];
+    header[0..4].copy_from_slice(&(kind as u32).to_be_bytes());
+    header[4..8].copy_from_slice(&past_seq_len_start.to_be_bytes());
+    header[8..12].copy_from_slice(&batch_count.to_be_bytes());
+    let mut sbytes = [0u8; SAMPLING_WIRE_BYTES];
+    encode_sampling(sampling, &mut sbytes);
+    header[12..12 + SAMPLING_WIRE_BYTES].copy_from_slice(&sbytes);
+    send_header_and_tensor(cli, &header, &tensor).await
+}
+
+/// Body of a batched forward (kind consumed), masked or not:
+/// `(past_seq_len_start, batch_count, sampling, tensor)`.
+pub async fn recv_forward_batch_step_body_server(
+    srv: &Mutex<ActivationServer>,
+) -> TransportResult<(u32, u32, SamplingConfig, StepTensor)> {
+    let mut guard = srv.lock().await;
+    let raw = guard.recv_raw(8 + SAMPLING_WIRE_BYTES).await?;
+    if raw.len() != 8 + SAMPLING_WIRE_BYTES {
+        return Err(TransportError::SocketClosed);
+    }
+    let past_seq_len_start = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    let batch_count = u32::from_be_bytes([raw[4], raw[5], raw[6], raw[7]]);
+    if batch_count == 0 || batch_count > MAX_BATCH_COUNT {
+        return Err(TransportError::Io(std::io::Error::other(format!(
+            "recv_forward_batch_body: batch_count {batch_count} out of range 1..={MAX_BATCH_COUNT}"
+        ))));
+    }
+    let mut sbytes = [0u8; SAMPLING_WIRE_BYTES];
+    sbytes.copy_from_slice(&raw[8..8 + SAMPLING_WIRE_BYTES]);
+    let sampling = decode_sampling(&sbytes);
+    let (tensor, _) = guard.recv().await?;
+    drop(guard);
+    if tensor.shape[1] != batch_count {
+        return Err(TransportError::Io(std::io::Error::other(format!(
+            "recv_forward_batch_body: tensor shape[1]={} != batch_count={batch_count}",
+            tensor.shape[1]
+        ))));
+    }
+    Ok((
+        past_seq_len_start,
+        batch_count,
+        sampling,
+        step_tensor(tensor)?,
+    ))
+}
+
+/// [`send_stream_open`] with optional mask columns (`None`: the same bytes).
+#[allow(clippy::too_many_arguments)]
+pub async fn send_stream_open_step(
+    cli: &Mutex<ActivationClient>,
+    batch_id: u32,
+    slot: u32,
+    sampling: &SamplingConfig,
+    hidden_f32: &[f32],
+    rows: u32,
+    h: u32,
+    cols: Option<&MaskCols>,
+    link: Option<&MaskSendLink>,
+) -> TransportResult<()> {
+    let Some(cols) = cols else {
+        return send_stream_open(cli, batch_id, slot, sampling, hidden_f32, rows, h).await;
+    };
+    let mut header = [0u8; 16 + SAMPLING_WIRE_BYTES];
+    header[0..4].copy_from_slice(&(FrameKind::StreamOpen as u32).to_be_bytes());
+    header[4..8].copy_from_slice(&batch_id.to_be_bytes());
+    header[8..12].copy_from_slice(&slot.to_be_bytes());
+    header[12..16].copy_from_slice(&rows.to_be_bytes());
+    let mut sbytes = [0u8; SAMPLING_WIRE_BYTES];
+    encode_sampling(sampling, &mut sbytes);
+    header[16..].copy_from_slice(&sbytes);
+    send_header_and_masked(cli, &header, hidden_f32, [1, rows, h], cols, link).await
+}
+
+/// Body of a `StreamOpen` (kind consumed), masked or not:
+/// `(batch_id, slot, rows, sampling, tensor)`.
+pub async fn recv_stream_open_step_body_server(
+    srv: &Mutex<ActivationServer>,
+) -> TransportResult<(u32, u32, u32, SamplingConfig, StepTensor)> {
+    let mut guard = srv.lock().await;
+    let raw = guard.recv_raw(12 + SAMPLING_WIRE_BYTES).await?;
+    if raw.len() != 12 + SAMPLING_WIRE_BYTES {
+        return Err(TransportError::SocketClosed);
+    }
+    let (batch_id, slot, rows) = (be_u32(&raw[0..4]), be_u32(&raw[4..8]), be_u32(&raw[8..12]));
+    if rows == 0 || rows > MAX_STREAM_ROWS {
+        return Err(TransportError::Io(std::io::Error::other(format!(
+            "stream open: rows {rows} out of range 1..={MAX_STREAM_ROWS}"
+        ))));
+    }
+    let mut sbytes = [0u8; SAMPLING_WIRE_BYTES];
+    sbytes.copy_from_slice(&raw[12..]);
+    let sampling = decode_sampling(&sbytes);
+    let (tensor, _) = guard.recv().await?;
+    drop(guard);
+    if tensor.shape[1] != rows {
+        return Err(TransportError::Io(std::io::Error::other(format!(
+            "stream open: tensor shape[1]={} != rows {rows}",
+            tensor.shape[1]
+        ))));
+    }
+    Ok((batch_id, slot, rows, sampling, step_tensor(tensor)?))
+}
+
+/// [`send_stream_feed`] with optional mask columns (`None`: the same bytes).
+#[allow(clippy::too_many_arguments)]
+pub async fn send_stream_feed_step(
+    cli: &Mutex<ActivationClient>,
+    batch_id: u32,
+    slot: u32,
+    flags: u32,
+    sampling: &SamplingConfig,
+    hidden_f32: &[f32],
+    rows: u32,
+    h: u32,
+    cols: Option<&MaskCols>,
+    link: Option<&MaskSendLink>,
+) -> TransportResult<()> {
+    let Some(cols) = cols else {
+        return send_stream_feed(cli, batch_id, slot, flags, sampling, hidden_f32, rows, h).await;
+    };
+    let mut header = [0u8; 20 + SAMPLING_WIRE_BYTES];
+    header[0..4].copy_from_slice(&(FrameKind::StreamFeed as u32).to_be_bytes());
+    header[4..8].copy_from_slice(&batch_id.to_be_bytes());
+    header[8..12].copy_from_slice(&slot.to_be_bytes());
+    header[12..16].copy_from_slice(&rows.to_be_bytes());
+    header[16..20].copy_from_slice(&flags.to_be_bytes());
+    let mut sbytes = [0u8; SAMPLING_WIRE_BYTES];
+    encode_sampling(sampling, &mut sbytes);
+    header[20..].copy_from_slice(&sbytes);
+    send_header_and_masked(cli, &header, hidden_f32, [1, rows, h], cols, link).await
+}
+
+/// Body of a `StreamFeed` (kind consumed), masked or not:
+/// `(batch_id, slot, rows, flags, sampling, tensor)`.
+pub async fn recv_stream_feed_step_body_server(
+    srv: &Mutex<ActivationServer>,
+) -> TransportResult<(u32, u32, u32, u32, SamplingConfig, StepTensor)> {
+    let mut guard = srv.lock().await;
+    let raw = guard.recv_raw(16 + SAMPLING_WIRE_BYTES).await?;
+    if raw.len() != 16 + SAMPLING_WIRE_BYTES {
+        return Err(TransportError::SocketClosed);
+    }
+    let (batch_id, slot, rows, flags) = (
+        be_u32(&raw[0..4]),
+        be_u32(&raw[4..8]),
+        be_u32(&raw[8..12]),
+        be_u32(&raw[12..16]),
+    );
+    if rows == 0 || rows > MAX_STREAM_ROWS {
+        return Err(TransportError::Io(std::io::Error::other(format!(
+            "stream feed: rows {rows} out of range 1..={MAX_STREAM_ROWS}"
+        ))));
+    }
+    let mut sbytes = [0u8; SAMPLING_WIRE_BYTES];
+    sbytes.copy_from_slice(&raw[16..]);
+    let sampling = decode_sampling(&sbytes);
+    let (tensor, _) = guard.recv().await?;
+    drop(guard);
+    if tensor.shape[1] != rows {
+        return Err(TransportError::Io(std::io::Error::other(format!(
+            "stream feed: tensor shape[1]={} != rows {rows}",
+            tensor.shape[1]
+        ))));
+    }
+    Ok((batch_id, slot, rows, flags, sampling, step_tensor(tensor)?))
+}
+
+/// [`send_stream_decode`] with optional mask columns (`None`: the same bytes).
+pub async fn send_stream_decode_step(
+    cli: &Mutex<ActivationClient>,
+    batch_id: u32,
+    rows: &[(u32, u32)],
+    hidden_f32: &[f32],
+    h: u32,
+    cols: Option<&MaskCols>,
+    link: Option<&MaskSendLink>,
+) -> TransportResult<()> {
+    let Some(cols) = cols else {
+        return send_stream_decode(cli, batch_id, rows, hidden_f32, h).await;
+    };
+    let n = rows.len() as u32;
+    if n == 0 || n > MAX_STREAM_ROWS {
+        return Err(TransportError::Io(std::io::Error::other(format!(
+            "stream decode: rows {n} out of range 1..={MAX_STREAM_ROWS}"
+        ))));
+    }
+    let mut header = Vec::with_capacity(12 + rows.len() * 8);
+    header.extend_from_slice(&(FrameKind::StreamDecode as u32).to_be_bytes());
+    header.extend_from_slice(&batch_id.to_be_bytes());
+    header.extend_from_slice(&n.to_be_bytes());
+    for &(slot, pos) in rows {
+        header.extend_from_slice(&slot.to_be_bytes());
+        header.extend_from_slice(&pos.to_be_bytes());
+    }
+    send_header_and_masked(cli, &header, hidden_f32, [1, n, h], cols, link).await
+}
+
+/// Body of a `StreamDecode` (kind consumed), masked or not:
+/// `(batch_id, [(slot, pos)], tensor)`.
+pub async fn recv_stream_decode_step_body_server(
+    srv: &Mutex<ActivationServer>,
+) -> TransportResult<(u32, Vec<(u32, u32)>, StepTensor)> {
+    let mut guard = srv.lock().await;
+    let raw = guard.recv_raw(8).await?;
+    if raw.len() != 8 {
+        return Err(TransportError::SocketClosed);
+    }
+    let (batch_id, n) = (be_u32(&raw[0..4]), be_u32(&raw[4..8]));
+    if n == 0 || n > MAX_STREAM_ROWS {
+        return Err(TransportError::Io(std::io::Error::other(format!(
+            "stream decode: rows {n} out of range 1..={MAX_STREAM_ROWS}"
+        ))));
+    }
+    let raw = guard.recv_raw(n as usize * 8).await?;
+    if raw.len() != n as usize * 8 {
+        return Err(TransportError::SocketClosed);
+    }
+    let rows: Vec<(u32, u32)> = raw
+        .chunks_exact(8)
+        .map(|c| (be_u32(&c[0..4]), be_u32(&c[4..8])))
+        .collect();
+    let (tensor, _) = guard.recv().await?;
+    drop(guard);
+    if tensor.shape[1] != n {
+        return Err(TransportError::Io(std::io::Error::other(format!(
+            "stream decode: tensor shape[1]={} != rows {n}",
+            tensor.shape[1]
+        ))));
+    }
+    Ok((batch_id, rows, step_tensor(tensor)?))
+}
+
+fn token_ack_bytes(token_id: i64, tag: u32, status: u32) -> [u8; 20] {
+    let mut bytes = [0u8; 20];
+    bytes[0..4].copy_from_slice(&(FrameKind::TokenAck as u32).to_be_bytes());
+    bytes[4..12].copy_from_slice(&token_id.to_be_bytes());
+    bytes[12..16].copy_from_slice(&tag.to_be_bytes());
+    bytes[16..20].copy_from_slice(&status.to_be_bytes());
+    bytes
+}
+
+/// Reply to a masked step: `TokenAck(token, tag, status)`.
+pub async fn send_token_ack_upstream(
+    srv: &Mutex<ActivationServer>,
+    token_id: i64,
+    tag: u32,
+    status: u32,
+) -> TransportResult<()> {
+    let bytes = token_ack_bytes(token_id, tag, status);
+    let mut guard = srv.lock().await;
+    guard.send_raw(&bytes).await?;
+    Ok(())
+}
+
+/// A worker's answer to a single-row masked frame whose repeat marker it
+/// can't resolve: the acknowledged mask-miss token for `tag`, with no layer
+/// run and nothing forwarded.
+pub async fn send_mask_miss_upstream(
+    srv: &Mutex<ActivationServer>,
+    tag: u32,
+) -> TransportResult<()> {
+    tracing::warn!(
+        tag,
+        "a repeat token mask arrived with no mask to repeat; answering a mask miss"
+    );
+    send_token_ack_upstream(srv, MASK_MISS_TOKEN.into(), tag, MASK_ACK).await
+}
+
+/// Body of a `TokenAck` (kind consumed): `(token, tag, status)`.
+pub async fn recv_token_ack_body_client(
+    cli: &Mutex<ActivationClient>,
+) -> TransportResult<(i64, u32, u32)> {
+    let mut guard = cli.lock().await;
+    let raw = guard.recv_raw(16).await?;
+    drop(guard);
+    if raw.len() != 16 {
+        return Err(TransportError::SocketClosed);
+    }
+    Ok((
+        i64::from_be_bytes(raw[0..8].try_into().unwrap()),
+        be_u32(&raw[8..12]),
+        be_u32(&raw[12..16]),
+    ))
+}
+
+/// Reply to a masked stream frame: `StreamTokensAck(batch_id, status, rows)`.
+pub async fn send_stream_tokens_ack_upstream(
+    srv: &Mutex<ActivationServer>,
+    batch_id: u32,
+    status: u32,
+    tokens: &[(u32, i64)],
+) -> TransportResult<()> {
+    let n = tokens.len() as u32;
+    if n == 0 || n > MAX_STREAM_ROWS {
+        return Err(TransportError::Io(std::io::Error::other(format!(
+            "stream tokens: rows {n} out of range 1..={MAX_STREAM_ROWS}"
+        ))));
+    }
+    let mut bytes = Vec::with_capacity(16 + tokens.len() * 12);
+    bytes.extend_from_slice(&(FrameKind::StreamTokensAck as u32).to_be_bytes());
+    bytes.extend_from_slice(&batch_id.to_be_bytes());
+    bytes.extend_from_slice(&status.to_be_bytes());
+    bytes.extend_from_slice(&n.to_be_bytes());
+    for &(slot, tok) in tokens {
+        bytes.extend_from_slice(&slot.to_be_bytes());
+        bytes.extend_from_slice(&tok.to_be_bytes());
+    }
+    let mut guard = srv.lock().await;
+    guard.send_raw(&bytes).await?;
+    Ok(())
+}
+
+/// Body of a `StreamTokensAck` (kind consumed): `(batch_id, status, rows)`.
+pub async fn recv_stream_tokens_ack_body_client(
+    cli: &Mutex<ActivationClient>,
+) -> TransportResult<(u32, u32, Vec<(u32, i64)>)> {
+    let mut guard = cli.lock().await;
+    let raw = guard.recv_raw(12).await?;
+    if raw.len() != 12 {
+        return Err(TransportError::SocketClosed);
+    }
+    let (batch_id, status, n) = (be_u32(&raw[0..4]), be_u32(&raw[4..8]), be_u32(&raw[8..12]));
+    if n == 0 || n > MAX_STREAM_ROWS {
+        return Err(TransportError::Io(std::io::Error::other(format!(
+            "stream tokens: rows {n} out of range 1..={MAX_STREAM_ROWS}"
+        ))));
+    }
+    let raw = guard.recv_raw(n as usize * 12).await?;
+    drop(guard);
+    if raw.len() != n as usize * 12 {
+        return Err(TransportError::SocketClosed);
+    }
+    let toks = raw
+        .chunks_exact(12)
+        .map(|c| {
+            (
+                be_u32(&c[0..4]),
+                i64::from_be_bytes(c[4..12].try_into().unwrap()),
+            )
+        })
+        .collect();
+    Ok((batch_id, status, toks))
+}
+
+/// Rank 0's per-engine memory that its pipeline could not apply a mask: set
+/// after a masked step that timed out or came back without an
+/// acknowledgement, so later json requests fail at once instead of stalling
+/// the pipeline each time. It outlives a re-dial, is cleared when a late
+/// acknowledged reply turns up (the stage was slow, not old), and stops
+/// refusing after [`MASK_REPROBE`] so the next json request probes again.
+///
+/// On a middle stage the same record notes a late acknowledged reply it
+/// dropped ([`MaskLatch::take_owed`]), so it can tell the stages above with
+/// its next reply (see [`send_owed_late_ack`]), and whether the stages
+/// below acknowledged a mask on the current connection below
+/// ([`MaskLatch::below_masks`]).
+///
+/// A latch set by an unanswered mask-support probe refuses for
+/// [`cascadia_grammar::MASK_PROBE_REPROBE_AFTER`] instead: a probe costs a
+/// json request only a short wait.
+#[derive(Debug, Default)]
+pub struct MaskLatch {
+    /// When it was set, for how long it refuses, and whether it outlives a
+    /// new downstream connection (see [`MaskLatch::set_probe_closed`]).
+    at: std::sync::Mutex<Option<(std::time::Instant, std::time::Duration, bool)>>,
+    owed: std::sync::atomic::AtomicBool,
+    /// A middle stage: the stages below acknowledged a mask (a relayed probe
+    /// or masked step) on the current connection below.
+    below_masks: std::sync::atomic::AtomicBool,
+}
+
+impl MaskLatch {
+    fn slot(
+        &self,
+    ) -> std::sync::MutexGuard<'_, Option<(std::time::Instant, std::time::Duration, bool)>> {
+        self.at.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether a late acknowledged reply was dropped since the last call.
+    pub fn take_owed(&self) -> bool {
+        self.owed.swap(false, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub fn set(&self) {
+        self.set_at(std::time::Instant::now());
+    }
+
+    pub fn set_at(&self, at: std::time::Instant) {
+        *self.slot() = Some((at, MASK_REPROBE, false));
+    }
+
+    /// Set by an unanswered mask-support probe.
+    pub fn set_probe(&self) {
+        self.set_probe_at(std::time::Instant::now());
+    }
+
+    pub fn set_probe_at(&self, at: std::time::Instant) {
+        *self.slot() = Some((at, cascadia_grammar::MASK_PROBE_REPROBE_AFTER, false));
+    }
+
+    /// Set by a probe the downstream answered by closing the link
+    /// ([`ProbeFailure::ClosedAtProbe`]): refuses as long as an unanswered
+    /// probe's latch, and outlives the re-dial that close brings, since it
+    /// is about a stage's build, not about the old connection.
+    pub fn set_probe_closed(&self) {
+        self.set_probe_closed_at(std::time::Instant::now());
+    }
+
+    pub fn set_probe_closed_at(&self, at: std::time::Instant) {
+        *self.slot() = Some((at, cascadia_grammar::MASK_PROBE_REPROBE_AFTER, true));
+    }
+
+    /// A middle stage: whether the stages below acknowledged a mask on the
+    /// current connection below. With it, silence or a failed link below on
+    /// a masked step or probe is a link failure (`MASK_LINK_DOWN`), not an
+    /// older build.
+    pub fn below_masks(&self) -> bool {
+        self.below_masks.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn note_below_masks(&self) {
+        self.below_masks
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// A middle stage's connection below is gone or replaced (a failed
+    /// link, a re-dial, a re-link): its evidence goes with it.
+    pub fn forget_below(&self) {
+        self.below_masks
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// A new downstream connection: clear the latch, unless a probe the
+    /// downstream closed the link at set it and it still refuses.
+    pub fn forget_link(&self) {
+        let mut slot = self.slot();
+        let keep = slot.is_some_and(|(t, window, outlives)| {
+            outlives && std::time::Instant::now().saturating_duration_since(t) < window
+        });
+        if !keep {
+            *slot = None;
+        }
+    }
+
+    pub fn clear(&self) {
+        *self.slot() = None;
+    }
+
+    pub fn is_set(&self) -> bool {
+        self.slot().is_some()
+    }
+
+    /// Whether a json request must be refused now.
+    pub fn refuses(&self) -> bool {
+        self.refuses_at(std::time::Instant::now())
+    }
+
+    pub fn refuses_at(&self, now: std::time::Instant) -> bool {
+        self.slot()
+            .is_some_and(|(t, window, _)| now.saturating_duration_since(t) < window)
+    }
+}
+
+/// The tokens of a stream reply's rows.
+pub(crate) fn rows_tokens(rows: &[(u32, i64)]) -> Vec<i64> {
+    rows.iter().map(|&(_, t)| t).collect()
+}
+
+/// A late acknowledged reply read and dropped: the stage behind it does mask.
+/// `tokens` are the reply's tokens: one carrying the mask-miss token proves
+/// nothing about the chain, so it is no evidence.
+pub(crate) fn note_stale_ack(latch: Option<&MaskLatch>, status: u32, tokens: &[i64]) {
+    if tokens.contains(&i64::from(MASK_MISS_TOKEN)) {
+        return;
+    }
+    if status == MASK_ACK {
+        if let Some(l) = latch {
+            l.clear();
+            l.owed.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+/// Tag of the marker a middle stage sends up for a late acknowledged reply
+/// it dropped. Rank 0 never tags a step 0, so every wait above reads the
+/// marker as a stale acknowledged reply: it is dropped, and it clears rank
+/// 0's latch.
+pub const LATE_ACK_TAG: u32 = 0;
+
+/// A middle stage: before its next reply upstream, pass on a late
+/// acknowledged reply it dropped (`TokenAck(-1, LATE_ACK_TAG, MASK_ACK)`).
+pub async fn send_owed_late_ack(
+    up: &Mutex<ActivationServer>,
+    late: &MaskLatch,
+) -> TransportResult<()> {
+    if late.take_owed() {
+        send_token_ack_upstream(up, -1, LATE_ACK_TAG, MASK_ACK).await?;
+    }
+    Ok(())
+}
+
+/// Rank 0: a reply its downstream link still owes after a wait that gave up
+/// (a mask-support probe left unanswered: a slow but new stage answers it
+/// late), expected until a grace time. While one is owed, bytes on the idle
+/// link are that reply, read through the stale-discard path, not a dead
+/// link (see [`drain_idle_link`]). Shared by the engine and its link keeper.
+#[derive(Debug, Default)]
+pub struct OwedLateReply {
+    until: std::sync::Mutex<Option<std::time::Instant>>,
+    acked: std::sync::atomic::AtomicBool,
+}
+
+impl OwedLateReply {
+    /// A late reply is expected until `until`.
+    pub fn owe_until(&self, until: std::time::Instant) {
+        *self.until.lock().unwrap_or_else(|e| e.into_inner()) = Some(until);
+    }
+
+    /// Whether a late reply is still expected now.
+    pub fn is_owed(&self) -> bool {
+        self.until
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|t| std::time::Instant::now() < t)
+    }
+
+    /// A reply to a frame sent after the wait that gave up was read: the
+    /// late reply, which the link carries in front of it, is past (read by
+    /// that reply's wait, or never coming).
+    pub fn settle(&self) {
+        *self.until.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// A late reply was read: `status` and its tokens. An acknowledged one
+    /// that isn't a mask miss is evidence that the stages mask.
+    pub(crate) fn note(&self, status: u32, tokens: &[i64]) {
+        if status == MASK_ACK && !tokens.contains(&i64::from(MASK_MISS_TOKEN)) {
+            self.acked.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Whether an acknowledged late reply was read since the last call.
+    pub fn take_acked(&self) -> bool {
+        self.acked.swap(false, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Whether an acknowledged late reply was read and not yet taken (tests:
+    /// the idle-link keeper may read it before a request does).
+    #[cfg(test)]
+    pub fn has_acked(&self) -> bool {
+        self.acked.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// One reply frame off an idle link, under the caller's lock: its status
+/// (0 for a plain `Token`) and tokens. `Err` for anything that isn't a
+/// reply, EOF included. `kind`: the frame's kind bytes when already read
+/// (see [`injected_frame_start`]). On an injected link the body is read
+/// with a bound (see [`read_reply_body`]).
+async fn read_idle_reply(
+    c: &mut ActivationClient,
+    kind: Option<Vec<u8>>,
+) -> Result<(u32, Vec<i64>), String> {
+    let kind = match kind {
+        Some(kind) => kind,
+        None => c.recv_raw(4).await.map_err(|e| e.to_string())?,
+    };
+    let kind = parse_kind(&kind).map_err(|e| e.to_string())?;
+    let body = |n: usize, raw: &[u8]| {
+        if raw.len() == n {
+            Ok(())
+        } else {
+            Err("short reply body".to_string())
+        }
+    };
+    match kind {
+        FrameKind::Token => {
+            let raw = read_reply_body(c, 8).await?;
+            body(8, &raw)?;
+            Ok((0, vec![i64::from_be_bytes(raw[..8].try_into().unwrap())]))
+        }
+        FrameKind::TokenAck => {
+            let raw = read_reply_body(c, 16).await?;
+            body(16, &raw)?;
+            let token = i64::from_be_bytes(raw[0..8].try_into().unwrap());
+            Ok((be_u32(&raw[12..16]), vec![token]))
+        }
+        FrameKind::StreamTokensAck => {
+            let raw = read_reply_body(c, 12).await?;
+            body(12, &raw)?;
+            let (status, n) = (be_u32(&raw[4..8]), be_u32(&raw[8..12]));
+            if n == 0 || n > MAX_STREAM_ROWS {
+                return Err(format!("stream tokens: rows {n} out of range"));
+            }
+            let rows = read_reply_body(c, n as usize * 12).await?;
+            body(n as usize * 12, &rows)?;
+            let tokens = rows
+                .chunks_exact(12)
+                .map(|r| i64::from_be_bytes(r[4..12].try_into().unwrap()))
+                .collect();
+            Ok((status, tokens))
+        }
+        other => Err(format!("unexpected {other:?} on an idle link")),
+    }
+}
+
+/// `n` bytes of a reply body whose kind was read. On an injected link the
+/// read is bounded by the transport's
+/// [`FRAME_PHASE_GRACE`](cascadia_transport::FRAME_PHASE_GRACE) to start
+/// (and as much again to finish), so a stalled body doesn't hold the link's
+/// lock up to the frame-start idle ceiling; the caller then closes the link,
+/// which is out of step. A TCP link keeps the unbounded read.
+async fn read_reply_body(c: &mut ActivationClient, n: usize) -> Result<Vec<u8>, String> {
+    let res = if c.is_injected() {
+        c.recv_raw_token(n, cascadia_transport::FRAME_PHASE_GRACE)
+            .await
+    } else {
+        c.recv_raw(n).await
+    };
+    res.map_err(|e| e.to_string())
+}
+
+/// Rank 0, on an idle link (no frame in flight), under the caller's lock:
+/// whether the link is alive. Nothing to read: alive. Bytes while a late
+/// reply is owed ([`OwedLateReply`]): each waiting reply is read and noted,
+/// and the link is alive unless one of them is not a reply (or EOF). Bytes
+/// with nothing owed: the downstream never sends unsolicited bytes, so the
+/// link is dead or out of step.
+pub async fn drain_idle_link(c: &mut ActivationClient, owed: &OwedLateReply) -> bool {
+    let alive = drain_idle_link_inner(c, owed).await;
+    // An injected link is never re-dialed: one found dead, or out of step
+    // after a frame start was read, is closed for the embedder to re-attach.
+    if !alive && c.is_injected() {
+        c.close().await;
+    }
+    alive
+}
+
+async fn drain_idle_link_inner(c: &mut ActivationClient, owed: &OwedLateReply) -> bool {
+    loop {
+        let kind = if c.is_injected() {
+            match injected_frame_start(c).await {
+                Ok(None) => return true,
+                Ok(Some(kind)) => Some(kind),
+                Err(_) => return false,
+            }
+        } else {
+            // Timing out means nothing to read: idle and alive.
+            let readable =
+                tokio::time::timeout(std::time::Duration::from_millis(1), c.wait_readable())
+                    .await
+                    .is_ok();
+            if !readable {
+                return true;
+            }
+            None
+        };
+        if !owed.is_owed() {
+            return false;
+        }
+        match read_idle_reply(c, kind).await {
+            Ok((MASK_LINK_DOWN, _)) => {
+                tracing::warn!("the stage below dropped the idle link");
+                return false;
+            }
+            Ok((status, tokens)) => {
+                tracing::debug!(status, ?tokens, "late reply read on an idle link");
+                owed.note(status, &tokens);
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "idle link carried something other than a late reply");
+                return false;
+            }
+        }
+    }
+}
+
+/// Whether `cols` is the mask-support probe: one masked row with no mask
+/// words. A stage on this build answers it without running its layers or
+/// touching any state (middles pass it on); see [`probe_mask_support`].
+pub fn is_mask_probe(cols: &MaskCols) -> bool {
+    // The marker is checked first: it too has one masked row and no words.
+    !cols.is_repeat() && cols.rows() == 1 && cols.width() == 1 && cols.tag(0) != 0
+}
+
+/// The sending end of one link's repeat state: the last single-row mask
+/// written on it and the connection it went on. Shared by everything that
+/// writes to the link; checked and updated under the link's lock, around
+/// the write.
+#[derive(Debug, Default)]
+pub struct MaskSendLink {
+    cache: std::sync::Mutex<MaskSendCache>,
+    /// The link's connection generation, bumped on every re-dial while the
+    /// client's lock is held. `None`: the link never re-dials.
+    generation: Option<Arc<std::sync::atomic::AtomicU64>>,
+    /// Frames sent as the marker (for logs and tests).
+    markers: std::sync::atomic::AtomicU64,
+}
+
+impl MaskSendLink {
+    /// A link whose connection is re-dialed in place: `generation` counts the
+    /// connections.
+    pub fn on_link(generation: Arc<std::sync::atomic::AtomicU64>) -> Self {
+        Self {
+            generation: Some(generation),
+            ..Self::default()
+        }
+    }
+
+    fn cache(&self) -> std::sync::MutexGuard<'_, MaskSendCache> {
+        self.cache.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn generation(&self) -> u64 {
+        self.generation
+            .as_ref()
+            .map_or(0, |g| g.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// Forget the last mask: the next single-row masked frame goes full.
+    /// On any failed step on the link, an abort, a latch.
+    pub fn clear(&self) {
+        self.cache().clear();
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.cache().is_empty()
+    }
+
+    /// Frames sent as the marker so far.
+    pub fn markers_sent(&self) -> u64 {
+        self.markers.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_for_tests(&self, words: &[u32]) {
+        let g = self.generation();
+        self.cache().record(g, words);
+    }
+}
+
+/// The receiving end of one link's repeat state: the last single-row mask
+/// decoded on it. A worker's upstream link is accepted once; a re-attach
+/// that replaces it clears this (see `forget_replaced_mask_links`).
+#[derive(Debug, Default)]
+pub struct MaskRecvLink {
+    cache: std::sync::Mutex<MaskRecvCache>,
+}
+
+impl MaskRecvLink {
+    fn cache(&self) -> std::sync::MutexGuard<'_, MaskRecvCache> {
+        self.cache.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A decoded frame's mask columns, with a marker resolved to the last
+    /// single-row mask decoded on the link (same row and tag). A marker with
+    /// no mask to repeat comes back as it went in: still
+    /// [`MaskCols::is_repeat`], which is a miss. A full single-row frame is
+    /// committed; every other frame passes through untouched. Call it once
+    /// every frame of the step is read, before any layer runs.
+    pub fn resolve(&self, cols: MaskCols) -> MaskCols {
+        let mut cache = self.cache();
+        if cols.is_repeat() {
+            let Some(words) = cache.last() else {
+                return cols;
+            };
+            let (row, tag) = cols.masked[0];
+            let mut full = MaskCols::new(cols.rows, words.len());
+            full.set(row, tag, words);
+            return full;
+        }
+        if let Some(words) = cols.single_words() {
+            cache.commit(words);
+        }
+        cols
+    }
+
+    /// Forget the last mask: a marker now misses. On a decode error of a
+    /// masked frame.
+    pub fn clear(&self) {
+        self.cache().clear();
+    }
+}
+
+/// The kind bytes of a frame already on an injected link, read without
+/// waiting: an injected stream can't be peeked, and a zero frame-start
+/// budget consumes nothing when no frame has started. `Ok(None)`: nothing
+/// there. `Err`: EOF or a failed link.
+async fn injected_frame_start(c: &mut ActivationClient) -> Result<Option<Vec<u8>>, String> {
+    match c.recv_raw_token(4, std::time::Duration::ZERO).await {
+        Ok(kind) => Ok(Some(kind)),
+        Err(TransportError::FrameStartTimeout(_)) => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// [`link_idle`] on an injected link: nothing there is idle; EOF or a
+/// failed link is not. A frame there is not idle either; a reply is read
+/// whole, so the link stays aligned, and dropped as the next wait would drop
+/// a stale reply (an acknowledged one noted on `latch`). A link-down notice
+/// (see [`drop_upstream_link_down`]), or anything that isn't a whole reply,
+/// closes the link: it is dead or out of step, and the probe then fails as a
+/// link error.
+async fn injected_link_idle(c: &mut ActivationClient, latch: Option<&MaskLatch>) -> bool {
+    let kind = match injected_frame_start(c).await {
+        Ok(None) => return true,
+        Ok(Some(kind)) => kind,
+        Err(_) => return false,
+    };
+    match read_idle_reply(c, Some(kind)).await {
+        Ok((MASK_LINK_DOWN, _)) => {
+            tracing::warn!("the stage below dropped the link before a probe");
+            c.close().await;
+        }
+        Ok((status, tokens)) => {
+            tracing::debug!(status, ?tokens, "stale reply read on a link before a probe");
+            note_stale_ack(latch, status, &tokens);
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "a link before a probe carried something other than a reply");
+            c.close().await;
+        }
+    }
+    false
+}
+
+/// Whether a link has nothing to read (no bytes, no EOF): a close read after
+/// a frame sent on it then answers that frame. Waits up to 1 ms for the
+/// runtime to see what is already on the socket. An injected link is looked
+/// at without waiting (see [`injected_link_idle`]).
+async fn link_idle(down: &Mutex<ActivationClient>, latch: Option<&MaskLatch>) -> bool {
+    let mut c = down.lock().await;
+    if c.is_injected() {
+        return injected_link_idle(&mut c, latch).await;
+    }
+    tokio::time::timeout(std::time::Duration::from_millis(1), c.wait_readable())
+        .await
+        .is_err()
+}
+
+/// [`link_idle`] without the wait: only what the runtime has already seen
+/// on the socket (a middle's check, inside rank 0's probe wait).
+async fn link_idle_now(down: &Mutex<ActivationClient>, latch: Option<&MaskLatch>) -> bool {
+    let mut c = down.lock().await;
+    if c.is_injected() {
+        return injected_link_idle(&mut c, latch).await;
+    }
+    let mut readable = std::pin::pin!(c.wait_readable());
+    std::future::poll_fn(|cx| {
+        std::task::Poll::Ready(std::future::Future::poll(readable.as_mut(), cx).is_pending())
+    })
+    .await
+}
+
+/// A worker dropping its upstream link (under the caller's lock): first a
+/// best-effort `TokenAck(-1, 0, MASK_LINK_DOWN)`, so a stage above waiting on
+/// a probe reads a failed link rather than a close at the probe (see
+/// [`MASK_LINK_DOWN`]); then the drop. The listener stays.
+pub async fn drop_upstream_link_down(srv: &mut ActivationServer) {
+    if srv.is_connected() {
+        let bytes = token_ack_bytes(-1, LATE_ACK_TAG, MASK_LINK_DOWN);
+        let _ =
+            tokio::time::timeout(std::time::Duration::from_millis(200), srv.send_raw(&bytes)).await;
+    }
+    srv.disconnect().await;
+}
+
+/// Rank 0: ask every stage whether it applies masks, with a masked
+/// single-row `Forward` that carries no mask words. Every stage on this
+/// build acknowledges it without touching any state; a stage on an older
+/// build fails to decode it, survives (a failed `Forward` is not fatal on
+/// any older worker), and never answers; a stage on a later older build
+/// (one that drops its links on a failed frame) closes the link instead.
+/// `Err` says why there was no acknowledgement, telling a failed link apart;
+/// the socket is kept as on any masked step.
+pub async fn probe_mask_support(
+    down: &Mutex<ActivationClient>,
+    h: usize,
+    deadline: std::time::Duration,
+    tag: u32,
+    latch: &MaskLatch,
+) -> Result<(), ProbeFailure> {
+    let mut cols = MaskCols::new(1, 0);
+    cols.set(0, tag, &[]);
+    // A link with bytes or an EOF on it before the probe goes is dead or out
+    // of step already: a close the wait then reads says nothing about how
+    // the stages answer the probe.
+    let idle = link_idle(down, Some(latch)).await;
+    send_forward_step(
+        down,
+        FrameKind::Forward,
+        0,
+        &SamplingConfig::default(),
+        &vec![0.0; h],
+        [1, 1, h as u32],
+        false,
+        Some(&cols),
+        None,
+    )
+    .await
+    .map_err(|e| ProbeFailure::Link(format!("send mask probe: {e}")))?;
+    match wait_token_ack(down, deadline, tag, Some(latch)).await {
+        AckWait::Acked(_, MASK_ACK) => Ok(()),
+        // A middle whose own wait below ran out: silent below, as a
+        // restarted stage still loading its model is.
+        AckWait::Acked(_, MASK_UNCONFIRMED) => Err(ProbeFailure::Unanswered(format!(
+            "a later stage did not acknowledge the mask-support probe; {PROBE_LOADING_NOTE}"
+        ))),
+        AckWait::Acked(_, s) => Err(ProbeFailure::Unanswered(format!(
+            "unknown acknowledgement status 0x{s:08x}"
+        ))),
+        AckWait::NoAck(reason) => Err(ProbeFailure::Unanswered(reason)),
+        AckWait::TimedOut(_) => Err(ProbeFailure::Unanswered(format!(
+            "the mask-support probe got no acknowledged answer within {deadline:?}; \
+             {PROBE_LOADING_NOTE}"
+        ))),
+        AckWait::Closed(_) if idle => Err(ProbeFailure::ClosedAtProbe(
+            "a later stage closed the link at the mask-support probe".into(),
+        )),
+        AckWait::LinkFailed(reason) | AckWait::Closed(reason) => Err(ProbeFailure::Link(reason)),
+    }
+}
+
+/// A worker that read a mask-support probe (see [`is_mask_probe`]): the
+/// last stage answers `TokenAck(-1, tag, MASK_ACK)` at once; a middle
+/// passes the probe on unchanged and relays the answer within `budget`
+/// (its share of rank 0's probe wait, [`mid_mask_budget`]). No layer runs
+/// and no state changes: the caller hands it the frame as read, before any
+/// KV, position or repeat cache is touched. The middle reads its link below
+/// as rank 0 does: silence, an unacknowledged answer, or a close of a link
+/// that was idle before the probe go up as [`MASK_UNCONFIRMED`] (an older
+/// stage); any other failure of the link below as [`MASK_LINK_DOWN`].
+#[allow(clippy::too_many_arguments)]
+pub async fn answer_mask_probe(
+    up: &Mutex<ActivationServer>,
+    down: Option<&Mutex<ActivationClient>>,
+    cols: &MaskCols,
+    past_seq_len: u32,
+    cfg: &SamplingConfig,
+    hidden: &[f32],
+    push_history: bool,
+    budget: std::time::Duration,
+    mid_late: &MaskLatch,
+) -> Result<(), String> {
+    let tag = cols.tag(0);
+    let Some(down) = down else {
+        return send_token_ack_upstream(up, -1, tag, MASK_ACK)
+            .await
+            .map_err(|e| format!("send_token_ack (probe): {e}"));
+    };
+    let idle = link_idle_now(down, Some(mid_late)).await;
+    if let Err(e) = send_forward_step(
+        down,
+        FrameKind::Forward,
+        past_seq_len,
+        cfg,
+        hidden,
+        [1, 1, hidden.len() as u32],
+        push_history,
+        Some(cols),
+        // The probe never touches the repeat caches.
+        None,
+    )
+    .await
+    {
+        // The link below is down: say so (the caller then drops its links).
+        mid_late.forget_below();
+        let _ = send_token_ack_upstream(up, -1, tag, MASK_LINK_DOWN).await;
+        return Err(format!("relay mask probe: {e}"));
+    }
+    let mut closed_at_probe = false;
+    // Stages below that acknowledged a mask on this connection are not an
+    // older build: their silence or a close is a link failure.
+    let proven = mid_late.below_masks();
+    let (token, status) = match wait_token_ack(down, budget, tag, Some(mid_late)).await {
+        AckWait::Acked(token, status) => {
+            if status == MASK_ACK {
+                mid_late.note_below_masks();
+            }
+            (token, status)
+        }
+        AckWait::TimedOut(reason) if proven => {
+            tracing::warn!(%reason, "the stages below acknowledged masks, then left a probe unanswered");
+            (-1, MASK_LINK_DOWN)
+        }
+        AckWait::NoAck(reason) | AckWait::TimedOut(reason) => {
+            tracing::warn!(%reason, "mask-support probe not acknowledged downstream");
+            (-1, MASK_UNCONFIRMED)
+        }
+        AckWait::Closed(reason) if idle => {
+            tracing::warn!(%reason, proven, "the stage below closed the link at the mask-support probe");
+            closed_at_probe = true;
+            (
+                -1,
+                if proven {
+                    MASK_LINK_DOWN
+                } else {
+                    MASK_UNCONFIRMED
+                },
+            )
+        }
+        AckWait::LinkFailed(reason) | AckWait::Closed(reason) => {
+            tracing::warn!(%reason, "the link below failed a mask-support probe");
+            mid_late.forget_below();
+            (-1, MASK_LINK_DOWN)
+        }
+    };
+    send_owed_late_ack(up, mid_late)
+        .await
+        .map_err(|e| format!("relay late ack: {e}"))?;
+    send_token_ack_upstream(up, token, tag, status)
+        .await
+        .map_err(|e| format!("relay probe answer: {e}"))?;
+    if closed_at_probe {
+        mid_late.forget_below();
+        redial_after_probe_close(down).await;
+    }
+    Ok(())
+}
+
+/// How long a middle stage tries to re-dial the stage below after it closed
+/// the link at a probe (an older build drops its links on the probe frame,
+/// then takes a new connection).
+const PROBE_CLOSE_REDIAL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// A middle stage whose link below was closed at the mask-support probe:
+/// dial it again now, so the next frame (a plain request) is not relayed
+/// onto the closed socket. A failed dial leaves the link closed; the next
+/// frame then fails and the worker re-links both sides.
+async fn redial_after_probe_close(down: &Mutex<ActivationClient>) {
+    let mut cli = down.lock().await;
+    cli.close().await;
+    match tokio::time::timeout(PROBE_CLOSE_REDIAL, cli.try_connect()).await {
+        Ok(Ok(())) => tracing::info!("re-dialed the stage below after it closed at the probe"),
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "re-dial after a close at the probe failed")
+        }
+        Err(_) => tracing::warn!("re-dial after a close at the probe timed out"),
+    }
+}
+
+/// How a masked step's reply wait ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MaskedReply {
+    /// Every later stage applied the mask; the token it sampled.
+    Token(i64),
+    /// The stages apply masks, but the last one could not serve this step
+    /// (its mask columns did not fit, or nothing in the row was allowed).
+    Refused,
+    /// A reply without an ack, or a middle stage whose downstream did not
+    /// acknowledge. The likely cause is a stage on an older build.
+    Unconfirmed(String),
+    /// No reply within the deadline: a stage on an older build that never
+    /// answers, or, on a link whose stages proved they mask, a stalled one.
+    TimedOut(String),
+    /// The link failed before the reply: it closed, broke, or a later stage
+    /// said its own link went down. An older build is the likely cause only
+    /// on a link without evidence that every stage masks.
+    LinkFailed(String),
+    /// A stage got a repeat marker with no mask to repeat (the mask-miss
+    /// token, acknowledged).
+    MaskMiss,
+}
+
+enum AckWait {
+    Acked(i64, u32),
+    /// A reply without the acknowledgement.
+    NoAck(String),
+    /// No reply within the deadline (the socket is kept).
+    TimedOut(String),
+    /// The stream went out of step, or the receive failed, before a reply.
+    LinkFailed(String),
+    /// The downstream closed the link cleanly (an EOF where a reply would
+    /// start) before a reply.
+    Closed(String),
+}
+
+/// Added to an unanswered probe's error: a stage on this build that
+/// restarted connects before it loads its model and reads nothing until the
+/// load ends, so it is as silent as an older build. Never added to a close
+/// at the probe, which only an older build does.
+const PROBE_LOADING_NOTE: &str = cascadia_grammar::STAGE_LOADING_NOTE;
+
+/// Why a mask-support probe got no acknowledged answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProbeFailure {
+    /// Silence, or an answer without the acknowledgement: a later stage is
+    /// likely on an older build.
+    Unanswered(String),
+    /// The link failed (out of step, an I/O error, a send error, or a close
+    /// on a link already dead before the probe): says nothing about the
+    /// stages' builds.
+    Link(String),
+    /// The downstream closed an idle, healthy link in answer to the probe: a
+    /// later stage on an older build that drops its links on a frame it
+    /// can't decode. Read like [`Self::Unanswered`]; the link is gone, so no
+    /// late answer is owed.
+    ClosedAtProbe(String),
+}
+
+impl std::fmt::Display for ProbeFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unanswered(r) | Self::Link(r) | Self::ClosedAtProbe(r) => f.write_str(r),
+        }
+    }
+}
+
+/// Wait for the `TokenAck` tagged `tag`, dropping stale acknowledged replies
+/// on the way. The socket is kept on timeout (a stage on an older build
+/// stays aligned and simply never answers; a slow new stage's late reply is
+/// recognised and dropped by the next wait), and dropped only when the
+/// stream is out of step (an unexpected frame).
+async fn wait_token_ack(
+    down: &Mutex<ActivationClient>,
+    deadline: std::time::Duration,
+    tag: u32,
+    latch: Option<&MaskLatch>,
+) -> AckWait {
+    let waited = tokio::time::timeout(deadline, async {
+        loop {
+            match recv_kind_client_raw(down).await {
+                Ok(Some(FrameKind::TokenAck)) => {
+                    let (token, got, status) = recv_token_ack_body_client(down)
+                        .await
+                        .map_err(|e| (true, AckWait::LinkFailed(format!("recv_token_ack: {e}"))))?;
+                    // A link-down answer tagged for an earlier step is
+                    // stale; tag 0 is sent before a close and fails any wait.
+                    if status == MASK_LINK_DOWN && (got == tag || got == LATE_ACK_TAG) {
+                        return Err((
+                            false,
+                            AckWait::LinkFailed("a later stage's link failed".to_string()),
+                        ));
+                    }
+                    if got != tag {
+                        note_stale_ack(latch, status, &[token]);
+                        continue;
+                    }
+                    return Ok((token, status));
+                }
+                Ok(Some(FrameKind::StreamTokensAck)) => {
+                    let (_, status, stale_rows) = recv_stream_tokens_ack_body_client(down)
+                        .await
+                        .map_err(|e| {
+                            (
+                                true,
+                                AckWait::LinkFailed(format!("recv_stream_tokens_ack: {e}")),
+                            )
+                        })?;
+                    note_stale_ack(latch, status, &rows_tokens(&stale_rows));
+                }
+                Ok(Some(FrameKind::Token)) => {
+                    recv_token_body_client(down)
+                        .await
+                        .map_err(|e| (true, AckWait::LinkFailed(format!("recv_token: {e}"))))?;
+                    return Err((
+                        false,
+                        AckWait::NoAck("a reply without acknowledgement".to_string()),
+                    ));
+                }
+                Ok(Some(other)) => {
+                    return Err((
+                        true,
+                        AckWait::LinkFailed(format!("unexpected {other:?} reply")),
+                    ))
+                }
+                Ok(None) => {
+                    return Err((
+                        false,
+                        AckWait::Closed("downstream closed before the reply".to_string()),
+                    ))
+                }
+                Err(e) => return Err((true, AckWait::LinkFailed(format!("recv_kind: {e}")))),
+            }
+        }
+    })
+    .await;
+    match waited {
+        Ok(Ok((token, status))) => AckWait::Acked(token, status),
+        Ok(Err((out_of_step, wait))) => {
+            if out_of_step {
+                down.lock().await.close().await;
+            }
+            wait
+        }
+        Err(_) => AckWait::TimedOut(format!("no reply within {deadline:?}")),
+    }
+}
+
+/// Rank 0: await the reply to a masked step tagged `tag`, bounded by
+/// `deadline`, keeping the socket on timeout (see [`wait_token_ack`]).
+pub async fn recv_token_reply_masked(
+    down: &Mutex<ActivationClient>,
+    deadline: std::time::Duration,
+    tag: u32,
+    latch: &MaskLatch,
+) -> MaskedReply {
+    match wait_token_ack(down, deadline, tag, Some(latch)).await {
+        AckWait::Acked(token, MASK_ACK) if token >= 0 => MaskedReply::Token(token),
+        AckWait::Acked(token, MASK_ACK) if token == i64::from(MASK_MISS_TOKEN) => {
+            MaskedReply::MaskMiss
+        }
+        AckWait::Acked(_, MASK_ACK) => MaskedReply::Refused,
+        AckWait::Acked(_, MASK_UNCONFIRMED) => {
+            MaskedReply::Unconfirmed("a later stage did not acknowledge the mask".into())
+        }
+        AckWait::Acked(_, s) => {
+            MaskedReply::Unconfirmed(format!("unknown acknowledgement status 0x{s:08x}"))
+        }
+        AckWait::NoAck(reason) => MaskedReply::Unconfirmed(reason),
+        AckWait::TimedOut(reason) => MaskedReply::TimedOut(reason),
+        AckWait::LinkFailed(reason) | AckWait::Closed(reason) => MaskedReply::LinkFailed(reason),
+    }
+}
+
+/// A middle stage on a masked step: pass the downstream's acknowledged reply
+/// up as it came, or `TokenAck(-1, tag, MASK_UNCONFIRMED)` when the
+/// downstream did not acknowledge within `deadline` (socket kept, as on
+/// rank 0). The answer upstream is always a `TokenAck`, so a late one is
+/// recognised as stale there too. A mask-miss token goes up unchanged.
+/// Anything but a token clears `link`, this stage's send state for the link
+/// below.
+pub async fn relay_masked_token_reply(
+    up: &Mutex<ActivationServer>,
+    down: &Mutex<ActivationClient>,
+    deadline: std::time::Duration,
+    tag: u32,
+    late: &MaskLatch,
+    link: Option<&MaskSendLink>,
+) -> Result<(), String> {
+    let proven = late.below_masks();
+    let (token, status) = match wait_token_ack(down, deadline, tag, Some(late)).await {
+        AckWait::Acked(token, status) => {
+            if status == MASK_ACK {
+                late.note_below_masks();
+            }
+            (token, status)
+        }
+        // Stages below that acknowledged a mask on this connection and then
+        // stall (a hung device) are not an older build: a link failure,
+        // which rank 0 with evidence reads as its own timeout would read.
+        AckWait::TimedOut(reason) if proven => {
+            tracing::warn!(%reason, "the stages below acknowledged masks, then left a masked step unanswered");
+            (-1, MASK_LINK_DOWN)
+        }
+        // Silence below without that evidence, or a reply without the
+        // acknowledgement: rank 0 reads it as a reply without the
+        // acknowledgement, as on the stream path.
+        AckWait::NoAck(reason) | AckWait::TimedOut(reason) => {
+            tracing::warn!(%reason, "masked step not acknowledged downstream");
+            (-1, MASK_UNCONFIRMED)
+        }
+        // Rank 0 reads it as a link failure, as it would its own.
+        AckWait::LinkFailed(reason) | AckWait::Closed(reason) => {
+            tracing::warn!(%reason, "the link below failed a masked step");
+            late.forget_below();
+            (-1, MASK_LINK_DOWN)
+        }
+    };
+    if token < 0 || status != MASK_ACK {
+        if let Some(l) = link {
+            l.clear();
+        }
+    }
+    send_owed_late_ack(up, late)
+        .await
+        .map_err(|e| format!("relay late ack: {e}"))?;
+    send_token_ack_upstream(up, token, tag, status)
+        .await
+        .map_err(|e| format!("relay token ack: {e}"))
+}
+
+/// The masked-step budget of the stage at `rank` of `total`, given rank 0's
+/// budget `head` for that step: `head · (total − rank) / total`. Each stage
+/// waits less than the one upstream of it (by `head / total`), so a middle
+/// stage whose downstream never answers sends its unconfirmed reply before
+/// any stage above it gives up.
+pub fn mid_mask_budget(head: std::time::Duration, rank: u32, total: u32) -> std::time::Duration {
+    let total = total.max(1);
+    head * total.saturating_sub(rank) / total
+}
+
+/// A middle stage's unbounded wait for the `Token` owed to an unmasked frame
+/// it relayed, dropping any late acknowledged reply first.
+///
+/// A dropped acknowledged reply is noted in `late` (see
+/// [`send_owed_late_ack`]).
+pub async fn recv_token_relay(
+    down: &Mutex<ActivationClient>,
+    late: Option<&MaskLatch>,
+) -> Result<i64, String> {
+    loop {
+        match recv_kind_client_raw(down).await {
+            Ok(Some(FrameKind::Token)) => {
+                return recv_token_body_client(down)
+                    .await
+                    .map_err(|e| format!("recv_token: {e}"))
+            }
+            Ok(Some(FrameKind::TokenAck)) => {
+                let (stale_token, _, status) = recv_token_ack_body_client(down)
+                    .await
+                    .map_err(|e| format!("recv_token_ack: {e}"))?;
+                note_stale_ack(late, status, &[stale_token]);
+            }
+            Ok(Some(other)) => return Err(format!("mid rank expected Token, got {other:?}")),
+            Ok(None) => return Err("downstream closed before Token".into()),
+            Err(e) => return Err(format!("recv_kind: {e}")),
+        }
+    }
+}
+
+/// One reply to a stream frame: plain (`ack: None`) or acknowledged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamReply {
+    pub batch_id: u32,
+    pub tokens: Vec<(u32, i64)>,
+    pub ack: Option<u32>,
+}
+
+/// Await the reply to the stream frame `expect`, bounded by `deadline`
+/// (dropping the connection on timeout, as [`recv_stream_tokens_reply`]
+/// does: the frames of other groups share the reply order). Acknowledged
+/// replies for other frames are stale and dropped; a plain reply is returned
+/// whatever its batch id, for the caller's mismatch check.
+pub async fn recv_stream_reply(
+    down: &Mutex<ActivationClient>,
+    deadline: std::time::Duration,
+    expect: u32,
+    latch: Option<&MaskLatch>,
+) -> Result<StreamReply, String> {
+    match tokio::time::timeout(deadline, async {
+        loop {
+            match recv_kind_client_raw(down).await {
+                Ok(Some(FrameKind::StreamTokens)) => {
+                    let (batch_id, tokens) = recv_stream_tokens_body_client(down)
+                        .await
+                        .map_err(|e| format!("recv_stream_tokens: {e}"))?;
+                    return Ok(StreamReply {
+                        batch_id,
+                        tokens,
+                        ack: None,
+                    });
+                }
+                Ok(Some(FrameKind::StreamTokensAck)) => {
+                    let (batch_id, status, tokens) = recv_stream_tokens_ack_body_client(down)
+                        .await
+                        .map_err(|e| format!("recv_stream_tokens_ack: {e}"))?;
+                    if batch_id != expect {
+                        note_stale_ack(latch, status, &rows_tokens(&tokens));
+                        continue;
+                    }
+                    return Ok(StreamReply {
+                        batch_id,
+                        tokens,
+                        ack: Some(status),
+                    });
+                }
+                Ok(Some(FrameKind::TokenAck)) => {
+                    let (stale_token, _, status) = recv_token_ack_body_client(down)
+                        .await
+                        .map_err(|e| format!("recv_token_ack: {e}"))?;
+                    note_stale_ack(latch, status, &[stale_token]);
+                }
+                Ok(Some(other)) => {
+                    return Err(format!("expected StreamTokens reply, got {other:?}"))
+                }
+                Ok(None) => return Err("downstream closed before StreamTokens".into()),
+                Err(e) => return Err(format!("recv_kind: {e}")),
+            }
+        }
+    })
+    .await
+    {
+        Ok(res) => res,
+        Err(_) => {
+            down.lock().await.close().await;
+            Err(format!(
+                "stream reply timeout after {deadline:?}: downstream silent (dead peer?); \
+                 connection dropped"
+            ))
+        }
+    }
+}
+
+#[cfg(test)]
+mod mask_wire_tests {
+    use super::*;
+    use std::time::Duration;
+
+    async fn pair() -> (Arc<Mutex<ActivationServer>>, Arc<Mutex<ActivationClient>>) {
+        let mut server = ActivationServer::new("127.0.0.1", 0);
+        server.start().await.unwrap();
+        let port = server.port();
+        let server = Arc::new(Mutex::new(server));
+        let s = server.clone();
+        let accept = tokio::spawn(async move { s.lock().await.accept().await.unwrap() });
+        let mut client = ActivationClient::new("127.0.0.1", port);
+        client
+            .connect_with_timeout(Duration::from_secs(5))
+            .await
+            .unwrap();
+        accept.await.unwrap();
+        (server, Arc::new(Mutex::new(client)))
+    }
+
+    /// Every byte the client sent since the last call (reads until 200 ms
+    /// pass without one).
+    async fn raw_bytes(srv: &Mutex<ActivationServer>) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            let read = tokio::time::timeout(Duration::from_millis(200), async {
+                srv.lock().await.recv_raw(1).await
+            })
+            .await;
+            match read {
+                Ok(Ok(b)) => out.extend(b),
+                _ => return out,
+            }
+        }
+    }
+
+    fn cfg() -> SamplingConfig {
+        SamplingConfig {
+            temperature: 0.7,
+            top_p: 0.9,
+            top_k: 5,
+            seed: Some(11),
+            ..SamplingConfig::default()
+        }
+    }
+
+    fn rows_hidden(rows: usize, h: usize) -> Vec<f32> {
+        (0..rows * h).map(|i| i as f32 * 0.25 - 1.0).collect()
+    }
+
+    fn one_mask(rows: usize, tag: u32) -> MaskCols {
+        let mut c = MaskCols::new(rows, 2);
+        c.set(rows - 1, tag, &[0b1010, 1 << 31]);
+        c
+    }
+
+    #[test]
+    fn ack_kinds_are_new_codes() {
+        for (k, code) in [
+            (FrameKind::TokenAck, 0x53_4D_45_22u32),
+            (FrameKind::StreamTokensAck, 0x53_4D_45_65),
+        ] {
+            assert_eq!(k as u32, code);
+            assert_eq!(FrameKind::from_code(code), Some(k));
+        }
+        assert_eq!(token_ack_bytes(-1, 7, MASK_ACK).len(), 20);
+    }
+
+    #[tokio::test]
+    async fn unmasked_forward_bytes_are_the_original_encoders() {
+        let (srv, cli) = pair().await;
+        let h = rows_hidden(1, 3);
+        send_forward(&cli, 9, &cfg(), &h, [1, 1, 3], true)
+            .await
+            .unwrap();
+        let old = raw_bytes(&srv).await;
+        send_forward_step(
+            &cli,
+            FrameKind::Forward,
+            9,
+            &cfg(),
+            &h,
+            [1, 1, 3],
+            true,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(raw_bytes(&srv).await, old);
+        // Pinned layout: kind, past_seq_len, sampling, push byte, then the
+        // F32 tensor frame (len, dtype 0, shape, little-endian payload).
+        let mut want = Vec::new();
+        want.extend((FrameKind::Forward as u32).to_be_bytes());
+        want.extend(9u32.to_be_bytes());
+        let mut sb = [0u8; SAMPLING_WIRE_BYTES];
+        encode_sampling(&cfg(), &mut sb);
+        want.extend(sb);
+        want.push(1);
+        want.extend(12u32.to_be_bytes());
+        want.extend(0u32.to_be_bytes());
+        for d in [1u32, 1, 3] {
+            want.extend(d.to_be_bytes());
+        }
+        for v in &h {
+            want.extend(v.to_le_bytes());
+        }
+        assert_eq!(old, want);
+    }
+
+    #[tokio::test]
+    async fn unmasked_batch_and_stream_bytes_are_the_original_encoders() {
+        let (srv, cli) = pair().await;
+        let h = rows_hidden(3, 2);
+        let c = cfg();
+        send_forward_batch_prefill(&cli, 4, 3, &c, &h, [1, 3, 2])
+            .await
+            .unwrap();
+        let old = raw_bytes(&srv).await;
+        send_forward_batch_step(
+            FrameKind::ForwardBatchPrefill,
+            &cli,
+            4,
+            3,
+            &c,
+            &h,
+            [1, 3, 2],
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(raw_bytes(&srv).await, old, "ForwardBatchPrefill");
+
+        send_stream_open(&cli, 5, 1, &c, &h, 3, 2).await.unwrap();
+        let old = raw_bytes(&srv).await;
+        send_stream_open_step(&cli, 5, 1, &c, &h, 3, 2, None, None)
+            .await
+            .unwrap();
+        assert_eq!(raw_bytes(&srv).await, old, "StreamOpen");
+
+        send_stream_feed(&cli, 6, 1, STREAM_FEED_FINAL, &c, &h, 3, 2)
+            .await
+            .unwrap();
+        let old = raw_bytes(&srv).await;
+        send_stream_feed_step(&cli, 6, 1, STREAM_FEED_FINAL, &c, &h, 3, 2, None, None)
+            .await
+            .unwrap();
+        assert_eq!(raw_bytes(&srv).await, old, "StreamFeed");
+
+        let rows = [(0u32, 7u32), (2, 9), (1, 4)];
+        send_stream_decode(&cli, 8, &rows, &h, 2).await.unwrap();
+        let old = raw_bytes(&srv).await;
+        send_stream_decode_step(&cli, 8, &rows, &h, 2, None, None)
+            .await
+            .unwrap();
+        assert_eq!(raw_bytes(&srv).await, old, "StreamDecode");
+    }
+
+    #[tokio::test]
+    async fn masked_forward_round_trips_hidden_and_mask() {
+        let (srv, cli) = pair().await;
+        let h = rows_hidden(1, 4);
+        let cols = one_mask(1, 42);
+        send_forward_step(
+            &cli,
+            FrameKind::Forward,
+            3,
+            &cfg(),
+            &h,
+            [1, 1, 4],
+            true,
+            Some(&cols),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            recv_kind_server(&srv).await.unwrap(),
+            Some(FrameKind::Forward)
+        );
+        let (psl, sampling, push, step) = recv_forward_step_body_server(&srv).await.unwrap();
+        assert_eq!((psl, push, sampling.top_k), (3, true, 5));
+        assert!(step.is_masked());
+        let (hidden, shape, got) = step.split(4).unwrap();
+        assert_eq!(hidden, h);
+        assert_eq!(shape, [1, 1, 4]);
+        let got = got.unwrap();
+        assert_eq!(got, cols);
+        assert_eq!(got.tag(0), 42);
+        assert_eq!(got.words(0), Some(&[0b1010, 1 << 31][..]));
+
+        // The last stage applies it: the favoured token 0 is not allowed,
+        // so the pick is the best allowed one (3 over 1 and 63).
+        let mut logits = vec![0.0f32; 64];
+        logits[0] = 9.0;
+        logits[3] = 5.0;
+        logits[1] = 4.0;
+        logits[63] = 1.0;
+        let mut rng = 1;
+        let greedy = SamplingConfig::default();
+        let words = got.words(0).unwrap();
+        let t = crate::sampling::sample_with_words(&logits, &[], &greedy, &mut rng, words);
+        assert_eq!(t.unwrap(), 3);
+        // A row the mask leaves empty is an error, not an unmasked pick.
+        assert!(
+            crate::sampling::sample_with_words(&logits[..1], &[], &greedy, &mut rng, words)
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn masked_batch_and_stream_frames_round_trip() {
+        let (srv, cli) = pair().await;
+        let h = rows_hidden(3, 2);
+        let cols = one_mask(3, 5);
+        send_forward_batch_step(
+            FrameKind::ForwardBatchPrefill,
+            &cli,
+            0,
+            3,
+            &cfg(),
+            &h,
+            [1, 3, 2],
+            Some(&cols),
+        )
+        .await
+        .unwrap();
+        recv_kind_server(&srv).await.unwrap();
+        let (_, n, _, step) = recv_forward_batch_step_body_server(&srv).await.unwrap();
+        assert_eq!(n, 3);
+        let (hidden, shape, got) = step.split(2).unwrap();
+        assert_eq!(
+            (hidden, shape, got),
+            (h.clone(), [1, 3, 2], Some(cols.clone()))
+        );
+        let got = cols.clone();
+        assert_eq!((got.tag(0), got.tag(1), got.tag(2)), (0, 0, 5));
+        assert_eq!(got.words(0), None);
+
+        let mut dec = MaskCols::new(2, 2);
+        dec.set(0, 9, &[1, 2]);
+        let rows = [(1u32, 4u32), (0, 6)];
+        send_stream_decode_step(&cli, 3, &rows, &h[..4], 2, Some(&dec), None)
+            .await
+            .unwrap();
+        recv_kind_server(&srv).await.unwrap();
+        let (bid, got_rows, step) = recv_stream_decode_step_body_server(&srv).await.unwrap();
+        assert_eq!((bid, got_rows), (3, rows.to_vec()));
+        let (hidden, _, got) = step.split(2).unwrap();
+        assert_eq!(hidden, h[..4].to_vec());
+        let got = got.unwrap();
+        assert_eq!((got.tag(0), got.tag(1)), (9, 0));
+    }
+
+    /// A frame carries mask words only for its masked rows: a prompt
+    /// window whose last row is masked costs one column per row plus that
+    /// row's words, not the words on every row.
+    #[test]
+    fn a_masked_frame_carries_words_only_for_its_masked_rows() {
+        let (rows, h, words) = (256usize, 8usize, 100usize);
+        let hidden = rows_hidden(rows, h);
+        let mut cols = MaskCols::new(rows, words);
+        cols.set(rows - 1, 7, &vec![u32::MAX; words]);
+        let t = masked_tensor(&hidden, [1, rows as u32, h as u32], &cols).unwrap();
+        assert_eq!(t.dtype, DType::I32);
+        assert_eq!(t.shape, [1, rows as u32, h as u32 + 1]);
+        assert_eq!(t.data.len(), rows * (h + 1) * 4);
+        // Pinned layout: the hidden bits, `[W, n, row, tag, words…]`, zeros.
+        let le: Vec<u32> = t
+            .data
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let hb: Vec<u32> = hidden.iter().map(|v| v.to_bits()).collect();
+        assert_eq!(le[..rows * h], hb[..]);
+        let sec = &le[rows * h..];
+        assert_eq!(sec[..4], [words as u32, 1, rows as u32 - 1, 7]);
+        assert!(sec[4..4 + words].iter().all(|&w| w == u32::MAX));
+        assert!(sec[4 + words..].iter().all(|&w| w == 0));
+        let (got_h, shape, got) = StepTensor::Masked(t).split(h).unwrap();
+        assert_eq!((got_h, shape), (hidden, [1, rows as u32, h as u32]));
+        let got = got.unwrap();
+        assert_eq!(got, cols);
+        assert_eq!(got.tag(rows - 1), 7);
+        assert_eq!(got.words(rows - 1).map(<[u32]>::len), Some(words));
+        assert_eq!((got.tag(0), got.words(0)), (0, None));
+        assert!(got.any());
+
+        // Two of three stream rows masked: two rows of words.
+        let mut cols = MaskCols::new(3, 4);
+        cols.set(2, 9, &[1, 2, 3, 4]);
+        cols.set(0, 8, &[5, 6, 7, 8]);
+        let t = masked_tensor(&rows_hidden(3, 2), [1, 3, 2], &cols).unwrap();
+        let trailer: usize = 2 + 2 * (2 + 4);
+        assert_eq!(t.shape[2] as usize, 2 + trailer.div_ceil(3));
+        let (_, _, got) = StepTensor::Masked(t).split(2).unwrap();
+        let got = got.unwrap();
+        assert_eq!(got, cols);
+        assert_eq!((got.tag(0), got.tag(1), got.tag(2)), (8, 0, 9));
+        assert_eq!(got.words(0), Some(&[5, 6, 7, 8][..]));
+        assert_eq!(got.words(2), Some(&[1, 2, 3, 4][..]));
+    }
+
+    /// A masked tensor whose mask section names a row out of range or runs
+    /// past the tensor is refused, not read out of bounds.
+    #[test]
+    fn a_malformed_mask_section_is_refused_by_split() {
+        let tensor = |words: &[u32]| {
+            let mut data = Vec::new();
+            for v in [1.0f32, 2.0] {
+                data.extend(v.to_le_bytes());
+            }
+            for w in words {
+                data.extend(w.to_le_bytes());
+            }
+            let total = data.len() / 4;
+            assert_eq!(total % 2, 0);
+            StepTensor::Masked(Tensor::new(DType::I32, [1, 2, total as u32 / 2], data))
+        };
+        // h = 1, two rows: words per row 0, one masked row.
+        assert!(tensor(&[0, 1, 1, 5]).split(1).is_ok());
+        // Row 2 of 2.
+        assert!(tensor(&[0, 1, 2, 5]).split(1).is_err());
+        // Tag 0 on a listed row.
+        assert!(tensor(&[0, 1, 1, 0]).split(1).is_err());
+        // More rows listed than the section holds.
+        assert!(tensor(&[0, 3, 1, 5]).split(1).is_err());
+        // A word count past the tensor (u32::MAX itself is the repeat
+        // marker, read before any word count).
+        assert!(tensor(&[u32::MAX - 1, 1, 1, 5]).split(1).is_err());
+        let (_, _, marker) = tensor(&[u32::MAX, 1, 1, 5]).split(1).unwrap();
+        assert!(marker.unwrap().is_repeat());
+        // The same row twice.
+        assert!(tensor(&[0, 2, 1, 5, 1, 6, 0, 0]).split(1).is_err());
+    }
+
+    #[test]
+    fn a_masked_frame_narrower_than_the_hidden_is_refused_by_split() {
+        let t = masked_tensor(&[1.0, 2.0], [1, 1, 2], &MaskCols::new(1, 0)).unwrap();
+        assert!(StepTensor::Masked(t).split(4).is_err());
+        let cols = MaskCols::new(1, 0);
+        assert_eq!(cols.words(0), None);
+    }
+
+    /// An older stage's body decoders (the original functions, unchanged)
+    /// read the whole masked frame, fail on its dtype, and leave the stream
+    /// aligned: the next plain frame decodes.
+    #[tokio::test]
+    async fn old_decoders_consume_a_masked_frame_and_stay_aligned() {
+        let (srv, cli) = pair().await;
+        let c = cfg();
+        let h1 = rows_hidden(1, 4);
+        let h3 = rows_hidden(3, 4);
+        let next_plain_forward = |s: Arc<Mutex<ActivationServer>>| async move {
+            assert_eq!(
+                recv_kind_server(&s).await.unwrap(),
+                Some(FrameKind::Forward)
+            );
+            let (psl, _, _, h, shape) = recv_forward_body_server(&s).await.unwrap();
+            assert_eq!((psl, shape), (77, [1, 1, 4]));
+            h
+        };
+
+        // Forward.
+        send_forward_step(
+            &cli,
+            FrameKind::Forward,
+            1,
+            &c,
+            &h1,
+            [1, 1, 4],
+            true,
+            Some(&one_mask(1, 1)),
+            None,
+        )
+        .await
+        .unwrap();
+        send_forward(&cli, 77, &c, &h1, [1, 1, 4], true)
+            .await
+            .unwrap();
+        recv_kind_server(&srv).await.unwrap();
+        let e = recv_forward_body_server(&srv).await.unwrap_err();
+        assert!(e.to_string().contains("expected F32 hidden tensor"), "{e}");
+        assert_eq!(next_plain_forward(srv.clone()).await, h1);
+
+        // ForwardBatchPrefill.
+        send_forward_batch_step(
+            FrameKind::ForwardBatchPrefill,
+            &cli,
+            0,
+            3,
+            &c,
+            &h3,
+            [1, 3, 4],
+            Some(&one_mask(3, 2)),
+        )
+        .await
+        .unwrap();
+        send_forward(&cli, 77, &c, &h1, [1, 1, 4], true)
+            .await
+            .unwrap();
+        recv_kind_server(&srv).await.unwrap();
+        assert!(recv_forward_batch_body_server(&srv).await.is_err());
+        assert_eq!(next_plain_forward(srv.clone()).await, h1);
+
+        // StreamOpen.
+        send_stream_open_step(&cli, 1, 0, &c, &h3, 3, 4, Some(&one_mask(3, 3)), None)
+            .await
+            .unwrap();
+        send_forward(&cli, 77, &c, &h1, [1, 1, 4], true)
+            .await
+            .unwrap();
+        recv_kind_server(&srv).await.unwrap();
+        assert!(recv_stream_open_body_server(&srv).await.is_err());
+        assert_eq!(next_plain_forward(srv.clone()).await, h1);
+
+        // StreamFeed.
+        send_stream_feed_step(
+            &cli,
+            2,
+            0,
+            STREAM_FEED_FINAL,
+            &c,
+            &h3,
+            3,
+            4,
+            Some(&one_mask(3, 4)),
+            None,
+        )
+        .await
+        .unwrap();
+        send_forward(&cli, 77, &c, &h1, [1, 1, 4], true)
+            .await
+            .unwrap();
+        recv_kind_server(&srv).await.unwrap();
+        assert!(recv_stream_feed_body_server(&srv).await.is_err());
+        assert_eq!(next_plain_forward(srv.clone()).await, h1);
+
+        // StreamDecode.
+        send_stream_decode_step(&cli, 3, &[(0, 5)], &h1, 4, Some(&one_mask(1, 5)), None)
+            .await
+            .unwrap();
+        send_forward(&cli, 77, &c, &h1, [1, 1, 4], true)
+            .await
+            .unwrap();
+        recv_kind_server(&srv).await.unwrap();
+        assert!(recv_stream_decode_body_server(&srv).await.is_err());
+        assert_eq!(next_plain_forward(srv.clone()).await, h1);
+    }
+
+    const SHORT: Duration = Duration::from_millis(300);
+
+    #[tokio::test]
+    async fn masked_wait_takes_only_an_acknowledged_reply() {
+        let (srv, cli) = pair().await;
+        let latch = MaskLatch::default();
+        // Acknowledged token.
+        send_token_ack_upstream(&srv, 5, 3, MASK_ACK).await.unwrap();
+        assert_eq!(
+            recv_token_reply_masked(&cli, SHORT, 3, &latch).await,
+            MaskedReply::Token(5)
+        );
+        // Acknowledged NACK: the stages mask, this step failed.
+        send_token_ack_upstream(&srv, -1, 4, MASK_ACK)
+            .await
+            .unwrap();
+        assert_eq!(
+            recv_token_reply_masked(&cli, SHORT, 4, &latch).await,
+            MaskedReply::Refused
+        );
+        // A plain reply (no acknowledgement) is not accepted.
+        send_token_upstream(&srv, 6).await.unwrap();
+        assert!(matches!(
+            recv_token_reply_masked(&cli, SHORT, 5, &latch).await,
+            MaskedReply::Unconfirmed(r) if r.contains("without acknowledgement")
+        ));
+        // A plain NACK neither.
+        send_token_upstream(&srv, -1).await.unwrap();
+        assert!(matches!(
+            recv_token_reply_masked(&cli, SHORT, 6, &latch).await,
+            MaskedReply::Unconfirmed(_)
+        ));
+        // A middle stage whose downstream did not acknowledge.
+        send_token_ack_upstream(&srv, -1, 7, MASK_UNCONFIRMED)
+            .await
+            .unwrap();
+        assert!(matches!(
+            recv_token_reply_masked(&cli, SHORT, 7, &latch).await,
+            MaskedReply::Unconfirmed(_)
+        ));
+        // A stale acknowledged reply is dropped, and clears the latch.
+        latch.set();
+        send_token_ack_upstream(&srv, 1, 99, MASK_ACK)
+            .await
+            .unwrap();
+        send_token_ack_upstream(&srv, 2, 8, MASK_ACK).await.unwrap();
+        assert_eq!(
+            recv_token_reply_masked(&cli, SHORT, 8, &latch).await,
+            MaskedReply::Token(2)
+        );
+        assert!(!latch.is_set());
+    }
+
+    /// A link-down answer counts for the step it answers (its tag) or for
+    /// no step in particular (tag 0, sent before a close); one tagged for an
+    /// earlier step is stale and dropped like any stale reply.
+    #[tokio::test]
+    async fn only_a_current_or_untagged_link_down_answer_fails_the_step() {
+        let (srv, cli) = pair().await;
+        let latch = MaskLatch::default();
+        send_token_ack_upstream(&srv, -1, 9, MASK_LINK_DOWN)
+            .await
+            .unwrap();
+        send_token_ack_upstream(&srv, 5, 10, MASK_ACK)
+            .await
+            .unwrap();
+        assert_eq!(
+            recv_token_reply_masked(&cli, SHORT, 10, &latch).await,
+            MaskedReply::Token(5)
+        );
+        send_token_ack_upstream(&srv, -1, 11, MASK_LINK_DOWN)
+            .await
+            .unwrap();
+        let r = recv_token_reply_masked(&cli, SHORT, 11, &latch).await;
+        assert!(matches!(r, MaskedReply::LinkFailed(_)), "{r:?}");
+        send_token_ack_upstream(&srv, -1, LATE_ACK_TAG, MASK_LINK_DOWN)
+            .await
+            .unwrap();
+        let r = recv_token_reply_masked(&cli, SHORT, 12, &latch).await;
+        assert!(matches!(r, MaskedReply::LinkFailed(_)), "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn masked_timeout_keeps_the_socket_and_the_late_ack_is_dropped() {
+        let (srv, cli) = pair().await;
+        let latch = MaskLatch::default();
+        let r = recv_token_reply_masked(&cli, SHORT, 11, &latch).await;
+        assert!(
+            matches!(r, MaskedReply::TimedOut(ref m) if m.starts_with("no reply within")),
+            "{r:?}"
+        );
+        latch.set();
+        // The slow stage's reply lands late, then the next (plain) request's.
+        send_token_ack_upstream(&srv, 3, 11, MASK_ACK)
+            .await
+            .unwrap();
+        send_forward(&cli, 0, &cfg(), &[0.0; 4], [1, 1, 4], true)
+            .await
+            .expect("socket still open after the masked timeout");
+        send_token_upstream(&srv, 21).await.unwrap();
+        assert_eq!(
+            recv_token_reply_with(&cli, SHORT, Some(&latch)).await,
+            Ok(21)
+        );
+        assert!(
+            !latch.is_set(),
+            "an acknowledged late reply clears the latch"
+        );
+        // The server side still reads the plain request in order.
+        assert_eq!(
+            recv_kind_server(&srv).await.unwrap(),
+            Some(FrameKind::Forward)
+        );
+    }
+
+    #[tokio::test]
+    async fn unmasked_waits_drop_late_acks() {
+        let (srv, cli) = pair().await;
+        send_stream_tokens_ack_upstream(&srv, 4, MASK_ACK, &[(0, 1)])
+            .await
+            .unwrap();
+        send_token_ack_upstream(&srv, 3, 1, MASK_UNCONFIRMED)
+            .await
+            .unwrap();
+        send_token_upstream(&srv, 8).await.unwrap();
+        assert_eq!(recv_token_reply(&cli, SHORT).await, Ok(8));
+        send_token_ack_upstream(&srv, 3, 1, MASK_ACK).await.unwrap();
+        send_token_upstream(&srv, 9).await.unwrap();
+        assert_eq!(recv_token_relay(&cli, None).await, Ok(9));
+        // Stream waits: a stale ack is dropped, the expected one returned.
+        send_stream_tokens_ack_upstream(&srv, 1, MASK_ACK, &[(0, 1)])
+            .await
+            .unwrap();
+        send_stream_tokens_ack_upstream(&srv, 2, MASK_ACK, &[(0, 5), (1, 6)])
+            .await
+            .unwrap();
+        send_stream_tokens_upstream(&srv, 3, &[(1, 7)])
+            .await
+            .unwrap();
+        let r = recv_stream_reply(&cli, SHORT, 2, None).await.unwrap();
+        assert_eq!(
+            r,
+            StreamReply {
+                batch_id: 2,
+                tokens: vec![(0, 5), (1, 6)],
+                ack: Some(MASK_ACK)
+            }
+        );
+        let r = recv_stream_reply(&cli, SHORT, 3, None).await.unwrap();
+        assert_eq!((r.batch_id, r.ack), (3, None));
+    }
+
+    #[tokio::test]
+    async fn a_middle_stage_passes_up_an_ack_only_when_downstream_acked() {
+        // head --cli_up/srv_up-- mid --cli_dn/srv_dn-- tail
+        let (srv_up, cli_up) = pair().await;
+        let (srv_dn, cli_dn) = pair().await;
+        // Downstream acknowledged: relayed as it came.
+        send_token_ack_upstream(&srv_dn, 12, 5, MASK_ACK)
+            .await
+            .unwrap();
+        relay_masked_token_reply(&srv_up, &cli_dn, SHORT, 5, &MaskLatch::default(), None)
+            .await
+            .unwrap();
+        recv_kind_client_raw(&cli_up).await.unwrap();
+        assert_eq!(
+            recv_token_ack_body_client(&cli_up).await.unwrap(),
+            (12, 5, MASK_ACK)
+        );
+        // Downstream silent (an older tail): unconfirmed, socket kept.
+        relay_masked_token_reply(&srv_up, &cli_dn, SHORT, 6, &MaskLatch::default(), None)
+            .await
+            .unwrap();
+        recv_kind_client_raw(&cli_up).await.unwrap();
+        assert_eq!(
+            recv_token_ack_body_client(&cli_up).await.unwrap(),
+            (-1, 6, MASK_UNCONFIRMED)
+        );
+        // Downstream replied plain: unconfirmed.
+        send_token_upstream(&srv_dn, 4).await.unwrap();
+        relay_masked_token_reply(&srv_up, &cli_dn, SHORT, 7, &MaskLatch::default(), None)
+            .await
+            .unwrap();
+        recv_kind_client_raw(&cli_up).await.unwrap();
+        assert_eq!(
+            recv_token_ack_body_client(&cli_up).await.unwrap(),
+            (-1, 7, MASK_UNCONFIRMED)
+        );
+        // The link below closed: a link failure, which rank 0 reads as
+        // its own (no latch on a link with evidence).
+        srv_dn.lock().await.disconnect().await;
+        relay_masked_token_reply(&srv_up, &cli_dn, SHORT, 8, &MaskLatch::default(), None)
+            .await
+            .unwrap();
+        recv_kind_client_raw(&cli_up).await.unwrap();
+        assert_eq!(
+            recv_token_ack_body_client(&cli_up).await.unwrap(),
+            (-1, 8, MASK_LINK_DOWN)
+        );
+    }
+
+    /// A middle's evidence that the stages below mask lasts one connection
+    /// below. Without it, silence on a masked step answers unconfirmed (an
+    /// older stage); after an acknowledged step, silence answers link-down
+    /// (a stall); a closed link answers link-down and forgets the evidence,
+    /// so on the next connection silence answers unconfirmed again.
+    #[tokio::test]
+    async fn a_middles_evidence_below_lasts_one_connection() {
+        let (srv_up, cli_up) = pair().await;
+        let (srv_dn, cli_dn) = pair().await;
+        let mid = MaskLatch::default();
+        let relayed = |tag: u32| {
+            let (srv_up, cli_up, cli_dn, mid) = (&srv_up, &cli_up, &cli_dn, &mid);
+            async move {
+                relay_masked_token_reply(srv_up, cli_dn, SHORT, tag, mid, None)
+                    .await
+                    .unwrap();
+                recv_kind_client_raw(cli_up).await.unwrap();
+                recv_token_ack_body_client(cli_up).await.unwrap()
+            }
+        };
+        assert_eq!(relayed(1).await, (-1, 1, MASK_UNCONFIRMED));
+        send_token_ack_upstream(&srv_dn, 5, 2, MASK_ACK)
+            .await
+            .unwrap();
+        assert_eq!(relayed(2).await, (5, 2, MASK_ACK));
+        assert!(mid.below_masks());
+        assert_eq!(relayed(3).await, (-1, 3, MASK_LINK_DOWN));
+        assert!(mid.below_masks(), "a stall keeps the connection");
+        srv_dn.lock().await.disconnect().await;
+        assert_eq!(relayed(4).await, (-1, 4, MASK_LINK_DOWN));
+        assert!(!mid.below_masks());
+        // A new connection below: nothing acknowledged on it yet.
+        let s = srv_dn.clone();
+        let accept = tokio::spawn(async move { s.lock().await.accept().await.unwrap() });
+        cli_dn.lock().await.close().await;
+        cli_dn.lock().await.try_connect().await.unwrap();
+        accept.await.unwrap();
+        assert_eq!(relayed(5).await, (-1, 5, MASK_UNCONFIRMED));
+    }
+
+    /// A masked step's reply that lands late must not shift any later
+    /// read: a control exchange in between (KV restore and capture acks)
+    /// still reads its own reply, and the next plain step its own token.
+    #[tokio::test]
+    async fn a_late_ack_before_a_control_exchange_does_not_shift_later_reads() {
+        let (srv, cli) = pair().await;
+        send_token_ack_upstream(&srv, 3, 1, MASK_ACK).await.unwrap();
+        send_restore_ack_upstream(&srv, 9, 1).await.unwrap();
+        assert_eq!(recv_restore_verdict(&cli, None).await, Ok(true));
+        send_stream_tokens_ack_upstream(&srv, 2, MASK_ACK, &[(0, 4)])
+            .await
+            .unwrap();
+        send_token_ack_upstream(&srv, 5, 2, MASK_UNCONFIRMED)
+            .await
+            .unwrap();
+        send_capture_ack_upstream(&srv, 77).await.unwrap();
+        assert_eq!(
+            recv_kind_client(&cli).await.unwrap(),
+            Some(FrameKind::CaptureAck)
+        );
+        assert_eq!(recv_capture_ack_body_client(&cli).await.unwrap(), 77);
+        send_token_ack_upstream(&srv, 6, 3, MASK_ACK).await.unwrap();
+        send_token_batch_upstream(&srv, &[10, 11]).await.unwrap();
+        assert_eq!(
+            recv_kind_client(&cli).await.unwrap(),
+            Some(FrameKind::TokenBatch)
+        );
+        assert_eq!(
+            recv_token_batch_body_client(&cli).await.unwrap(),
+            vec![10, 11]
+        );
+        send_token_upstream(&srv, 42).await.unwrap();
+        assert_eq!(recv_token_reply(&cli, SHORT).await, Ok(42));
+    }
+
+    /// A late acknowledged reply read in front of a control exchange (a KV
+    /// restore verdict, a capture ack) is noted like one read by a token
+    /// wait: rank 0's latch clears, and a middle owes it upstream.
+    #[tokio::test]
+    async fn a_late_ack_before_a_control_reply_clears_the_latch_and_is_owed() {
+        let (srv, cli) = pair().await;
+        let latch = MaskLatch::default();
+        latch.set();
+        send_token_ack_upstream(&srv, 3, 1, MASK_ACK).await.unwrap();
+        send_restore_ack_upstream(&srv, 9, 1).await.unwrap();
+        assert_eq!(recv_restore_verdict(&cli, Some(&latch)).await, Ok(true));
+        assert!(!latch.is_set(), "rank 0: latch cleared");
+        assert!(latch.take_owed(), "a middle: owed upstream");
+
+        latch.set();
+        send_stream_tokens_ack_upstream(&srv, 2, MASK_ACK, &[(0, 4)])
+            .await
+            .unwrap();
+        send_capture_ack_upstream(&srv, 77).await.unwrap();
+        assert_eq!(
+            recv_kind_client_noting(&cli, Some(&latch)).await.unwrap(),
+            Some(FrameKind::CaptureAck)
+        );
+        assert_eq!(recv_capture_ack_body_client(&cli).await.unwrap(), 77);
+        assert!(!latch.is_set());
+        assert!(latch.take_owed());
+
+        // An unconfirmed late reply proves nothing.
+        latch.set();
+        send_token_ack_upstream(&srv, -1, 4, MASK_UNCONFIRMED)
+            .await
+            .unwrap();
+        send_restore_ack_upstream(&srv, 9, 0).await.unwrap();
+        assert_eq!(recv_restore_verdict(&cli, Some(&latch)).await, Ok(false));
+        assert!(latch.is_set());
+        assert!(!latch.take_owed());
+    }
+
+    /// A middle that drops a slow tail's late acknowledged reply passes it on
+    /// with its next reply, so rank 0's latch clears.
+    #[tokio::test]
+    async fn a_middle_passes_a_dropped_late_ack_up_with_its_next_reply() {
+        let (srv_up, cli_up) = pair().await;
+        let (srv_dn, cli_dn) = pair().await;
+        let late = MaskLatch::default();
+        send_token_ack_upstream(&srv_dn, 3, 9, MASK_ACK)
+            .await
+            .unwrap();
+        send_token_upstream(&srv_dn, 5).await.unwrap();
+        assert_eq!(recv_token_relay(&cli_dn, Some(&late)).await, Ok(5));
+        send_owed_late_ack(&srv_up, &late).await.unwrap();
+        send_token_upstream(&srv_up, 5).await.unwrap();
+        let head = MaskLatch::default();
+        head.set();
+        assert_eq!(
+            recv_token_reply_with(&cli_up, SHORT, Some(&head)).await,
+            Ok(5)
+        );
+        assert!(!head.is_set(), "the late ack cleared rank 0's latch");
+        // Owed once only.
+        assert!(!late.take_owed());
+        // The masked relay carries it too.
+        send_token_ack_upstream(&srv_dn, 1, 2, MASK_ACK)
+            .await
+            .unwrap();
+        send_token_ack_upstream(&srv_dn, 7, 4, MASK_ACK)
+            .await
+            .unwrap();
+        relay_masked_token_reply(&srv_up, &cli_dn, SHORT, 4, &late, None)
+            .await
+            .unwrap();
+        head.set();
+        assert_eq!(
+            recv_token_reply_masked(&cli_up, SHORT, 4, &head).await,
+            MaskedReply::Token(7)
+        );
+        assert!(!head.is_set());
+    }
+
+    #[tokio::test]
+    async fn the_probe_is_acknowledged_without_a_mask_word() {
+        let (srv, cli) = pair().await;
+        let latch = MaskLatch::default();
+        let tail = tokio::spawn(async move {
+            recv_kind_server(&srv).await.unwrap();
+            let (_, _, _, step) = recv_forward_step_body_server(&srv).await.unwrap();
+            let (_, _, cols) = step.split(4).unwrap();
+            let cols = cols.unwrap();
+            assert!(is_mask_probe(&cols));
+            send_token_ack_upstream(&srv, -1, cols.tag(0), MASK_ACK)
+                .await
+                .unwrap();
+            srv
+        });
+        assert_eq!(probe_mask_support(&cli, 4, SHORT, 3, &latch).await, Ok(()));
+        let srv = tail.await.unwrap();
+        // Unanswered (an older stage): an error, socket kept.
+        assert!(probe_mask_support(&cli, 4, SHORT, 4, &latch).await.is_err());
+        send_token_upstream(&srv, 8).await.unwrap();
+        assert_eq!(recv_token_reply(&cli, SHORT).await, Ok(8));
+        let mut real = MaskCols::new(1, 1);
+        real.set(0, 1, &[1]);
+        assert!(!is_mask_probe(&real));
+    }
+
+    #[test]
+    fn each_stage_waits_less_than_the_one_upstream() {
+        for head in [Duration::from_secs(60), Duration::from_secs(600)] {
+            for total in 2..=12u32 {
+                let mut upstream = head;
+                for rank in 1..total {
+                    let b = mid_mask_budget(head, rank, total);
+                    assert!(b + head / total <= upstream, "{head:?} {rank}/{total}");
+                    assert!(b > Duration::ZERO);
+                    upstream = b;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn latch_refuses_until_the_reprobe_interval_passes() {
+        let latch = MaskLatch::default();
+        let t0 = std::time::Instant::now();
+        assert!(!latch.refuses_at(t0));
+        latch.set_at(t0);
+        assert!(latch.refuses_at(t0 + Duration::from_secs(599)));
+        assert!(!latch.refuses_at(t0 + MASK_REPROBE));
+        latch.clear();
+        assert!(!latch.refuses_at(t0));
+    }
+
+    #[test]
+    fn largest_masked_frames_fit_the_tensor_cap() {
+        // 256 rows (the frame row cap) of a 7168-wide hidden, every row
+        // masked with a 262144-token vocab mask.
+        let rows = MAX_BATCH_COUNT as usize;
+        let section = 2 + rows * (2 + 262_144 / 32);
+        let bytes = rows * (7168 + section.div_ceil(rows)) * 4;
+        assert!(bytes <= cascadia_transport::MAX_TENSOR_BYTES, "{bytes}");
+    }
+}
+
+#[cfg(test)]
+mod repeat_mask_tests {
+    use super::*;
+    use cascadia_grammar::{MASK_MISS_TOKEN, REPEAT};
+    use std::time::Duration;
+
+    const SHORT: Duration = Duration::from_secs(5);
+    const A: [u32; 3] = [0b1010, 1 << 31, 7];
+    const B: [u32; 3] = [0b0110, 1, 7];
+
+    async fn pair() -> (Arc<Mutex<ActivationServer>>, Arc<Mutex<ActivationClient>>) {
+        let mut server = ActivationServer::new("127.0.0.1", 0);
+        server.start().await.unwrap();
+        let port = server.port();
+        let server = Arc::new(Mutex::new(server));
+        let s = server.clone();
+        let accept = tokio::spawn(async move { s.lock().await.accept().await.unwrap() });
+        let mut client = ActivationClient::new("127.0.0.1", port);
+        client.connect_with_timeout(SHORT).await.unwrap();
+        accept.await.unwrap();
+        (server, Arc::new(Mutex::new(client)))
+    }
+
+    fn hidden(rows: usize) -> Vec<f32> {
+        (0..rows * 4).map(|i| i as f32 * 0.5).collect()
+    }
+
+    /// `rows` rows, the last masked with `words` under `tag`.
+    fn last_row(rows: usize, tag: u32, words: &[u32]) -> MaskCols {
+        let mut c = MaskCols::new(rows, words.len());
+        c.set(rows - 1, tag, words);
+        c
+    }
+
+    async fn send_one(cli: &Mutex<ActivationClient>, cols: &MaskCols, link: &MaskSendLink) {
+        send_forward_step(
+            cli,
+            FrameKind::Forward,
+            3,
+            &SamplingConfig::default(),
+            &hidden(1),
+            [1, 1, 4],
+            true,
+            Some(cols),
+            Some(link),
+        )
+        .await
+        .unwrap();
+    }
+
+    /// The step tensor of the next `Forward` and its mask columns.
+    async fn recv_one(srv: &Mutex<ActivationServer>) -> (Tensor, MaskCols) {
+        assert_eq!(
+            recv_kind_server(srv).await.unwrap(),
+            Some(FrameKind::Forward)
+        );
+        let (_, _, _, step) = recv_forward_step_body_server(srv).await.unwrap();
+        let StepTensor::Masked(t) = step else {
+            panic!("expected a masked frame")
+        };
+        let (_, _, cols) = StepTensor::Masked(t.clone()).split(4).unwrap();
+        (t, cols.unwrap())
+    }
+
+    /// The marker's exact tensor for one row of the sample hidden under
+    /// `tag`: the hidden's bits, then `[REPEAT, 1, row 0, tag]`.
+    fn marker_tensor(tag: u32) -> Tensor {
+        let mut data = Vec::new();
+        for v in hidden(1) {
+            data.extend_from_slice(&v.to_le_bytes());
+        }
+        for w in [REPEAT, 1, 0, tag] {
+            data.extend_from_slice(&w.to_le_bytes());
+        }
+        Tensor::new(DType::I32, [1, 1, 8], data)
+    }
+
+    /// A repeated single-row mask goes as the marker section `[REPEAT, 1,
+    /// row, tag]` with no words, whatever the vocab; the receiver resolves it
+    /// to the mask it last decoded, under the frame's own tag.
+    #[tokio::test]
+    async fn a_repeated_single_row_mask_goes_as_a_marker() {
+        let (srv, cli) = pair().await;
+        let send = MaskSendLink::default();
+        let recv = MaskRecvLink::default();
+        let wide: Vec<u32> = (0..4096u32).map(|i| i | 1).collect();
+        for (i, words) in [&wide, &wide, &wide].into_iter().enumerate() {
+            let tag = 10 + i as u32;
+            send_one(&cli, &last_row(1, tag, words), &send).await;
+            let (t, cols) = recv_one(&srv).await;
+            if i == 0 {
+                assert!(!cols.is_repeat());
+                assert!(t.data.len() > words.len() * 4);
+            } else {
+                assert!(cols.is_repeat());
+                assert_eq!(t, marker_tensor(tag), "exact marker bytes");
+                assert_eq!(t.data.len(), 32, "no mask words");
+            }
+            let got = recv.resolve(cols);
+            assert!(!got.is_repeat());
+            assert_eq!(got.words(0), Some(words.as_slice()));
+            assert_eq!(got.tag(0), tag);
+        }
+    }
+
+    /// The first frame and every changed mask go full; a frame on a new
+    /// connection generation goes full too.
+    #[tokio::test]
+    async fn changed_masks_and_a_new_connection_go_full() {
+        let (srv, cli) = pair().await;
+        let generation = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let send = MaskSendLink::on_link(generation.clone());
+        let steps: [(&[u32], bool, bool); 5] = [
+            (&A, false, false),
+            (&A, true, false),
+            (&B, false, false),
+            (&B, true, false),
+            (&B, false, true),
+        ];
+        for (i, (words, repeat, redial)) in steps.into_iter().enumerate() {
+            if redial {
+                generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            send_one(&cli, &last_row(1, 1 + i as u32, words), &send).await;
+            let (_, cols) = recv_one(&srv).await;
+            assert_eq!(cols.is_repeat(), repeat, "step {i}");
+        }
+    }
+
+    /// The probe (one masked row, no words) is never the marker and never
+    /// touches either cache; the marker is never read as the probe.
+    #[tokio::test]
+    async fn the_marker_is_not_the_probe_and_the_probe_skips_the_caches() {
+        let (srv, cli) = pair().await;
+        let send = MaskSendLink::default();
+        let recv = MaskRecvLink::default();
+        let mut probe = MaskCols::new(1, 0);
+        probe.set(0, 5, &[]);
+        assert!(is_mask_probe(&probe));
+        send_one(&cli, &probe, &send).await;
+        send_one(&cli, &probe, &send).await;
+        assert!(send.is_empty());
+        for _ in 0..2 {
+            let (_, cols) = recv_one(&srv).await;
+            assert!(is_mask_probe(&cols), "the probe goes as it always did");
+            let cols = recv.resolve(cols);
+            assert!(is_mask_probe(&cols));
+        }
+        // The receiver committed nothing: a marker now misses.
+        let marker = last_row(1, 6, &A).to_repeat();
+        assert!(!is_mask_probe(&marker), "the marker is not the probe");
+        assert!(recv.resolve(marker).is_repeat());
+    }
+
+    /// Frames with more than one masked row, and batched frames, always go
+    /// full and leave both caches alone.
+    #[tokio::test]
+    async fn multi_row_and_batch_frames_never_carry_the_marker() {
+        let (srv, cli) = pair().await;
+        let send = MaskSendLink::default();
+        let recv = MaskRecvLink::default();
+        let mut two = MaskCols::new(2, A.len());
+        two.set(0, 1, &A);
+        two.set(1, 2, &A);
+        for _ in 0..2 {
+            send_stream_decode_step(
+                &cli,
+                9,
+                &[(0, 1), (1, 1)],
+                &hidden(2),
+                4,
+                Some(&two),
+                Some(&send),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                recv_kind_server(&srv).await.unwrap(),
+                Some(FrameKind::StreamDecode)
+            );
+            let (_, _, step) = recv_stream_decode_step_body_server(&srv).await.unwrap();
+            let (_, _, cols) = step.split(4).unwrap();
+            let cols = cols.unwrap();
+            assert!(!cols.is_repeat());
+            assert_eq!(recv.resolve(cols), two);
+        }
+        assert!(send.is_empty());
+        // A batched frame has no send link at all: always full.
+        let one = last_row(2, 3, &A);
+        for _ in 0..2 {
+            send_forward_batch_step(
+                FrameKind::ForwardBatchPrefill,
+                &cli,
+                0,
+                2,
+                &SamplingConfig::default(),
+                &hidden(2),
+                [1, 2, 4],
+                Some(&one),
+            )
+            .await
+            .unwrap();
+            recv_kind_server(&srv).await.unwrap();
+            let (_, _, _, step) = recv_forward_batch_step_body_server(&srv).await.unwrap();
+            let (_, _, cols) = step.split(4).unwrap();
+            assert!(!cols.unwrap().is_repeat());
+        }
+        // Nothing was committed: a marker misses.
+        assert!(recv.resolve(last_row(1, 4, &A).to_repeat()).is_repeat());
+    }
+
+    /// A malformed marker section is a decode error: more than one entry, a
+    /// row out of range, tag 0.
+    #[test]
+    fn malformed_marker_sections_are_refused() {
+        for sec in [
+            vec![REPEAT, 2, 0, 1, 1, 2],
+            vec![REPEAT, 1, 3, 1],
+            vec![REPEAT, 1, 0, 0],
+            vec![REPEAT, 1],
+        ] {
+            assert!(MaskCols::from_section(2, &sec).is_err(), "{sec:?}");
+        }
+        let ok = MaskCols::from_section(2, &[REPEAT, 1, 1, 9, 0, 0]).unwrap();
+        assert!(ok.is_repeat());
+        assert_eq!((ok.tag(1), ok.words(1)), (9, None));
+    }
+
+    /// A write error clears the send link: the next frame on a link goes
+    /// full.
+    #[tokio::test]
+    async fn a_write_error_clears_the_send_link() {
+        let (srv, cli) = pair().await;
+        let send = MaskSendLink::default();
+        send_one(&cli, &last_row(1, 1, &A), &send).await;
+        assert!(!send.is_empty());
+        drop(srv);
+        cli.lock().await.close().await;
+        let res = send_forward_step(
+            &cli,
+            FrameKind::Forward,
+            3,
+            &SamplingConfig::default(),
+            &hidden(1),
+            [1, 1, 4],
+            true,
+            Some(&last_row(1, 2, &A)),
+            Some(&send),
+        )
+        .await;
+        assert!(res.is_err());
+        assert!(send.is_empty());
+    }
+
+    /// The mask-miss reply: rank 0 reads it as its own outcome (not a
+    /// refusal, no latch); a middle passes it up unchanged and forgets its
+    /// downstream mask; a late one is dropped by tag like any stale reply.
+    #[tokio::test]
+    async fn a_mask_miss_reply_is_relayed_unchanged_and_never_latches() {
+        let (srv_up, cli_up) = pair().await;
+        let (srv_dn, cli_dn) = pair().await;
+        let latch = MaskLatch::default();
+        let mid_send = MaskSendLink::default();
+        mid_send.record_for_tests(&A);
+        send_token_ack_upstream(&srv_dn, MASK_MISS_TOKEN.into(), 4, MASK_ACK)
+            .await
+            .unwrap();
+        relay_masked_token_reply(
+            &srv_up,
+            &cli_dn,
+            SHORT,
+            4,
+            &MaskLatch::default(),
+            Some(&mid_send),
+        )
+        .await
+        .unwrap();
+        assert!(
+            mid_send.is_empty(),
+            "the middle forgets its downstream mask"
+        );
+        assert_eq!(
+            recv_token_reply_masked(&cli_up, SHORT, 4, &latch).await,
+            MaskedReply::MaskMiss
+        );
+        assert!(!latch.is_set());
+
+        // A late mask-miss reply for an older tag is dropped.
+        send_token_ack_upstream(&srv_up, MASK_MISS_TOKEN.into(), 4, MASK_ACK)
+            .await
+            .unwrap();
+        send_token_ack_upstream(&srv_up, 9, 5, MASK_ACK)
+            .await
+            .unwrap();
+        assert_eq!(
+            recv_token_reply_masked(&cli_up, SHORT, 5, &latch).await,
+            MaskedReply::Token(9)
+        );
+    }
+
+    /// Head → middle → tail at the wire level: the middle resolves the head's
+    /// marker with its receive cache and re-encodes with its own send cache.
+    /// When it fails a step it decoded without forwarding it, the head's next
+    /// marker for that mask goes down full: the tail never saw it.
+    #[tokio::test]
+    async fn a_middle_re_encodes_and_a_dropped_step_goes_down_full() {
+        let (mid_srv, head_cli) = pair().await;
+        let (tail_srv, mid_cli) = pair().await;
+        let head_send = MaskSendLink::default();
+        let (mid_recv, mid_send) = (MaskRecvLink::default(), MaskSendLink::default());
+        let tail_recv = MaskRecvLink::default();
+        // (mask, the middle fails the step after decoding it)
+        let steps: [(&[u32], bool); 4] = [(&A, false), (&A, false), (&B, true), (&B, false)];
+        let mut at_tail = Vec::new();
+        for (i, (words, fail)) in steps.into_iter().enumerate() {
+            let tag = 1 + i as u32;
+            send_one(&head_cli, &last_row(1, tag, words), &head_send).await;
+            let (_, cols) = recv_one(&mid_srv).await;
+            let cols = mid_recv.resolve(cols);
+            assert_eq!(cols.words(0), Some(words));
+            if fail {
+                continue;
+            }
+            send_one(&mid_cli, &cols, &mid_send).await;
+            let (_, got) = recv_one(&tail_srv).await;
+            at_tail.push(got.is_repeat());
+            assert_eq!(tail_recv.resolve(got).words(0), Some(words));
+        }
+        assert_eq!(at_tail, vec![false, true, false], "b goes down full");
+    }
+
+    /// A late mask-miss reply is dropped like any stale reply but is no
+    /// evidence that the stages mask: the latch stays set and nothing is
+    /// owed upstream. A late reply that really was acknowledged still clears
+    /// it.
+    #[tokio::test]
+    async fn a_late_mask_miss_reply_is_no_evidence() {
+        let (srv, cli) = pair().await;
+        let latch = MaskLatch::default();
+        latch.set();
+        let miss = i64::from(MASK_MISS_TOKEN);
+        send_token_ack_upstream(&srv, miss, 4, MASK_ACK)
+            .await
+            .unwrap();
+        send_stream_tokens_ack_upstream(&srv, 1, MASK_ACK, &[(0, 5), (1, miss)])
+            .await
+            .unwrap();
+        send_token_ack_upstream(&srv, 9, 5, MASK_ACK).await.unwrap();
+        assert_eq!(
+            recv_token_reply_masked(&cli, SHORT, 5, &latch).await,
+            MaskedReply::Token(9)
+        );
+        assert!(latch.is_set(), "a late miss does not clear the latch");
+        assert!(!latch.take_owed());
+        send_stream_tokens_ack_upstream(&srv, 1, MASK_ACK, &[(0, miss)])
+            .await
+            .unwrap();
+        send_stream_tokens_upstream(&srv, 2, &[(0, 3)])
+            .await
+            .unwrap();
+        let r = recv_stream_reply(&cli, SHORT, 2, Some(&latch))
+            .await
+            .unwrap();
+        assert_eq!(r.batch_id, 2);
+        assert!(latch.is_set());
+        // A real late acknowledgement still clears it.
+        send_token_ack_upstream(&srv, 7, 6, MASK_ACK).await.unwrap();
+        send_token_ack_upstream(&srv, 8, 7, MASK_ACK).await.unwrap();
+        assert_eq!(
+            recv_token_reply_masked(&cli, SHORT, 7, &latch).await,
+            MaskedReply::Token(8)
+        );
+        assert!(!latch.is_set());
+    }
+}
+
+#[cfg(test)]
+mod mask_probe_tests {
+    use super::*;
+    use cascadia_grammar::{MASK_MISS_TOKEN, MASK_PROBE_REPROBE_AFTER, MASK_PROBE_TIMEOUT};
+    use std::time::Duration;
+
+    async fn pair() -> (Arc<Mutex<ActivationServer>>, Arc<Mutex<ActivationClient>>) {
+        let mut srv = ActivationServer::new("127.0.0.1", 0);
+        srv.start().await.unwrap();
+        let port = srv.port();
+        let srv = Arc::new(Mutex::new(srv));
+        let s = srv.clone();
+        let accept = tokio::spawn(async move { s.lock().await.accept().await.unwrap() });
+        let mut cli = ActivationClient::new("127.0.0.1", port);
+        cli.connect_with_timeout(Duration::from_secs(5))
+            .await
+            .unwrap();
+        accept.await.unwrap();
+        (srv, Arc::new(Mutex::new(cli)))
+    }
+
+    /// Waits (up to 5 s) until bytes written on loopback are readable on
+    /// `cli`'s socket.
+    async fn readable(cli: &Mutex<ActivationClient>) {
+        let mut c = cli.lock().await;
+        // An error is a closed socket: readable too, as EOF.
+        let _ = tokio::time::timeout(Duration::from_secs(5), c.wait_readable())
+            .await
+            .expect("bytes reach the socket");
+    }
+
+    /// A latch set by an unanswered probe refuses for a minute; one set by
+    /// a masked step keeps ten.
+    #[test]
+    fn a_probe_latch_re_probes_after_a_minute() {
+        let sec = Duration::from_secs(1);
+        let t0 = std::time::Instant::now();
+        let latch = MaskLatch::default();
+        latch.set_probe_at(t0);
+        assert!(latch.refuses_at(t0 + MASK_PROBE_REPROBE_AFTER - sec));
+        assert!(!latch.refuses_at(t0 + MASK_PROBE_REPROBE_AFTER));
+        latch.set_at(t0);
+        assert!(latch.refuses_at(t0 + MASK_PROBE_REPROBE_AFTER));
+        assert!(latch.refuses_at(t0 + MASK_REPROBE - sec));
+        assert!(!latch.refuses_at(t0 + MASK_REPROBE));
+    }
+
+    /// Every middle waits less for a probe's answer than the stage above.
+    #[test]
+    fn a_middle_waits_less_for_a_probe_than_the_head() {
+        for total in 2..=12u32 {
+            let mut upstream = MASK_PROBE_TIMEOUT;
+            for rank in 1..total {
+                let b = mid_mask_budget(MASK_PROBE_TIMEOUT, rank, total);
+                assert!(b < upstream && b > Duration::ZERO, "{rank}/{total}");
+                upstream = b;
+            }
+        }
+    }
+
+    /// An idle link with a late reply owed: the reply waiting on it is read
+    /// through the stale-discard path (an acknowledged one noted, a late
+    /// mask miss not), and the link is alive. Without a reply owed, bytes on
+    /// an idle link mean it is dead or out of step, as before; so does EOF
+    /// either way.
+    #[tokio::test]
+    async fn an_owed_late_reply_on_an_idle_link_is_read_not_taken_for_a_dead_link() {
+        let (srv, cli) = pair().await;
+        let owed = OwedLateReply::default();
+        assert!(
+            drain_idle_link(&mut *cli.lock().await, &owed).await,
+            "nothing to read"
+        );
+
+        owed.owe_until(std::time::Instant::now() + Duration::from_secs(60));
+        send_token_ack_upstream(&srv, MASK_MISS_TOKEN.into(), 3, MASK_ACK)
+            .await
+            .unwrap();
+        readable(&cli).await;
+        assert!(drain_idle_link(&mut *cli.lock().await, &owed).await);
+        assert!(!owed.take_acked(), "a late mask miss proves nothing");
+
+        send_token_ack_upstream(&srv, -1, 4, MASK_ACK)
+            .await
+            .unwrap();
+        send_token_upstream(&srv, 9).await.unwrap();
+        readable(&cli).await;
+        assert!(drain_idle_link(&mut *cli.lock().await, &owed).await);
+        // The plain late token, if it came after the drain's look.
+        if tokio::time::timeout(Duration::from_millis(50), cli.lock().await.wait_readable())
+            .await
+            .is_ok()
+        {
+            assert!(drain_idle_link(&mut *cli.lock().await, &owed).await);
+        }
+        assert!(owed.take_acked(), "the late probe answer");
+        assert!(!owed.take_acked(), "taken once");
+
+        // The link still carries the next exchange.
+        send_token_upstream(&srv, 8).await.unwrap();
+        assert_eq!(recv_token_reply(&cli, Duration::from_secs(5)).await, Ok(8));
+
+        // Nothing owed: data on an idle link is a dead link.
+        let idle = OwedLateReply::default();
+        send_token_ack_upstream(&srv, -1, 5, MASK_ACK)
+            .await
+            .unwrap();
+        readable(&cli).await;
+        assert!(!drain_idle_link(&mut *cli.lock().await, &idle).await);
+
+        // An owed reply that has expired is no longer expected.
+        let (srv, cli) = pair().await;
+        let expired = OwedLateReply::default();
+        expired.owe_until(std::time::Instant::now());
+        send_token_ack_upstream(&srv, -1, 5, MASK_ACK)
+            .await
+            .unwrap();
+        readable(&cli).await;
+        assert!(!drain_idle_link(&mut *cli.lock().await, &expired).await);
+
+        // EOF while owed is still a dead link.
+        let (srv, cli) = pair().await;
+        owed.owe_until(std::time::Instant::now() + Duration::from_secs(60));
+        srv.lock().await.close().await;
+        readable(&cli).await;
+        assert!(!drain_idle_link(&mut *cli.lock().await, &owed).await);
+    }
+
+    /// A downstream that closes a healthy idle link when it reads the probe
+    /// (main's build drops its links on a frame it can't decode) is a stage
+    /// that can't mask, as silence is; not a failed link.
+    #[tokio::test]
+    async fn a_link_closed_at_the_probe_reads_as_an_older_stage() {
+        let latch = MaskLatch::default();
+        let (srv, cli) = pair().await;
+        let tail = tokio::spawn(async move {
+            recv_kind_server(&srv).await.unwrap();
+            assert!(recv_forward_body_server(&srv).await.is_err());
+            srv.lock().await.disconnect().await;
+        });
+        let got = probe_mask_support(&cli, 4, MASK_PROBE_TIMEOUT, 3, &latch).await;
+        tail.await.unwrap();
+        assert!(
+            matches!(got, Err(ProbeFailure::ClosedAtProbe(_))),
+            "{got:?}"
+        );
+        let (_srv, cli) = pair().await;
+        let got = probe_mask_support(&cli, 4, Duration::from_millis(50), 4, &latch).await;
+        assert!(matches!(got, Err(ProbeFailure::Unanswered(_))), "{got:?}");
+    }
+
+    /// A dead link stays a link failure: one already closed before the probe
+    /// goes, one that answers out of step (a frame that isn't a reply), and
+    /// one the probe can't be sent on.
+    #[tokio::test]
+    async fn a_dead_or_out_of_step_link_fails_the_probe_as_a_link_error() {
+        let latch = MaskLatch::default();
+        let (srv, cli) = pair().await;
+        srv.lock().await.close().await;
+        readable(&cli).await;
+        let got = probe_mask_support(&cli, 4, MASK_PROBE_TIMEOUT, 3, &latch).await;
+        assert!(
+            matches!(got, Err(ProbeFailure::Link(_))),
+            "closed before: {got:?}"
+        );
+
+        let (srv, cli) = pair().await;
+        let tail = tokio::spawn(async move {
+            recv_kind_server(&srv).await.unwrap();
+            let _ = recv_forward_step_body_server(&srv).await.unwrap();
+            srv.lock()
+                .await
+                .send_raw(&[0xde, 0xad, 0xbe, 0xef])
+                .await
+                .unwrap();
+            srv
+        });
+        let got = probe_mask_support(&cli, 4, MASK_PROBE_TIMEOUT, 4, &latch).await;
+        let _srv = tail.await.unwrap();
+        assert!(
+            matches!(got, Err(ProbeFailure::Link(_))),
+            "out of step: {got:?}"
+        );
+
+        let cli = Mutex::new(ActivationClient::new("127.0.0.1", 1));
+        let got = probe_mask_support(&cli, 4, MASK_PROBE_TIMEOUT, 5, &latch).await;
+        assert!(
+            matches!(got, Err(ProbeFailure::Link(_))),
+            "not sent: {got:?}"
+        );
+        assert!(!latch.is_set(), "the probe never sets the latch itself");
+    }
+
+    /// A stage on this build that drops its upstream says so first
+    /// (`MASK_LINK_DOWN`): a probe waiting on that link reads a failed link,
+    /// not a close at the probe, and an idle link carrying it is dead even
+    /// while a late answer is owed.
+    #[tokio::test]
+    async fn a_link_down_answer_before_a_close_is_a_link_failure() {
+        let latch = MaskLatch::default();
+        let (srv, cli) = pair().await;
+        let tail = tokio::spawn(async move {
+            recv_kind_server(&srv).await.unwrap();
+            let _ = recv_forward_step_body_server(&srv).await.unwrap();
+            drop_upstream_link_down(&mut *srv.lock().await).await;
+        });
+        let got = probe_mask_support(&cli, 4, MASK_PROBE_TIMEOUT, 3, &latch).await;
+        tail.await.unwrap();
+        assert!(matches!(got, Err(ProbeFailure::Link(_))), "{got:?}");
+
+        let (srv, cli) = pair().await;
+        let owed = OwedLateReply::default();
+        owed.owe_until(std::time::Instant::now() + Duration::from_secs(60));
+        send_token_ack_upstream(&srv, -1, LATE_ACK_TAG, MASK_LINK_DOWN)
+            .await
+            .unwrap();
+        readable(&cli).await;
+        assert!(!drain_idle_link(&mut *cli.lock().await, &owed).await);
+    }
+
+    /// A middle whose link below is already dead answers a probe with
+    /// `MASK_LINK_DOWN` (rank 0: a failed link); one whose stage below closes
+    /// an idle link at the probe answers `MASK_UNCONFIRMED` (an older stage).
+    #[tokio::test]
+    async fn a_middle_tells_a_dead_link_below_from_a_close_at_the_probe() {
+        for dead_first in [true, false] {
+            let (up_srv, up_cli) = pair().await;
+            let (down_srv, down_cli) = pair().await;
+            if dead_first {
+                down_srv.lock().await.disconnect().await;
+                readable(&down_cli).await;
+            }
+            let below = tokio::spawn(async move {
+                if !dead_first {
+                    recv_kind_server(&down_srv).await.unwrap();
+                    assert!(recv_forward_body_server(&down_srv).await.is_err());
+                    down_srv.lock().await.disconnect().await;
+                }
+                down_srv
+            });
+            let mut cols = MaskCols::new(1, 0);
+            cols.set(0, 7, &[]);
+            let cfg = SamplingConfig::default();
+            let r = answer_mask_probe(
+                &up_srv,
+                Some(&down_cli),
+                &cols,
+                0,
+                &cfg,
+                &[0.0; 4],
+                false,
+                MASK_PROBE_TIMEOUT,
+                &MaskLatch::default(),
+            )
+            .await;
+            // A failed send is also an error for the worker, which then drops
+            // its links; the answer went up either way.
+            assert!(r.is_ok() || dead_first, "{r:?}");
+            let _down_srv = below.await.unwrap();
+            assert_eq!(
+                recv_kind_client_raw(&up_cli).await.unwrap(),
+                Some(FrameKind::TokenAck)
+            );
+            let (_, tag, status) = recv_token_ack_body_client(&up_cli).await.unwrap();
+            let want = if dead_first {
+                MASK_LINK_DOWN
+            } else {
+                MASK_UNCONFIRMED
+            };
+            assert_eq!((tag, status), (7, want), "dead first: {dead_first}");
+        }
+    }
+
+    /// A link as an embedder attaches it (#76): an injected stream, which
+    /// can't be peeked for readiness.
+    fn injected_pair() -> (Arc<Mutex<ActivationServer>>, Arc<Mutex<ActivationClient>>) {
+        let (near, far) = tokio::io::duplex(1 << 16);
+        (
+            Arc::new(Mutex::new(ActivationServer::from_stream(Box::new(far)))),
+            Arc::new(Mutex::new(ActivationClient::from_stream(Box::new(near)))),
+        )
+    }
+
+    /// [`drain_idle_link`] on an injected link, as on TCP: an empty link is
+    /// alive at once, even with a late reply owed; a late reply already
+    /// written is read; bytes with nothing owed, or EOF, are a dead link.
+    #[tokio::test]
+    async fn an_injected_idle_link_is_drained_without_waiting() {
+        let (srv, cli) = injected_pair();
+        let owed = OwedLateReply::default();
+        assert!(drain_within_2s(&cli, &owed).await, "nothing to read");
+        owed.owe_until(std::time::Instant::now() + Duration::from_secs(60));
+        assert!(
+            drain_within_2s(&cli, &owed).await,
+            "a late reply owed but not yet here"
+        );
+
+        send_token_ack_upstream(&srv, -1, 4, MASK_ACK)
+            .await
+            .unwrap();
+        send_token_upstream(&srv, 9).await.unwrap();
+        assert!(drain_within_2s(&cli, &owed).await);
+        assert!(owed.take_acked(), "the late probe answer");
+        assert!(drain_within_2s(&cli, &owed).await, "both replies were read");
+
+        let unowed = OwedLateReply::default();
+        send_token_upstream(&srv, 9).await.unwrap();
+        assert!(
+            !drain_within_2s(&cli, &unowed).await,
+            "bytes with nothing owed"
+        );
+        assert!(
+            !cli.lock().await.is_connected(),
+            "the frame start was read: out of step, so closed"
+        );
+
+        let (srv, cli) = injected_pair();
+        let owed = OwedLateReply::default();
+        owed.owe_until(std::time::Instant::now() + Duration::from_secs(60));
+        srv.lock().await.disconnect().await;
+        assert!(!drain_within_2s(&cli, &owed).await, "EOF");
+    }
+
+    /// [`drain_idle_link`], failing the test if it waits 2 s.
+    async fn drain_within_2s(cli: &Mutex<ActivationClient>, owed: &OwedLateReply) -> bool {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            drain_idle_link(&mut *cli.lock().await, owed).await
+        })
+        .await
+        .expect("the drain doesn't wait")
+    }
+
+    /// [`link_idle`] and [`link_idle_now`] on an injected link: an open,
+    /// empty one is idle; one carrying a frame is not (the frame is read
+    /// whole, so the next one stays aligned); one the far side closed is not.
+    #[tokio::test]
+    async fn injected_link_idleness_is_seen_without_a_peek() {
+        let (srv, cli) = injected_pair();
+        assert!(link_idle(&cli, None).await);
+        assert!(link_idle_now(&cli, None).await);
+        send_token_ack_upstream(&srv, -1, 4, MASK_ACK)
+            .await
+            .unwrap();
+        send_token_ack_upstream(&srv, -1, 5, MASK_ACK)
+            .await
+            .unwrap();
+        assert!(!link_idle(&cli, None).await);
+        assert!(!link_idle_now(&cli, None).await);
+        assert!(
+            link_idle(&cli, None).await,
+            "both stale replies were read whole"
+        );
+
+        let (srv, cli) = injected_pair();
+        send_token_ack_upstream(&srv, -1, 4, MASK_ACK)
+            .await
+            .unwrap();
+        assert!(!link_idle_now(&cli, None).await);
+        send_token_upstream(&srv, 9).await.unwrap();
+        assert_eq!(
+            recv_kind_client_raw(&cli).await.unwrap(),
+            Some(FrameKind::Token),
+            "the next frame is intact"
+        );
+
+        let (srv, cli) = injected_pair();
+        srv.lock().await.disconnect().await;
+        assert!(!link_idle(&cli, None).await);
+        let (srv, cli) = injected_pair();
+        srv.lock().await.disconnect().await;
+        assert!(!link_idle_now(&cli, None).await);
+    }
+
+    /// A frame on an injected link before a probe that isn't a reply leaves
+    /// the link out of step: it is closed, as the wait closes one on TCP.
+    #[tokio::test]
+    async fn an_out_of_step_injected_link_is_closed_before_a_probe() {
+        let (srv, cli) = injected_pair();
+        srv.lock()
+            .await
+            .send_raw(&[0xde, 0xad, 0xbe, 0xef])
+            .await
+            .unwrap();
+        assert!(!link_idle(&cli, None).await);
+        assert!(!cli.lock().await.is_connected(), "closed");
+    }
+
+    /// A link-down notice on an injected link before a probe is a failed
+    /// link, as [`drain_idle_link`] reads it: the probe fails as a link
+    /// error, not as an unanswered (older) stage.
+    #[tokio::test]
+    async fn a_link_down_notice_on_an_injected_link_fails_the_probe() {
+        let latch = MaskLatch::default();
+        let (srv, cli) = injected_pair();
+        send_token_ack_upstream(&srv, -1, LATE_ACK_TAG, MASK_LINK_DOWN)
+            .await
+            .unwrap();
+        let got = probe_mask_support(&cli, 4, Duration::from_millis(300), 3, &latch).await;
+        assert!(matches!(got, Err(ProbeFailure::Link(_))), "{got:?}");
+        drop(srv);
+    }
+
+    /// A reply whose body stalls after its kind bytes doesn't hold the link's
+    /// lock: the read is bounded, and the link, out of step, is closed.
+    #[tokio::test]
+    async fn a_stalled_reply_body_on_an_injected_link_is_bounded() {
+        let (srv, cli) = injected_pair();
+        srv.lock()
+            .await
+            .send_raw(&(FrameKind::TokenAck as u32).to_be_bytes())
+            .await
+            .unwrap();
+        let idle = tokio::time::timeout(Duration::from_secs(5), link_idle(&cli, None))
+            .await
+            .expect("the body read is bounded");
+        assert!(!idle);
+        assert!(!cli.lock().await.is_connected(), "closed");
+        drop(srv);
+    }
+
+    /// An acknowledged stale reply read on an injected link before a probe is
+    /// evidence that the stages below mask: it clears the latch.
+    #[tokio::test]
+    async fn an_acknowledged_stale_reply_on_an_injected_link_clears_the_latch() {
+        let latch = MaskLatch::default();
+        latch.set();
+        let (srv, cli) = injected_pair();
+        send_token_ack_upstream(&srv, 5, 4, MASK_ACK).await.unwrap();
+        assert!(!link_idle(&cli, Some(&latch)).await);
+        assert!(!latch.is_set());
+        assert!(cli.lock().await.is_connected(), "a reply keeps the link");
+    }
+
+    /// A close at the probe on an injected link reads as an older stage, at
+    /// rank 0 and at a middle, as on TCP.
+    #[tokio::test]
+    async fn a_close_at_the_probe_on_an_injected_link_reads_as_an_older_stage() {
+        let latch = MaskLatch::default();
+        let (srv, cli) = injected_pair();
+        let tail = tokio::spawn(async move {
+            recv_kind_server(&srv).await.unwrap();
+            assert!(recv_forward_body_server(&srv).await.is_err());
+            srv.lock().await.disconnect().await;
+        });
+        let got = probe_mask_support(&cli, 4, MASK_PROBE_TIMEOUT, 3, &latch).await;
+        tail.await.unwrap();
+        assert!(
+            matches!(got, Err(ProbeFailure::ClosedAtProbe(_))),
+            "{got:?}"
+        );
+
+        let (up_srv, up_cli) = injected_pair();
+        let (down_srv, down_cli) = injected_pair();
+        let below = tokio::spawn(async move {
+            recv_kind_server(&down_srv).await.unwrap();
+            assert!(recv_forward_body_server(&down_srv).await.is_err());
+            down_srv.lock().await.disconnect().await;
+        });
+        let mut cols = MaskCols::new(1, 0);
+        cols.set(0, 7, &[]);
+        let r = answer_mask_probe(
+            &up_srv,
+            Some(&down_cli),
+            &cols,
+            0,
+            &SamplingConfig::default(),
+            &[0.0; 4],
+            false,
+            MASK_PROBE_TIMEOUT,
+            &MaskLatch::default(),
+        )
+        .await;
+        assert!(r.is_ok(), "{r:?}");
+        below.await.unwrap();
+        assert_eq!(
+            recv_kind_client_raw(&up_cli).await.unwrap(),
+            Some(FrameKind::TokenAck)
+        );
+        let (_, tag, status) = recv_token_ack_body_client(&up_cli).await.unwrap();
+        assert_eq!((tag, status), (7, MASK_UNCONFIRMED));
+    }
+
+    /// The latch a close at the probe set outlives a new connection while it
+    /// refuses; every other latch, and an expired one, goes with the link.
+    #[test]
+    fn a_probe_close_latch_outlives_a_new_connection_while_it_refuses() {
+        let latch = MaskLatch::default();
+        latch.set_probe_closed();
+        latch.forget_link();
+        assert!(latch.refuses());
+        latch.set_probe_closed_at(std::time::Instant::now() - MASK_PROBE_REPROBE_AFTER);
+        latch.forget_link();
+        assert!(!latch.is_set());
+        latch.set_probe();
+        latch.forget_link();
+        assert!(!latch.is_set());
+        latch.set();
+        latch.forget_link();
+        assert!(!latch.is_set());
+        let t0 = std::time::Instant::now();
+        latch.set_probe_closed_at(t0);
+        assert!(latch.refuses_at(t0 + MASK_PROBE_REPROBE_AFTER - Duration::from_secs(1)));
+        assert!(!latch.refuses_at(t0 + MASK_PROBE_REPROBE_AFTER));
     }
 }

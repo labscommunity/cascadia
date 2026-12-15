@@ -32,8 +32,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::structured::{self, start_grammar};
 use async_trait::async_trait;
 use cascadia_engine::{Builder, Engine, EngineError, EngineResult, LoadStream};
+#[cfg(test)]
+use cascadia_grammar::GrammarFactory;
+use cascadia_grammar::{CompiledGrammar, GrammarMask};
+use cascadia_grammar::{
+    MaskMiss, MaskRecvCache, MaskSendCache, MASK_MISS_MESSAGE, MASK_MISS_TOKEN, REPEAT,
+};
 use cascadia_ov_genai_shim::{advance_emitted, DType, PluginConfig, RequestState, Runtime};
 use cascadia_transport::{
     ActivationClient, ActivationServer, DType as WireDType, Tensor as WireTensor, TransportError,
@@ -222,7 +229,14 @@ const MROPE_ROWS: usize = 4;
 
 // Pipeline wire protocol: header [kind u32][epoch u32][pos u32] (BE), then
 // HELLO/HELLO_NAK: [len u32][json], FORWARD: one WireTensor f32
-// [1,n,HIDDEN], TOKEN: [i32 BE]. ACKs are header-only. An earlier design
+// [1,n,HIDDEN], TOKEN: [token i32 BE][downstream infer µs u32 BE]. ACKs are
+// header-only (HELLO_ACK's `pos` carries the chain's capabilities, see
+// `combine_caps`). FORWARD_MASKED: FORWARD's tensor, then the grammar
+// mask tensor (`encode_wire_mask`); its reply is TOKEN_MASKED, TOKEN's body
+// under its own kind. A mask equal to the last one the head sent goes as the
+// marker `[REPEAT]` (I32 `[1,1,1]`): middles relay it untouched, the tail
+// uses the last mask it decoded, and a tail with none answers
+// TOKEN_MASKED with MASK_MISS_TOKEN without running a layer. An earlier design
 // draft framed the position as an i64 prefix tensor; the shipped header
 // carries the same information in the day-0 probe's framing
 // (kind+epoch+pos), which the probe validated end-to-end on the live
@@ -268,6 +282,121 @@ const PROTO_VERSION: u32 = 1;
 const CAPTURE_V2_CAP: u32 = 1;
 #[cfg(not(feature = "kv_coord"))]
 const CAPTURE_V2_CAP: u32 = 0;
+/// HELLO_ACK `pos` bit: every rank from this one down applies grammar masks
+/// ([`FRAME_FORWARD_MASKED`]). Combined like the other capability bits (see
+/// [`combine_caps`]): an older rank never sets it, so the AND drops it, and
+/// an older head never reads it. Bit 3: bit 2 was the System 2 builds' bit,
+/// which they set on every HELLO_ACK.
+const GRAMMAR_MASK_CAP: u32 = 8;
+/// A structured-output step: FORWARD's tensor followed by the grammar mask of
+/// the row the tail picks from. Sent only to a chain whose HELLO_ACK carried
+/// [`GRAMMAR_MASK_CAP`]; an older rank would treat the kind as a broken link.
+/// 17: the decision frames hold 13 to 16.
+const FRAME_FORWARD_MASKED: u32 = 17;
+/// The reply to [`FRAME_FORWARD_MASKED`]: TOKEN's body, from a chain that
+/// applied the mask. Token -1 = the tail found no allowed token in its row
+/// (or a malformed mask). Only this kind accepts a masked step.
+const FRAME_TOKEN_MASKED: u32 = 18;
+/// Why a structured-output task can't run on this pipeline.
+const UPGRADE_EVERY_STAGE: &str = cascadia_grammar::STAGE_UPGRADE_MESSAGE;
+
+/// Whether a HELLO payload asks for grammar masks. Absent (an older head) or
+/// any other value reads as no; never a reason to refuse the handshake.
+fn hello_asks_mask(payload: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(payload)
+        .ok()
+        .and_then(|v| v["grammar_mask"].as_u64())
+        .is_some_and(|v| v >= 1)
+}
+
+/// The mask of the next pick as a wire tensor: I32 `[1, 1, 1 + ceil(W/32)]`
+/// = `[W, words...]`, bit `t % 32` of word `t / 32` set when token `t` is
+/// allowed, `W` the tokenizer vocab (indices at or past it are disallowed).
+/// A tensor, not raw bytes: raw reads are capped at 64 KiB. `Err` when the
+/// grammar allows nothing (a dead end; no frame is sent).
+fn encode_wire_mask(mask: &mut GrammarMask, width: usize) -> EngineResult<WireTensor> {
+    let words = structured::mask_words_over(mask, width)?;
+    let mut lanes = Vec::with_capacity(1 + words.len());
+    lanes.push(width as i32);
+    lanes.extend(words.iter().map(|&w| w as i32));
+    Ok(WireTensor::new(
+        WireDType::I32,
+        [1, 1, lanes.len() as u32],
+        le_bytes_i32(&lanes),
+    ))
+}
+
+/// The tail's read of [`encode_wire_mask`]: `(W, words)`, or `None` for a
+/// tensor of any other shape.
+fn decode_wire_mask(t: &WireTensor) -> Option<(usize, Vec<u32>)> {
+    let lanes = t.shape[2] as usize;
+    if !matches!(t.dtype, WireDType::I32)
+        || t.shape[0] != 1
+        || t.shape[1] != 1
+        || lanes == 0
+        || t.data.len() != lanes * 4
+    {
+        return None;
+    }
+    let mut vals = t
+        .data
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+    let width = vals.next()? as usize;
+    let words: Vec<u32> = vals.collect();
+    (words.len() == width.div_ceil(32)).then_some((width, words))
+}
+
+/// The mask tensor's lanes, `[W, words...]`: the key both ends of a link
+/// cache a mask under.
+fn mask_lanes(t: &WireTensor) -> Vec<u32> {
+    t.data
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
+}
+
+/// The repeat marker: I32 `[1, 1, 1]` = `[REPEAT]`.
+fn encode_repeat_mask() -> WireTensor {
+    WireTensor::new(WireDType::I32, [1, 1, 1], REPEAT.to_le_bytes().to_vec())
+}
+
+/// The tail's read of a mask tensor against the link's receive cache: the
+/// marker (checked before anything else: the `[0]` mask decodes today)
+/// becomes the last mask decoded, or [`MaskMiss`]; a full mask is committed;
+/// `Ok(None)` for a malformed tensor, which also clears the cache.
+fn resolve_wire_mask(
+    t: &WireTensor,
+    cache: &mut MaskRecvCache,
+) -> Result<Option<(usize, Vec<u32>)>, MaskMiss> {
+    if *t == encode_repeat_mask() {
+        return Ok(decode_mask_lanes(cache.last().ok_or(MaskMiss)?));
+    }
+    match decode_wire_mask(t) {
+        Some(mask) => {
+            cache.commit(&mask_lanes(t));
+            Ok(Some(mask))
+        }
+        None => {
+            cache.clear();
+            Ok(None)
+        }
+    }
+}
+
+/// `(W, words)` of committed mask lanes `[W, words...]`.
+fn decode_mask_lanes(lanes: &[u32]) -> Option<(usize, Vec<u32>)> {
+    let (&width, words) = lanes.split_first()?;
+    let width = width as usize;
+    (words.len() == width.div_ceil(32)).then(|| (width, words.to_vec()))
+}
+
+/// The tail's masked pick: the best token of `row` the mask allows (indices
+/// at or past `width` never), the lowest allowed one when every allowed logit
+/// is `-inf`/NaN, or `None` when no index of the row is allowed.
+fn masked_argmax(row: &[f32], width: usize, words: &[u32]) -> Option<u32> {
+    cascadia_grammar::argmax_allowed(&row[..width.min(row.len())], words).map(|t| t as u32)
+}
 
 /// Decision readout: rank 0 → chain, body = decision::encode_readout. Lockstep-acked.
 const FRAME_DECIDE: u32 = 13;
@@ -528,6 +657,7 @@ pub struct Qwen36Builder {
     emb_recipe: Option<StageRecipe>,
     stage_recipes: Vec<StageRecipe>,
     tokenizer: Option<Tokenizer>,
+    /// Every EOS id the config lists (see [`read_eos`]).
     eos: Vec<u32>,
     last_logits_only: bool,
     /// Activation width from the manifest (set by `load`).
@@ -760,6 +890,59 @@ fn read_eos(dir: &Path) -> Vec<u32> {
             .collect(),
         _ => Vec::new(),
     }
+}
+
+// -------- structured output (grammar-masked decode) --------
+
+/// The decode pick from the last position's logits row: the argmax, or for a
+/// structured-output task the best token the grammar allows (the lowest
+/// allowed one when every allowed logit is `-inf`/NaN; an error when it
+/// allows none).
+fn pick_decode_token(logits: &[f32], mask: Option<&mut GrammarMask>) -> EngineResult<u32> {
+    let argmax = |row: &[f32]| {
+        row.iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, _)| i as u32)
+            .unwrap_or(0)
+    };
+    let Some(mask) = mask else {
+        return Ok(argmax(logits));
+    };
+    mask.pick_greedy(logits).map(|t| t as u32)
+}
+
+/// Whether the decode pick `next` ends the task as EOS: any id the config
+/// lists (`eos`), for every task. For a structured-output task the grammar
+/// is checked first: a token it disallows (an EOS before the JSON is
+/// complete) is an error, never a stop.
+fn decode_stop(next: u32, grammar: Option<&mut GrammarMask>, eos: &[u32]) -> EngineResult<bool> {
+    if let Some(mask) = grammar {
+        if !mask.allowed(next) {
+            return Err(EngineError::Backend(format!(
+                "grammar: token {next} is not allowed here"
+            )));
+        }
+    }
+    Ok(eos.contains(&next))
+}
+
+/// Checked before each decode pick: `Stop` once the grammar finished (also on
+/// the token that reached the budget), `Length` on the budget, else `None`.
+fn decode_end(generated: usize, max_tokens: usize, grammar_finished: bool) -> Option<FinishReason> {
+    if grammar_finished {
+        Some(FinishReason::Stop)
+    } else if generated >= max_tokens {
+        Some(FinishReason::Length)
+    } else {
+        None
+    }
+}
+
+/// A queued task with its grammar compiled at submit.
+struct PendingTask {
+    task: GenerationTask,
+    grammar: Option<CompiledGrammar>,
 }
 
 #[async_trait]
@@ -1050,11 +1233,18 @@ impl Builder for Qwen36Builder {
             cap,
             "qwen36: stage recompile cap"
         );
+        // Structured output is built on the rank that receives tasks.
+        let grammar_factory = if self.tokenizer.is_some() {
+            structured::LazyGrammarFactory::new("qwen35", self.eos.clone())
+        } else {
+            structured::LazyGrammarFactory::unavailable("this rank has no tokenizer")
+        };
         Ok(Box::new(Qwen36Engine {
             emb: self.emb.map(OvStage::Ov),
             stages,
             tokenizer: self.tokenizer,
             eos: self.eos,
+            grammar_factory,
             max_tokens_default: self.max_tokens_default,
             last_logits_only: self.last_logits_only,
             hidden: self.hidden,
@@ -1069,6 +1259,11 @@ impl Builder for Qwen36Builder {
             handshake_done: false,
             chain_capture_v2: 0,
             chain_caps: 0,
+            chain_grammar_mask: false,
+            mask_send: MaskSendCache::default(),
+            mask_recv: MaskRecvCache::default(),
+            #[cfg(test)]
+            fake_embed: None,
             poisoned: None,
             down_link: DownLink::Clean,
             pending: Vec::new(),
@@ -1938,13 +2133,22 @@ fn map_wire(err: TransportError) -> EngineError {
     EngineError::Backend(format!("qwen36 pipeline wire: {err}"))
 }
 
+/// Tests only: `(tokens, hidden) -> [1, n, hidden]` in place of the
+/// embeddings model.
+#[cfg(test)]
+type FakeEmbed = fn(&[u32], usize) -> Vec<f32>;
+
 pub struct Qwen36Engine {
     /// Rank 0 only in pipeline mode.
     emb: Option<OvStage>,
     stages: Vec<OvStage>,
     /// Rank 0 only in pipeline mode.
     tokenizer: Option<Tokenizer>,
+    /// Every EOS id the config lists: what every task stops on.
     eos: Vec<u32>,
+    /// Builds structured-output grammars for this tokenizer; `Err` holds why
+    /// it couldn't be built (structured-output tasks are then refused).
+    grammar_factory: structured::LazyGrammarFactory,
     max_tokens_default: u32,
     last_logits_only: bool,
     /// Activation width ([1, T, hidden]) the stage IRs exchange; sizes
@@ -1973,12 +2177,26 @@ pub struct Qwen36Engine {
     /// Chain-wide HELLO_ACK capability bits (`CAP_*`), ANDed along the chain at HELLO. 0 before the
     /// handshake; `CAP_DECISION` clear ⇒ some rank predates the decision frames.
     chain_caps: u32,
+    /// Every rank below this one applies grammar masks (HELLO_ACK carried
+    /// [`GRAMMAR_MASK_CAP`]). The head sends [`FRAME_FORWARD_MASKED`] only
+    /// when this is set and refuses structured-output tasks otherwise.
+    chain_grammar_mask: bool,
+    /// Rank 0: the last mask sent downstream, so a repeat goes as the short
+    /// marker. Cleared on every failed step.
+    mask_send: MaskSendCache,
+    /// The tail: the last mask decoded from upstream, which a marker stands
+    /// for. Middles relay masks without decoding them, so theirs stays empty.
+    mask_recv: MaskRecvCache,
+    /// Tests only: stands in for the embeddings model, which the stub build
+    /// can't run. `(tokens, hidden) -> [1, n, hidden]`.
+    #[cfg(test)]
+    fake_embed: Option<FakeEmbed>,
     /// Set when the startup handshake found a config mismatch (handshake
     /// rule: refuse to serve). Admissions fail loud with this reason.
     poisoned: Option<String>,
     /// Framing state of the downstream link across failed reply exchanges (see [`DownLink`]).
     down_link: DownLink,
-    pending: Vec<GenerationTask>,
+    pending: Vec<PendingTask>,
     active: Option<ActiveTask>,
     /// Issue-34 Option C: opaque multi-stage KV blob cache for the coordination plane.
     #[cfg(feature = "kv_coord")]
@@ -2186,15 +2404,21 @@ struct ActiveTask {
     decision: Option<cascadia_types::DecisionReadout>,
     /// Hidden rows the decision head reads, gathered per prefill span (head-owning process).
     collector: Option<crate::decision::Collector>,
-    /// Single box: the task as admitted, kept so a native infer failure can re-queue it
-    /// once ([`Qwen36Engine::fail_local`]). `None` on pipeline rank 0, which never retries.
-    retry_source: Option<GenerationTask>,
+    /// Single box: the task as admitted, with its compiled grammar, kept so a native infer
+    /// failure can re-queue it once ([`Qwen36Engine::fail_local`]). `None` on pipeline rank 0,
+    /// which never retries.
+    retry_source: Option<PendingTask>,
     /// This admission is that retry, so its failure fails the task.
     retried: bool,
     /// The tokens a retried chat's failed attempt generated, which the retry prefills as
     /// part of `prompt_ids`. Not prompt tokens to the client: the final chunk's `prompt_tokens`
     /// leaves them out, so usage matches an uninterrupted run.
     retry_resumed: usize,
+    /// The grammar matcher of a structured-output task. Single-box: advanced
+    /// over every token in `gen_ids`. Pipeline head: likewise; `next_token`
+    /// (the chain's latest pick) is accepted at the next decode step, before
+    /// that step's mask is computed. `None` for every other task.
+    grammar: Option<GrammarMask>,
 }
 
 /// What a retried task's admission needs from its failed attempt.
@@ -2306,20 +2530,21 @@ impl ExchangePhase {
     }
 }
 
-/// Read the header of the reply owed for `(kind, epoch)`, marking `phase` so a timeout can tell
-/// a frame-aligned wait from a cut frame. The first byte is read on its own for that reason:
+/// Read the header of the reply owed for `epoch` (one of `kinds`), marking `phase` so a timeout
+/// can tell a frame-aligned wait from a cut frame. The first byte is read on its own for that reason:
 /// `recv_raw`'s first read is cancel-safe, its remainder is not.
 ///
 /// On a clean link (`drain` false) the next frame is returned as is and the caller checks it as
 /// before. On an [`DownLink::Owed`] link, frames of earlier exchanges are skipped (body
-/// included) until `(kind, epoch)` arrives, bounded by [`MAX_STALE_REPLY_FRAMES`] and
+/// included) until a frame of one of `kinds` and `epoch` arrives (a masked step takes a plain
+/// TOKEN too: a middle that doesn't mask answers with one), bounded by [`MAX_STALE_REPLY_FRAMES`] and
 /// [`MAX_STALE_REPLY_BYTES`]; the caller's `recv_timeout` bounds the time. The handshake
-/// (`kind` HELLO_ACK) has two possible replies, so a HELLO_NAK ends its skip too.
+/// (`kinds` HELLO_ACK) has two possible replies, so a HELLO_NAK ends its skip too.
 async fn recv_reply_header<G: RawRecv>(
     g: &mut G,
     phase: &ExchangePhase,
     drain: bool,
-    kind: u32,
+    kinds: &[u32],
     epoch: u32,
 ) -> Result<(u32, u32, u32), TransportError> {
     let mut frames = 0usize;
@@ -2330,14 +2555,14 @@ async fn recv_reply_header<G: RawRecv>(
         phase.set(ExchangePhase::READING);
         hb.extend(g.recv_raw(11).await?);
         let (k, e, p) = parse_header(&hb);
-        let refused = kind == FRAME_HELLO_ACK && k == FRAME_HELLO_NAK;
-        if !drain || (k == kind && e == epoch) || refused {
+        let refused = kinds.contains(&FRAME_HELLO_ACK) && k == FRAME_HELLO_NAK;
+        if !drain || (kinds.contains(&k) && e == epoch) || refused {
             return Ok((k, e, p));
         }
         frames += 1;
         if frames > MAX_STALE_REPLY_FRAMES {
             return Err(TransportError::Io(std::io::Error::other(format!(
-                "more than {MAX_STALE_REPLY_FRAMES} stale replies before kind {kind} epoch {epoch}"
+                "more than {MAX_STALE_REPLY_FRAMES} stale replies before kind {kinds:?} epoch {epoch}"
             ))));
         }
         bytes += 12 + skip_stale_body(g, k).await?;
@@ -2349,7 +2574,7 @@ async fn recv_reply_header<G: RawRecv>(
         warn!(
             stale_kind = k,
             stale_epoch = e,
-            kind,
+            ?kinds,
             epoch,
             "qwen36: skipped a late reply of an earlier task"
         );
@@ -2365,7 +2590,7 @@ async fn skip_stale_body<G: RawRecv>(g: &mut G, kind: u32) -> Result<usize, Tran
         FRAME_RESET_ACK | FRAME_DECIDE_ACK => Ok(0),
         #[cfg(feature = "kv_coord")]
         FRAME_RESTORE_ACK => Ok(0),
-        FRAME_TOKEN => Ok(g.recv_raw(8).await?.len()),
+        FRAME_TOKEN | FRAME_TOKEN_MASKED => Ok(g.recv_raw(8).await?.len()),
         FRAME_DECISION => Ok(recv_decision_body(g, "stale decision body").await?.len()),
         other => Err(TransportError::Io(std::io::Error::other(format!(
             "unknown reply kind {other} while skipping late replies"
@@ -2389,6 +2614,8 @@ enum InFrame {
         pos: u32,
         hidden: Vec<f32>,
         n: usize,
+        /// FORWARD_MASKED: the grammar mask tensor, relayed as received.
+        mask: Option<WireTensor>,
     },
     /// Issue-34 §8 CAPTURE: snapshot local KV under the head's content `kv_epoch` (body-carried).
     /// `partner` is `Some` only for `FRAME_CAPTURE_V2` (H.1b R2); `None` keeps the v1 frame's
@@ -2414,6 +2641,10 @@ enum InFrame {
 impl Qwen36Engine {
     /// Embed a token span: [1, n] ids -> flattened [1, n, hidden] f32.
     fn embed_seq(&mut self, toks: &[u32]) -> EngineResult<Vec<f32>> {
+        #[cfg(test)]
+        if let Some(fake) = self.fake_embed {
+            return Ok(fake(toks, self.hidden));
+        }
         let t_emb = self.prof.is_some().then(Instant::now);
         let emb = self
             .emb
@@ -2870,6 +3101,34 @@ impl Qwen36Engine {
     /// it the API layer falls back to its `"stop"` default, so a turn cut off
     /// at `max_tokens` (or at the context window, which admission folds into
     /// `max_tokens`) was indistinguishable from a natural EOS.
+    /// `next` completed the JSON: emit it and end with `stop` now, without
+    /// the forward that would only compute a token nothing can follow.
+    /// `next` is counted for the text but not kept in `gen_ids`: the model
+    /// never ran on it, so a KV capture keyed by `gen_ids` must not
+    /// include it.
+    fn finish_on_last_token(&mut self, task_id: &TaskId, next: u32) -> Vec<(TaskId, Chunk)> {
+        let Some(t) = self.active.as_mut() else {
+            return Vec::new();
+        };
+        t.gen_ids.push(next);
+        let full = self
+            .tokenizer
+            .as_ref()
+            .map(|tok| tok.decode(t.gen_ids.as_slice(), true).unwrap_or_default())
+            .unwrap_or_default();
+        t.gen_ids.pop();
+        let (delta, reanchored) = advance_emitted(&mut t.emitted, full.as_bytes(), true);
+        if reanchored {
+            warn!(task = %task_id, "decode diverged from the emitted prefix; re-anchored (delta dropped)");
+        }
+        let mut out = vec![(
+            task_id.clone(),
+            Chunk::token(task_id.clone(), next as i64, delta).with_token_ids(vec![next as i64]),
+        )];
+        out.extend(self.finalize(FinishReason::Stop));
+        out
+    }
+
     fn finalize(&mut self, reason: FinishReason) -> Vec<(TaskId, Chunk)> {
         let Some(t) = self.active.take() else {
             return Vec::new();
@@ -3156,7 +3415,8 @@ impl Qwen36Engine {
         let mut t = self.active.take().expect("checked above");
         self.want_final_hidden = false;
         self.last_final_hidden = None;
-        let mut task = t.retry_source.take().expect("checked above");
+        let mut retry = t.retry_source.take().expect("checked above");
+        let task = &mut retry.task;
         // A decision pass emits nothing before its final chunk and refuses a resume prefix
         // (`decision_resume_conflict`), so it re-runs as it came. A chat resumes over every token
         // it generated, any resume seed it came with included (`gen_ids` starts with it).
@@ -3188,7 +3448,7 @@ impl Qwen36Engine {
         // The retry's admission may restore a prefix-cache snapshot this attempt took before its
         // fault. That is deliberate: a snapshot is taken only after the infers that produced it
         // returned, so it is as sound as any other entry, which every later task may restore too.
-        self.pending.insert(0, task);
+        self.pending.insert(0, retry);
         self.retried_in_step = true;
         self.step_local()
     }
@@ -3232,6 +3492,9 @@ impl Qwen36Engine {
             "total": self.total,
             "wire": "f32",
             "manifest": self.manifest_json,
+            // Asks every rank to report whether it applies grammar masks
+            // (HELLO_ACK `pos` bit `GRAMMAR_MASK_CAP`). Older ranks ignore it.
+            "grammar_mask": 1,
         });
         // Advertised only by a build that can actually speak v2. A build without `kv_coord` has no
         // CAPTURE path at all, so it must read to its peers as a LEGACY rank (key absent ⇒ chain
@@ -3255,13 +3518,18 @@ impl Qwen36Engine {
                 "qwen36 pipeline handshake refused: {reason}"
             )));
         }
-        let caps = combine_caps(own_caps(self.serves_decisions()), down_cap);
+        let caps = combine_caps(
+            own_caps(self.serves_decisions()) | GRAMMAR_MASK_CAP,
+            down_cap,
+        );
         self.chain_caps = caps;
         self.chain_capture_v2 = caps & CAP_CAPTURE_V2 & CAPTURE_V2_CAP;
+        self.chain_grammar_mask = caps & GRAMMAR_MASK_CAP != 0;
         self.handshake_done = true;
         info!(
             caps,
             capture_v2 = self.chain_capture_v2,
+            grammar_mask = self.chain_grammar_mask,
             "qwen36 pipeline handshake ok"
         );
         Ok(())
@@ -3431,15 +3699,26 @@ impl Qwen36Engine {
     }
 
     /// One lockstep FORWARD([1,n,hidden] f32 at pos t0) → TOKEN exchange
-    /// with the downstream peer. Returns the chain-end argmax token and
-    /// the accumulated downstream infer time (µs) the TOKEN carried.
+    /// with the downstream peer. Returns the chain-end argmax token, the
+    /// accumulated downstream infer time (µs) the TOKEN carried, and whether
+    /// the reply acknowledged a mask.
+    ///
+    /// With `mask` the step goes out as FORWARD_MASKED and either reply kind
+    /// is read whole (a plain TOKEN comes back with `false`); without it the
+    /// bytes and the checks are FORWARD's, unchanged.
+    ///
+    /// `cache` (rank 0): a mask equal to the last one sent goes as the marker,
+    /// and a failed exchange clears it. Middles pass `None` and relay the
+    /// mask tensor as received.
     fn forward_downstream(
         &mut self,
         epoch: u32,
         hidden: &[f32],
         n: usize,
         t0: usize,
-    ) -> EngineResult<(i32, u32)> {
+        mask: Option<&WireTensor>,
+        mut cache: Option<&mut MaskSendCache>,
+    ) -> EngineResult<(i32, u32, bool)> {
         let drain = self.link_ready()?;
         let downstream = self
             .downstream
@@ -3451,47 +3730,105 @@ impl Qwen36Engine {
             [1, n as u32, self.hidden as u32],
             le_bytes_f32(hidden),
         );
+        // The links of this engine never re-dial, so one connection generation;
+        // a re-attach clears the cache instead (`reattach_streams`).
+        const GENERATION: u64 = 0;
+        let lanes = mask.map(mask_lanes);
+        let mask = mask.cloned();
         let phase = ExchangePhase::new();
         let ph = &phase;
         let t_rtt = self.prof.is_some().then(Instant::now);
         // The whole exchange is a network wait for this rank (its stage has run): let the GPU
         // keep-alive fire until the token is back.
         self.ka_begin();
+        let cache_ref = &mut cache;
         let r = self
             .run_exchange(&h, "TOKEN", Late::Skip, ph, async move {
                 let mut g = downstream.lock().await;
-                g.send_raw(&frame_header(FRAME_FORWARD, epoch, t0 as u32))
-                    .await?;
+                // A masked step's reply is TOKEN_MASKED, or a plain TOKEN from a chain that
+                // doesn't mask (checked below): either ends the wait on an owed link.
+                let (kind, replies): (u32, &[u32]) = if mask.is_some() {
+                    (FRAME_FORWARD_MASKED, &[FRAME_TOKEN_MASKED, FRAME_TOKEN])
+                } else {
+                    (FRAME_FORWARD, &[FRAME_TOKEN])
+                };
+                let repeat = matches!(
+                    (cache_ref.as_deref(), &lanes),
+                    (Some(c), Some(l)) if c.repeats(GENERATION, l)
+                );
+                g.send_raw(&frame_header(kind, epoch, t0 as u32)).await?;
                 g.send_prefill_hidden(&tensor).await?;
-                let (kind, e, _) =
-                    recv_reply_header(&mut *g, ph, drain, FRAME_TOKEN, epoch).await?;
-                if kind != FRAME_TOKEN || e != epoch {
+                if let Some(mask) = &mask {
+                    if repeat {
+                        g.send(&encode_repeat_mask()).await?;
+                    } else {
+                        g.send(mask).await?;
+                    }
+                }
+                if let (Some(c), Some(l)) = (cache_ref.as_deref_mut(), &lanes) {
+                    c.record(GENERATION, l);
+                }
+                let (kind, e, _) = recv_reply_header(&mut *g, ph, drain, replies, epoch).await?;
+                let acked = mask.is_some() && kind == FRAME_TOKEN_MASKED;
+                if (kind != FRAME_TOKEN && !acked) || e != epoch {
                     return Err(TransportError::SocketClosed);
                 }
                 let tb = g.recv_raw(8).await?;
                 Ok((
                     i32::from_be_bytes([tb[0], tb[1], tb[2], tb[3]]),
                     u32::from_be_bytes([tb[4], tb[5], tb[6], tb[7]]),
+                    acked,
                 ))
             })
             .map_err(map_wire);
         self.ka_end();
-        self.prof_record_rtt(t_rtt, r.as_ref().ok().map(|(_, us)| *us));
+        self.prof_record_rtt(t_rtt, r.as_ref().ok().map(|(_, us, _)| *us));
+        if r.is_err() {
+            if let Some(c) = cache {
+                c.clear();
+            }
+        }
         r
     }
 
     /// Rank 0 wrapper: token + the round-trip's wire share in ms (RTT
     /// minus the chain's accumulated infer time) for the pipeline gate's
-    /// wire histogram.
+    /// wire histogram. A masked step (`mask`) needs the acknowledged reply:
+    /// without it the token was picked unmasked and is refused.
     fn send_forward_recv_token(
         &mut self,
         hidden: Vec<f32>,
         n: usize,
         t0: usize,
+        mask: Option<WireTensor>,
     ) -> EngineResult<(u32, f64)> {
         let epoch = self.epoch;
         let started = Instant::now();
-        let (token, infer_us) = self.forward_downstream(epoch, &hidden, n, t0)?;
+        let mut cache = std::mem::take(&mut self.mask_send);
+        let reply = self.forward_downstream(epoch, &hidden, n, t0, mask.as_ref(), Some(&mut cache));
+        self.mask_send = cache;
+        let (token, infer_us, acked) = reply?;
+        if mask.is_some() && (!acked || token < 0) {
+            // The step failed: the tail may not hold this mask.
+            self.mask_send.clear();
+        }
+        if mask.is_some() {
+            if !acked {
+                return Err(EngineError::Backend(UPGRADE_EVERY_STAGE.into()));
+            }
+            // A stage lost its mask state: fail the task, keep structured
+            // output on.
+            if token == MASK_MISS_TOKEN {
+                return Err(EngineError::Backend(MASK_MISS_MESSAGE.into()));
+            }
+            if token < 0 {
+                return Err(EngineError::Backend(
+                    "structured output: the last pipeline stage found no allowed token in its \
+                     logits row"
+                        .into(),
+                ));
+            }
+        }
         let wire_ms =
             (started.elapsed().as_secs_f64() * 1000.0 - infer_us as f64 / 1000.0).max(0.0);
         Ok((token as u32, wire_ms))
@@ -3523,7 +3860,8 @@ impl Qwen36Engine {
                 g.send_raw(&(payload.len() as u32).to_be_bytes()).await?;
                 g.send_raw(&payload).await?;
             }
-            let (kind, _, cap) = recv_reply_header(&mut *g, ph, drain, FRAME_HELLO_ACK, 0).await?;
+            let (kind, _, cap) =
+                recv_reply_header(&mut *g, ph, drain, &[FRAME_HELLO_ACK], 0).await?;
             match kind {
                 FRAME_HELLO_ACK => Ok((None, cap)),
                 FRAME_HELLO_NAK => {
@@ -3552,7 +3890,7 @@ impl Qwen36Engine {
             let mut g = downstream.lock().await;
             g.send_raw(&frame_header(FRAME_RESET, epoch, 0)).await?;
             let (kind, e, _) =
-                recv_reply_header(&mut *g, ph, drain, FRAME_RESET_ACK, epoch).await?;
+                recv_reply_header(&mut *g, ph, drain, &[FRAME_RESET_ACK], epoch).await?;
             if kind != FRAME_RESET_ACK || e != epoch {
                 return Err(TransportError::SocketClosed);
             }
@@ -3578,7 +3916,7 @@ impl Qwen36Engine {
             g.send_raw(&frame_header(FRAME_DECIDE, epoch, 0)).await?;
             g.send_raw(&body).await?;
             let (kind, e, _) =
-                recv_reply_header(&mut *g, ph, drain, FRAME_DECIDE_ACK, epoch).await?;
+                recv_reply_header(&mut *g, ph, drain, &[FRAME_DECIDE_ACK], epoch).await?;
             if kind != FRAME_DECIDE_ACK || e != epoch {
                 return Err(TransportError::SocketClosed);
             }
@@ -3610,7 +3948,8 @@ impl Qwen36Engine {
             let mut g = downstream.lock().await;
             g.send_raw(&frame_header(FRAME_DECIDE_RUN, epoch, 0))
                 .await?;
-            let (kind, e, _) = recv_reply_header(&mut *g, ph, drain, FRAME_DECISION, epoch).await?;
+            let (kind, e, _) =
+                recv_reply_header(&mut *g, ph, drain, &[FRAME_DECISION], epoch).await?;
             if kind != FRAME_DECISION || e != epoch {
                 return Err(TransportError::SocketClosed);
             }
@@ -3710,7 +4049,8 @@ impl Qwen36Engine {
             g.send_raw(&frame_header(kind, task_epoch, 0)).await?;
             g.send_raw(&(body.len() as u32).to_be_bytes()).await?;
             g.send_raw(&body).await?;
-            let (kind, _, _) = recv_reply_header(&mut *g, ph, drain, FRAME_CAPTURE_ACK, 0).await?;
+            let (kind, _, _) =
+                recv_reply_header(&mut *g, ph, drain, &[FRAME_CAPTURE_ACK], 0).await?;
             if kind != FRAME_CAPTURE_ACK {
                 return Err(TransportError::SocketClosed);
             }
@@ -3763,13 +4103,32 @@ impl Qwen36Engine {
                 g.send_raw(&blob).await?;
             }
             let (kind, _, verdict) =
-                recv_reply_header(&mut *g, ph, drain, FRAME_RESTORE_ACK, task_epoch).await?;
+                recv_reply_header(&mut *g, ph, drain, &[FRAME_RESTORE_ACK], task_epoch).await?;
             if kind != FRAME_RESTORE_ACK {
                 return Err(TransportError::SocketClosed);
             }
             Ok(verdict == 1)
         })
         .map_err(|e| EngineError::Backend(format!("qwen36 RESTORE not acked: {e}")))
+    }
+
+    /// Rank 0: the mask for a step whose reply is the next generated token
+    /// (`picks`: the final prefill chunk or a decode step) of a
+    /// structured-output task; `None` for every other step and task.
+    fn step_wire_mask(&mut self, picks: bool) -> EngineResult<Option<WireTensor>> {
+        let Some(grammar) = self.active.as_mut().and_then(|t| t.grammar.as_mut()) else {
+            return Ok(None);
+        };
+        if !picks {
+            return Ok(None);
+        }
+        let width = self
+            .grammar_factory
+            .mask_width()
+            .map_err(EngineError::Backend)?;
+        encode_wire_mask(grammar, width)
+            .map(Some)
+            .map_err(|e| EngineError::Backend(format!("structured output failed: {e}")))
     }
 
     /// Rank 0 driver step: same task lifecycle as the single-box step,
@@ -3781,7 +4140,7 @@ impl Qwen36Engine {
                 return Vec::new();
             }
             self.scrub_failed_task();
-            let task = self.pending.remove(0);
+            let PendingTask { task, grammar } = self.pending.remove(0);
             if let Some(refusal) = self.engine_failed_refusal(&task.task_id) {
                 return refusal;
             }
@@ -3798,6 +4157,13 @@ impl Qwen36Engine {
                         Chunk::error(task.task_id, e.to_string()),
                     )];
                 }
+            }
+            // A structured-output task needs every later rank to apply its masks: refuse it
+            // before any frame of its own when the handshake said one can't.
+            if grammar.is_some() && !self.chain_grammar_mask {
+                warn!(task = %task.task_id, "qwen36: {UPGRADE_EVERY_STAGE}");
+                let reason = UPGRADE_EVERY_STAGE.to_string();
+                return vec![(task.task_id.clone(), Chunk::error(task.task_id, reason))];
             }
             // Admission (spec §3.2): bump the epoch (frames carry it), tokenize, then either
             // warm-resume (chain-wide RESTORE of the pulled KV) or cold-reset to position 0.
@@ -3849,6 +4215,21 @@ impl Qwen36Engine {
                 cascadia_types::append_resume_ids(&mut prompt_ids_i64, resume.as_deref());
                 prompt_ids = prompt_ids_i64.into_iter().map(|t| t as u32).collect();
             }
+            // Structured output: the matcher starts after the resume seed (if any), before any
+            // frame, so a seed the grammar rejects fails this task only.
+            let grammar = match grammar.as_ref().map(|g| {
+                start_grammar(g, &cascadia_types::resume_generated_seed(resume.as_deref()))
+            }) {
+                None => None,
+                Some(Ok(mask)) => Some(mask),
+                Some(Err(e)) => {
+                    warn!(task = %task.task_id, error = %e, "structured output start failed");
+                    return vec![(
+                        task.task_id.clone(),
+                        Chunk::error(task.task_id, e.to_string()),
+                    )];
+                }
+            };
             // An empty prompt leaves next_token None through prefill and would
             // panic the decode branch (`expect`); reject at admission.
             if prompt_ids.is_empty() {
@@ -3994,6 +4375,7 @@ impl Qwen36Engine {
                 retry_source: None,
                 retried: false,
                 retry_resumed: 0,
+                grammar,
             });
         }
         let t = self.active.as_ref().unwrap();
@@ -4014,10 +4396,13 @@ impl Qwen36Engine {
                 let toks: Vec<u32> = t.prompt_ids[t.prefill_idx..end].to_vec();
                 let t0 = t.step;
                 let n = toks.len();
-                let res = self
-                    .embed_seq(&toks)
-                    .and_then(|e| self.chain_pass(&e, t0, t0 + n))
-                    .and_then(|h| self.send_forward_recv_token(h, n, t0));
+                // Only the final chunk's reply is the first generated token.
+                let last_chunk = end == t.prompt_ids.len();
+                let res = self.step_wire_mask(last_chunk).and_then(|mask| {
+                    let e = self.embed_seq(&toks)?;
+                    let h = self.chain_pass(&e, t0, t0 + n)?;
+                    self.send_forward_recv_token(h, n, t0, mask)
+                });
                 match res {
                     Ok((tok, _wire_ms)) => {
                         let t = self.active.as_mut().unwrap();
@@ -4090,18 +4475,38 @@ impl Qwen36Engine {
             if t.decision.is_some() {
                 return self.finish_pipe_decision();
             }
-            if t.gen_ids.len() >= t.max_tokens {
-                return self.finalize(FinishReason::Length);
+            // A structured-output task ends with `stop` once its JSON is complete, also on the
+            // token that reached the budget. Plain tasks: the budget check, as before.
+            let grammar_finished = t.grammar.as_ref().is_some_and(GrammarMask::finished);
+            if let Some(reason) = decode_end(t.gen_ids.len(), t.max_tokens, grammar_finished) {
+                return self.finalize(reason);
             }
             let next = t.next_token.expect("pipeline decode without pending token");
-            if self.eos.contains(&next) {
-                return self.finalize(FinishReason::Stop);
+            // The chain picked `next` one step ago under the mask of the matcher's current
+            // position: a token that mask disallows never stops the task.
+            let t = self.active.as_mut().unwrap();
+            match decode_stop(next, t.grammar.as_mut(), &self.eos) {
+                Ok(true) => return self.finalize(FinishReason::Stop),
+                Ok(false) => {}
+                Err(e) => {
+                    warn!(task = %task_id, error = %e, "structured output decode failed");
+                    return self.finalize_error(format!("structured output failed: {e}"));
+                }
+            }
+            // `next` enters the matcher now, before the mask for the token after it.
+            if let Some(Err(e)) = t.grammar.as_mut().map(|m| m.accept(next)) {
+                warn!(task = %task_id, error = %e, "structured output decode failed");
+                return self.finalize_error(format!("structured output failed: {e}"));
+            }
+            if t.grammar.as_ref().is_some_and(GrammarMask::finished) {
+                return self.finish_on_last_token(&task_id, next);
             }
             let step = t.step;
-            let res = self
-                .embed_seq(&[next])
-                .and_then(|e| self.chain_pass(&e, step, step + 1))
-                .and_then(|h| self.send_forward_recv_token(h, 1, step));
+            let res = self.step_wire_mask(true).and_then(|mask| {
+                let e = self.embed_seq(&[next])?;
+                let h = self.chain_pass(&e, step, step + 1)?;
+                self.send_forward_recv_token(h, 1, step, mask)
+            });
             match res {
                 Ok((tok, wire_ms)) => {
                     let t = self.active.as_mut().unwrap();
@@ -4272,6 +4677,24 @@ impl Qwen36Engine {
                         pos,
                         hidden: f32_from_le(&t.data),
                         n,
+                        mask: None,
+                    })
+                }
+                FRAME_FORWARD_MASKED => {
+                    // Both tensors are read before any check, so a bad one
+                    // still leaves the link on a frame boundary.
+                    let (t, _) = g.recv().await?;
+                    let (mask, _) = g.recv().await?;
+                    if !matches!(t.dtype, WireDType::F32) {
+                        return Err(TransportError::SocketClosed);
+                    }
+                    let n = t.shape[1] as usize;
+                    Ok(InFrame::Forward {
+                        epoch,
+                        pos,
+                        hidden: f32_from_le(&t.data),
+                        n,
+                        mask: Some(mask),
                     })
                 }
                 _ => Err(TransportError::SocketClosed),
@@ -4292,7 +4715,14 @@ impl Qwen36Engine {
                 // Chain capability bits: this rank's own, ANDed with everything below it. The last
                 // rank has nothing below, so it reports its own. An old downstream rank replies its
                 // capture floor (0/1), which clears CAP_DECISION and keeps bit 0's meaning.
-                let mut cap = own_caps(self.serves_decisions());
+                // The grammar-mask bit only when the head's HELLO asked for it (an older head
+                // never asks, so it never sees the bit).
+                let mut cap = own_caps(self.serves_decisions())
+                    | if hello_asks_mask(&payload) {
+                        GRAMMAR_MASK_CAP
+                    } else {
+                        0
+                    };
                 if reason.is_none() && !is_last {
                     match self.forward_hello_downstream(&payload) {
                         Ok((r, down_cap)) => {
@@ -4306,6 +4736,7 @@ impl Qwen36Engine {
                 }
                 self.chain_caps = cap;
                 self.chain_capture_v2 = cap & CAP_CAPTURE_V2 & CAPTURE_V2_CAP;
+                self.chain_grammar_mask = cap & GRAMMAR_MASK_CAP != 0;
                 let h = self.handle()?;
                 let upstream = self.upstream.clone().unwrap();
                 match reason {
@@ -4535,6 +4966,7 @@ impl Qwen36Engine {
                 pos,
                 hidden,
                 n,
+                mask,
             } => {
                 if self.poisoned.is_some() {
                     return Err(EngineError::Backend(
@@ -4557,6 +4989,28 @@ impl Qwen36Engine {
                         hidden.len(),
                         self.hidden
                     )));
+                }
+                // The tail resolves a repeat marker before any layer runs; with
+                // no mask to repeat it answers the mask-miss token at once.
+                let tail_mask = match (&mask, is_last) {
+                    (Some(m), true) => Some(resolve_wire_mask(m, &mut self.mask_recv)),
+                    _ => None,
+                };
+                if let Some(Err(MaskMiss)) = tail_mask {
+                    warn!(
+                        pos,
+                        "qwen36: a repeat token mask arrived with no mask to repeat"
+                    );
+                    let h = self.handle()?;
+                    let upstream = self.upstream.clone().unwrap();
+                    return run_async(&h, async move {
+                        let mut g = upstream.lock().await;
+                        g.send_raw(&frame_header(FRAME_TOKEN_MASKED, epoch, pos))
+                            .await?;
+                        g.send_raw(&MASK_MISS_TOKEN.to_be_bytes()).await?;
+                        g.send_raw(&0u32.to_be_bytes()).await
+                    })
+                    .map_err(map_wire);
                 }
                 let infer_started = Instant::now();
                 let t0 = pos as usize;
@@ -4584,7 +5038,8 @@ impl Qwen36Engine {
                 // RTT-minus-infer stays the chain's true wire share.
                 let own_us = infer_started.elapsed().as_micros().min(u32::MAX as u128) as u32;
                 let mut sample_us = 0f64;
-                let (next, downstream_us) = if is_last {
+                // `acked`: this reply may say "masked" (only ever on a masked step).
+                let (next, downstream_us, acked) = if is_last {
                     let t_sample = self.prof.is_some().then(Instant::now);
                     let logits = if self.last_logits_only {
                         out
@@ -4592,7 +5047,22 @@ impl Qwen36Engine {
                         let row = out.len() / n;
                         out[(n - 1) * row..].to_vec()
                     };
-                    let next = argmax(&logits) as i32;
+                    let (next, masked) = match tail_mask {
+                        None => (argmax(&logits) as i32, false),
+                        // The pick the head's grammar allows; -1 when the
+                        // mask is malformed or allows nothing in this row.
+                        Some(resolved) => {
+                            let next = resolved
+                                .ok()
+                                .flatten()
+                                .and_then(|(w, words)| masked_argmax(&logits, w, &words))
+                                .map_or(-1, |t| t as i32);
+                            if next < 0 {
+                                warn!(pos, "qwen36: masked step has no allowed token");
+                            }
+                            (next, true)
+                        }
+                    };
                     if let Some(t) = t_sample {
                         sample_us = t.elapsed().as_micros() as f64;
                     }
@@ -4611,18 +5081,32 @@ impl Qwen36Engine {
                         }
                         self.last_logits = logits;
                     }
-                    (next, 0u32)
+                    (next, 0u32, masked)
+                } else if mask.is_some() && !self.chain_grammar_mask {
+                    // Never sent by a head that read this chain's HELLO_ACK;
+                    // forwarding it would break an older rank's link. A plain
+                    // reply makes the head refuse the step.
+                    warn!(
+                        pos,
+                        "qwen36: masked step for a chain that can't mask; refusing"
+                    );
+                    (-1, 0u32, false)
                 } else {
-                    // Middle: pass the hidden span on; the chain end's
-                    // token comes back through us.
-                    self.forward_downstream(epoch, &out, n, t0)?
+                    // Middle: pass the hidden span (and any mask) on; the
+                    // chain end's token, and its ack, come back through us.
+                    self.forward_downstream(epoch, &out, n, t0, mask.as_ref(), None)?
                 };
                 let infer_us = own_us.saturating_add(downstream_us);
+                let kind = if acked {
+                    FRAME_TOKEN_MASKED
+                } else {
+                    FRAME_TOKEN
+                };
                 let h = self.handle()?;
                 let upstream = self.upstream.clone().unwrap();
                 run_async(&h, async move {
                     let mut g = upstream.lock().await;
-                    g.send_raw(&frame_header(FRAME_TOKEN, epoch, pos)).await?;
+                    g.send_raw(&frame_header(kind, epoch, pos)).await?;
                     g.send_raw(&next.to_be_bytes()).await?;
                     g.send_raw(&infer_us.to_be_bytes()).await
                 })
@@ -4675,6 +5159,8 @@ impl Qwen36Engine {
                 theirs["capture_v2"]
             ));
         }
+        // `grammar_mask` is not compared: it only asks for the HELLO_ACK capability bit, and an
+        // older head omits it (`hello_asks_mask`).
         None
     }
 
@@ -4687,7 +5173,7 @@ impl Qwen36Engine {
                 return Vec::new();
             }
             self.scrub_failed_task();
-            let task = self.pending.remove(0);
+            let PendingTask { task, grammar } = self.pending.remove(0);
             // The retry `fail_local` re-queued in this same step, if this is it. Taken
             // by every admission, so a stale one can never reach a later task.
             let retry = self.retry.take().filter(|r| r.task_id == task.task_id);
@@ -4751,6 +5237,24 @@ impl Qwen36Engine {
                 cascadia_types::append_resume_ids(&mut prompt_ids_i64, resume.as_deref());
                 prompt_ids = prompt_ids_i64.into_iter().map(|t| t as u32).collect();
             }
+            // A retry re-admits the task with the same compiled grammar.
+            let retry_grammar = grammar.clone();
+            // Structured output: the matcher starts after the resume seed (if
+            // any), before any model work, so a seed the grammar rejects costs
+            // nothing and fails this task only.
+            let grammar = match grammar.as_ref().map(|g| {
+                start_grammar(g, &cascadia_types::resume_generated_seed(resume.as_deref()))
+            }) {
+                None => None,
+                Some(Ok(mask)) => Some(mask),
+                Some(Err(e)) => {
+                    warn!(task = %task.task_id, error = %e, "structured output start failed");
+                    return vec![(
+                        task.task_id.clone(),
+                        Chunk::error(task.task_id, e.to_string()),
+                    )];
+                }
+            };
             // An empty prompt leaves logits empty and would fabricate token 0
             // (garbage decode); reject at admission to match the pipeline path.
             if prompt_ids.is_empty() {
@@ -4944,9 +5448,13 @@ impl Qwen36Engine {
                     .as_ref()
                     .map(|d| crate::decision::Collector::new(d.head.hidden_need(), self.hidden)),
                 decision: task.decision.clone(),
-                retry_source: Some(task),
+                retry_source: Some(PendingTask {
+                    task,
+                    grammar: retry_grammar,
+                }),
                 retried,
                 retry_resumed,
+                grammar,
             });
         }
         let t = self.active.as_ref().unwrap();
@@ -5058,16 +5566,38 @@ impl Qwen36Engine {
             if t.decision.is_some() {
                 return self.finish_decision();
             }
-            if t.gen_ids.len() >= t.max_tokens {
-                return self.finalize(FinishReason::Length);
+            // A structured-output task ends with `stop` once its JSON is
+            // complete, also on the token that reached the budget.
+            let grammar_finished = t.grammar.as_ref().is_some_and(GrammarMask::finished);
+            if let Some(reason) = decode_end(t.gen_ids.len(), t.max_tokens, grammar_finished) {
+                return self.finalize(reason);
             }
             let t_sample = self.prof.is_some().then(Instant::now);
-            let next = argmax(&t.logits);
+            let t = self.active.as_mut().unwrap();
+            let next = match pick_decode_token(&t.logits, t.grammar.as_mut()) {
+                Ok(next) => next,
+                Err(e) => {
+                    warn!(task = %task_id, error = %e, "structured output decode failed");
+                    return self.finalize_error(format!("structured output failed: {e}"));
+                }
+            };
             if let (Some(p), Some(ts)) = (self.prof.as_mut(), t_sample) {
                 p.acc.record("sample", ts.elapsed().as_micros() as f64);
             }
-            if self.eos.contains(&next) {
-                return self.finalize(FinishReason::Stop);
+            match decode_stop(next, t.grammar.as_mut(), &self.eos) {
+                Ok(true) => return self.finalize(FinishReason::Stop),
+                Ok(false) => {}
+                Err(e) => {
+                    warn!(task = %task_id, error = %e, "structured output decode failed");
+                    return self.finalize_error(format!("structured output failed: {e}"));
+                }
+            }
+            if let Some(Err(e)) = t.grammar.as_mut().map(|m| m.accept(next)) {
+                warn!(task = %task_id, error = %e, "structured output decode failed");
+                return self.finalize_error(format!("structured output failed: {e}"));
+            }
+            if t.grammar.as_ref().is_some_and(GrammarMask::finished) {
+                return self.finish_on_last_token(&task_id, next);
             }
             let step = t.step;
             match self.run_span(&[next], step) {
@@ -5272,7 +5802,7 @@ impl Engine for Qwen36Engine {
     }
 
     fn submit(&mut self, task: GenerationTask) -> EngineResult<()> {
-        if self.pending.iter().any(|t| t.task_id == task.task_id) {
+        if self.pending.iter().any(|p| p.task.task_id == task.task_id) {
             return Ok(());
         }
         if self.pending.len() >= crate::dist_spec::MAX_PENDING_TASKS {
@@ -5303,7 +5833,13 @@ impl Engine for Qwen36Engine {
                 }
             }
         }
-        self.pending.push(task);
+        // A pipeline head compiles here too; whether its chain can mask is
+        // known at the first admission (the handshake), checked there.
+        let grammar = self
+            .grammar_factory
+            .compile(self.tokenizer.as_ref(), &task)?;
+        structured::log_grammar_warnings("qwen35", &task.task_id, grammar.as_ref());
+        self.pending.push(PendingTask { task, grammar });
         Ok(())
     }
 
@@ -5364,7 +5900,7 @@ impl Engine for Qwen36Engine {
         // Pipeline mode: the session is quiescent between steps
         // (lockstep frames), and the next admission's RESET + epoch
         // bump clears the downstream.
-        self.pending.retain(|t| &t.task_id != task_id);
+        self.pending.retain(|p| &p.task.task_id != task_id);
         if self.active.as_ref().is_some_and(|t| &t.task_id == task_id) {
             info!(task = %task_id, "qwen36: cancelled; dropping active task");
             self.active = None;
@@ -5440,10 +5976,16 @@ impl Engine for Qwen36Engine {
         };
         if let Some((server, s)) = up {
             run_async(&h, cascadia_transport::attach_server(&server, s));
+            // A new connection: the fresh upstream's next repeat marker can't
+            // stand for a mask the old one sent.
+            self.mask_recv.clear();
         }
         let down_replaced = down.is_some();
         if let Some((client, s)) = down {
             run_async(&h, cascadia_transport::attach_client(&client, s));
+            // The fresh peer has no mask to repeat. Whether it masks at all is
+            // asked again by the HELLO below (`handshake_done = false`).
+            self.mask_send.clear();
         }
         // Clean between-requests state. `attach` and these writes cannot fail and
         // `reset_all` swallows its own errors into `stages_dirty`, except one that
@@ -6156,6 +6698,7 @@ mod tests {
             stages: Vec::new(),
             tokenizer: None,
             eos: Vec::new(),
+            grammar_factory: structured::LazyGrammarFactory::unavailable("no tokenizer"),
             max_tokens_default: 256,
             last_logits_only: false,
             hidden: LEGACY_HIDDEN,
@@ -6170,6 +6713,11 @@ mod tests {
             handshake_done: false,
             chain_capture_v2: 0,
             chain_caps: 0,
+            chain_grammar_mask: false,
+            mask_send: MaskSendCache::default(),
+            mask_recv: MaskRecvCache::default(),
+            #[cfg(test)]
+            fake_embed: None,
             poisoned: None,
             down_link: DownLink::Clean,
             pending: Vec::new(),
@@ -6319,7 +6867,10 @@ mod tests {
         let mut e = bare_engine(2, "{}");
         e.rank = 0;
         e.poisoned = Some("manifest mismatch between ranks".into());
-        e.pending.push(GenerationTask::new("t0", "hello"));
+        e.pending.push(PendingTask {
+            task: GenerationTask::new("t0", "hello"),
+            grammar: None,
+        });
 
         let out = e.step_pipe_first();
         assert_eq!(out.len(), 1);
@@ -6426,7 +6977,10 @@ mod tests {
         e.tokenizer = Some(tiny_tokenizer());
         let mut task = GenerationTask::new("t-empty", "");
         task.enable_thinking = true;
-        e.pending.push(task);
+        e.pending.push(PendingTask {
+            task,
+            grammar: None,
+        });
 
         let out = e.step_local();
         assert_eq!(out.len(), 1);
@@ -6465,6 +7019,7 @@ mod tests {
             retry_source: None,
             retried: false,
             retry_resumed: 0,
+            grammar: None,
         };
         let c = decode_token_chunk("t0".into(), 5, "x".into(), &t);
         assert_eq!(c.prompt_tokens, Some(3));
@@ -6516,6 +7071,7 @@ mod tests {
             retry_source: None,
             retried: false,
             retry_resumed: 0,
+            grammar: None,
         });
 
         let out = e.finalize_error("pipeline decode failed: wire closed".into());
@@ -6553,6 +7109,7 @@ mod tests {
             retry_source: None,
             retried: false,
             retry_resumed: 0,
+            grammar: None,
         }
     }
 
@@ -6641,6 +7198,7 @@ mod tests {
             retry_source: None,
             retried: false,
             retry_resumed: 0,
+            grammar: None,
         });
 
         let id: TaskId = "t0".into();
@@ -6755,6 +7313,7 @@ mod tests {
                 require_warm: false,
                 needs_snapshot: false,
             }),
+            grammar: None,
         }
     }
 
@@ -7477,7 +8036,7 @@ mod tests {
 
         e.epoch = 1;
         let err = e
-            .send_forward_recv_token(one_row(&e), 1, 0)
+            .send_forward_recv_token(one_row(&e), 1, 0, None)
             .expect_err("TOKEN past the bound");
         let err = err.to_string();
         assert!(
@@ -7508,7 +8067,7 @@ mod tests {
         e.reset_exchange()
             .expect("the late DECIDE_ACK of task 3 must not fail task 4's RESET");
         let (tok, _) = e
-            .send_forward_recv_token(one_row(&e), 1, 0)
+            .send_forward_recv_token(one_row(&e), 1, 0, None)
             .expect("task 4 reads its own TOKEN");
         assert_eq!(tok, 42, "task 4 got a stale token");
         assert!(e.engine_failed.is_none() && e.failure().reason().is_none());
@@ -7542,7 +8101,7 @@ mod tests {
         });
 
         e.epoch = 1;
-        assert!(e.send_forward_recv_token(one_row(&e), 1, 0).is_err());
+        assert!(e.send_forward_recv_token(one_row(&e), 1, 0, None).is_err());
         // The desync fails the engine, and rank 0 marks the failure handle with the
         // desync reason so the server exits for its supervisor.
         let reason = e.engine_failed.clone().expect("a desync fails the engine");
@@ -7559,7 +8118,10 @@ mod tests {
         assert!(err.contains("desynced") && err.contains("restart"), "{err}");
 
         // The next admission is refused before any frame goes out, as an engine failure.
-        e.pending.push(GenerationTask::new("t9", "hello"));
+        e.pending.push(PendingTask {
+            task: GenerationTask::new("t9", "hello"),
+            grammar: None,
+        });
         let out = e.step_pipe_first();
         let msg = out[0].1.error.clone().expect("an error chunk");
         assert!(msg.contains("desynced") && msg.contains("restart"), "{msg}");
@@ -7657,7 +8219,7 @@ mod tests {
             fake_ack(&mut server, FRAME_RESET_ACK, 2).await;
         });
         e.epoch = 1;
-        assert!(e.send_forward_recv_token(one_row(&e), 1, 0).is_err());
+        assert!(e.send_forward_recv_token(one_row(&e), 1, 0, None).is_err());
         e.epoch = 2;
         let err = e
             .reset_exchange()
@@ -7671,6 +8233,47 @@ mod tests {
         assert!(err.contains("desynced") && err.contains("restart"), "{err}");
         cascadia_transport::set_activation_timeout_secs(0);
         rt.block_on(fake).unwrap();
+    }
+
+    /// A masked step on a link still draining an earlier task's late reply, answered by a
+    /// middle that doesn't mask with a plain TOKEN of this epoch: that TOKEN is this step's
+    /// reply (not acknowledged), not a stale frame. It fails this task with the upgrade
+    /// error with no wait to the bound, and the link is clean again (its own reply came back)
+    /// rather than left to desync.
+    #[test]
+    fn a_plain_reply_to_a_masked_step_on_an_owed_link_is_its_reply() {
+        let _knob = crate::timeout_knob_lock();
+        cascadia_transport::set_activation_timeout_secs(1);
+        let rt = pipe_rt();
+        let (mut e, mut server) = pipe_rank0(&rt);
+        e.down_link = DownLink::Owed;
+        let fake = rt.spawn(async move {
+            let s = &mut server;
+            let (k, ep, _) = parse_header(&s.recv_raw(12).await.unwrap());
+            assert_eq!((k, ep), (FRAME_FORWARD_MASKED, 2));
+            s.recv().await.unwrap(); // hidden
+            s.recv().await.unwrap(); // mask
+            fake_token(s, 1, 7).await; // task 1's late reply: stale
+            fake_token(s, 2, 9).await; // this step's unacknowledged reply
+                                       // Kept open, as a live middle is: a missed reply is a timeout, not a close.
+            server
+        });
+        let mask = WireTensor::new(WireDType::I32, [1, 1, 1], u32::MAX.to_le_bytes().to_vec());
+        e.epoch = 2;
+        let t = Instant::now();
+        let err = e
+            .send_forward_recv_token(one_row(&e), 1, 0, Some(mask))
+            .expect_err("an unacknowledged masked step fails its task")
+            .to_string();
+        assert!(err.contains(UPGRADE_EVERY_STAGE), "{err}");
+        assert!(
+            t.elapsed() < Duration::from_millis(900),
+            "{:?}",
+            t.elapsed()
+        );
+        assert_eq!(e.down_link, DownLink::Clean);
+        cascadia_transport::set_activation_timeout_secs(0);
+        let _server = rt.block_on(fake).unwrap();
     }
 
     #[test]
@@ -8404,7 +9007,10 @@ mod tests {
             seen
         });
         for id in ["t1", "t2"] {
-            e.pending.push(chat(id));
+            e.pending.push(PendingTask {
+                task: chat(id),
+                grammar: None,
+            });
             assert!(e.step_pipe_first().is_empty(), "prefill done, no error");
             e.cancel(&id.to_string());
         }
@@ -9774,7 +10380,10 @@ mod tests {
         head.stages = vec![OvStage::Mock(s0)];
 
         let t0 = Instant::now();
-        head.pending.push(chat("t1"));
+        head.pending.push(PendingTask {
+            task: chat("t1"),
+            grammar: None,
+        });
         let out = head.step_pipe_first();
         let took = t0.elapsed();
         let msg = out
@@ -9798,7 +10407,10 @@ mod tests {
 
         // The task after it fails at once too: the link is gone.
         let t0 = Instant::now();
-        head.pending.push(chat("t2"));
+        head.pending.push(PendingTask {
+            task: chat("t2"),
+            grammar: None,
+        });
         let out = head.step_pipe_first();
         assert!(out.first().and_then(|(_, c)| c.error.as_ref()).is_some());
         assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
@@ -9860,7 +10472,10 @@ mod tests {
         head.stages = vec![OvStage::Mock(s0)];
 
         let t0 = Instant::now();
-        head.pending.push(chat("t1"));
+        head.pending.push(PendingTask {
+            task: chat("t1"),
+            grammar: None,
+        });
         let mut fin = None;
         for _ in 0..50 {
             if let Some((_, c)) = head.step_pipe_first().into_iter().find(|(_, c)| c.is_final) {
@@ -10222,7 +10837,10 @@ mod tests {
             assert_eq!((k, ep), (FRAME_RESET, 1));
             fake_ack(s, FRAME_RESET_ACK, 1).await;
         });
-        e.pending.push(chat("p1"));
+        e.pending.push(PendingTask {
+            task: chat("p1"),
+            grammar: None,
+        });
         let out = e.step().unwrap();
         rt.block_on(fake).unwrap();
         assert_eq!(out.len(), 1, "{out:?}");
@@ -10573,7 +11191,10 @@ mod tests {
                 .await
                 .unwrap();
         });
-        e.pending.push(verbalizer_pass("d1"));
+        e.pending.push(PendingTask {
+            task: verbalizer_pass("d1"),
+            grammar: None,
+        });
         let out = e.step_pipe_first();
         assert!(out[0].1.is_final && out[0].1.error.is_none(), "{out:?}");
         assert_span_ended(&e);
@@ -10632,9 +11253,9 @@ mod tests {
             until_fired(&f).await;
         });
         assert_quiet(&fired);
-        assert!(e.send_forward_recv_token(one_row(&e), 1, 0).is_ok());
+        assert!(e.send_forward_recv_token(one_row(&e), 1, 0, None).is_ok());
         assert_quiet(&fired);
-        assert!(e.send_forward_recv_token(one_row(&e), 1, 1).is_err());
+        assert!(e.send_forward_recv_token(one_row(&e), 1, 1, None).is_err());
         assert_quiet(&fired);
         cascadia_transport::set_activation_timeout_secs(0);
         rt.block_on(fake).unwrap();
@@ -10812,6 +11433,7 @@ mod tests {
             retry_source: None,
             retried: false,
             retry_resumed: 0,
+            grammar: None,
         });
 
         let (mut far2, near2) = tokio::io::duplex(1 << 16);
@@ -10851,6 +11473,105 @@ mod tests {
             far2.read_exact(&mut buf).await.unwrap();
             assert_eq!(&buf, b"ping");
         }
+    }
+
+    /// The mask caches belong to one connection: replacing the upstream
+    /// forgets the last mask decoded from it, replacing the downstream the
+    /// last mask sent on it. A kept downstream keeps its cache. (The chain's
+    /// mask support is asked again by the HELLO a re-attach re-arms.)
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reattach_forgets_the_mask_caches_of_a_replaced_link() {
+        let mut e = bare_engine(3, "{}");
+        e.rank = 1; // relay: both links
+        e.runtime_handle = Some(tokio::runtime::Handle::current());
+        let (_uf, up) = tokio::io::duplex(64);
+        e.upstream = Some(std::sync::Arc::new(tokio::sync::Mutex::new(
+            ActivationServer::from_stream(Box::new(up)),
+        )));
+        let (_df, down) = tokio::io::duplex(64);
+        e.downstream = Some(std::sync::Arc::new(tokio::sync::Mutex::new(
+            ActivationClient::from_stream(Box::new(down)),
+        )));
+        let dirty = |e: &mut Qwen36Engine| {
+            e.mask_recv.commit(&[1, 2]);
+            e.mask_send.record(0, &[3, 4]);
+        };
+        dirty(&mut e);
+
+        let (_nf, near) = tokio::io::duplex(64);
+        let _ = e.reattach_streams(cascadia_engine::StreamLinks::pipeline(
+            Some(Box::new(near)),
+            None,
+        ));
+        assert!(
+            e.mask_recv.last().is_none(),
+            "no mask decoded on the fresh upstream"
+        );
+        assert!(
+            !e.mask_send.is_empty(),
+            "the kept downstream's peer keeps its mask"
+        );
+
+        dirty(&mut e);
+        let (_nf, up) = tokio::io::duplex(64);
+        let (_nd, down) = tokio::io::duplex(64);
+        let _ = e.reattach_streams(cascadia_engine::StreamLinks::pipeline(
+            Some(Box::new(up)),
+            Some(Box::new(down)),
+        ));
+        assert!(e.mask_recv.last().is_none());
+        assert!(
+            e.mask_send.is_empty(),
+            "the fresh peer has no mask to repeat"
+        );
+        assert!(
+            !e.handshake_done,
+            "the HELLO asks the fresh chain about masks again"
+        );
+    }
+
+    /// Rank 0: a re-attach clears the send cache and re-arms the HELLO, so
+    /// the next admission asks the fresh chain whether it masks. Here the
+    /// first chain masks and the fresh one is a stage from before masked
+    /// frames: the json task is refused with the upgrade message, before any
+    /// masked frame, instead of trusting the old chain's answer.
+    #[test]
+    fn a_head_reattach_asks_the_fresh_chain_about_masks_again() {
+        let rt = pipe_rt();
+        let tail = pipe_rank(1, 2, &rt);
+        let mut head = wire_chain(&rt, pipe_head(2, &rt), vec![tail]);
+        head.handshake_a().unwrap();
+        assert!(head.chain_grammar_mask, "the first chain masks");
+        head.mask_send.record(0, &[3, 4]);
+
+        let (near, far) = tokio::io::duplex(1 << 20);
+        let frames = serve_fake_tail(
+            &rt,
+            ActivationServer::from_stream(Box::new(far)),
+            CAPTURE_V2_CAP,
+            false,
+        );
+        head.reattach_streams(cascadia_engine::StreamLinks::pipeline(
+            None,
+            Some(Box::new(near)),
+        ))
+        .expect("head downstream re-attach");
+        assert!(
+            head.mask_send.is_empty(),
+            "the fresh peer has no mask to repeat"
+        );
+
+        let (ids, fin) = run_pipe_task(&mut head, pipe_task("j", 4, Some(OK_ENUM)));
+        assert!(ids.is_empty(), "{ids:?}");
+        assert_eq!(fin.error.as_deref(), Some(UPGRADE_EVERY_STAGE));
+        assert!(
+            !head.chain_grammar_mask,
+            "the fresh chain's HELLO_ACK set it"
+        );
+        drop(head);
+        let kinds = kinds(&rt.block_on(frames).unwrap());
+        assert_eq!(kinds.first(), Some(&FRAME_HELLO), "{kinds:?}");
+        assert!(!kinds.contains(&FRAME_FORWARD_MASKED), "{kinds:?}");
     }
 
     /// M2: a relay may keep its downstream only while it is live.
@@ -10963,7 +11684,10 @@ mod tests {
             far2.read_exact(&mut hb).await.unwrap();
             parse_header(&hb).0
         });
-        e.pending.push(GenerationTask::new("t1", "hi"));
+        e.pending.push(PendingTask {
+            task: GenerationTask::new("t1", "hi"),
+            grammar: None,
+        });
         let out = e.step().unwrap();
         assert_eq!(
             peer.await.unwrap(),
@@ -11121,7 +11845,7 @@ mod tests {
         e.epoch = 3;
         e.reset_exchange().expect("RESET on the fresh link");
         let (tok, _) = e
-            .send_forward_recv_token(one_row(&e), 1, 0)
+            .send_forward_recv_token(one_row(&e), 1, 0, None)
             .expect("FORWARD on the fresh link");
         assert_eq!(tok, 42);
         assert!(e.engine_failed.is_none() && e.failure().reason().is_none());
@@ -11597,5 +12321,1059 @@ mod tests {
         });
         assert!(matches!(up, Ok(Err(_))), "the fresh upstream stayed open");
         cascadia_transport::set_activation_timeout_secs(0);
+    }
+
+    // ---- structured output (grammar-masked decode) ----
+
+    /// EOS of the single-byte test vocab.
+    const TEST_EOS: u32 = 261;
+    /// A control byte JSON never allows: the raw argmax the mask must reject.
+    const BAD: u8 = 0x01;
+    const OK_ENUM: &str = r#"{"type":"string","enum":["ok"]}"#;
+    const INTEGER: &str = r#"{"type":"integer"}"#;
+
+    fn json_spec(body: &str) -> cascadia_types::GrammarSpec {
+        cascadia_types::GrammarSpec {
+            kind: cascadia_types::GrammarKind::JsonSchema,
+            body: body.to_string(),
+        }
+    }
+
+    fn compiled(body: &str) -> CompiledGrammar {
+        GrammarFactory::single_byte_for_tests()
+            .compile(&json_spec(body))
+            .unwrap()
+    }
+
+    fn seed(s: &str) -> Vec<i64> {
+        s.bytes().map(i64::from).collect()
+    }
+
+    /// A row of `width` zeros with the given `(token, logit)` peaks.
+    fn row(width: usize, peaks: &[(u32, f32)]) -> Vec<f32> {
+        let mut r = vec![0.0f32; width];
+        for &(t, l) in peaks {
+            r[t as usize] = l;
+        }
+        r
+    }
+
+    /// A single-box grammar task parked at a decode step: `done` already
+    /// generated (and accepted by the matcher), the next pick from `logits`.
+    fn grammar_task(body: &str, done: &str, max_tokens: usize, logits: Vec<f32>) -> ActiveTask {
+        let mut t = finalizable_task(max_tokens, 0);
+        t.gen_ids = done.bytes().map(u32::from).collect();
+        t.step = 3 + t.gen_ids.len();
+        t.logits = logits;
+        t.grammar = Some(start_grammar(&compiled(body), &seed(done)).unwrap());
+        t
+    }
+
+    #[test]
+    fn plain_decode_pick_is_the_unmasked_argmax() {
+        let r = row(300, &[(BAD as u32, 10.0), (b'"' as u32, 5.0)]);
+        assert_eq!(pick_decode_token(&r, None).unwrap(), BAD as u32);
+        // An empty row keeps the old fallback token 0.
+        assert_eq!(pick_decode_token(&[], None).unwrap(), 0);
+    }
+
+    #[test]
+    fn masked_decode_pick_takes_the_best_allowed_token() {
+        let mut mask = start_grammar(&compiled(OK_ENUM), &[]).unwrap();
+        let r = row(300, &[(BAD as u32, 10.0), (b'"' as u32, 5.0)]);
+        assert_eq!(pick_decode_token(&r, Some(&mut mask)).unwrap(), b'"' as u32);
+    }
+
+    #[test]
+    fn a_grammar_finish_on_the_last_allowed_token_is_stop() {
+        // The JSON completed on the token that also reached max_tokens.
+        let mut e = bare_engine(1, "{}");
+        e.active = Some(grammar_task(OK_ENUM, "\"ok\"", 4, row(300, &[])));
+        let out = e.step_local();
+        assert_eq!(out.len(), 1);
+        assert!(out[0].1.is_final);
+        assert_eq!(out[0].1.finish_reason, Some(FinishReason::Stop));
+        assert!(e.active.is_none());
+    }
+
+    #[test]
+    fn decode_end_without_a_grammar_is_unchanged() {
+        assert_eq!(decode_end(3, 4, false), None);
+        assert_eq!(decode_end(4, 4, false), Some(FinishReason::Length));
+        assert_eq!(decode_end(4, 4, true), Some(FinishReason::Stop));
+        assert_eq!(decode_end(1, 4, true), Some(FinishReason::Stop));
+    }
+
+    #[test]
+    fn a_dead_end_is_an_error_chunk_not_an_unmasked_pick() {
+        let mut e = bare_engine(1, "{}");
+        // A row narrower than any allowed token: nothing in it is allowed.
+        e.active = Some(grammar_task(OK_ENUM, "", 16, vec![10.0; 4]));
+        let out = e.step_local();
+        assert_eq!(out.len(), 1);
+        assert!(out[0].1.is_final);
+        assert!(out[0].1.error.is_some(), "{:?}", out[0].1);
+        assert!(e.active.is_none());
+    }
+
+    /// The token that completes the JSON ends the task with `stop` in the
+    /// same step: no forward runs for a token that can't be used. The bare
+    /// engine has no model, so a forward would fail the task.
+    fn assert_finished_without_a_forward(out: &[(TaskId, Chunk)]) {
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert_eq!(out[0].1.token_ids, vec![b'"' as i64]);
+        assert!(!out[0].1.is_final);
+        assert!(out[1].1.is_final);
+        assert_eq!(out[1].1.finish_reason, Some(FinishReason::Stop));
+        assert!(out[1].1.error.is_none(), "{:?}", out[1].1);
+    }
+
+    #[test]
+    fn single_box_stops_on_the_token_that_completes_the_json() {
+        let mut e = bare_engine(1, "{}");
+        e.tokenizer = Some(tiny_tokenizer());
+        let logits = row(300, &[(BAD as u32, 10.0), (b'"' as u32, 5.0)]);
+        e.active = Some(grammar_task(OK_ENUM, "\"ok", 16, logits));
+        assert_finished_without_a_forward(&e.step_local());
+        assert!(e.active.is_none());
+    }
+
+    #[test]
+    fn pipeline_head_stops_on_the_token_that_completes_the_json() {
+        let mut e = bare_engine(2, "{}");
+        e.rank = 0;
+        e.tokenizer = Some(tiny_tokenizer());
+        let mut t = grammar_task(OK_ENUM, "\"ok", 16, Vec::new());
+        t.next_token = Some(u32::from(b'"'));
+        e.active = Some(t);
+        assert_finished_without_a_forward(&e.step_pipe_first());
+        assert!(e.active.is_none());
+    }
+
+    #[test]
+    fn a_second_eos_id_ends_a_grammar_task() {
+        let mut e = bare_engine(1, "{}");
+        // The config lists two EOS ids; the matcher allows the second one.
+        e.eos = vec![5, TEST_EOS];
+        let logits = row(300, &[(BAD as u32, 10.0), (TEST_EOS, 5.0)]);
+        e.active = Some(grammar_task(INTEGER, "12", 16, logits));
+        let out = e.step_local();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].1.finish_reason, Some(FinishReason::Stop));
+        assert!(out[0].1.error.is_none());
+    }
+
+    /// Every task stops on any EOS id the config lists (main's multi-EOS
+    /// stop); a structured-output task only where its grammar allows it.
+    #[test]
+    fn plain_tasks_stop_on_every_eos_id() {
+        let ids = [5, TEST_EOS];
+        assert!(decode_stop(5, None, &ids).unwrap());
+        assert!(decode_stop(TEST_EOS, None, &ids).unwrap());
+        assert!(!decode_stop(7, None, &ids).unwrap());
+        assert!(!decode_stop(7, None, &[]).unwrap());
+    }
+
+    #[test]
+    fn read_eos_keeps_every_listed_id() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(read_eos(dir.path()).is_empty());
+        let gc = dir.path().join("generation_config.json");
+        std::fs::write(&gc, r#"{"eos_token_id":[248046,248044]}"#).unwrap();
+        assert_eq!(read_eos(dir.path()), vec![248046, 248044]);
+        std::fs::write(&gc, r#"{"eos_token_id":7}"#).unwrap();
+        assert_eq!(read_eos(dir.path()), vec![7]);
+    }
+
+    #[test]
+    fn a_pipeline_head_compiles_grammar_tasks_at_submit() {
+        let mut e = bare_engine(2, "{}");
+        e.rank = 0;
+        e.grammar_factory =
+            structured::LazyGrammarFactory::ready(Ok(GrammarFactory::single_byte_for_tests()));
+        let task = GenerationTask::new("t", "p").with_grammar(json_spec(OK_ENUM));
+        assert!(e.submit(task).is_ok());
+        assert!(e.pending[0].grammar.is_some());
+        let bad = GenerationTask::new("b", "p").with_grammar(json_spec(r#"{"type":42}"#));
+        assert!(matches!(e.submit(bad), Err(EngineError::InvalidConfig(_))));
+        // Tasks without a grammar are unaffected.
+        assert!(e.submit(GenerationTask::new("p", "p")).is_ok());
+        assert!(e.pending[1].grammar.is_none());
+    }
+
+    #[test]
+    fn single_box_compiles_at_submit_and_reports_bad_schemas_and_missing_factories() {
+        let mut e = bare_engine(1, "{}");
+        let good = GenerationTask::new("g", "p").with_grammar(json_spec(OK_ENUM));
+        match e.submit(good.clone()) {
+            Err(EngineError::InvalidConfig(m)) => assert!(
+                m.starts_with("structured output is not available for this model: "),
+                "{m}"
+            ),
+            other => panic!("{other:?}"),
+        }
+        e.grammar_factory =
+            structured::LazyGrammarFactory::ready(Ok(GrammarFactory::single_byte_for_tests()));
+        let bad = GenerationTask::new("b", "p").with_grammar(json_spec(r#"{"type":42}"#));
+        assert!(matches!(e.submit(bad), Err(EngineError::InvalidConfig(_))));
+        assert!(e.submit(good).is_ok());
+        assert!(e.pending[0].grammar.is_some());
+    }
+
+    // -------- structured output on a stage pipeline --------
+
+    /// The accept-Err path: every token the grammar allows has a `-inf` logit,
+    /// so the masked argmax lands on a disallowed index. The matcher refuses
+    /// it and the task fails instead of emitting it.
+    #[test]
+    fn an_all_neg_inf_row_padded_past_the_vocab_is_not_a_grammar_error() {
+        // The pick is '"' (the only allowed token), not the padded last
+        // index; the bare engine then fails on its missing embeddings.
+        let mut e = bare_engine(1, "{}");
+        e.active = Some(grammar_task(OK_ENUM, "", 16, vec![f32::NEG_INFINITY; 300]));
+        let out = e.step_local();
+        assert_eq!(out.len(), 1, "{out:?}");
+        let err = out[0].1.error.as_deref().unwrap_or_default();
+        assert!(!err.contains("structured output failed"), "{err}");
+    }
+
+    /// One rank of a test chain: a build from before masked frames (`Old`)
+    /// or this build (`New`), with its capture level (0 without `kv_coord`, 1
+    /// with it).
+    #[derive(Clone, Copy, Debug)]
+    enum TestRank {
+        Old(u32),
+        New(u32),
+    }
+
+    /// The HELLO_ACK `pos` that `chain[0]` sends upstream. Every rank folds
+    /// with `combine_caps`; only a new one, asked by the head, adds the mask
+    /// bit.
+    fn ack_from(chain: &[TestRank], payload_asks_mask: bool) -> u32 {
+        let below = (chain.len() > 1).then(|| ack_from(&chain[1..], payload_asks_mask));
+        let own = match chain[0] {
+            TestRank::Old(level) => level | CAP_DECISION,
+            TestRank::New(level) => {
+                level
+                    | CAP_DECISION
+                    | if payload_asks_mask {
+                        GRAMMAR_MASK_CAP
+                    } else {
+                        0
+                    }
+            }
+        };
+        below.map_or(own, |down| combine_caps(own, down))
+    }
+
+    /// Every 2- and 3-stage mix of old and new builds, with and without
+    /// `kv_coord` on each side: the mask bit survives only when every rank is
+    /// new, the capture level is the chain floor, and a System 2 peer's bit 2
+    /// never reads as the mask bit.
+    #[test]
+    fn hello_caps_combine_keeps_the_capture_floor_and_needs_every_rank_new() {
+        let ranks = [
+            TestRank::Old(0),
+            TestRank::Old(1),
+            TestRank::New(0),
+            TestRank::New(1),
+        ];
+        let mut chains: Vec<Vec<TestRank>> = Vec::new();
+        for &a in &ranks {
+            for &b in &ranks {
+                chains.push(vec![a, b]);
+                for &c in &ranks {
+                    chains.push(vec![a, b, c]);
+                }
+            }
+        }
+        let level = |r: TestRank| match r {
+            TestRank::Old(l) | TestRank::New(l) => l,
+        };
+        for chain in chains {
+            let floor = chain.iter().map(|&r| level(r)).min().unwrap();
+            let all_new = chain.iter().all(|r| matches!(r, TestRank::New(_)));
+            let asks = matches!(chain[0], TestRank::New(_));
+            let caps = ack_from(&chain, asks);
+            assert_eq!(caps & CAP_CAPTURE_V2, floor, "{chain:?}");
+            assert_eq!(caps & GRAMMAR_MASK_CAP != 0, all_new, "{chain:?}");
+        }
+        assert_eq!(GRAMMAR_MASK_CAP & (CAP_CAPTURE_V2 | CAP_DECISION | 4), 0);
+    }
+
+    #[test]
+    fn hello_accepts_a_payload_with_or_without_the_grammar_mask_key() {
+        let e = bare_engine(2, "{}");
+        let mut v: serde_json::Value = serde_json::from_slice(&e.hello_payload()).unwrap();
+        assert_eq!(v["grammar_mask"], serde_json::json!(1));
+        assert_eq!(e.validate_hello(v.to_string().as_bytes()), None);
+        v.as_object_mut().unwrap().remove("grammar_mask");
+        assert_eq!(e.validate_hello(v.to_string().as_bytes()), None);
+        v["grammar_mask"] = serde_json::json!("something else");
+        assert_eq!(e.validate_hello(v.to_string().as_bytes()), None);
+    }
+
+    #[test]
+    fn the_wire_mask_round_trips_the_allowed_set() {
+        let width = GrammarFactory::single_byte_for_tests().mask_width();
+        let mut mask = start_grammar(&compiled(OK_ENUM), &seed("\"o")).unwrap();
+        let t = encode_wire_mask(&mut mask, width).unwrap();
+        assert!(matches!(t.dtype, WireDType::I32));
+        assert_eq!(t.shape, [1, 1, 1 + width.div_ceil(32) as u32]);
+        let (w, words) = decode_wire_mask(&t).expect("well-formed mask");
+        assert_eq!(w, width);
+        for tok in 0..width as u32 {
+            let bit = words[tok as usize / 32] & (1 << (tok % 32)) != 0;
+            assert_eq!(bit, mask.allowed(tok), "token {tok}");
+        }
+        // The tail's pick: the best allowed token, never past the mask width.
+        let r = row(300, &[(BAD as u32, 10.0), (299, 20.0)]);
+        assert_eq!(masked_argmax(&r, w, &words), Some(b'k' as u32));
+        // Nothing allowed inside the row: a dead end, not an unmasked pick.
+        assert_eq!(masked_argmax(&r[..4], w, &words), None);
+        // A malformed mask is refused.
+        let mut short = t.clone();
+        short.shape[2] -= 1;
+        short.data.truncate(short.data.len() - 4);
+        assert!(decode_wire_mask(&short).is_none());
+    }
+
+    /// A dead end on the head (nothing allowed) fails before any frame.
+    #[test]
+    fn the_wire_mask_of_a_dead_end_is_an_error() {
+        let mut mask = start_grammar(&compiled(OK_ENUM), &[]).unwrap();
+        assert!(encode_wire_mask(&mut mask, 4).is_err());
+    }
+
+    /// The encoder reads the allowed set from the matcher, not from `apply`
+    /// on a zero row; the wire lanes are unchanged.
+    #[test]
+    fn the_wire_mask_equals_the_apply_readback() {
+        let width = GrammarFactory::single_byte_for_tests().mask_width();
+        for (body, done) in [
+            (OK_ENUM, ""),
+            (OK_ENUM, "\"o"),
+            (OK_ENUM, "\"ok\""),
+            (INTEGER, "12"),
+        ] {
+            let mut mask = start_grammar(&compiled(body), &seed(done)).unwrap();
+            let want = structured::words_via_apply(&mut mask, width).unwrap();
+            let (w, words) =
+                decode_wire_mask(&encode_wire_mask(&mut mask, width).unwrap()).unwrap();
+            assert_eq!((w, words), (width, want), "{body} after {done:?}");
+        }
+    }
+
+    /// An all `-inf` row whose last index is the (disallowed) EOS: the pick
+    /// is the lowest allowed token, never the EOS that would end the task.
+    #[test]
+    fn an_all_neg_inf_row_never_picks_a_disallowed_eos() {
+        let width = GrammarFactory::single_byte_for_tests().mask_width();
+        assert_eq!(width - 1, TEST_EOS as usize);
+        let r = vec![f32::NEG_INFINITY; width];
+        let mut mask = start_grammar(&compiled(OK_ENUM), &[]).unwrap();
+        assert!(!mask.allowed(TEST_EOS));
+        assert_eq!(pick_decode_token(&r, Some(&mut mask)).unwrap(), b'"' as u32);
+        let (w, words) = decode_wire_mask(&encode_wire_mask(&mut mask, width).unwrap()).unwrap();
+        assert_eq!(masked_argmax(&r, w, &words), Some(b'"' as u32));
+        let nan = vec![f32::NAN; width];
+        assert_eq!(masked_argmax(&nan, w, &words), Some(b'"' as u32));
+
+        let mut e = bare_engine(1, "{}");
+        e.eos = vec![TEST_EOS];
+        e.active = Some(grammar_task(OK_ENUM, "", 16, r));
+        let out = e.step_local();
+        assert!(
+            out.iter()
+                .all(|(_, c)| c.finish_reason != Some(FinishReason::Stop)),
+            "{out:?}"
+        );
+    }
+
+    /// A grammar task never stops on an EOS its grammar disallows.
+    #[test]
+    fn a_disallowed_eos_is_an_error_not_a_stop() {
+        let ids = [5, TEST_EOS];
+        let mut open = start_grammar(&compiled(OK_ENUM), &seed("\"o")).unwrap();
+        assert!(decode_stop(TEST_EOS, Some(&mut open), &ids).is_err());
+        assert!(!decode_stop(b'k' as u32, Some(&mut open), &ids).unwrap());
+        // A disallowed non-EOS token (from a misbehaving tail) is an error too.
+        assert!(decode_stop(BAD as u32, Some(&mut open), &ids).is_err());
+        let mut done = start_grammar(&compiled(OK_ENUM), &seed("\"ok\"")).unwrap();
+        assert!(decode_stop(TEST_EOS, Some(&mut done), &ids).unwrap());
+        assert!(decode_stop(5, None, &ids).unwrap());
+    }
+
+    const PIPE_HIDDEN: usize = 300;
+
+    /// The head's stand-in embedding (no model in the stub build): one row
+    /// per token peaked at a byte JSON never allows. Stage-less ranks pass
+    /// the row through, so the tail's logits row is this row, and the tail
+    /// picks an allowed token only when it applies the mask.
+    fn bad_peak_rows(toks: &[u32], hidden: usize) -> Vec<f32> {
+        toks.iter()
+            .flat_map(|_| row(hidden, &[(BAD as u32, 10.0)]))
+            .collect()
+    }
+
+    fn neg_inf_rows(toks: &[u32], hidden: usize) -> Vec<f32> {
+        vec![f32::NEG_INFINITY; toks.len() * hidden]
+    }
+
+    fn pipe_rank(rank: u32, total: u32, rt: &tokio::runtime::Runtime) -> Qwen36Engine {
+        let mut e = bare_engine(total, "{}");
+        e.rank = rank;
+        e.hidden = PIPE_HIDDEN;
+        e.runtime_handle = Some(rt.handle().clone());
+        e
+    }
+
+    fn pipe_head(total: u32, rt: &tokio::runtime::Runtime) -> Qwen36Engine {
+        let mut e = pipe_rank(0, total, rt);
+        e.tokenizer = Some(tiny_tokenizer());
+        e.eos = vec![TEST_EOS];
+        e.grammar_factory =
+            structured::LazyGrammarFactory::ready(Ok(GrammarFactory::single_byte_for_tests()));
+        e.fake_embed = Some(bad_peak_rows);
+        e
+    }
+
+    /// Loopback links between consecutive entries of `ranks`.
+    fn loopback_links(
+        rt: &tokio::runtime::Runtime,
+        hops: usize,
+    ) -> Vec<(ActivationClient, ActivationServer)> {
+        rt.block_on(async {
+            let mut links = Vec::new();
+            for _ in 0..hops {
+                let mut s = ActivationServer::new("127.0.0.1", 0);
+                s.start().await.unwrap();
+                let mut c = ActivationClient::new("127.0.0.1", s.port());
+                c.connect().await.unwrap();
+                s.accept().await.unwrap();
+                links.push((c, s));
+            }
+            links
+        })
+    }
+
+    fn shared<T>(v: T) -> Option<Arc<tokio::sync::Mutex<T>>> {
+        Some(Arc::new(tokio::sync::Mutex::new(v)))
+    }
+
+    /// Wires `head` and `relays` (in rank order) over loopback and runs each
+    /// relay's step loop on its own thread until its upstream link closes.
+    fn wire_chain(
+        rt: &tokio::runtime::Runtime,
+        mut head: Qwen36Engine,
+        relays: Vec<Qwen36Engine>,
+    ) -> Qwen36Engine {
+        let (downs, ups): (Vec<_>, Vec<_>) = loopback_links(rt, relays.len()).into_iter().unzip();
+        let mut downs = downs.into_iter();
+        head.downstream = downs.next().and_then(shared);
+        for (mut r, up) in relays.into_iter().zip(ups) {
+            r.upstream = shared(up);
+            r.downstream = downs.next().and_then(shared);
+            std::thread::spawn(move || while r.step_pipe_relay().is_ok() {});
+        }
+        head
+    }
+
+    /// A stage on a build from before masked frames, at the raw frame level:
+    /// HELLO_ACK `pos` = `ack_caps`, RESET acked, FORWARD answered with the
+    /// last row's argmax. With `plain_reply_to_masked` it also consumes a
+    /// masked FORWARD and answers it with a plain TOKEN (a rank that claims
+    /// the bit but never masks). Any other kind ends it, as it would end an
+    /// old build's link. Returns every frame it read, raw.
+    fn fake_tail(
+        rt: &tokio::runtime::Runtime,
+        ack_caps: u32,
+        plain_reply_to_masked: bool,
+    ) -> (ActivationClient, tokio::task::JoinHandle<Vec<Vec<u8>>>) {
+        let (c, s) = loopback_links(rt, 1).pop().unwrap();
+        (c, serve_fake_tail(rt, s, ack_caps, plain_reply_to_masked))
+    }
+
+    /// [`fake_tail`]'s stage, on the server end `s` of any link.
+    fn serve_fake_tail(
+        rt: &tokio::runtime::Runtime,
+        mut s: ActivationServer,
+        ack_caps: u32,
+        plain_reply_to_masked: bool,
+    ) -> tokio::task::JoinHandle<Vec<Vec<u8>>> {
+        rt.spawn(async move {
+            let mut frames = Vec::new();
+            loop {
+                let Ok(hb) = s.recv_raw(12).await else {
+                    return frames;
+                };
+                let (kind, epoch, pos) = parse_header(&hb);
+                let mut raw = hb.clone();
+                let tensor = |raw: &mut Vec<u8>, th: Vec<u8>, body: Vec<u8>| {
+                    raw.extend_from_slice(&th);
+                    raw.extend_from_slice(&body);
+                    f32_from_le(&body)
+                };
+                match kind {
+                    FRAME_HELLO => {
+                        let lb = s.recv_raw(4).await.unwrap();
+                        let n = u32::from_be_bytes(lb[..].try_into().unwrap()) as usize;
+                        raw.extend_from_slice(&lb);
+                        raw.extend_from_slice(&s.recv_raw(n).await.unwrap());
+                        s.send_raw(&frame_header(FRAME_HELLO_ACK, 0, ack_caps))
+                            .await
+                            .unwrap();
+                    }
+                    FRAME_RESET => {
+                        s.send_raw(&frame_header(FRAME_RESET_ACK, epoch, 0))
+                            .await
+                            .unwrap();
+                    }
+                    FRAME_FORWARD | FRAME_FORWARD_MASKED
+                        if kind == FRAME_FORWARD || plain_reply_to_masked =>
+                    {
+                        let mut tensors = if kind == FRAME_FORWARD { 1 } else { 2 };
+                        let mut hidden = Vec::new();
+                        while tensors > 0 {
+                            let th = s.recv_raw(20).await.unwrap();
+                            let len = u32::from_be_bytes(th[0..4].try_into().unwrap()) as usize;
+                            let body = s.recv_raw(len).await.unwrap();
+                            let vals = tensor(&mut raw, th, body);
+                            if hidden.is_empty() {
+                                hidden = vals;
+                            }
+                            tensors -= 1;
+                        }
+                        let last = &hidden[hidden.len() - PIPE_HIDDEN..];
+                        let tok = pick_decode_token(last, None).unwrap() as i32;
+                        s.send_raw(&frame_header(FRAME_TOKEN, epoch, pos))
+                            .await
+                            .unwrap();
+                        s.send_raw(&tok.to_be_bytes()).await.unwrap();
+                        s.send_raw(&0u32.to_be_bytes()).await.unwrap();
+                    }
+                    _ => {
+                        frames.push(raw);
+                        return frames;
+                    }
+                }
+                frames.push(raw);
+            }
+        })
+    }
+
+    fn pipe_task(id: &str, max_tokens: u32, grammar: Option<&str>) -> GenerationTask {
+        let mut t = windowed_task(id, "hi");
+        t.max_tokens = max_tokens;
+        if let Some(body) = grammar {
+            t = t.with_grammar(json_spec(body));
+        }
+        t
+    }
+
+    /// Submits `task` on the head and steps it to its final chunk; returns
+    /// the token chunks' ids and the final chunk.
+    fn run_pipe_task(head: &mut Qwen36Engine, task: GenerationTask) -> (Vec<i64>, Chunk) {
+        head.submit(task).unwrap();
+        let mut ids = Vec::new();
+        for _ in 0..64 {
+            for (_, c) in head.step_pipe_first() {
+                if c.is_final {
+                    return (ids, c);
+                }
+                ids.push(c.token_id);
+            }
+        }
+        panic!("task never finished; tokens so far {ids:?}");
+    }
+
+    fn kinds(frames: &[Vec<u8>]) -> Vec<u32> {
+        frames.iter().map(|f| parse_header(f).0).collect()
+    }
+
+    #[test]
+    fn a_new_head_and_tail_negotiate_the_mask_and_keep_the_capture_level() {
+        let rt = pipe_rt();
+        let tail = pipe_rank(1, 2, &rt);
+        let mut head = wire_chain(&rt, pipe_head(2, &rt), vec![tail]);
+        head.handshake_a().unwrap();
+        assert!(head.chain_grammar_mask);
+        assert_eq!(head.chain_capture_v2, CAPTURE_V2_CAP);
+    }
+
+    /// An old head's HELLO has no `grammar_mask` key: a new tail answers with
+    /// its capture level alone, exactly what an old tail sends.
+    #[test]
+    fn a_new_tail_answers_an_old_head_with_the_capture_level_alone() {
+        let rt = pipe_rt();
+        let (mut c, s) = loopback_links(&rt, 1).pop().unwrap();
+        let mut tail = pipe_rank(1, 2, &rt);
+        tail.upstream = shared(s);
+        let mut old: serde_json::Value = serde_json::from_slice(&tail.hello_payload()).unwrap();
+        old.as_object_mut().unwrap().remove("grammar_mask");
+        let old = old.to_string().into_bytes();
+        let relay = std::thread::spawn(move || {
+            tail.step_pipe_relay().unwrap();
+            tail
+        });
+        let ack = rt.block_on(async {
+            c.send_raw(&frame_header(FRAME_HELLO, 0, 0)).await.unwrap();
+            c.send_raw(&(old.len() as u32).to_be_bytes()).await.unwrap();
+            c.send_raw(&old).await.unwrap();
+            c.recv_raw(12).await.unwrap()
+        });
+        assert_eq!(parse_header(&ack), (FRAME_HELLO_ACK, 0, CAPTURE_V2_CAP));
+        let tail = relay.join().unwrap();
+        assert_eq!(tail.chain_capture_v2, CAPTURE_V2_CAP);
+    }
+
+    /// A new head over a stage that predates masked frames: the json task
+    /// fails right after the handshake, before any frame of its own, and a
+    /// plain task on the same link still works.
+    #[test]
+    fn a_json_task_on_a_chain_without_the_mask_bit_fails_before_any_mask_frame() {
+        let rt = pipe_rt();
+        let (c, frames) = fake_tail(&rt, CAPTURE_V2_CAP, false);
+        let mut head = pipe_head(2, &rt);
+        head.downstream = shared(c);
+        let (ids, fin) = run_pipe_task(&mut head, pipe_task("j", 4, Some(OK_ENUM)));
+        assert!(ids.is_empty(), "{ids:?}");
+        assert_eq!(fin.error.as_deref(), Some(UPGRADE_EVERY_STAGE));
+        let (ids, fin) = run_pipe_task(&mut head, pipe_task("p", 3, None));
+        assert!(fin.error.is_none(), "{fin:?}");
+        assert_eq!(ids, vec![BAD as i64; 3]);
+        drop(head);
+        let kinds = kinds(&rt.block_on(frames).unwrap());
+        assert!(!kinds.contains(&FRAME_FORWARD_MASKED), "{kinds:?}");
+        // HELLO, then only the plain task's frames (a `kv_coord` build ends
+        // the turn with a CAPTURE, which this fake doesn't speak).
+        assert_eq!(
+            kinds[..6],
+            vec![
+                FRAME_HELLO,
+                FRAME_RESET,
+                FRAME_FORWARD,
+                FRAME_FORWARD,
+                FRAME_FORWARD,
+                FRAME_FORWARD
+            ]
+        );
+    }
+
+    /// The bytes of a plain task's FORWARD frames, fixed from the encoding
+    /// before masked frames existed, on a chain that negotiated the mask bit.
+    #[test]
+    fn plain_forward_frames_are_byte_identical_on_a_capable_chain() {
+        let rt = pipe_rt();
+        let (c, frames) = fake_tail(&rt, CAPTURE_V2_CAP | GRAMMAR_MASK_CAP, false);
+        let mut head = pipe_head(2, &rt);
+        head.downstream = shared(c);
+        let (ids, fin) = run_pipe_task(&mut head, pipe_task("p", 2, None));
+        assert!(fin.error.is_none(), "{fin:?}");
+        assert_eq!(ids, vec![BAD as i64; 2]);
+        drop(head);
+        let frames = rt.block_on(frames).unwrap();
+        // [kind 6][epoch 1][pos], then the f32 [1,1,300] tensor: [len 1200]
+        // [dtype 0][1][1][300] and the row with 10.0 at index 1.
+        let expected = |pos: u8| {
+            let mut b = vec![
+                0, 0, 0, 6, 0, 0, 0, 1, 0, 0, 0, pos, 0, 0, 4, 176, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0,
+                0, 1, 0, 0, 1, 44,
+            ];
+            let mut data = vec![0u8; 1200];
+            data[4..8].copy_from_slice(&[0, 0, 0x20, 0x41]);
+            b.extend_from_slice(&data);
+            b
+        };
+        let forwards: Vec<&Vec<u8>> = frames
+            .iter()
+            .filter(|f| parse_header(f).0 == FRAME_FORWARD)
+            .collect();
+        assert_eq!(forwards.len(), 3);
+        for (i, f) in forwards.iter().enumerate() {
+            assert_eq!(**f, expected(i as u8), "frame {i}");
+        }
+        assert_eq!(parse_header(&frames[1]), (FRAME_RESET, 1, 0));
+    }
+
+    /// A new tail's TOKEN reply to a plain FORWARD is the 20 bytes it always
+    /// was: [kind 7][epoch][pos][token BE][infer µs], and nothing after it
+    /// (the next reply read is exactly the RESET_ACK).
+    #[test]
+    fn a_plain_token_reply_is_byte_identical() {
+        let rt = pipe_rt();
+        let (mut c, s) = loopback_links(&rt, 1).pop().unwrap();
+        let mut tail = pipe_rank(1, 2, &rt);
+        tail.upstream = shared(s);
+        std::thread::spawn(move || while tail.step_pipe_relay().is_ok() {});
+        let (reply, reset_ack) = rt.block_on(async {
+            c.send_raw(&frame_header(FRAME_FORWARD, 0, 9))
+                .await
+                .unwrap();
+            let r = row(PIPE_HIDDEN, &[(7, 3.0)]);
+            let t = WireTensor::new(WireDType::F32, [1, 1, PIPE_HIDDEN as u32], le_bytes_f32(&r));
+            c.send(&t).await.unwrap();
+            let reply = c.recv_raw(20).await.unwrap();
+            c.send_raw(&frame_header(FRAME_RESET, 1, 0)).await.unwrap();
+            (reply, c.recv_raw(12).await.unwrap())
+        });
+        assert_eq!(
+            reply[..16],
+            [0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 7]
+        );
+        assert_eq!(reset_ack, [0, 0, 0, 5, 0, 0, 0, 1, 0, 0, 0, 0]);
+    }
+
+    /// A masked FORWARD sent by hand: the tail applies the mask and answers
+    /// with the acknowledged TOKEN; a malformed mask gets an acknowledged
+    /// refusal (token -1) and the link stays aligned.
+    #[test]
+    fn a_masked_forward_round_trips_and_the_tail_masks() {
+        let rt = pipe_rt();
+        let (mut c, s) = loopback_links(&rt, 1).pop().unwrap();
+        let mut tail = pipe_rank(1, 2, &rt);
+        tail.upstream = shared(s);
+        std::thread::spawn(move || while tail.step_pipe_relay().is_ok() {});
+        let width = GrammarFactory::single_byte_for_tests().mask_width();
+        let mut mask = start_grammar(&compiled(OK_ENUM), &[]).unwrap();
+        let good = encode_wire_mask(&mut mask, width).unwrap();
+        let mut bad = good.clone();
+        bad.data[0..4].copy_from_slice(&7i32.to_le_bytes());
+        let r = row(PIPE_HIDDEN, &[(BAD as u32, 10.0)]);
+        let hidden = WireTensor::new(WireDType::F32, [1, 1, PIPE_HIDDEN as u32], le_bytes_f32(&r));
+        let replies = rt.block_on(async {
+            let mut replies = Vec::new();
+            for m in [&good, &bad] {
+                c.send_raw(&frame_header(FRAME_FORWARD_MASKED, 0, 3))
+                    .await
+                    .unwrap();
+                c.send(&hidden).await.unwrap();
+                c.send(m).await.unwrap();
+                replies.push(c.recv_raw(20).await.unwrap());
+            }
+            replies
+        });
+        let token = |b: &[u8]| i32::from_be_bytes(b[12..16].try_into().unwrap());
+        assert_eq!(parse_header(&replies[0]), (FRAME_TOKEN_MASKED, 0, 3));
+        assert_eq!(token(&replies[0]), b'"' as i32);
+        assert_eq!(parse_header(&replies[1]), (FRAME_TOKEN_MASKED, 0, 3));
+        assert_eq!(token(&replies[1]), -1);
+    }
+
+    /// The pipeline commits each token one step later than the local loop
+    /// (the token a FORWARD returns is accepted at the next step, before that
+    /// step's mask). Every token is allowed, and a JSON that completes on the
+    /// budget's last token ends with `stop`.
+    #[test]
+    fn a_grammar_task_through_the_pipe_masks_every_step_and_stops_at_max_tokens() {
+        let rt = pipe_rt();
+        let tail = pipe_rank(1, 2, &rt);
+        let mut head = wire_chain(&rt, pipe_head(2, &rt), vec![tail]);
+        let (ids, fin) = run_pipe_task(&mut head, pipe_task("j", 4, Some(OK_ENUM)));
+        assert!(fin.error.is_none(), "{fin:?}");
+        assert_eq!(ids, b"\"ok\"".map(i64::from).to_vec());
+        assert_eq!(fin.finish_reason, Some(FinishReason::Stop));
+        // A plain task after it on the same link: unmasked, as before.
+        let (ids, fin) = run_pipe_task(&mut head, pipe_task("p", 2, None));
+        assert_eq!(ids, vec![BAD as i64; 2]);
+        assert_eq!(fin.finish_reason, Some(FinishReason::Length));
+    }
+
+    #[test]
+    fn a_three_stage_chain_relays_the_mask_and_the_ack() {
+        let rt = pipe_rt();
+        let middle = pipe_rank(1, 3, &rt);
+        let tail = pipe_rank(2, 3, &rt);
+        let mut head = wire_chain(&rt, pipe_head(3, &rt), vec![middle, tail]);
+        let (ids, fin) = run_pipe_task(&mut head, pipe_task("j", 8, Some(OK_ENUM)));
+        assert!(fin.error.is_none(), "{fin:?}");
+        assert_eq!(ids, b"\"ok\"".map(i64::from).to_vec());
+        assert_eq!(fin.finish_reason, Some(FinishReason::Stop));
+        let (ids, fin) = run_pipe_task(&mut head, pipe_task("p", 2, None));
+        assert_eq!(ids, vec![BAD as i64; 2]);
+        assert_eq!(fin.finish_reason, Some(FinishReason::Length));
+    }
+
+    /// A masked step answered without the acknowledgement fails the task
+    /// with the upgrade error; the reply was read whole, so the link stays
+    /// usable for the next task.
+    #[test]
+    fn a_masked_step_without_the_ack_is_the_upgrade_error() {
+        let rt = pipe_rt();
+        let (c, frames) = fake_tail(&rt, CAPTURE_V2_CAP | GRAMMAR_MASK_CAP, true);
+        let mut head = pipe_head(2, &rt);
+        head.downstream = shared(c);
+        let (ids, fin) = run_pipe_task(&mut head, pipe_task("j", 4, Some(OK_ENUM)));
+        assert!(ids.is_empty(), "{ids:?}");
+        let err = fin.error.as_deref().unwrap_or_default();
+        assert!(err.contains(UPGRADE_EVERY_STAGE), "{err}");
+        let (ids, fin) = run_pipe_task(&mut head, pipe_task("p", 2, None));
+        assert!(fin.error.is_none(), "{fin:?}");
+        assert_eq!(ids, vec![BAD as i64; 2]);
+        drop(head);
+        let kinds = kinds(&rt.block_on(frames).unwrap());
+        assert_eq!(kinds[2], FRAME_FORWARD_MASKED, "{kinds:?}");
+    }
+
+    /// The accept-Err path on the pipe: the tail's masked argmax over a row
+    /// whose allowed logits are all `-inf` lands on a disallowed index; the
+    /// head's matcher refuses it at the next step and the task fails.
+    #[test]
+    fn an_all_neg_inf_row_at_the_tail_still_yields_the_json() {
+        // Every logit is -inf: the tail picks the lowest allowed token each
+        // step, never a disallowed one (the head would reject it).
+        let rt = pipe_rt();
+        let tail = pipe_rank(1, 2, &rt);
+        let mut head = pipe_head(2, &rt);
+        head.fake_embed = Some(neg_inf_rows);
+        let mut head = wire_chain(&rt, head, vec![tail]);
+        let (ids, fin) = run_pipe_task(&mut head, pipe_task("j", 4, Some(OK_ENUM)));
+        assert_eq!(ids, seed("\"ok\""));
+        assert!(fin.error.is_none(), "{fin:?}");
+        assert_eq!(fin.finish_reason, Some(FinishReason::Stop));
+    }
+
+    // ---- repeated masks on the stage wire ----
+
+    /// A JSON string: every step inside it allows the same tokens, so its
+    /// masks repeat.
+    const STRING: &str = r#"{"type":"string"}"#;
+
+    /// The marker's exact tensor: I32 `[1, 1, 1]` holding `REPEAT`.
+    fn repeat_tensor() -> WireTensor {
+        WireTensor::new(WireDType::I32, [1, 1, 1], REPEAT.to_le_bytes().to_vec())
+    }
+
+    /// A tail at the raw frame level that masks (its HELLO_ACK carries the
+    /// mask bit) and records every mask tensor it reads. It resolves markers
+    /// with its own receive cache; with `forget` it answers every marker with
+    /// the mask-miss token instead (a tail that lost its mask state).
+    fn masking_fake_tail(
+        rt: &tokio::runtime::Runtime,
+        forget: bool,
+    ) -> (ActivationClient, tokio::task::JoinHandle<Vec<WireTensor>>) {
+        let (c, mut s) = loopback_links(rt, 1).pop().unwrap();
+        let h = rt.spawn(async move {
+            let mut masks = Vec::new();
+            let mut recv = MaskRecvCache::default();
+            loop {
+                let Ok(hb) = s.recv_raw(12).await else {
+                    return masks;
+                };
+                let (kind, epoch, pos) = parse_header(&hb);
+                match kind {
+                    FRAME_HELLO => {
+                        let lb = s.recv_raw(4).await.unwrap();
+                        let n = u32::from_be_bytes(lb[..].try_into().unwrap()) as usize;
+                        s.recv_raw(n).await.unwrap();
+                        let caps = CAPTURE_V2_CAP | GRAMMAR_MASK_CAP;
+                        s.send_raw(&frame_header(FRAME_HELLO_ACK, 0, caps))
+                            .await
+                            .unwrap();
+                    }
+                    FRAME_RESET => {
+                        s.send_raw(&frame_header(FRAME_RESET_ACK, epoch, 0))
+                            .await
+                            .unwrap();
+                    }
+                    FRAME_FORWARD | FRAME_FORWARD_MASKED => {
+                        let (hidden, _) = s.recv().await.unwrap();
+                        let hidden = f32_from_le(&hidden.data);
+                        let last = &hidden[hidden.len() - PIPE_HIDDEN..];
+                        let (reply_kind, tok) = if kind == FRAME_FORWARD {
+                            (FRAME_TOKEN, pick_decode_token(last, None).unwrap() as i32)
+                        } else {
+                            let (mask, _) = s.recv().await.unwrap();
+                            let resolved = if forget && mask == repeat_tensor() {
+                                Err(MaskMiss)
+                            } else {
+                                resolve_wire_mask(&mask, &mut recv)
+                            };
+                            masks.push(mask);
+                            let tok = match resolved {
+                                Err(MaskMiss) => MASK_MISS_TOKEN,
+                                Ok(Some((w, words))) => {
+                                    masked_argmax(last, w, &words).map_or(-1, |t| t as i32)
+                                }
+                                Ok(None) => -1,
+                            };
+                            (FRAME_TOKEN_MASKED, tok)
+                        };
+                        s.send_raw(&frame_header(reply_kind, epoch, pos))
+                            .await
+                            .unwrap();
+                        s.send_raw(&tok.to_be_bytes()).await.unwrap();
+                        s.send_raw(&0u32.to_be_bytes()).await.unwrap();
+                    }
+                    _ => return masks,
+                }
+            }
+        });
+        (c, h)
+    }
+
+    fn is_full_mask(t: &WireTensor) -> bool {
+        decode_wire_mask(t).is_some_and(|(w, _)| w > 0)
+    }
+
+    /// A repeated mask goes as the marker, `[1,1,1]` = `[REPEAT]` whatever
+    /// the vocab; the tail resolves it and the task picks the same tokens as
+    /// on a chain of real stages.
+    #[test]
+    fn a_repeated_mask_goes_as_a_short_marker_and_the_tail_picks_the_same_tokens() {
+        let rt = pipe_rt();
+        let tail = pipe_rank(1, 2, &rt);
+        let mut head = wire_chain(&rt, pipe_head(2, &rt), vec![tail]);
+        let (want, fin) = run_pipe_task(&mut head, pipe_task("j", 6, Some(STRING)));
+        assert!(fin.error.is_none(), "{fin:?}");
+
+        let (c, masks) = masking_fake_tail(&rt, false);
+        let mut head = pipe_head(2, &rt);
+        head.downstream = shared(c);
+        let (ids, fin) = run_pipe_task(&mut head, pipe_task("j", 6, Some(STRING)));
+        assert!(fin.error.is_none(), "{fin:?}");
+        assert_eq!(ids, want);
+        drop(head);
+        let masks = rt.block_on(masks).unwrap();
+        assert!(masks.len() >= 4, "{}", masks.len());
+        // The opening quote's mask, then the first in-string mask, full.
+        assert!(is_full_mask(&masks[0]) && is_full_mask(&masks[1]));
+        assert_ne!(masks[0], masks[1]);
+        for m in &masks[2..] {
+            assert_eq!(*m, repeat_tensor());
+            assert_eq!(m.data, vec![0xff, 0xff, 0xff, 0xff], "no mask words");
+        }
+    }
+
+    /// A marker on a fresh tail is a miss: it runs no layer and answers the
+    /// acknowledged TOKEN_MASKED with the mask-miss token. After a full mask
+    /// the same marker resolves and picks what the full mask picks. The
+    /// decoder checks for the marker before the `[0]` mask it accepts today.
+    #[test]
+    fn a_fresh_tail_answers_a_marker_with_a_mask_miss_and_runs_nothing() {
+        let rt = pipe_rt();
+        let (mut c, s) = loopback_links(&rt, 1).pop().unwrap();
+        let mut tail = pipe_rank(1, 2, &rt);
+        tail.upstream = shared(s);
+        let width = GrammarFactory::single_byte_for_tests().mask_width();
+        let mut mask = start_grammar(&compiled(OK_ENUM), &[]).unwrap();
+        let full = encode_wire_mask(&mut mask, width).unwrap();
+        let r = row(PIPE_HIDDEN, &[(BAD as u32, 10.0)]);
+        let hidden = WireTensor::new(WireDType::F32, [1, 1, PIPE_HIDDEN as u32], le_bytes_f32(&r));
+        let send = |c: &mut ActivationClient, m: &WireTensor| {
+            rt.block_on(async {
+                c.send_raw(&frame_header(FRAME_FORWARD_MASKED, 0, 3))
+                    .await
+                    .unwrap();
+                c.send(&hidden).await.unwrap();
+                c.send(m).await.unwrap();
+            })
+        };
+        let token = |b: &[u8]| i32::from_be_bytes(b[12..16].try_into().unwrap());
+
+        send(&mut c, &repeat_tensor());
+        let mut tail = std::thread::spawn(move || {
+            tail.step_pipe_relay().unwrap();
+            tail
+        })
+        .join()
+        .unwrap();
+        let reply = rt.block_on(c.recv_raw(20)).unwrap();
+        assert_eq!(parse_header(&reply), (FRAME_TOKEN_MASKED, 0, 3));
+        assert_eq!(token(&reply), MASK_MISS_TOKEN);
+        assert!(!tail.primed, "no layer ran");
+
+        for m in [&full, &repeat_tensor()] {
+            send(&mut c, m);
+            tail = std::thread::spawn(move || {
+                tail.step_pipe_relay().unwrap();
+                tail
+            })
+            .join()
+            .unwrap();
+            let reply = rt.block_on(c.recv_raw(20)).unwrap();
+            assert_eq!(parse_header(&reply), (FRAME_TOKEN_MASKED, 0, 3));
+            assert_eq!(token(&reply), b'"' as i32);
+        }
+
+        let zero = WireTensor::new(WireDType::I32, [1, 1, 1], 0u32.to_le_bytes().to_vec());
+        assert_eq!(decode_wire_mask(&zero), Some((0, Vec::new())));
+        let mut fresh = MaskRecvCache::default();
+        assert_eq!(
+            resolve_wire_mask(&repeat_tensor(), &mut fresh),
+            Err(MaskMiss)
+        );
+        assert_eq!(
+            resolve_wire_mask(&zero, &mut fresh),
+            Ok(Some((0, Vec::new())))
+        );
+    }
+
+    /// A mask miss fails the task with the retry message; the head forgets
+    /// its mask and keeps structured output on (no latch, the chain still
+    /// masks).
+    #[test]
+    fn a_mask_miss_fails_the_task_without_disabling_structured_output() {
+        let rt = pipe_rt();
+        let (c, masks) = masking_fake_tail(&rt, true);
+        let mut head = pipe_head(2, &rt);
+        head.downstream = shared(c);
+        let (_, fin) = run_pipe_task(&mut head, pipe_task("j", 6, Some(STRING)));
+        let err = fin.error.as_deref().unwrap_or_default();
+        assert!(err.contains(MASK_MISS_MESSAGE), "{err}");
+        assert!(head.mask_send.is_empty(), "the head forgets the mask");
+        assert!(head.chain_grammar_mask, "no latch");
+        // The next json task's first mask goes full.
+        let (_, fin) = run_pipe_task(&mut head, pipe_task("k", 2, Some(OK_ENUM)));
+        assert!(fin.error.is_none(), "{fin:?}");
+        drop(head);
+        let masks = rt.block_on(masks).unwrap();
+        assert_eq!(masks[2], repeat_tensor(), "the missed marker");
+        assert!(masks[3..].iter().all(is_full_mask), "{masks:?}");
+    }
+
+    /// Head → middle → tail: the middle relays the marker verbatim (it never
+    /// decodes a mask), and a miss at the tail comes back to the head
+    /// through the middle as the mask-miss token.
+    #[test]
+    fn a_middle_relays_the_marker_and_the_mask_miss_verbatim() {
+        for forget in [false, true] {
+            let rt = pipe_rt();
+            let (c, masks) = masking_fake_tail(&rt, forget);
+            let (mut downs, ups): (Vec<_>, Vec<_>) = loopback_links(&rt, 1).into_iter().unzip();
+            let mut middle = pipe_rank(1, 3, &rt);
+            middle.upstream = ups.into_iter().next().and_then(shared);
+            middle.downstream = shared(c);
+            std::thread::spawn(move || while middle.step_pipe_relay().is_ok() {});
+            let mut head = pipe_head(3, &rt);
+            head.downstream = downs.pop().and_then(shared);
+            let (ids, fin) = run_pipe_task(&mut head, pipe_task("j", 6, Some(STRING)));
+            drop(head);
+            let masks = rt.block_on(masks).unwrap();
+            assert_eq!(masks[2], repeat_tensor(), "relayed verbatim");
+            if forget {
+                let err = fin.error.as_deref().unwrap_or_default();
+                assert!(err.contains(MASK_MISS_MESSAGE), "{err}");
+            } else {
+                assert!(fin.error.is_none(), "{fin:?}");
+                assert_eq!(ids.len(), 6);
+                assert!(masks[2..].iter().all(|m| *m == repeat_tensor()));
+            }
+        }
+    }
+
+    /// A failed plain step clears the head's send cache too.
+    #[test]
+    fn a_failed_plain_step_clears_the_send_cache() {
+        let rt = pipe_rt();
+        let (c, s) = loopback_links(&rt, 1).pop().unwrap();
+        drop(s);
+        let mut head = pipe_head(2, &rt);
+        head.downstream = shared(c);
+        let mut cache = MaskSendCache::default();
+        cache.record(0, &[1, 2]);
+        let res = head.forward_downstream(1, &[0.0; PIPE_HIDDEN], 1, 0, None, Some(&mut cache));
+        assert!(res.is_err());
+        assert!(cache.is_empty());
     }
 }

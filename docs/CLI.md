@@ -897,3 +897,358 @@ OpenVINO GPU plugin can see.
 
 Per-engine deep dives: [engines/](engines/). Per-family export notes:
 [architectures/](architectures/).
+
+## Structured output (`response_format`)
+
+`/v1/chat/completions` accepts OpenAI's `response_format` field:
+
+| `type` | Output |
+|---|---|
+| `text` (or no field) | Free text, as before. |
+| `json_object` | Any JSON object. |
+| `json_schema` | JSON matching `response_format.json_schema.schema`. A missing, `null`, `true` or `{}` schema means any JSON object; `false` is rejected. Object properties come out in the schema's order. |
+
+```bash
+curl http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "messages": [{"role": "user", "content": "Name a city and its country."}],
+  "response_format": {"type": "json_schema", "json_schema": {"name": "city", "schema": {
+    "type": "object",
+    "properties": {"city": {"type": "string"}, "country": {"type": "string"}},
+    "required": ["city", "country"]}}}
+}'
+```
+
+`/v1/completions` ignores `response_format` (OpenAI does not define it there).
+
+Every engine enforces `json_object` and `json_schema`:
+
+| Engine | How |
+|---|---|
+| `ov-genai` | OpenVINO GenAI's structured output (xgrammar), stateful and `--cb`. Needs OpenVINO GenAI 2026.4 or newer. At startup the engine runs one short structured-output check on the loaded model; if it fails, startup continues and JSON requests get 400 `invalid configuration: structured output is not available for this model: <reason>`. With `--draft-model` (speculative decoding) the check is skipped and JSON requests get that 400 with `not supported with a draft model (speculative decoding); run without --draft-model for response_format`: on OpenVINO GenAI 2026.4.1 the draft's proposals break the constraint. `--prompt-lookup` is fine. Not available on NPU either (`--device NPU`, `NPU.0`, or a `HETERO:`/`AUTO:` list that includes NPU): the check is skipped and JSON requests get that 400 with `not reliable on NPU with this OpenVINO GenAI version (the output constraint is not fully applied); use GPU or CPU for response_format`, because on GenAI 2026.4.1 the NPU pipeline does not fully apply the constraint. A schema xgrammar would take minutes to compile (a long run of optional properties, `minProperties`/`maxProperties`, nested `type` lists, many distinct string length bounds; see the errors below), or would reject, is refused before it reaches GenAI. GenAI compiles each distinct schema once and keeps the result for the pipeline's life (a repeat is served in milliseconds); the first request with a new schema waits for its compile, which a string `maxLength` above 128 makes take a few seconds (3–5 s each on a Core Ultra 258V CPU with Qwen2.5's tokenizer). Each kept grammar holds about 3–30 MB (more for long strings; measured on an Arc GPU), and GenAI drops them only with the pipeline, so a pipeline lets 64 distinct schemas through; past that a new one gets `structured output is not available for this model: this worker has reached its limit of 64 distinct response_format schemas per pipeline …` (a schema already served still works), and that new schema makes the worker rebuild the pipeline, which clears the limit. Without `--cb` the rebuild runs at once, between two answers: requests waiting their turn carry on on the new pipeline. With `--cb` it runs at once when nothing is in flight; otherwise the worker first admits nothing (503 `temporarily unavailable: this worker is rebuilding its structured-output pipeline; retry the request shortly`) until the requests in flight finish, fails those still running after 15 s with 503 `this request was still running when the worker began rebuilding its structured-output pipeline; retry the request shortly`, and rebuilds on the next request. Neither 503 marks the worker unready on `/health`. A rebuild reloads the model (about 6.5 s for a 1.5B model on a laptop CPU) and runs the startup check again; if that check now fails, a request with a schema still waiting its turn gets the check's 400 when its turn comes. A pipeline is rebuilt at most once every 10 minutes (`CASCADIA_OV_GENAI_REBUILD_FLOOR_SECS` sets this in whole seconds, from 60 to 604800, a week) plus up to 60 s of random jitter, counted from when it was built, so the first rebuild can come no sooner than that after the worker loads its model; until then a new schema keeps getting the 400, which says how long is left, and the first new schema after that starts the rebuild. The request that starts an immediate rebuild is then served on the new pipeline (it counts toward the new limit), unless the new pipeline's check fails (it gets the check's 400) or the schemas still waiting their turn fill the new limit (it gets the 400). With `--cb` and requests in flight, the request that starts the drain gets the 400. Each rebuild is logged at WARN when it starts and when it ends (with its duration and how many schemas it cleared). If a rebuild fails, the worker serves nothing until it is restarted: every new request gets 500 `ov-genai pipeline rebuild failed: <reason>; this worker serves no requests until it is restarted`, and `/health` reports `degraded`. The first refusal on each pipeline is logged once at WARN (`the response_format schema budget is full`); each one after is logged at DEBUG with the running count. An `integer` the schema leaves unbounded is sent to GenAI bounded to the `i64` range, 19 digits (`minimum` -9223372036854775807, `maximum` 9223372036854775807 where the schema sets none; xgrammar refuses an integer bound past `i64`, so a non-negative integer gets the same maximum), so a model can't repeat digits until `max_tokens`; a schema with more than 256 integers to bound goes as written (logged: `integer length not bounded`); `number` is not bounded (xgrammar already caps a fraction at 6 digits). The 64-schema count goes by the client's schema; `json_object` (one fixed grammar) is not counted and never refused for it. |
+| `ov-runtime` | In-engine token mask (llguidance), on the stateful path, static NPU exports and `--packed-slots` (one mask per slot). |
+| `ov-dist-spec` | In-engine token mask (llguidance). Drafts are proposed unmasked; the target's verify rows are masked, so the output is the same as non-speculative masked decoding. |
+| `gemma4` | In-engine token mask (llguidance). |
+| `qwen35` | In-engine token mask (llguidance). |
+| `sparse-moe` | In-engine token mask (llguidance), applied before sampling (temperature, top-p). n-gram speculative decoding (`--prompt-lookup`) is skipped for a JSON request; it decodes plainly. |
+| `sycl-llama` | Forwarded to llama-server, which compiles the schema to its own grammar, with every `$ref` replaced by its target first (see the refs paragraph below). A `pattern` (or `patternProperties` key) the llguidance regex engine can't parse, such as zod's email regex with its look-aheads, is dropped first and logged (`response_format pattern not enforced`), as on the llguidance engines; llama-server would reject it with a 400. With thinking off (every JSON request without callable tools) the request also sets `reasoning_budget_tokens: 0`: llama-server's grammar for some chat templates (Gemma 4) allows a thought block before the JSON, and the budget closes one as soon as it opens. A schema llama-server would take too long to convert (too many optional properties, see the errors below) is refused before it is sent. |
+| `mock` | Answers with a minimal instance of the schema, best effort: not every keyword is honoured. |
+
+The llguidance engines (`ov-runtime`, `ov-dist-spec`, `gemma4`, `qwen35`,
+`sparse-moe`):
+
+- Emit JSON with Python `json.dumps` separators: `": "` after each key and
+  `", "` between items, and no other whitespace between tokens.
+- Treat `oneOf` as `anyOf` (pydantic's discriminated unions compile).
+- Accept the schema keywords llguidance does not enforce (`not`,
+  `if`/`then`/`else`, `dependentRequired`, `dependentSchemas`,
+  `uniqueItems`, `contains`, `propertyNames`, unknown `format`s, and
+  `minProperties`/`maxProperties` where llguidance can't enforce them, such
+  as on objects with optional properties) and log them per request
+  (`response_format keywords accepted but not enforced`). A `pattern` (or
+  `patternProperties` key) the regex engine can't parse, such as one with
+  look-around or a backreference, is dropped and logged the same way; the
+  rest of the schema is still enforced.
+- Bound an `integer` the schema leaves unbounded to the `i64` range, 19
+  digits at most (`minimum: -9223372036854775807`,
+  `maximum: 9223372036854775807` where the schema sets none), so a model
+  can't repeat digits until `max_tokens`; every `i64` id (a Twitter/X or
+  Discord snowflake, `i64::MAX`) still fits. A non-negative integer gets
+  the same maximum: neither llguidance nor xgrammar builds an integer
+  bound past `i64`, so a `u64` above `i64::MAX` is not admitted where the
+  schema sets no maximum. A schema with too many integers for that
+  (several hundred) is built without the added bounds, and logged
+  (`integer length not bounded`); so is one the added bounds leave no
+  value for (an `allOf` with a `const` past them, say). `number` is not
+  bounded. A lower bound at or below -2^63 (C#'s `long.MinValue`, and the
+  added minimum), which llguidance can't build, is raised to
+  -9223372036854774784. A schema with an integer at or below -2^63 as a
+  `const` or `enum` value or an upper bound is a 400
+  (`` an integer `const`, `enum` value or upper bound at or below about -9.2e18 (-2^63, compared as a 64-bit float) is not supported ``): llguidance's build can't take it.
+  The value is compared as a 64-bit float, so -9223372036854775807 counts
+  too. A value is an integer here when it is written as one, or when the
+  schema has an `integer` type anywhere (llguidance can intersect it with
+  that type through `allOf`, a `$ref` or merged properties); a `number`
+  such as `{"type": "number", "const": -1e20}` in a schema with no
+  `integer` builds. Every object in the schema is checked for this, data
+  (`default`, `examples`) included, so a schema with an `integer` type
+  and a data object such as `{"const": -1e20}` gets this 400 too.
+- Bound and clamp the integer a `#/...` ref reaches, read against the
+  root (the API accepts only plain pointers into objects; see the limits
+  below). A target inside `default` or `examples` reached only
+  through a `$id` below the root is not bounded or clamped: its integers
+  may take more than 19 digits, or llguidance refuses a lower bound it
+  can't build with its own 400. Schemas in `$defs` and properties are
+  bounded where they sit.
+- Compile the schema when the request is submitted: a schema llguidance
+  cannot build (for example `{"type": 42}` or an unresolvable `$ref`) is a
+  400 before the request queues. A client's own top-level `x-guidance`
+  object is replaced by the server's settings. Before the request queues,
+  the server also builds each new schema once off the engine, at most 2 at
+  a time and within 2 seconds (see the errors below), and feeds that
+  grammar the first token of an answer (`{`, `[` and a few others); a schema that passed
+  is remembered (up to 256) and `json_object` is never built there.
+- Build their grammar factory from the model's tokenizer on the first JSON
+  request, not at startup: that request pays for it once (about half a
+  second). The tokenizer needs an end-of-sequence token; when the factory
+  can't be built, the engine logs why then (`structured output unavailable
+  for this model`) and JSON requests get 400 `invalid configuration:
+  structured output is not available for this model: <reason>`.
+- Requests without `response_format` take the same decode path as before:
+  no mask, no grammar.
+
+Multi-stage pipelines (`--total >= 2`) enforce the format too: the first
+stage, which holds the tokenizer, computes each step's mask and sends it with
+the step to the stage that picks the token. Only steps of a JSON request
+carry a mask; every other request's stage traffic is unchanged. A mask that
+repeats the one sent just before on the same link (most steps inside a JSON
+string or number) is sent as a short marker instead of the full mask. Such a
+step costs, per hop, the plain step plus: 8 bytes on `ov-runtime`, 4 bytes per
+hidden row on `gemma4` (one row on a decode step), a 4-byte mask frame (24
+bytes with its header) on `qwen35`, and on `sparse-moe` 4·r·⌈4/r⌉ bytes for a
+frame of r rows (the marker's 4 words, padded to a whole column on every
+row): 16 bytes on a one-row step, 24 on a 3-row window, 4·r from 4 rows up,
+so a decode batch of 8 streams with one JSON row costs 32 bytes. A full mask costs about vocab/8 bytes
+(16 KB for a 128k vocabulary). Every stage
+must run a build with structured-output support. If a later stage runs an
+older build, a JSON request fails (5xx) with text that contains `a later
+pipeline stage runs a build without structured-output support; upgrade every
+stage`, sometimes after the cause the first stage saw; normal
+requests are unaffected. On `ov-runtime`, `gemma4` and `sparse-moe` the
+first stage checks the pipeline with a short probe before the first JSON
+request on it (an older stage reads the probe, ignores it and stays in
+step; an older `sparse-moe` stage may instead close the link, which the
+stage above it re-dials, so normal requests carry on), so that request fails within about 10 s (a few
+seconds more on a `gemma4` pipeline of more than two stages), not at its
+token deadline.
+A stage on this build that has just restarted takes its connection
+before it loads its model and answers nothing until the load ends, so for
+that time it fails the probe like an older build: the error says so (`a stage that is still loading its model answers the same way, so
+retry shortly if every stage is already upgraded`). A `sparse-moe` stage
+that closes the link at the probe is always an older build.
+After that, JSON requests on that pipeline fail at once; the check runs
+again after 1 minute, or after 10 minutes when a stage answered a JSON
+request's step without acknowledging the mask (or, on a pipeline whose
+stages have not passed the probe, the step got no answer or the link
+broke). On a pipeline whose stages passed the probe or acknowledged an
+earlier JSON step, a JSON request whose step gets no answer in time (a
+stalled stage) or whose link breaks (a stage restarting) fails with that
+timeout or link error, or with the error the stage above the stalled one
+passes up, and blocks nothing (with `--packed-slots`, a stall past the
+link's receive timeout, 60 s by default, breaks that link for every request
+until the stage restarts, as it does without `response_format`). This
+holds on every engine: a stage
+between the head and the last stage that has seen the stages after it
+acknowledge a mask answers a stall or a break below it with that error,
+not as an older build. On an `ov-runtime` or `gemma4` pipeline, until the
+stalled stage's late answer to that step arrives (or any later answer
+shows it is responding again), a JSON request fails at once with a 503
+`structured output: a later pipeline stage is still answering an earlier
+step; retry shortly` instead of waiting out the stall again (on a pipeline
+of three or more stages, when the stalled stage is below a middle one, the
+503 is `structured output: a later pipeline stage failed this step; retry
+the request`); nothing is disabled, and normal requests carry on. A stage that was only slow and answers the probe late
+clears the check on the next JSON request. `qwen35` knows from its
+connection handshake and fails JSON requests at once. When deploying, upgrade every
+stage before relying on `response_format`.
+
+A malformed `response_format` is a 400 on every engine (it used to be
+ignored).
+
+Behaviour:
+
+- Thinking is turned off for a JSON request: a JSON answer has no room for
+  a reasoning preamble.
+- The format is **not enforced** when the request offers tools the model may
+  call (`tools` non-empty and `tool_choice` other than `"none"`): the model may
+  answer with a tool call, which the format does not constrain. The server logs
+  `response_format not enforced` for such a request. Thinking then
+  stays as requested, except on `ov-genai`, where it is turned off (thinking
+  with tools is otherwise refused there).
+- A token limit can cut the JSON short: the response then has
+  `finish_reason: "length"` and the content does not parse. Leave room in
+  `max_tokens`.
+- On `ov-genai`, small models may emit long runs of whitespace inside the
+  JSON: still valid, but it spends tokens and can run into the token limit.
+- On `ov-genai`, some JSON Schema keywords are accepted but **not
+  enforced**: `not`,
+  `if`/`then`/`else`, `dependentRequired`, `dependentSchemas`,
+  `uniqueItems`, `contains`, `minContains`, `maxContains`, `multipleOf`, an
+  `allOf` with more than one member other than the plain-object shape below,
+  and constraints placed beside
+  `$ref`/`anyOf`/`oneOf`/`allOf`/`const`/`enum` (annotations such as
+  `description` are fine there). The server logs the keywords it found
+  (`response_format schema uses keywords the output constraint does not
+  enforce`). The llguidance engines log their own list (above), and
+  llama-server's schema converter may differ again. Validate the answer
+  client-side if they matter.
+- An `allOf` of two or more plain object schemas (each member holds only
+  `type: "object"`, `properties`, `required`, a boolean
+  `additionalProperties`, `title` and `description`), as zod's `.and()`
+  emits, is merged into one object before the grammar is built: properties
+  in member order, `required` joined, and `additionalProperties: false` if
+  any member has it. A property defined in more than one member must have
+  the same schema in each (compared as compact text); otherwise the `allOf`
+  is not merged and is reported as not enforced. A node that holds
+  such an `allOf` beside its own `properties`, `required`,
+  `additionalProperties`, `$ref`/`anyOf`/`oneOf`/`const`/`enum` or a
+  non-object `type` is left as is, and so is an `allOf` with any other
+  member (a `$ref`, other keywords).
+- Tool schemas (`tools[].function.parameters`) reach the chat template with
+  their keys in the client's order, as transformers and vLLM render them.
+  Earlier builds sorted the keys alphabetically, so a tool prompt can differ
+  from an older node's render (and miss a prefix cache built by it).
+
+Schema limits (each is a 400 `invalid response_format: …`):
+
+| Limit | Value |
+|---|---|
+| Schema size (JSON without whitespace) | 64 KiB (65 536 bytes) |
+| Nesting depth of objects and arrays | 64 |
+| Nesting depth counted the way the grammar converter (`ov-genai`'s, xgrammar) walks the schema, through `$ref`: each subschema it descends into (a property, `items`, an `anyOf` case, a `$ref`'s target) is one level below its parent. It enters each `$ref` (by its text) once: a `$ref` already entered, such as one back into a recursive definition, stops there, but a schema reached by plain nesting is walked again each time it is reached | 64 |
+| A coarse bound on the same depth whatever order a backend walks the schema in: each definition a `$ref` points to counts its own nesting, and definitions that refer to each other in a loop count together. A backstop to the limit above (a UI tree whose node is a union of 30 component types bounds at 126); over it the request gets `… may nest deeper than 512 levels through $ref` | 512 |
+| Any one `minItems`, `maxItems`, `minLength`, `maxLength`, `minProperties`, `maxProperties`, or number in a `pattern` / `patternProperties` repetition quantifier (`{n}`, `{n,}`, `{n,m}`, `{,m}`) | 10 000 |
+| Sum of all those counts in one schema; a `minX`/`maxX` pair on one object counts once, at the larger value | 200 000 |
+| `patternProperties` keys on one object | 64 |
+| `patternProperties` keys in one schema, all objects together, counted again each time the grammar builder visits or merges an object anew (each entry of a `type` list, each `allOf` that merges it) | 128 |
+| Sum of the lengths of every `pattern` and `patternProperties` key in one schema | 16 KiB (16 384 bytes) |
+
+Counts are taken everywhere in the schema, including inside `default` and
+`examples` (a `$ref` can point there). Each count keyword, and
+`minContains`/`maxContains`, must be written as a plain non-negative
+integer (`0`, `10`; not `0.0`, `0e0`, `-0`, `1.5` or `"0"`), or the request
+gets `… <keyword> must be a non-negative integer`. An object that repeats a key is
+rejected too. A local `$ref` must be `#` or a plain JSON pointer into
+objects, `#/key/key…`: no empty segment (`//`, a trailing `/`), no `~`
+escape, no `%` encoding, no array index, and it must name an existing
+schema (a JSON object or `true`/`false`, not a string, number or list such
+as `#/required`); otherwise the request gets `unsupported $ref "<ref>"`. A `$ref`
+that names a document outside the schema (`https://…`, `other.json`, a
+`urn:` no `$id` in the schema has) gets `` $ref "<uri>" is not supported: it
+names a document outside the schema … ``: no backend fetches one. The
+check is the one llguidance makes first, so it refuses only what
+llguidance can't build; under a `urn:` base `$id`, and inside a ref target
+in `default`/`examples`, such a ref is left to the backend, which on the
+llguidance engines answers `invalid configuration: response_format
+schema: Resource '<uri>' is not present in a registry …`. A ref the
+schema itself answers is fine, also through a `$id` (a root `$id`, a
+TypeBox-style `$id` in `$defs` named by `"$ref": "T"`, or the fragment
+`$id`s schema generators put on every subschema), as are properties named
+`id` or `$id`. That last applies to the llguidance engines. On `ov-genai`
+(xgrammar resolves only `#` and `#/...`, and makes any other ref it
+reaches match any JSON) every such ref the grammar reaches (a TypeBox
+`"$ref": "T"`, a `urn:`, an `https://` document, also inside a ref target
+in `default`) gets `` $ref "<ref>" is not supported by this server's engine
+(<engine>): it enforces only references inside the schema written as `#`
+or `#/...` pointers … ``. On `sycl-llama` llama-server is never sent a
+`$ref` the client wrote: the engine replaces every `#` / `#/...` ref in
+the schema (and in each tool's `parameters`) with a copy of its target
+before forwarding (llama.cpp's own ref handling can give a ref the wrong
+shape without failing). A schema or tool without a `$ref` is sent exactly
+as written. Pointers are read as RFC 6901 (`~1` is `/`, `~0` is `~`). A
+`$ref`'s `description` and `title` are carried onto the copy and its other
+siblings dropped, as llama-server ignores them; `default` and `examples`
+are kept, unless a `$ref` sits inside one (then that keyword is left out);
+`const` and `enum` are sent as written. Every `$ref` left in what is sent
+(in `const` or `enum`, or carried in a `description` or `title`) must be one
+llama-server's ref scan accepts (a `#/...` pointer that resolves, or an
+`https://` document without a fragment), else `` $ref "<ref>" at "<where>"
+is not supported: llama-server fails on it `` (`<where>` a JSON pointer
+into the schema as sent). A recursive
+schema (a linked list, a tree, `"$ref": "#"`) is sent with each schema on
+the cycle copied to a reserved `$defs` entry (`__cascadia_r<N>x`,
+`__cascadia_t<i>r<N>x` for tool `i`) that the refs on the cycle point to
+(the root stays the root); names starting `__cascadia_` are reserved, so a
+`$defs` key or `$ref` using them gets `… names starting __cascadia_ are
+reserved`. Hoisting needs llama-server's chat endpoint, so with
+`--llama-args "--no-jinja"` a recursive schema gets
+`` $ref "<ref>" makes the schema recursive, which this engine can't enforce
+when llama-server runs without --jinja ``. (The engine reads only `--jinja`
+and `--no-jinja`, also spelled `--no_jinja`, in `--llama-args`, the last
+one winning; a `--no-jinja` given as another flag's value also counts,
+which can refuse more than needed but never less.) A ref that
+can't be inlined (a `$ref` that is not `#` or `#/...`, or one that names
+nothing) gets `` $ref "<ref>" is not supported: only a reference inside the
+schema (`#` or `#/...`) to an existing schema is `` (for a tool, `invalid
+tools: tools[<i>].function.parameters: …`). Only what llama-server
+receives is checked: no `response_format` while tools are callable, and
+only the tools `tool_choice` leaves (none for `"none"`, the named one for
+a named choice). One budget covers all of it: over 1 MiB once inlined (definitions
+reused many times over) gets `` … with every $ref replaced by its target
+are over 1048576 bytes ``, and nesting deeper than 256 levels `` … nests
+deeper than 256 levels ``. The 64 KiB cap applies to what the client
+sends; the llama-server cost guard (below) applies to the inlined
+`response_format` schema and to each tool's parameters it receives. An unknown `$schema`
+(`http://json-schema.org/schema#`, an OpenAPI dialect) is not a ref:
+`ov-genai` and `sycl-llama` ignore it, and llguidance refuses to build
+the schema (`invalid configuration: response_format schema: Resource
+'<uri>' is not present in a registry …`). A schema whose walk
+would take the converter too long gets `… schema is too complex`.
+
+Errors (`{"error": "<message>"}`; on a stream, after the SSE stream has
+started, a failure is an error event `{"object":"error","error":{"message":
+"<message>","type":"<type>",…}}` whose type is `invalid_request_error` for
+the 400s below and `server_error` for anything else):
+
+| Status | Message | Cause |
+|---|---|---|
+| 400 | `invalid response_format: <reason>` | Malformed field (unknown `type`, non-object schema, `false` schema, a repeated key) or a schema over the limits above. Every engine. |
+| 400 | `invalid response_format: response_format.json_schema.schema: minLength (5) is greater than maxLength (2) at #/properties/a; no value can satisfy both` | A bound pair no value meets (`minLength`/`maxLength`, `minItems`/`maxItems`, `minProperties`/`maxProperties`, `minimum`/`maximum`, the exclusive forms), or an integer-only range with no integer in it (`no integer meets …`), wherever it sits in the schema, with the JSON pointer of the object that holds it; also split across an `allOf` (its holder, its members and their own `allOf` members, and a property or `items` several of them define), then naming the pointer of each bound (`minLength (5) at #/allOf/0 is greater than maxLength (2) at #/allOf/1; …`). A member that is a `$ref` is left out. Values under `enum`, `const`, `default` and `examples` are data and are not checked. Every engine. |
+| 400 | `invalid configuration: response_format json_schema: <reason>` | `ov-genai`: the backend could not build a constraint from the schema. |
+| 400 | `response_format json_schema: <reason>` | `ov-genai` without `--cb`: generation failed for a request with a schema, and the backend's message `<reason>` names the grammar or JSON schema. Other generation failures stay 503. On a streamed request this message arrives as the stream's error event, with `"type":"invalid_request_error"`. |
+| 400 | `invalid configuration: structured output is not available for this model: <reason>` | `ov-genai`: the startup check found structured output does not work for the loaded model or runtime. Also `ov-genai` once a pipeline has let 64 distinct schemas through to GenAI, for a new schema: `structured output is not available for this model: this worker has reached its limit of 64 distinct response_format schemas per pipeline (GenAI keeps each compiled grammar for the pipeline's life); schemas it has already served keep working, and <when>`. Past the floor between rebuilds the worker rebuilds the pipeline to clear the limit, and serves the request on the new one when it can; otherwise `<when>` says how that went: `the worker has just rebuilt its pipeline to clear the limit, and the requests waiting their turn filled it again; retry the request once they finish`, `the worker rebuilds its pipeline to clear the limit once the requests in flight finish (within 15 s); retry the request after that` (`--cb` with requests in flight), or, while the 10-minute floor between rebuilds holds, `the worker rebuilds its pipeline to clear the limit at most once every 10 minutes; the next rebuild can start in <n> s, on the first new schema after that` (see the engine table). The llguidance engines: the grammar could not be built from the model's tokenizer (logged at startup). |
+| 503 | `temporarily unavailable: this worker is rebuilding its structured-output pipeline; retry the request shortly` | `ov-genai --cb`: the worker is waiting (at most 15 s) for the requests in flight to finish before rebuilding its pipeline to clear a full schema budget (above). Retry. `/health` stays ready. |
+| 503 | `this request was still running when the worker began rebuilding its structured-output pipeline; retry the request shortly` | `ov-genai --cb`: the request was still running 15 s after the worker stopped admitting work to rebuild its pipeline. Retry. `/health` stays ready. |
+| 500 | `backend error: ov-genai pipeline rebuild failed: <reason>; this worker serves no requests until it is restarted` | `ov-genai`: rebuilding the pipeline to clear a full schema budget failed. Every new request gets this until the worker is restarted, and `/health` reports `degraded`; a request that was waiting its turn (without `--cb`) gets 503 with the text after `backend error: `. |
+| 400 | `invalid configuration: response_format schema: <reason>` | The llguidance engines: llguidance could not build a grammar from the schema; The message is cut to one line of at most 300 characters. |
+| 5xx | `… a later pipeline stage runs a build without structured-output support; upgrade every stage` (the text may begin with the cause the head saw, and a note may follow) | Multi-stage `ov-runtime`, `gemma4`, `qwen35` or `sparse-moe`: a later stage runs an older build (see above). `/health` stays ready: plain requests still work. Before the pipeline's first JSON request has been served, a later stage that is hung or still loading answers the same way, so a worker that gets only JSON requests stays ready until a plain request reaches it. |
+| 5xx | `structured output: the downstream pipeline link failed before the request started; retry it` | Multi-stage `sparse-moe`: the link to the next stage was found dead (or out of step) when a JSON request was about to start, or a later stage on this build reported that its own link onward is down (for example, the last stage is restarting). This answer latches nothing; the head re-dials before the next request on that link. Retry. (A link the next stage closes without a word in answer to the probe means an older build: that request gets the upgrade message above instead, and JSON requests are refused for 1 minute, re-dials included.) |
+| 5xx | `structured output: a pipeline stage lost its token-mask state; retry the request` | Multi-stage `ov-runtime`, `gemma4`, `qwen35` or `sparse-moe`: a stage got a repeated-mask marker without the mask it repeats. Not expected in normal operation; only that request fails, and the next one sends full masks again. Retry. On a multi-stream `sparse-moe` pipeline, other JSON streams whose markers were already on their way when the last stage missed fail the same way, and a miss at a middle stage closes that link and fails every stream on it (neither is expected to happen). |
+| 503 | `structured output: a later pipeline stage is still answering an earlier step; retry shortly` | Multi-stage `ov-runtime` or `gemma4`: an earlier JSON request's step stalled on a pipeline whose stages acknowledged masks, and the stalled stage's late answer has not arrived yet (see above). Nothing is disabled; retry. On a stream, this is the error event. `/health` stays ready. |
+| 503 | `structured output: a later pipeline stage failed this step; retry the request` | Multi-stage `ov-runtime` or `gemma4`: a later stage that applies masks failed this request's step: its own failure, a link below a middle stage that broke, or a middle stage refusing it while the stage below it still owes an earlier answer (on a pipeline of three or more stages, the head gets this instead of the text above). Nothing is disabled; retry. `/health` stays ready. |
+| 400 | `invalid response_format: response_format schema is too complex to compile` | The llguidance engines: building the schema's grammar took longer than 2 seconds in the server's check before the request queues, or the grammar it built failed on the first token of an answer (a parser limit). |
+| 503 | `busy compiling response_format schemas; retry shortly` | The llguidance engines: the server's schema check had no free slot (2 builds at once) within half a second. Retry. |
+| 5xx | `… grammar: no token of the … is allowed` | The llguidance engines: decoding hit a state the grammar allows no token from. The request ends with this error, never with unconstrained output. |
+| 5xx | `… structured output generation failed` | The llguidance engines: the grammar failed while generating, or a resumed request's earlier output does not match the grammar. The grammar's own reason is logged, not sent. The request ends with this error, never with unconstrained output. |
+| 400 | `invalid configuration: response_format json_schema: llama-server would take too long to build a grammar for this schema: …` | `sycl-llama`: llama-server's schema converter runs inside the request with no time limit, and some schemas inside the limits above take it seconds to minutes: an object with many properties not in `required` (cubic in their count: 2000 take about 5 s, 6000 minutes), long property names over many properties, many `allOf` merges of the same properties, a long `type` list, many distinct `$ref`s, long `enum`/`const` values merged many times. The bridge estimates the converter's time from the schema (each object's optional count cubed, each rule name's bytes, each JSON value it copies or prints) and refuses the schema before sending it when the estimate is over about 0.13 s of converter time; one object of about 430 optional properties with short names is at the limit. The message names the object with the most optional properties. A schema the converter would loop on (an `allOf` member whose `$ref`s form a cycle) gets `… llama-server can't build a grammar for this schema: …`, and one that nests deeper than 256 visits `… this schema nests deeper than 256 levels …`. |
+| 400 | `invalid configuration: response_format json_schema: xgrammar would take too long to compile a grammar for this schema: …` | `ov-genai`: OpenVINO GenAI compiles the schema with xgrammar inside the request with no time limit, and a worker stuck in a long compile answers no other request. Some schemas inside the limits above take it minutes or never finish (times with a 151,665-token vocabulary on one CPU thread): an object's run of properties not in `required` (quadratic in its length: 300 take 1.7 s, 1000 take 18 s, 6000 over 15 minutes); `minProperties`/`maxProperties` over optional properties (cubic: 100 take 4.8 s, 200 take 45 s); `type` lists that name one type twice, nested (`["object","object"]` 12 deep takes 1.9 s there and 12.8 s in OpenVINO GenAI on an Intel GPU, 20 deep never finishes); many distinct string length bounds (xgrammar unrolls `minLength`/`maxLength` one character at a time up to 128: `maxLength` 32 takes 0.5 s, 64 1.1 s, 255 or more 3.5 s, once per distinct pair of bounds) or long `pattern` repetitions; many `number` ranges with fractional bounds in one object. The engine estimates the compile time from the schema and refuses it before compiling when the estimate is over about 10 s; a first compile of a few seconds (cached per schema after) is allowed, so three strings with `maxLength` 100, 254 and 1000 (9.6 s) pass. The message names the largest part of the estimate. A schema xgrammar would reject gets `… xgrammar would reject this schema: <what>` before it is compiled, and one the estimate can't cover (schemas nested more than 256 deep, a count past 2^31) gets `… xgrammar's compile time for this schema can't be estimated (<what>), so it is refused`. |
+| 400 | `llama-server rejected the request: <reason>` | `sycl-llama`: llama-server answered 4xx (other than 408/429), for example a schema its grammar converter rejects; `<reason>` is llama-server's `error.message`, or the start of its reply. On a streamed request the SSE stream has already started, so this message arrives as the stream's error event instead, with `"type":"invalid_request_error"`. |
+
+On `ov-genai --cb`, a schema whose compile fails while a batch runs fails that
+batch step. Every request in a failed step gets 503 (on a stream, the error
+event). When the failure is blamed on the step's new schemas (below: while
+fewer than 8 such failures have run since the last successful step, or when
+the health check after them succeeds), the messages depend on the request.
+When the step held one new schema, its requests get `cb step failed: <backend
+reason>` if the backend's reason reads as a grammar or schema error (the
+reason is cut to one line without source paths or timestamps, at most 300
+characters), and the next
+message otherwise. When it held several, their requests get `cb step failed:
+a schema in this batch may have caused it; retry the request`, since the
+reason may come from any of them. Every other request gets `cb step failed:
+the batch this request ran in failed; retry the request`; so does every
+request in a step not blamed on a schema, including one whose health check
+failed. When the failed step held exactly one new schema-constrained
+request (or several with the same schema), that schema is then refused for 10
+minutes with `invalid configuration: response_format json_schema: this schema
+failed to compile on this server; retry later or change the schema`. When it
+held several different new schemas, none is refused at once, but a schema in
+two such failed steps within 10 minutes is, unless a request with it produced
+output in between. A schema that produced output, for a request still in the
+batch or in the last 10 minutes, compiled, so it is never blamed (and output
+lifts a refusal of it); the worker remembers up to 256 such schemas,
+forgetting the oldest first. Steps failed by resource
+exhaustion, and `json_object`, are never blamed on a schema. A failed step
+that held a new request with a schema of its own (one that had not produced
+output yet) is not counted toward the worker's failure limit, whatever else
+was in the batch. Client requests never decide whether the device is
+healthy: after 8 such failures since the last successful step the worker
+runs a short internal health check (a plain request of a few tokens, alone
+on the pipeline). If it succeeds, the schemas keep the blame and the count
+starts over; if it fails, the step counts. A failed step with no such
+request counts as usual. After 3 counted failures since the last successful
+step the worker refuses every new request (`cb pipeline unusable: …`). The
+health check runs again when a request arrives at least 30 seconds after the
+last one; its first success clears the limit and that request is admitted.
+Schemas refused during a run of failures (since the last successful step)
+in which the health check failed, or that ended with the limit clearing, are
+released when the run ends; in any other run they stay refused.

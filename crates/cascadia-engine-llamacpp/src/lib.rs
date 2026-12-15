@@ -140,6 +140,11 @@ const STEP_POLL: Duration = Duration::from_millis(50);
 /// No chunk from the child for this long (wall clock since the last one, or
 /// since the request started) fails the task.
 const STALL_LIMIT: Duration = Duration::from_secs(300);
+/// The request socket's read timeout. Longer than `STALL_LIMIT`, so a silent
+/// child is always caught by `step()`'s stall check, which kills it: were the
+/// reader's own timeout to fire first, it would end the task with a plain
+/// "no response" and leave the wedged child to swallow the next task too.
+const READ_TIMEOUT: Duration = Duration::from_secs(STALL_LIMIT.as_secs() + 60);
 
 /// Tie the child's life to cascadia's: a cascadia that is SIGKILLed or
 /// crashes must not leave a `llama-server` holding the model's VRAM and the
@@ -787,6 +792,18 @@ pub fn validate_extra_args(extra_args: &[String], mtp: bool) -> Result<(), Strin
     Ok(())
 }
 
+/// Whether llama-server runs without its jinja chat template: the engine
+/// passes `--jinja`, and a later `--no-jinja` in `--llama-args` wins (the
+/// last of the two applies).
+pub fn llama_args_disable_jinja(extra_args: &[String]) -> bool {
+    extra_args
+        .iter()
+        .rev()
+        .map(|a| a.replace('_', "-"))
+        .find(|a| a == "--jinja" || a == "--no-jinja")
+        .is_some_and(|a| a == "--no-jinja")
+}
+
 /// Pick a free loopback port by binding :0 and dropping the listener.
 fn pick_port() -> EngineResult<u16> {
     let l = TcpListener::bind("127.0.0.1:0")
@@ -1325,6 +1342,21 @@ impl LlamaCppEngine {
             if let Some(tools) = &task.tools {
                 body["tools"] = tools.clone();
             }
+            // A json request with thinking off: llama-server's own grammar
+            // for some templates (Gemma 4) allows a thought block before the
+            // JSON whatever enable_thinking says, and a thought can run to
+            // the token cap. A reasoning budget of 0 makes its sampler close
+            // a thought block the moment one opens.
+            if task.grammar.is_some() && !task.enable_thinking {
+                body["reasoning_budget_tokens"] = serde_json::json!(0);
+            }
+            // The schema is added after serialization (below), verbatim.
+            if let Some(g) = &task.grammar {
+                if let Err(e) = check_grammar_body(&g.body) {
+                    let _ = tx.send(Err(e));
+                    return;
+                }
+            }
             // tool_choice only means anything alongside tools, but it is
             // validated unconditionally: a named choice without tools is a
             // caller bug that must not pass silently, and string forms are
@@ -1345,7 +1377,10 @@ impl LlamaCppEngine {
             }
         }
         apply_sampling(&mut body, &task.sampling);
-        let body = body.to_string();
+        let body = match (&task.grammar, task.messages.is_empty()) {
+            (Some(g), false) => with_response_format(body.to_string(), &sanitized_schema(&g.body)),
+            _ => body.to_string(),
+        };
         let mut s = match TcpStream::connect(("127.0.0.1", port)) {
             Ok(s) => s,
             Err(e) => {
@@ -1353,7 +1388,7 @@ impl LlamaCppEngine {
                 return;
             }
         };
-        let _ = s.set_read_timeout(Some(Duration::from_secs(300)));
+        let _ = s.set_read_timeout(Some(READ_TIMEOUT));
         self.socket = s.try_clone().ok();
 
         std::thread::spawn(move || {
@@ -1396,17 +1431,36 @@ impl LlamaCppEngine {
                 }
             }
             if !status.contains(" 200") {
-                let is_4xx = status
-                    .split_whitespace()
-                    .nth(1)
-                    .is_some_and(|code| code.len() == 3 && code.starts_with('4'));
-                let err = if is_4xx {
+                let code = status_code(&status);
+                if code.is_some_and(|c| (400..500).contains(&c)) {
                     let body = read_error_body(&mut reader, chunked, content_length);
-                    child_refusal(&status, &body)
-                } else {
-                    EngineError::Backend(format!("server {status}"))
-                };
-                send(Err(err));
+                    // A prompt over the child's window is the prompt's fault.
+                    if let Some(e) = child_over_window(&body) {
+                        send(Err(e));
+                        return;
+                    }
+                    // A 400, 413 or 422 means the child refused this
+                    // request itself (e.g. a schema its grammar converter
+                    // rejects): resending it fails the same way, so it
+                    // reaches the client as a 400 with the child's reason.
+                    if code.is_some_and(is_request_rejection) {
+                        let reason = format!(
+                            "llama-server rejected the request: {}",
+                            child_error_message(body.as_bytes())
+                        );
+                        send(Ok((tid.clone(), Chunk::rejected(tid.clone(), reason))));
+                        return;
+                    }
+                    // Any other 4xx but a timeout or a rate limit (a 401,
+                    // 403 or 404: an `--api-key` or `--api-prefix` in the
+                    // child's args) is how the node set the child up, not
+                    // the request: a node fault, as invalid configuration.
+                    if !code.is_some_and(|c| c == 408 || c == 429) {
+                        send(Err(child_setup_refusal(&status, &body)));
+                        return;
+                    }
+                }
+                send(Err(EngineError::Backend(format!("server {status}"))));
                 return;
             }
             // Body is one byte stream of SSE `data: ...` lines, possibly
@@ -1517,19 +1571,20 @@ fn read_error_body(
     String::from_utf8_lossy(&body).into_owned()
 }
 
-/// The engine error for a 4xx from llama-server, from its JSON error body
-/// (`{"error": {"type", "message", ...}}`). Its over-window refusal
-/// (`exceed_context_size_error`, or, from older builds that send it untyped,
-/// any message saying the request "exceeds the available context size") is
+/// The engine error for llama-server's over-window refusal, from its 4xx JSON
+/// error body (`{"error": {"type", "message", ...}}`): typed
+/// `exceed_context_size_error`, or, from older builds that send it untyped,
+/// any message saying the request "exceeds the available context size". It is
 /// the prompt's fault, worded so the API reads the counts ("prompt is M
-/// tokens; the model's window is N"); any other refusal is a request the
-/// child rejected, with its own message.
+/// tokens; the model's window is N"). `None` for any other body: that refusal
+/// is a request the child rejected, which goes out as a refused request with
+/// the child's own message ([`child_error_message`]).
 /// Streamed, the API sends the over-window refusal as an
 /// `invalid_request_error` / `context_length_exceeded` error event; a
 /// non-streamed request answers 503 for now, as every engine chunk error does
 /// there (cascadia-api's non-streamed chunk-error branch); the typed 400
 /// for that case is not done yet.
-fn child_refusal(status: &str, body: &str) -> EngineError {
+fn child_over_window(body: &str) -> Option<EngineError> {
     let v: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
     let err = v.get("error").filter(|e| e.is_object()).unwrap_or(&v);
     let message = err.get("message").and_then(|m| m.as_str());
@@ -1538,21 +1593,20 @@ fn child_refusal(status: &str, body: &str) -> EngineError {
             m.to_ascii_lowercase()
                 .contains("exceeds the available context size")
         });
-    if over_window {
-        let count = |k: &str| err.get(k).and_then(|n| n.as_u64());
-        return EngineError::PromptTooLong(match (count("n_prompt_tokens"), count("n_ctx")) {
+    if !over_window {
+        return None;
+    }
+    let count = |k: &str| err.get(k).and_then(|n| n.as_u64());
+    Some(EngineError::PromptTooLong(
+        match (count("n_prompt_tokens"), count("n_ctx")) {
             (Some(m), Some(n)) => format!("prompt is {m} tokens; the model's window is {n}"),
             (Some(m), None) => format!("prompt is {m} tokens; it exceeds the model's window"),
             (None, Some(n)) => {
                 format!("the prompt exceeds the model's window; the model's window is {n}")
             }
             (None, None) => "the prompt exceeds the model's window".to_string(),
-        });
-    }
-    let message = message
-        .map(str::to_owned)
-        .unwrap_or_else(|| format!("llama-server refused the request: {status}"));
-    EngineError::InvalidConfig(message)
+        },
+    ))
 }
 
 /// Forward the non-default sampling knobs into a request body. Omitted
@@ -1582,6 +1636,166 @@ fn apply_sampling(body: &mut serde_json::Value, sp: &SamplingParams) {
     if !sp.stop.is_empty() {
         o.insert("stop".into(), sp.stop.clone().into());
     }
+}
+
+/// The most characters of a non-JSON error body quoted to the client.
+const ERROR_TEXT_CHARS: usize = 300;
+
+/// The numeric code of an HTTP status line (`HTTP/1.1 400 Bad Request`).
+fn status_code(status_line: &str) -> Option<u16> {
+    status_line.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// A client-fault 4xx: the child refused the request as such. llama-server
+/// answers a bad schema, grammar or `tool_choice` 400 (its
+/// `invalid_request_error`), and its HTTP layer an oversize body 413; a 422
+/// is a body the server understood and refused. Other 4xx are not the
+/// request's fault: 401, 403 and 404 come from the child's setup
+/// ([`child_setup_refusal`]), 408 and 429 stay backend errors.
+fn is_request_rejection(code: u16) -> bool {
+    matches!(code, 400 | 413 | 422)
+}
+
+/// A 4xx that says how the child was set up rather than what was asked
+/// (an `--api-key` gives 401, an `--api-prefix` 404): invalid configuration
+/// with the child's own message, which the API answers 503 (`server_error`
+/// on a stream).
+fn child_setup_refusal(status: &str, body: &str) -> EngineError {
+    let v: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+    let err = v.get("error").filter(|e| e.is_object()).unwrap_or(&v);
+    let message = err
+        .get("message")
+        .and_then(|m| m.as_str())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("llama-server refused the request: {status}"));
+    EngineError::InvalidConfig(message)
+}
+
+/// The reason in a child's error body: `error.message` when the body is
+/// llama-server's JSON error, else the start of the body as text.
+fn child_error_message(body: &[u8]) -> String {
+    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) {
+        if let Some(m) = v.pointer("/error/message").and_then(|m| m.as_str()) {
+            return m.to_string();
+        }
+    }
+    String::from_utf8_lossy(body)
+        .trim()
+        .chars()
+        .take(ERROR_TEXT_CHARS)
+        .collect()
+}
+
+/// Refuse a grammar body that is not JSON (it is spliced into the request
+/// text as is, see [`with_response_format`]), or that llama-server would
+/// take too long to build a grammar from: its converter has no time limit
+/// and runs inside the request (see [`cascadia_grammar::llama_grammar_cost`]).
+fn check_grammar_body(body: &str) -> EngineResult<()> {
+    let schema = serde_json::from_str::<serde_json::Value>(body)
+        .map_err(|e| EngineError::InvalidConfig(format!("response_format json_schema: {e}")))?;
+    match cascadia_grammar::llama_grammar_cost_error(&schema) {
+        Some(e) => Err(EngineError::InvalidConfig(format!(
+            "response_format json_schema: {e}"
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// The `response_format` schema `body` as llama-server is sent it: every
+/// `$ref` replaced by its target, a cycle by a ref to a hoisted copy (not
+/// allowed when llama-server runs without `--jinja`), charging the request's
+/// `budget`. Decided on the parsed value: a schema without a `$ref` key is
+/// sent as the client wrote it.
+fn inlined_schema(
+    body: &str,
+    no_jinja: bool,
+    budget: &mut cascadia_grammar::Budget,
+) -> EngineResult<String> {
+    let schema = serde_json::from_str::<serde_json::Value>(body)
+        .map_err(|e| EngineError::InvalidConfig(format!("response_format json_schema: {e}")))?;
+    if !cascadia_grammar::has_ref(&schema) {
+        return Ok(body.to_owned());
+    }
+    cascadia_grammar::inline_refs_with(&schema, "", !no_jinja, budget)
+        .map(|i| i.schema.to_string())
+        .map_err(|e| EngineError::InvalidConfig(format!("response_format json_schema: {e}")))
+}
+
+/// Each tool's `parameters` in `tools` (OpenAI wire form) that llama-server
+/// receives under `tool_choice`, with its `$ref`s inlined like a
+/// `response_format` schema's, charging the same `budget`;
+/// tool `i`'s hoisted copies are named apart from the others' (llama-server
+/// reads all of them into one table of refs). A tool without a `$ref` is
+/// left exactly as it is (the chat template shows it to the model). Each
+/// tool's parameters then get the llama-server cost guard.
+fn inline_tool_parameters(
+    tools: &mut serde_json::Value,
+    tool_choice: Option<&serde_json::Value>,
+    no_jinja: bool,
+    budget: &mut cascadia_grammar::Budget,
+) -> EngineResult<()> {
+    let Some(tools) = tools.as_array_mut() else {
+        return Ok(());
+    };
+    // Only the tools `apply_tool_choice` leaves are sent.
+    for i in cascadia_grammar::tools_llama_server_receives(tools, tool_choice) {
+        let Some(params) = tools[i].pointer_mut("/function/parameters") else {
+            continue;
+        };
+        let refused =
+            |e: String| EngineError::InvalidConfig(format!("tools[{i}].function.parameters: {e}"));
+        if cascadia_grammar::has_ref(params) {
+            let inlined =
+                cascadia_grammar::inline_refs_with(params, &format!("t{i}"), !no_jinja, budget)
+                    .map_err(|e| refused(e.to_string()))?;
+            *params = inlined.schema;
+        }
+        if let Some(e) = cascadia_grammar::llama_grammar_cost_error(params) {
+            return Err(refused(e));
+        }
+    }
+    Ok(())
+}
+
+/// `schema` without the `pattern`s and `patternProperties` keys the regex
+/// engine can't parse (look-around, ...), which llama-server's grammar
+/// converter rejects with a 400; the llguidance engines drop the same ones.
+/// Logs one warning naming what was dropped. A schema with nothing to drop
+/// is returned verbatim; otherwise it is re-serialized, keeping its key order
+/// (serde_json's `preserve_order`).
+fn sanitized_schema(schema: &str) -> std::borrow::Cow<'_, str> {
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(schema) else {
+        return schema.into();
+    };
+    let dropped = cascadia_grammar::drop_unparseable_patterns(&mut value);
+    if dropped.is_empty() {
+        return schema.into();
+    }
+    tracing::warn!(
+        dropped = ?dropped,
+        "response_format pattern not enforced (the regex engine can't parse it)"
+    );
+    value.to_string().into()
+}
+
+/// The serialized request `body` (a JSON object without `response_format`)
+/// with a `json_schema` `response_format` whose schema is `schema`, inserted
+/// verbatim. llama-server's grammar emits object properties in schema
+/// order, so the client's order must survive. The API has already
+/// validated and capped the schema; the child compiles it to its own
+/// grammar.
+fn with_response_format(mut body: String, schema: &str) -> String {
+    debug_assert!(body.ends_with('}'), "{body}");
+    body.pop();
+    if !body.ends_with('{') {
+        body.push(',');
+    }
+    body.push_str(
+        r#""response_format":{"type":"json_schema","json_schema":{"name":"response","schema":"#,
+    );
+    body.push_str(schema);
+    body.push_str("}}}");
+    body
 }
 
 /// Translate an OpenAI `tool_choice` into the form llama-server parses.
@@ -2010,11 +2224,24 @@ fn handle_sse_line(
 impl Engine for LlamaCppEngine {
     fn warmup(&mut self) {}
 
-    fn submit(&mut self, task: GenerationTask) -> EngineResult<()> {
+    fn submit(&mut self, mut task: GenerationTask) -> EngineResult<()> {
         if self.pending.iter().any(|t| t.task_id == task.task_id)
             || self.active.as_ref() == Some(&task.task_id)
         {
             return Ok(());
+        }
+        // llama-server is never sent a client's `$ref`: its converter can
+        // give one the wrong shape without failing (see
+        // `cascadia_grammar::inline_refs`).
+        let no_jinja = llama_args_disable_jinja(&self.cfg.extra_args);
+        // One inlining budget for the whole request.
+        let mut budget = cascadia_grammar::Budget::default();
+        if let Some(g) = &mut task.grammar {
+            g.body = inlined_schema(&g.body, no_jinja, &mut budget)?;
+            check_grammar_body(&g.body)?;
+        }
+        if let Some(tools) = &mut task.tools {
+            inline_tool_parameters(tools, task.tool_choice.as_ref(), no_jinja, &mut budget)?;
         }
         self.pending.push(task);
         Ok(())
@@ -2140,6 +2367,15 @@ impl Engine for LlamaCppEngine {
                         ));
                         out.push((tid, c));
                         done = true;
+                        // Silent that long, the child is wedged (for one, in
+                        // a schema conversion, which has no time limit): kill
+                        // it, so the next task respawns a fresh one rather
+                        // than queue behind it.
+                        tracing::warn!(
+                            "llama-server silent for {}s: killing it; the next task respawns it",
+                            STALL_LIMIT.as_secs()
+                        );
+                        self.proc.kill();
                     } else if let Some(tid) = self.active.clone() {
                         out.push((tid.clone(), Chunk::progress(tid)));
                     }
@@ -2564,7 +2800,17 @@ mod tests {
                 .collect();
             lines.push("data: [DONE]".into());
             let (texts, _) = sse_texts(&lines, false);
-            assert_eq!(texts, [want], "{pieces:?}");
+            assert_eq!(texts.len(), 1, "{pieces:?}: {texts:?}");
+            // Compare the JSON, not its text: object key order is not part
+            // of the contract.
+            let block = |t: &str| {
+                let inner = t
+                    .strip_prefix("<tool_call>")
+                    .and_then(|s| s.strip_suffix("</tool_call>"))
+                    .expect("one Hermes block");
+                serde_json::from_str::<serde_json::Value>(inner).unwrap()
+            };
+            assert_eq!(block(&texts[0]), block(want), "{pieces:?}");
         }
     }
 
@@ -2669,9 +2915,13 @@ mod tests {
         );
         let (_go, out) = collect("data: [DONE]", &tid2, &mut st2);
         let text = &out[0].as_ref().unwrap().1.text;
+        let inner = text
+            .strip_prefix("<tool_call>")
+            .and_then(|s| s.strip_suffix("</tool_call>"))
+            .expect("one Hermes block");
         assert_eq!(
-            text,
-            r#"<tool_call>{"arguments":"not-json","name":"f"}</tool_call>"#
+            serde_json::from_str::<serde_json::Value>(inner).unwrap(),
+            serde_json::json!({"name": "f", "arguments": "not-json"})
         );
     }
 
@@ -3714,6 +3964,534 @@ mod unix_tests {
         server.join().unwrap();
     }
 
+    /// Submit `task` to a mock child and return the JSON body it received.
+    fn captured_chat_body(task: GenerationTask) -> serde_json::Value {
+        serde_json::from_str(&captured_chat_text(task)).unwrap()
+    }
+
+    /// Submit `task` to a mock child and return the body text it received.
+    fn captured_chat_text(task: GenerationTask) -> String {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (port, server) = mock_server(move |req, s| {
+            let req = String::from_utf8_lossy(req).into_owned();
+            let body = req.split_once("\r\n\r\n").map(|(_, b)| b.to_string());
+            tx.send(body.unwrap_or_default()).unwrap();
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+            s.write_all(head.as_bytes()).unwrap();
+            for p in [
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n",
+                "data: [DONE]\n",
+            ] {
+                s.write_all(chunked(p).as_bytes()).unwrap();
+            }
+            s.write_all(b"0\r\n\r\n").unwrap();
+        });
+        let mut engine = test_engine(port);
+        engine.submit(task).unwrap();
+        drain(&mut engine);
+        server.join().unwrap();
+        rx.recv().unwrap()
+    }
+
+    #[test]
+    fn chat_body_keeps_the_schema_key_order() {
+        let schema = r#"{"type":"object","properties":{"thinking":{"type":"string"},"action":{"type":"string"}},"required":["thinking","action"]}"#;
+        let task = chat_task().with_grammar(cascadia_types::GrammarSpec {
+            kind: cascadia_types::GrammarKind::JsonSchema,
+            body: schema.into(),
+        });
+        let text = captured_chat_text(task);
+        assert!(text.contains(schema), "{text}");
+        let body: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(body["response_format"]["json_schema"]["name"], "response");
+    }
+
+    /// The final chunk of a task whose child answers `head` + `body`.
+    fn final_chunk_for_reply(head: &'static str, body: &'static str) -> Chunk {
+        let (port, server) = mock_server(move |_, s| {
+            s.write_all(head.as_bytes()).unwrap();
+            s.write_all(body.as_bytes()).unwrap();
+        });
+        let mut engine = test_engine(port);
+        engine.submit(chat_task()).unwrap();
+        let chunks = drain(&mut engine);
+        server.join().unwrap();
+        chunks.last().unwrap().1.clone()
+    }
+
+    #[test]
+    fn child_400_is_a_rejected_request_with_its_message() {
+        let body = r#"{"error":{"code":400,"message":"failed to parse grammar","type":"invalid_request_error"}}"#;
+        let head: &'static str = Box::leak(
+            format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            )
+            .into_boxed_str(),
+        );
+        let c = final_chunk_for_reply(head, body);
+        assert!(c.is_final);
+        assert!(c.invalid_request, "{c:?}");
+        assert_eq!(
+            c.error.as_deref(),
+            Some("llama-server rejected the request: failed to parse grammar")
+        );
+    }
+
+    #[test]
+    fn child_4xx_without_a_json_error_quotes_the_body() {
+        let c = final_chunk_for_reply(
+            "HTTP/1.1 422 Unprocessable Entity\r\nTransfer-Encoding: chunked\r\n\r\n",
+            "a\r\nbad schema\r\n0\r\n\r\n",
+        );
+        assert!(c.invalid_request, "{c:?}");
+        assert_eq!(
+            c.error.as_deref(),
+            Some("llama-server rejected the request: bad schema")
+        );
+    }
+
+    #[test]
+    fn child_5xx_408_and_429_stay_backend_errors() {
+        for head in [
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 2\r\n\r\n",
+            "HTTP/1.1 408 Request Timeout\r\nContent-Length: 2\r\n\r\n",
+            "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 2\r\n\r\n",
+        ] {
+            let c = final_chunk_for_reply(head, "{}");
+            assert!(!c.invalid_request, "{head}: {c:?}");
+            let status = head.split("\r\n").next().unwrap();
+            assert_eq!(
+                c.error.as_deref(),
+                Some(format!("backend error: server {status}").as_str())
+            );
+        }
+    }
+
+    /// A 401, 403 or 404 comes from how the child was set up (an
+    /// `--api-key` or `--api-prefix` in its args), not from the request: it
+    /// stays a node fault (invalid configuration, which the API answers 503,
+    /// or `server_error` on a stream), never a rejected request.
+    #[test]
+    fn child_401_403_and_404_are_setup_faults_not_rejected_requests() {
+        for (status, body, want) in [
+            (
+                "401 Unauthorized",
+                r#"{"error":{"message":"Invalid API Key","type":"authentication_error","code":401}}"#,
+                "invalid configuration: Invalid API Key",
+            ),
+            (
+                "403 Forbidden",
+                "{}",
+                "invalid configuration: llama-server refused the request: HTTP/1.1 403 Forbidden",
+            ),
+            (
+                "404 Not Found",
+                r#"{"error":{"message":"File Not Found","type":"not_found_error","code":404}}"#,
+                "invalid configuration: File Not Found",
+            ),
+        ] {
+            let head: &'static str = Box::leak(
+                format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                )
+                .into_boxed_str(),
+            );
+            let c = final_chunk_for_reply(head, body);
+            assert!(c.is_final, "{status}: {c:?}");
+            assert!(!c.invalid_request, "{status}: {c:?}");
+            assert_eq!(c.error.as_deref(), Some(want), "{status}");
+        }
+    }
+
+    #[test]
+    fn child_error_message_prefers_error_message_and_caps_raw_text() {
+        assert_eq!(
+            child_error_message(br#"{"error":{"message":"nope"}}"#),
+            "nope"
+        );
+        assert_eq!(
+            child_error_message(br#"{"error":"flat"}"#),
+            r#"{"error":"flat"}"#
+        );
+        let long = "x".repeat(1000);
+        assert_eq!(child_error_message(long.as_bytes()).chars().count(), 300);
+        assert_eq!(child_error_message(b"  \n"), "");
+    }
+
+    #[test]
+    fn grammar_that_is_not_json_is_refused_at_submit() {
+        let task = chat_task().with_grammar(cascadia_types::GrammarSpec {
+            kind: cascadia_types::GrammarKind::JsonSchema,
+            body: "{not json".into(),
+        });
+        let mut engine = test_engine(1);
+        match engine.submit(task) {
+            Err(EngineError::InvalidConfig(m)) => {
+                assert!(m.starts_with("response_format json_schema: "), "{m}")
+            }
+            other => panic!("expected InvalidConfig, got {other:?}"),
+        }
+    }
+
+    fn grammar(body: serde_json::Value) -> cascadia_types::GrammarSpec {
+        cascadia_types::GrammarSpec {
+            kind: cascadia_types::GrammarKind::JsonSchema,
+            body: body.to_string(),
+        }
+    }
+
+    fn list_schema() -> serde_json::Value {
+        serde_json::json!({
+            "type": "object", "properties": {"head": {"$ref": "#/$defs/Node"}},
+            "$defs": {"Node": {"type": "object", "properties": {"next": {"anyOf": [{"$ref": "#/$defs/Node"}, {"type": "null"}]}}}},
+        })
+    }
+
+    /// llama-server is sent the schema and each tool's `parameters` with
+    /// every `$ref` replaced by its target (a cycle by a ref to a hoisted
+    /// copy), never a ref the client wrote.
+    #[test]
+    fn submit_sends_schemas_with_their_refs_inlined() {
+        let mut task = chat_task().with_grammar(grammar(serde_json::json!({
+            "$defs": {"B": {"type": "integer"}},
+            "type": "object", "properties": {"b": {"$ref": "#/$defs/B"}},
+        })));
+        task.tools = Some(serde_json::json!([
+            {"type": "function", "function": {"name": "f", "parameters": list_schema()}},
+            {"type": "function", "function": {"name": "g"}},
+        ]));
+        let mut engine = test_engine(1);
+        engine.submit(task).unwrap();
+        let sent = &engine.pending[0];
+        let body: serde_json::Value =
+            serde_json::from_str(&sent.grammar.as_ref().unwrap().body).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({"type": "object", "properties": {"b": {"type": "integer"}}})
+        );
+        let params = &sent.tools.as_ref().unwrap()[0]["function"]["parameters"];
+        assert_eq!(
+            params["properties"]["head"]["$ref"],
+            "#/$defs/__cascadia_t0r0x"
+        );
+        assert!(params["$defs"].get("Node").is_none(), "{params}");
+    }
+
+    /// A ref that can't be inlined, and (without `--jinja`) a recursive
+    /// schema, are refused at submit, in `response_format` and in tools.
+    #[test]
+    fn submit_refuses_a_schema_it_cannot_inline() {
+        let remote =
+            serde_json::json!({"properties": {"a": {"$ref": "https://example.com/a.json"}}});
+        let mut engine = test_engine(1);
+        match engine.submit(chat_task().with_grammar(grammar(remote.clone()))) {
+            Err(EngineError::InvalidConfig(m)) => assert!(
+                m.starts_with(r#"response_format json_schema: $ref "https://example.com/a.json""#),
+                "{m}"
+            ),
+            other => panic!("expected InvalidConfig, got {other:?}"),
+        }
+        let mut task = chat_task();
+        task.tools = Some(
+            serde_json::json!([{"type": "function", "function": {"name": "f", "parameters": remote}}]),
+        );
+        match engine.submit(task) {
+            Err(EngineError::InvalidConfig(m)) => {
+                assert!(m.starts_with("tools[0].function.parameters: $ref "), "{m}")
+            }
+            other => panic!("expected InvalidConfig, got {other:?}"),
+        }
+        let mut cfg = cfg_for(PathBuf::from("/bin/true"), 0);
+        cfg.extra_args = vec!["--no-jinja".into()];
+        engine.cfg = Arc::new(cfg);
+        match engine.submit(chat_task().with_grammar(grammar(list_schema()))) {
+            Err(EngineError::InvalidConfig(m)) => assert!(m.contains("recursive"), "{m}"),
+            other => panic!("expected InvalidConfig, got {other:?}"),
+        }
+    }
+
+    /// Inlining is decided on the parsed value: a key written `"\u0024ref"`
+    /// is a `$ref` too, in `response_format` and in a tool.
+    #[test]
+    fn an_escaped_ref_key_is_inlined_too() {
+        let escaped = r##"{"$defs":{"B":{"type":"integer"}},"type":"object","properties":{"b":{"\u0024ref":"#/$defs/B"}}}"##;
+        let mut task = chat_task().with_grammar(cascadia_types::GrammarSpec {
+            kind: cascadia_types::GrammarKind::JsonSchema,
+            body: escaped.into(),
+        });
+        let params: serde_json::Value = serde_json::from_str(escaped).unwrap();
+        task.tools = Some(
+            serde_json::json!([{"type": "function", "function": {"name": "f", "parameters": params}}]),
+        );
+        let mut engine = test_engine(1);
+        engine.submit(task).unwrap();
+        let sent = &engine.pending[0];
+        let body: serde_json::Value =
+            serde_json::from_str(&sent.grammar.as_ref().unwrap().body).unwrap();
+        assert_eq!(
+            body["properties"]["b"],
+            serde_json::json!({"type": "integer"})
+        );
+        let params = &sent.tools.as_ref().unwrap()[0]["function"]["parameters"];
+        assert_eq!(
+            params["properties"]["b"],
+            serde_json::json!({"type": "integer"})
+        );
+    }
+
+    /// A tool without a `$ref` is sent exactly as the client wrote it (the
+    /// chat template shows it to the model): annotations and all.
+    #[test]
+    fn a_tool_without_refs_is_sent_unchanged() {
+        let params = serde_json::json!({
+            "type": "object",
+            "properties": {"n": {"type": "integer", "default": 3, "examples": [1], "description": "how many"}},
+        });
+        let mut task = chat_task();
+        task.tools = Some(
+            serde_json::json!([{"type": "function", "function": {"name": "f", "parameters": params.clone()}}]),
+        );
+        let mut engine = test_engine(1);
+        engine.submit(task).unwrap();
+        assert_eq!(
+            engine.pending[0].tools.as_ref().unwrap()[0]["function"]["parameters"],
+            params
+        );
+    }
+
+    /// Tools get the llama-server cost guard too, and one inlining budget
+    /// covers a request's `response_format` and all its tools; a tool can't
+    /// use a hoisted copy's reserved name.
+    #[test]
+    fn tools_are_guarded_like_response_format() {
+        // About 600 KB inlined: one fits the budget, two don't.
+        let mut defs = serde_json::Map::new();
+        defs.insert(
+            "d0".into(),
+            serde_json::json!({"type": "string", "description": "x".repeat(2000)}),
+        );
+        for i in 1..9 {
+            let prev = format!("#/$defs/d{}", i - 1);
+            defs.insert(format!("d{i}"), serde_json::json!({"type": "object", "properties": {"a": {"$ref": prev}, "b": {"$ref": prev}}}));
+        }
+        let big = serde_json::json!({"$defs": defs, "type": "object", "properties": {"x": {"$ref": "#/$defs/d8"}}, "required": ["x"]});
+        let tool = |p: serde_json::Value| serde_json::json!([{"type": "function", "function": {"name": "f", "parameters": p}}]);
+        let mut engine = test_engine(1);
+        let mut task = chat_task().with_grammar(grammar(big.clone()));
+        task.tools = Some(tool(big.clone()));
+        match engine.submit(task) {
+            Err(EngineError::InvalidConfig(m)) => assert!(m.contains("bytes"), "{m}"),
+            other => panic!("expected InvalidConfig, got {other:?}"),
+        }
+        // A tool too costly for llama-server's converter.
+        let props: serde_json::Map<String, serde_json::Value> = (0..600)
+            .map(|i| (format!("p{i}"), serde_json::json!({})))
+            .collect();
+        let mut task = chat_task();
+        task.tools = Some(tool(
+            serde_json::json!({"type": "object", "properties": props}),
+        ));
+        match engine.submit(task) {
+            Err(EngineError::InvalidConfig(m)) => assert!(
+                m.starts_with("tools[0].function.parameters: llama-server would take too long"),
+                "{m}"
+            ),
+            other => panic!("expected InvalidConfig, got {other:?}"),
+        }
+        let mut task = chat_task().with_grammar(grammar(list_schema()));
+        task.tools = Some(tool(serde_json::json!({
+            "type": "object", "properties": {"k": {"const": {"$ref": "#/$defs/__cascadia_r0x"}}},
+            "$defs": {"__cascadia_r0x": {"type": "integer"}},
+        })));
+        match engine.submit(task) {
+            Err(EngineError::InvalidConfig(m)) => assert!(m.contains("reserved"), "{m}"),
+            other => panic!("expected InvalidConfig, got {other:?}"),
+        }
+    }
+
+    /// Only the tools llama-server will receive are inlined and checked:
+    /// none with `tool_choice: "none"`, the named one with a named choice.
+    #[test]
+    fn tools_llama_server_wont_receive_are_not_checked() {
+        let remote =
+            serde_json::json!({"properties": {"a": {"$ref": "https://example.com/a.json"}}});
+        let ok = serde_json::json!({"$defs": {"B": {"type": "integer"}}, "properties": {"b": {"$ref": "#/$defs/B"}}});
+        let tools = |a: serde_json::Value, b: serde_json::Value| {
+            serde_json::json!([
+                {"type": "function", "function": {"name": "f", "parameters": a}},
+                {"type": "function", "function": {"name": "g", "parameters": b}},
+            ])
+        };
+        let mut engine = test_engine(1);
+        let mut task = chat_task();
+        task.tools = Some(tools(remote.clone(), remote.clone()));
+        task.tool_choice = Some(serde_json::json!("none"));
+        engine.submit(task).unwrap();
+        let mut task = chat_task();
+        task.task_id = "task-2".into();
+        task.tools = Some(tools(remote.clone(), ok.clone()));
+        task.tool_choice = Some(serde_json::json!({"type": "function", "function": {"name": "g"}}));
+        engine.submit(task).unwrap();
+        let sent = &engine.pending[1].tools.as_ref().unwrap()[1]["function"]["parameters"];
+        assert_eq!(
+            sent["properties"]["b"],
+            serde_json::json!({"type": "integer"})
+        );
+        let mut task = chat_task();
+        task.task_id = "task-3".into();
+        task.tools = Some(tools(remote, ok));
+        task.tool_choice = Some(serde_json::json!("auto"));
+        assert!(engine.submit(task).is_err());
+    }
+
+    #[test]
+    fn the_last_jinja_flag_wins() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(!llama_args_disable_jinja(&args(&[])));
+        assert!(llama_args_disable_jinja(&args(&[
+            "-fa",
+            "on",
+            "--no-jinja"
+        ])));
+        assert!(llama_args_disable_jinja(&args(&["--no_jinja"])));
+        assert!(!llama_args_disable_jinja(&args(&["--no-jinja", "--jinja"])));
+    }
+
+    #[test]
+    fn a_schema_too_costly_for_llama_server_is_refused_at_submit() {
+        let props: serde_json::Map<String, serde_json::Value> = (0..600)
+            .map(|i| (format!("p{i}"), serde_json::json!({})))
+            .collect();
+        let body = serde_json::json!({"type": "object", "properties": props}).to_string();
+        let task = chat_task().with_grammar(cascadia_types::GrammarSpec {
+            kind: cascadia_types::GrammarKind::JsonSchema,
+            body,
+        });
+        let mut engine = test_engine(1);
+        match engine.submit(task) {
+            Err(EngineError::InvalidConfig(m)) => {
+                assert!(
+                    m.starts_with("response_format json_schema: llama-server would take too long"),
+                    "{m}"
+                );
+                assert!(m.contains("600 at #"), "{m}");
+            }
+            other => panic!("expected InvalidConfig, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn with_response_format_appends_the_field() {
+        assert_eq!(
+            with_response_format(r#"{"a":1}"#.into(), r#"{"z":1,"b":2}"#),
+            r#"{"a":1,"response_format":{"type":"json_schema","json_schema":{"name":"response","schema":{"z":1,"b":2}}}}"#
+        );
+        assert_eq!(
+            with_response_format("{}".into(), "{}"),
+            r#"{"response_format":{"type":"json_schema","json_schema":{"name":"response","schema":{}}}}"#
+        );
+    }
+
+    #[test]
+    fn chat_body_forwards_grammar_as_response_format() {
+        let schema = r#"{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]}"#;
+        let task = chat_task().with_grammar(cascadia_types::GrammarSpec {
+            kind: cascadia_types::GrammarKind::JsonSchema,
+            body: schema.into(),
+        });
+        let body = captured_chat_body(task);
+        assert_eq!(body["response_format"]["type"], "json_schema");
+        assert_eq!(body["response_format"]["json_schema"]["name"], "response");
+        let want: serde_json::Value = serde_json::from_str(schema).unwrap();
+        assert_eq!(body["response_format"]["json_schema"]["schema"], want);
+    }
+
+    /// The schema text forwarded for a chat task whose grammar is `schema`.
+    fn forwarded_schema(schema: &str) -> String {
+        let task = chat_task().with_grammar(cascadia_types::GrammarSpec {
+            kind: cascadia_types::GrammarKind::JsonSchema,
+            body: schema.into(),
+        });
+        let text = captured_chat_text(task);
+        let tag = r#""json_schema":{"name":"response","schema":"#;
+        let start = text.find(tag).expect("response_format in body") + tag.len();
+        let rest = &text[start..];
+        assert!(rest.ends_with("}}}"), "{text}");
+        rest[..rest.len() - 3].to_string()
+    }
+
+    #[test]
+    fn chat_body_drops_a_pattern_the_regex_engine_cannot_parse() {
+        // zod's email regex (look-ahead): llama-server's grammar converter
+        // rejects it, so it is dropped and the rest is forwarded in order.
+        let schema = r#"{"type":"object","properties":{"email":{"type":"string","pattern":"^(?!\\.)(?!.*\\.\\.)([A-Za-z0-9_'+\\-\\.]*)[A-Za-z0-9_+-]@([A-Za-z0-9][A-Za-z0-9\\-]*\\.)+[A-Za-z]{2,}$"},"name":{"type":"string"}},"required":["email","name"],"additionalProperties":false}"#;
+        assert_eq!(
+            forwarded_schema(schema),
+            r#"{"type":"object","properties":{"email":{"type":"string"},"name":{"type":"string"}},"required":["email","name"],"additionalProperties":false}"#
+        );
+    }
+
+    #[test]
+    fn chat_body_keeps_a_parseable_pattern() {
+        let schema = r#"{"type":"object","properties":{"z":{"type":"string","pattern":"^[a-z]+$"},"a":{"type":"integer"}}}"#;
+        assert_eq!(forwarded_schema(schema), schema);
+    }
+
+    #[test]
+    fn chat_body_drops_a_pattern_properties_key_with_look_ahead() {
+        let schema = r#"{"type":"object","patternProperties":{"^(?!x)[a-z]+$":{"type":"integer"},"^y[0-9]*$":{"type":"string"}},"additionalProperties":false}"#;
+        assert_eq!(
+            forwarded_schema(schema),
+            r#"{"type":"object","patternProperties":{"^y[0-9]*$":{"type":"string"}},"additionalProperties":false}"#
+        );
+    }
+
+    #[test]
+    fn chat_body_forwards_a_schema_without_patterns_verbatim() {
+        // Whitespace and key order intact: no pattern, nothing re-serialized.
+        let schema = r#"{ "type": "object", "properties": {"b": {"type": "string"}, "a": {"type": "integer"}} }"#;
+        assert_eq!(forwarded_schema(schema), schema);
+    }
+
+    /// A json request with thinking off also caps llama-server's reasoning
+    /// at 0 tokens: its own grammar for some templates (Gemma 4) allows a
+    /// thought block before the JSON whatever `enable_thinking` says, and
+    /// with a budget of 0 the sampler closes one the moment it opens. Other
+    /// requests are left as they were.
+    #[test]
+    fn a_json_request_with_thinking_off_caps_reasoning_at_zero() {
+        let json = || {
+            chat_task().with_grammar(cascadia_types::GrammarSpec {
+                kind: cascadia_types::GrammarKind::JsonSchema,
+                body: r#"{"type":"object"}"#.into(),
+            })
+        };
+        let mut task = json();
+        task.enable_thinking = false;
+        let body = captured_chat_body(task);
+        assert_eq!(body["reasoning_budget_tokens"], 0, "{body}");
+        assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
+
+        let mut task = json();
+        task.enable_thinking = true;
+        let body = captured_chat_body(task);
+        assert!(body.get("reasoning_budget_tokens").is_none(), "{body}");
+
+        let mut task = chat_task();
+        task.enable_thinking = false;
+        let body = captured_chat_body(task);
+        assert!(body.get("reasoning_budget_tokens").is_none(), "{body}");
+    }
+
+    #[test]
+    fn chat_body_without_grammar_has_no_response_format() {
+        let body = captured_chat_body(chat_task());
+        assert!(body.get("response_format").is_none(), "{body}");
+        assert_eq!(body["messages"][0]["content"], "hi");
+    }
+
     #[test]
     fn engine_emits_error_chunk_on_server_500() {
         let (port, server) = mock_server(|_, s| {
@@ -3835,15 +4613,18 @@ mod unix_tests {
         assert_eq!(read_error_body(&mut r, true, None), big);
     }
 
-    /// Any other 4xx from the child is a request it refused: invalid
-    /// configuration, with the child's own message.
+    /// Any other 400 from the child is a request it refused, with the
+    /// child's own message (the API answers it 400).
     #[test]
-    fn child_other_400_is_invalid_config() {
+    fn child_other_400_is_a_rejected_request() {
         let e = child_error_text(
             "HTTP/1.1 400 Bad Request",
             r#"{"error":{"code":400,"message":"Unable to parse tool_choice","type":"invalid_request_error"}}"#,
         );
-        assert_eq!(e, "invalid configuration: Unable to parse tool_choice");
+        assert_eq!(
+            e,
+            "llama-server rejected the request: Unable to parse tool_choice"
+        );
     }
 
     /// A 5xx is still the child's failure.
@@ -3908,8 +4689,50 @@ mod unix_tests {
             out[0].1
         );
         assert!(engine.active.is_none());
+        // A child silent that long is wedged (llama-server converting a
+        // schema answers nothing until it is done): it is killed, so the
+        // next task respawns a fresh one instead of waiting on it too.
+        assert!(engine.proc.exited(), "the stalled child must be killed");
         drop(engine);
         server.join().unwrap();
+    }
+
+    /// A child that takes the request and answers nothing, not even headers
+    /// (llama-server converting a schema to a grammar), is the stall the
+    /// limit exists for: the task fails as stalled and the child is killed.
+    #[test]
+    fn a_child_silent_before_its_headers_is_killed_at_the_stall_limit() {
+        let (port, server) = mock_server(|_, s| {
+            // read the request, then answer nothing until the client goes away
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf);
+            let _ = s.read(&mut buf);
+        });
+        let mut engine = test_engine(port);
+        engine.submit(chat_task()).unwrap();
+        for _ in 0..5 {
+            let out = engine.step().unwrap();
+            assert!(out.iter().all(|(_, c)| c.is_progress()), "{out:?}");
+        }
+        engine.last_chunk_at = Instant::now() - STALL_LIMIT;
+        let out = engine.step().unwrap();
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert!(out[0].1.is_final);
+        assert!(
+            out[0].1.error.as_deref().unwrap().contains("stalled"),
+            "{:?}",
+            out[0].1
+        );
+        assert!(engine.proc.exited(), "the silent child must be killed");
+        drop(engine);
+        server.join().unwrap();
+    }
+
+    /// The reader's own timeout must not beat the stall check: it would end
+    /// the task as "no response" without killing the wedged child.
+    #[test]
+    fn the_request_socket_outlasts_the_stall_limit() {
+        assert!(READ_TIMEOUT >= STALL_LIMIT + Duration::from_secs(30));
     }
 
     /// Linux: PDEATHSIG fires on the spawning *thread's* exit — the reason

@@ -13,18 +13,20 @@
 //! short greedy decodes, which inflates reported tok/s). The finish
 //! reason is the one the pipeline reports (see `stateful_finish`).
 
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{BuildHasher, RandomState};
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use cascadia_engine::{Builder, Engine, EngineError, EngineResult, LoadStream};
 use cascadia_ov_genai_shim::{
-    CbFinish, CbHandle, CbPipeline, CbRead, CbSchedulerConfig, CbStatus, Error as OvError,
-    GenConfig, GenResult, LlmPipeline, PluginConfig,
+    clean_backend_message, CbFinish, CbHandle, CbPipeline, CbRead, CbSchedulerConfig, CbStatus,
+    Error as OvError, GenConfig, GenResult, LlmPipeline, PluginConfig,
 };
 use cascadia_types::{
-    Chunk, FinishReason, GenerationTask, LoadProgress, PeerLayout, SamplingParams, ShardSpec,
-    TaskId,
+    Chunk, FinishReason, GenerationTask, GrammarKind, LoadProgress, PeerLayout, SamplingParams,
+    ShardSpec, TaskId,
 };
 use futures::stream;
 use tracing::{info, warn};
@@ -64,6 +66,8 @@ pub struct OvGenaiBuilder {
     pub context_window: Option<u32>,
     pipe: Option<Box<dyn StatefulPipe>>,
     cb_pipe: Option<CbPipeline>,
+    /// How `load` built the pipeline, kept so the engine can build it again.
+    recipe: Option<PipelineRecipe>,
 }
 
 impl OvGenaiBuilder {
@@ -85,6 +89,7 @@ impl OvGenaiBuilder {
             context_window: None,
             pipe: None,
             cb_pipe: None,
+            recipe: None,
         }
     }
 
@@ -178,6 +183,77 @@ impl OvGenaiBuilder {
             cfg = cfg.with(key, val);
         }
         cfg
+    }
+}
+
+/// Which GenAI pipeline [`PipelineRecipe`] builds.
+#[derive(Clone)]
+enum PipelineKind {
+    /// `ContinuousBatchingPipeline` with these scheduler knobs (`--cb`).
+    Cb(CbSchedulerConfig),
+    /// `VLMPipeline` for a VLM-layout export, served text-only.
+    Vlm { prompt_lookup: bool },
+    /// `LLMPipeline` with a draft model (speculative decoding).
+    Draft { path: String, device: String },
+    /// `LLMPipeline` with prompt lookup decoding.
+    PromptLookup,
+    /// Plain `LLMPipeline`.
+    Plain,
+}
+
+/// Everything needed to build the engine's pipeline: `load` builds it from
+/// this, and the engine keeps it to build the pipeline again (see
+/// [`MAX_DISTINCT_SCHEMAS`]), since `build` consumes the builder.
+#[derive(Clone)]
+struct PipelineRecipe {
+    model_path: String,
+    device: String,
+    plugin: PluginConfig,
+    kind: PipelineKind,
+    /// Draft-model and prompt-lookup pipelines get a `scheduler_config` with
+    /// prefix caching off (see [`OvGenaiBuilder::disable_prefix_caching`]).
+    disable_prefix_caching: bool,
+}
+
+impl PipelineRecipe {
+    /// The stateful pipeline. Not for [`PipelineKind::Cb`].
+    fn build_stateful(&self) -> Result<LlmPipeline, OvError> {
+        let (model, device, plugin) = (&self.model_path, &self.device, &self.plugin);
+        let no_prefix_cache = self.disable_prefix_caching;
+        match &self.kind {
+            PipelineKind::Vlm { prompt_lookup } => LlmPipeline::vlm(
+                model,
+                device,
+                *prompt_lookup,
+                *prompt_lookup && no_prefix_cache,
+                plugin,
+            ),
+            PipelineKind::Draft {
+                path,
+                device: draft_device,
+            } => {
+                LlmPipeline::with_draft(model, device, path, draft_device, no_prefix_cache, plugin)
+            }
+            PipelineKind::PromptLookup => {
+                LlmPipeline::with_prompt_lookup(model, device, no_prefix_cache, plugin)
+            }
+            PipelineKind::Plain => LlmPipeline::new(model, device, plugin),
+            PipelineKind::Cb(_) => Err(OvError::Native(
+                "a continuous-batching recipe builds no stateful pipeline".into(),
+            )),
+        }
+    }
+
+    /// The continuous-batching pipeline. Only for [`PipelineKind::Cb`].
+    fn build_cb(&self) -> Result<CbPipeline, OvError> {
+        match &self.kind {
+            PipelineKind::Cb(sched) => {
+                CbPipeline::new(&self.model_path, &self.device, sched, &self.plugin)
+            }
+            _ => Err(OvError::Native(
+                "a stateful recipe builds no continuous-batching pipeline".into(),
+            )),
+        }
     }
 }
 
@@ -298,7 +374,7 @@ impl Builder for OvGenaiBuilder {
         let model_dir = PathBuf::from(&self.model_path);
         let is_vlm_layout = model_dir.join("openvino_language_model.xml").exists()
             && !model_dir.join("openvino_model.xml").exists();
-        if let Some(sched) = &self.continuous_batching {
+        let kind = if let Some(sched) = &self.continuous_batching {
             if is_vlm_layout {
                 return Err(EngineError::InvalidConfig(
                     "--cb is not supported on VLM-layout exports; \
@@ -311,13 +387,8 @@ impl Builder for OvGenaiBuilder {
                  max_batched_tokens {})",
                 self.device, sched.cache_size_gb, sched.max_num_seqs, sched.max_num_batched_tokens,
             )));
-            let pipe = CbPipeline::new(&self.model_path, &self.device, sched, &plugin)
-                .map_err(map_ov_err)?;
-            progress.push(LoadProgress::ready());
-            self.cb_pipe = Some(pipe);
-            return Ok(Box::pin(stream::iter(progress)));
-        }
-        let pipe = if is_vlm_layout {
+            PipelineKind::Cb(sched.clone())
+        } else if is_vlm_layout {
             if self.draft_model_path.is_some() {
                 return Err(EngineError::InvalidConfig(
                     "--draft-model is not supported on VLM-layout exports; \
@@ -335,14 +406,7 @@ impl Builder for OvGenaiBuilder {
                 },
                 self.device
             )));
-            LlmPipeline::vlm(
-                &self.model_path,
-                &self.device,
-                prompt_lookup,
-                prompt_lookup && self.disable_prefix_caching(),
-                &plugin,
-            )
-            .map_err(map_ov_err)?
+            PipelineKind::Vlm { prompt_lookup }
         } else if let Some(dpath) = &self.draft_model_path {
             progress.push(LoadProgress::message(format!(
                 "loading draft model {dpath}"
@@ -351,37 +415,40 @@ impl Builder for OvGenaiBuilder {
                 "compiling LLMPipeline + draft on {}",
                 self.device
             )));
-            LlmPipeline::with_draft(
-                &self.model_path,
-                &self.device,
-                dpath,
-                self.draft_device.as_deref().unwrap_or(&self.device),
-                self.disable_prefix_caching(),
-                &plugin,
-            )
-            .map_err(map_ov_err)?
+            PipelineKind::Draft {
+                path: dpath.clone(),
+                device: self
+                    .draft_device
+                    .clone()
+                    .unwrap_or_else(|| self.device.clone()),
+            }
         } else if self.prompt_lookup_ngram > 0 {
             progress.push(LoadProgress::message(format!(
                 "compiling LLMPipeline + prompt_lookup (n={}) on {}",
                 self.prompt_lookup_ngram, self.device
             )));
-            LlmPipeline::with_prompt_lookup(
-                &self.model_path,
-                &self.device,
-                self.disable_prefix_caching(),
-                &plugin,
-            )
-            .map_err(map_ov_err)?
+            PipelineKind::PromptLookup
         } else {
             progress.push(LoadProgress::message(format!(
                 "compiling LLMPipeline on {}",
                 self.device
             )));
-            LlmPipeline::new(&self.model_path, &self.device, &plugin).map_err(map_ov_err)?
+            PipelineKind::Plain
         };
+        let recipe = PipelineRecipe {
+            model_path: self.model_path.clone(),
+            device: self.device.clone(),
+            plugin,
+            kind,
+            disable_prefix_caching: self.disable_prefix_caching(),
+        };
+        if matches!(recipe.kind, PipelineKind::Cb(_)) {
+            self.cb_pipe = Some(recipe.build_cb().map_err(map_ov_err)?);
+        } else {
+            self.pipe = Some(Box::new(recipe.build_stateful().map_err(map_ov_err)?));
+        }
         progress.push(LoadProgress::ready());
-
-        self.pipe = Some(Box::new(pipe));
+        self.recipe = Some(recipe);
         Ok(Box::pin(stream::iter(progress)))
     }
 
@@ -390,8 +457,9 @@ impl Builder for OvGenaiBuilder {
             0 => default_prompt_token_limit(&self.device, &self.model_path, &self.ov_properties),
             n => n,
         };
-        // The CB engine rebuilds its pipeline from the same plugin config.
-        let plugin = self.build_plugin_config();
+        let recipe = self.recipe.ok_or(EngineError::NotLoaded)?;
+        let floor = rebuild_floor(std::env::var(REBUILD_FLOOR_ENV).ok().as_deref());
+        let rebuild = RebuildState::new(Box::new(SystemClock::new()), floor);
         if let Some(pipe) = self.cb_pipe {
             let sched = self.continuous_batching.clone().unwrap_or_default();
             let batch_token_cap = cb_batch_token_cap(&sched);
@@ -407,15 +475,11 @@ impl Builder for OvGenaiBuilder {
                      iteration, so it is refused up front instead"
                 );
             }
-            let (model_path, device) = (self.model_path.clone(), self.device.clone());
-            let rebuild: CbPipeFactory = Box::new(move || {
-                CbPipeline::new(&model_path, &device, &sched, &plugin)
-                    .map(|p| Box::new(p) as Box<dyn CbPipe>)
-            });
             return Ok(Box::new(OvGenaiCbEngine {
                 active: Vec::new(),
-                pipe: CbPipeSlot::Ready(Box::new(pipe)),
-                rebuild,
+                pipe: Box::new(pipe),
+                unusable: None,
+                device: self.device,
                 prompt_pretemplated: self.prompt_pretemplated,
                 prompt_token_limit: cb_limit,
                 batch_token_cap,
@@ -424,11 +488,28 @@ impl Builder for OvGenaiBuilder {
                 idle_steps: 0,
                 step_failures: 0,
                 rebuild_failures: 0,
+                suspect_failures: 0,
+                blamed_in_run: HashMap::new(),
+                canary_failed_in_run: false,
+                structured_unavailable: None,
+                ov_version: cascadia_ov_genai_shim::ov_version,
+                quarantined: QuarantineSet::default(),
+                strikes: StrikeSet::default(),
+                compiled: QuarantineSet::default(),
+                schema_keys: RandomState::new(),
+                schema_budget: SchemaBudget::default(),
+                build_pipe: Box::new(move || {
+                    recipe.build_cb().map(|p| Box::new(p) as Box<dyn CbPipe>)
+                }),
+                rebuild,
+                cut: Vec::new(),
             }));
         }
         let pipe = self.pipe.ok_or(EngineError::NotLoaded)?;
         Ok(Box::new(OvGenaiEngine {
             pipe,
+            device: self.device,
+            draft_model: self.draft_model_path.is_some(),
             speculative_k: self.speculative_k,
             prompt_lookup_ngram: self.prompt_lookup_ngram,
             prompt_pretemplated: self.prompt_pretemplated,
@@ -436,6 +517,15 @@ impl Builder for OvGenaiBuilder {
             pending: Vec::new(),
             max_tokens_default: 256,
             context_window: self.context_window,
+            structured_unavailable: None,
+            ov_version: cascadia_ov_genai_shim::ov_version,
+            schema_budget: SchemaBudget::default(),
+            build_pipe: Box::new(move || {
+                recipe
+                    .build_stateful()
+                    .map(|p| Box::new(p) as Box<dyn StatefulPipe>)
+            }),
+            rebuild,
         }))
     }
 }
@@ -618,10 +708,12 @@ fn stateful_finish(
 }
 
 /// The slice of [`LlmPipeline`] the stateful engine actually uses. As
-/// [`CbPipe`], it exists so the engine is testable without OpenVINO.
+/// [`CbPipe`], it exists so the engine (the schema budget's rebuild in
+/// particular) is testable without OpenVINO.
 trait StatefulPipe: Send {
     fn generate(&self, prompt: &str, cfg: &GenConfig) -> Result<GenResult, OvError>;
     fn count_tokens(&self, text: &str) -> Option<u32>;
+    fn validate_json_schema(&self, schema: &str) -> Result<(), OvError>;
 }
 
 impl StatefulPipe for LlmPipeline {
@@ -631,10 +723,820 @@ impl StatefulPipe for LlmPipeline {
     fn count_tokens(&self, text: &str) -> Option<u32> {
         LlmPipeline::count_tokens(self, text)
     }
+    fn validate_json_schema(&self, schema: &str) -> Result<(), OvError> {
+        LlmPipeline::validate_json_schema(self, schema)
+    }
+}
+
+/// The JSON schema `response_format: {"type":"json_object"}` maps to. It is
+/// the server's own fixed schema, never a client's, so a failed batch is
+/// never blamed on it: quarantining it would refuse every json_object
+/// request.
+const JSON_OBJECT_PROBE: &str = r#"{"type":"object","additionalProperties":true}"#;
+
+/// Schema, prompt and token budget for the warmup structured-output probe.
+/// The prompt does not ask for JSON and the schema allows exactly one
+/// answer, so the expected output appears only when the constraint is
+/// really applied. The answer is a handful of tokens; the rest of the budget
+/// is room for the whitespace the grammar allows between them.
+const PROBE_SCHEMA: &str = r#"{"type":"object","properties":{"k":{"const":"zq"}},"required":["k"],"additionalProperties":false}"#;
+const PROBE_PROMPT: &str = "Say hello.";
+const PROBE_MAX_TOKENS: u32 = 48;
+
+/// Request id of the CB structured-output probe, and `- 1` of its retry (the
+/// plain warmup uses `u64::MAX`); none can collide with the sequential
+/// request-id counter.
+const PROBE_REQUEST_ID: u64 = u64::MAX - 1;
+
+/// How many schemas the CB engine remembers as having failed to compile.
+const QUARANTINE_CAPACITY: usize = 256;
+/// How long a schema that failed to compile is refused.
+const QUARANTINE_TTL: Duration = Duration::from_secs(10 * 60);
+
+/// The JSON schema a task's output must follow, if it carries one.
+fn grammar_json_schema(task: &GenerationTask) -> Option<&str> {
+    match &task.grammar {
+        Some(g) => match g.kind {
+            GrammarKind::JsonSchema => Some(g.body.as_str()),
+        },
+        None => None,
+    }
+}
+
+/// The schema text GenAI is sent for `task`: the client's, with every
+/// unbounded `integer` bounded to the `i64` range
+/// ([`cascadia_grammar::bound_integers`]), since xgrammar, like llguidance,
+/// allows an integer of any length and a small model in JSON mode can repeat
+/// digits until max_tokens. Key order is kept. A schema that is not JSON, or
+/// has nothing to bound, goes as the client wrote it. The schema budget and
+/// quarantine still key on the client's text.
+fn genai_json_schema(task: &GenerationTask) -> Option<String> {
+    let schema = grammar_json_schema(task)?;
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(schema) else {
+        return Some(schema.to_owned());
+    };
+    match cascadia_grammar::bound_integers(&mut value) {
+        0 => Some(schema.to_owned()),
+        n if n > GENAI_MAX_BOUNDED_INTEGERS => {
+            tracing::warn!(
+                integers = n,
+                "response_format integer length not bounded: the schema has more than \
+                 {GENAI_MAX_BOUNDED_INTEGERS} integers to bound"
+            );
+            Some(schema.to_owned())
+        }
+        _ => Some(value.to_string()),
+    }
+}
+
+/// Most integers [`genai_json_schema`] bounds in one schema. xgrammar
+/// compiles each bounded integer's range on its own (the xgrammar guard
+/// prices that, per digit of the bounds); the cap keeps the compile the
+/// bounds add small: 1000 required ones took 1.37 s against 0.10 s
+/// unbounded, 200 took 0.17 s against 0.02 s (xgrammar 0.1.31, Qwen2.5
+/// tokenizer, one thread). Past this the schema goes as the client wrote it,
+/// as the llguidance engines do for a schema with too many integers.
+const GENAI_MAX_BOUNDED_INTEGERS: usize = 256;
+
+/// The message inside a shim error, without the shim's own prefix.
+fn ov_message(err: OvError) -> String {
+    match err {
+        OvError::Native(m) => m,
+        other => other.to_string(),
+    }
+}
+
+/// Submit-time check of a task's output constraint: refuse it when this model
+/// cannot do structured output, when xgrammar would take too long to compile
+/// the schema (it compiles inside the request with no time limit, and a
+/// worker stuck in a minutes-long compile answers nothing else), or when the
+/// schema does not compile. Tasks without a grammar pass straight through.
+fn check_grammar(
+    task: &GenerationTask,
+    unavailable: Option<&str>,
+    validate: impl FnOnce(&str) -> Result<(), OvError>,
+) -> EngineResult<()> {
+    // The text GenAI will compile: priced and validated as sent.
+    let Some(schema) = genai_json_schema(task) else {
+        return Ok(());
+    };
+    let schema = schema.as_str();
+    if let Some(reason) = unavailable {
+        return Err(EngineError::InvalidConfig(format!(
+            "structured output is not available for this model: {reason}"
+        )));
+    }
+    // A schema that is not JSON is left to `validate` to report. (One nested
+    // deeper than serde_json's limit of 128 can't be: the API parses each
+    // request body with that limit.)
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(schema) {
+        if let Some(msg) = cascadia_grammar::xgrammar_cost_error(&value) {
+            return Err(EngineError::InvalidConfig(format!(
+                "response_format json_schema: {msg}"
+            )));
+        }
+    }
+    validate(schema).map_err(|err| {
+        EngineError::InvalidConfig(format!(
+            "response_format json_schema: {}",
+            client_message(err, "schema validation failed")
+        ))
+    })
+}
+
+/// The one line of a shim error a client may see: the backend's raw text,
+/// logged here in full, reduced by [`clean_backend_message`].
+fn client_message(err: OvError, what: &str) -> String {
+    let raw = ov_message(err);
+    let clean = clean_backend_message(&raw);
+    if clean != raw {
+        warn!(raw = %raw, "{what}");
+    }
+    clean
+}
+
+/// What a client of a failed CB step is told when its own schema is not
+/// blamed for it. Carries no backend text: that text can name another
+/// client's schema.
+const CB_BATCH_FAILED: &str =
+    "cb step failed: the batch this request ran in failed; retry the request";
+
+/// What a client of a failed CB step is told when its schema is one of
+/// several that may have caused it (the backend's reason may come from
+/// another of them, so it is not passed on), or is the one suspect but the
+/// reason does not read as a grammar error.
+const CB_BATCH_SCHEMA_SUSPECT: &str =
+    "cb step failed: a schema in this batch may have caused it; retry the request";
+
+/// What the client of a failed CB step whose schema is the one blamed for
+/// it is told when the reason reads as a grammar error: the backend's raw
+/// text (logged in full by the caller) can carry build paths, so it is
+/// reduced by [`clean_backend_message`].
+fn step_failure_message(err: &OvError) -> String {
+    let detail = match err {
+        OvError::Native(m) => clean_backend_message(m),
+        other => other.to_string(),
+    };
+    format!("cb step failed: {detail}")
+}
+
+/// The probe schema's one answer, without whitespace.
+const PROBE_ANSWER: &str = r#"{"k":"zq"}"#;
+
+/// `text` with the whitespace outside JSON strings removed.
+fn strip_json_whitespace(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let (mut in_string, mut escaped) = (false, false);
+    for c in text.chars() {
+        if in_string {
+            out.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+        } else if c == '"' {
+            in_string = true;
+            out.push(c);
+        } else if !matches!(c, ' ' | '\t' | '\n' | '\r') {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Decide the warmup structured-output probe. `None` means available: the
+/// trimmed output is exactly the probe schema's one answer `{"k":"zq"}`, or
+/// it is empty or a proper prefix of that answer (the grammar allows
+/// whitespace between tokens, so the budget can end before the object is
+/// complete: inconclusive, not a failure). `Some(reason)` means unavailable;
+/// an error's text is cleaned for clients.
+fn probe_verdict(r: Result<String, OvError>) -> Option<String> {
+    match r {
+        Ok(text) => {
+            let t = text.trim();
+            if t.is_empty() {
+                info!("structured output probe inconclusive: no output within the token budget");
+                return None;
+            }
+            let compact = strip_json_whitespace(t);
+            if compact.len() < PROBE_ANSWER.len() && PROBE_ANSWER.starts_with(&compact) {
+                info!(
+                    output = %t,
+                    "structured output probe inconclusive: the token budget ended inside the answer"
+                );
+                return None;
+            }
+            let want = serde_json::json!({"k": "zq"});
+            if serde_json::from_str::<serde_json::Value>(t).is_ok_and(|v| v == want) {
+                None
+            } else {
+                let head: String = t.chars().take(40).collect();
+                Some(format!("the output constraint was not applied: {head}"))
+            }
+        }
+        Err(err) => Some(client_message(err, "structured output probe failed")),
+    }
+}
+
+/// Run the probe, and once more if it fails: one failed generation at
+/// startup is not enough to turn structured output off for the run.
+fn probe_with_retry(mut run: impl FnMut() -> Result<String, OvError>) -> Result<String, OvError> {
+    match run() {
+        Err(err) => {
+            warn!(error = %err, "structured output probe failed; retrying once");
+            run()
+        }
+        ok => ok,
+    }
+}
+
+/// Whether a GenAI runtime build string (`2026.4.1.0-3408-…`) is older than
+/// 2026.4. `None` when it does not start with `<major>.<minor>`.
+fn runtime_older_than_2026_4(build: &str) -> Option<bool> {
+    let head = build.split('-').next()?;
+    let mut parts = head.split('.');
+    let major: u32 = parts.next()?.parse().ok()?;
+    let minor: u32 = parts.next()?.parse().ok()?;
+    Some((major, minor) < (2026, 4))
+}
+
+/// Why structured output cannot run on this engine, decided without running
+/// the warmup probe: a GenAI runtime older than 2026.4 (see
+/// [`version_gate`]), an NPU device (see [`npu_gate`]) or a draft model (see
+/// [`draft_model_gate`]). `None` means run the probe.
+fn structured_gate(
+    device: &str,
+    draft_model: bool,
+    version: Result<cascadia_ov_genai_shim::OvVersion, OvError>,
+) -> Option<String> {
+    version_gate(version)
+        .or_else(|| npu_gate(device))
+        .or_else(|| draft_model_gate(draft_model))
+}
+
+/// True when `device` is an NPU or lists one: `NPU`, `NPU.0`, or a
+/// `HETERO:`/`AUTO:`/`MULTI:` list such as `HETERO:GPU,NPU`. Case-insensitive.
+fn uses_npu(device: &str) -> bool {
+    let list = device.split_once(':').map_or(device, |(_, list)| list);
+    list.split(',')
+        .any(|d| d.trim().to_ascii_uppercase().starts_with("NPU"))
+}
+
+/// Why structured output cannot run on an NPU device. On GenAI 2026.4.1 the
+/// NPU pipeline lets tokens the grammar forbids through: a `json_object`
+/// request returned raw newlines inside strings (invalid JSON, finish
+/// `stop`) where the same model on GPU returned valid JSON. A probe can pass
+/// by luck, so the device is refused outright.
+fn npu_gate(device: &str) -> Option<String> {
+    uses_npu(device).then(|| {
+        "not reliable on NPU with this OpenVINO GenAI version (the output \
+         constraint is not fully applied); use GPU or CPU for response_format"
+            .to_owned()
+    })
+}
+
+/// Why structured output cannot run on a stateful pipeline with a draft
+/// model, without trying it. On GenAI 2026.4.1 a draft model's proposals
+/// reach the grammar with token ids outside the main model's vocabulary
+/// (xgrammar logs "token id ... is out of range") and the constrained output
+/// can loop on whitespace to the token cap, while the same request without
+/// the draft passes. A probe can pass by luck, so the pairing is refused
+/// outright. Prompt lookup proposes tokens from the prompt itself and keeps
+/// the probe. `None` (run the probe) without a draft model.
+fn draft_model_gate(draft_model: bool) -> Option<String> {
+    draft_model.then(|| {
+        "not supported with a draft model (speculative decoding); \
+         run without --draft-model for response_format"
+            .to_owned()
+    })
+}
+
+/// Where an engine reads the loaded GenAI runtime's version at warmup:
+/// [`cascadia_ov_genai_shim::ov_version`] in every real engine; tests pin a
+/// fixed version so the verdict doesn't depend on the host's runtime.
+type OvVersionSource = fn() -> Result<cascadia_ov_genai_shim::OvVersion, OvError>;
+
+/// Why structured output cannot run on the loaded GenAI runtime, without
+/// trying it: an output constraint on GenAI older than 2026.4 crashes the
+/// process. `None` (run the probe) when the version is newer or unknown.
+fn version_gate(v: Result<cascadia_ov_genai_shim::OvVersion, OvError>) -> Option<String> {
+    let v = v.ok()?;
+    runtime_older_than_2026_4(&v.runtime_genai)?.then(|| {
+        format!(
+            "needs OpenVINO GenAI 2026.4 or newer; this runtime is {}",
+            v.runtime_genai
+        )
+    })
+}
+
+/// Whether a backend error reads as a grammar or schema compile error.
+fn looks_like_grammar_error(raw: &str) -> bool {
+    let raw = raw.to_ascii_lowercase();
+    ["grammar", "json schema", "json_schema"]
+        .iter()
+        .any(|k| raw.contains(k))
+}
+
+/// The final chunk for a stateful `generate` that failed. When the request
+/// carries a client's schema and the backend's error reads as a grammar or
+/// schema error (the grammar is compiled inside `generate`), it is refused
+/// as an invalid request with the backend's cleaned message. Any other error
+/// (a device error, resource exhaustion), the server's own `json_object`
+/// schema and requests without a schema keep the plain failure.
+fn generate_failure_chunk(task: &GenerationTask, err: OvError, resource: bool) -> Chunk {
+    let client_schema = grammar_json_schema(task).is_some_and(|s| s != JSON_OBJECT_PROBE);
+    let grammar_error = match &err {
+        OvError::Native(raw) => looks_like_grammar_error(raw),
+        _ => false,
+    };
+    if client_schema && grammar_error && !resource {
+        Chunk::rejected(
+            task.task_id.clone(),
+            format!(
+                "response_format json_schema: {}",
+                client_message(err, "generate failed with a schema")
+            ),
+        )
+    } else {
+        Chunk::error(task.task_id.clone(), err.to_string())
+    }
+}
+
+/// Log the probe's outcome and turn it into the engine's
+/// `structured_unavailable` value.
+fn record_probe(verdict: Option<String>) -> Option<String> {
+    match &verdict {
+        Some(reason) => warn!(
+            reason = %reason,
+            "structured output (response_format) unavailable for this model"
+        ),
+        None => info!("structured output available"),
+    }
+    verdict
+}
+
+/// A set of schemas (by body hash): those that recently failed to compile on
+/// the CB pipeline, or those that recently compiled. Bounded and
+/// time-limited: the oldest entry is dropped past capacity, and an entry
+/// stops counting after [`QUARANTINE_TTL`].
+#[derive(Default)]
+struct QuarantineSet {
+    order: VecDeque<(u64, Instant)>,
+    members: HashSet<u64>,
+}
+
+impl QuarantineSet {
+    fn prune(&mut self, now: Instant) {
+        // Entries are only ever appended with a non-decreasing time, so the
+        // expired ones are all at the front.
+        while let Some(&(h, at)) = self.order.front() {
+            if now.saturating_duration_since(at) < QUARANTINE_TTL {
+                break;
+            }
+            self.order.pop_front();
+            self.members.remove(&h);
+        }
+    }
+
+    fn contains(&mut self, h: u64, now: Instant) -> bool {
+        self.prune(now);
+        self.members.contains(&h)
+    }
+
+    fn insert(&mut self, h: u64, now: Instant) {
+        self.prune(now);
+        if self.members.contains(&h) {
+            return;
+        }
+        if self.order.len() >= QUARANTINE_CAPACITY {
+            if let Some((old, _)) = self.order.pop_front() {
+                self.members.remove(&old);
+            }
+        }
+        self.order.push_back((h, now));
+        self.members.insert(h);
+    }
+
+    fn remove(&mut self, h: u64) {
+        if self.members.remove(&h) {
+            self.order.retain(|&(m, _)| m != h);
+        }
+    }
+
+    /// Insert `h`, or restart its time if it is already in.
+    fn refresh(&mut self, h: u64, now: Instant) {
+        self.remove(h);
+        self.insert(h, now);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.order.len()
+    }
+}
+
+/// Strikes against schemas (by body hash) that were among several new
+/// schemas in a failed CB step, so no single one could be blamed. Bounded
+/// like [`QuarantineSet`]: an entry lapses [`QUARANTINE_TTL`] after its last
+/// strike, and past [`QUARANTINE_CAPACITY`] the stalest one is dropped.
+#[derive(Default)]
+struct StrikeSet {
+    strikes: HashMap<u64, (u32, Instant)>,
+}
+
+impl StrikeSet {
+    /// Record a strike against `h`; returns its strikes within the window.
+    fn strike(&mut self, h: u64, now: Instant) -> u32 {
+        self.strikes
+            .retain(|_, (_, at)| now.saturating_duration_since(*at) < QUARANTINE_TTL);
+        if !self.strikes.contains_key(&h) && self.strikes.len() >= QUARANTINE_CAPACITY {
+            if let Some(oldest) = self
+                .strikes
+                .iter()
+                .min_by_key(|(_, (_, at))| *at)
+                .map(|(k, _)| *k)
+            {
+                self.strikes.remove(&oldest);
+            }
+        }
+        let entry = self.strikes.entry(h).or_insert((0, now));
+        entry.0 += 1;
+        entry.1 = now;
+        entry.0
+    }
+
+    /// Drop the strikes against `h`.
+    fn clear(&mut self, h: u64) {
+        self.strikes.remove(&h);
+    }
+
+    /// Take back `n` of the strikes against `h`; the entry goes when none
+    /// are left.
+    fn take_back(&mut self, h: u64, n: u32) {
+        if let Some((count, _)) = self.strikes.get_mut(&h) {
+            *count = count.saturating_sub(n);
+            if *count == 0 {
+                self.strikes.remove(&h);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.strikes.len()
+    }
+}
+
+/// Strikes at which a schema seen in several shared failed steps is
+/// quarantined.
+const QUARANTINE_STRIKES: u32 = 2;
+
+/// Most distinct `response_format` schemas one pipeline lets through to
+/// GenAI. Its xgrammar backend keeps every compiled grammar for the
+/// pipeline's life, with no size limit and no way to evict one: measured on
+/// an Arc 140V GPU with Qwen3-8B (worker host memory), about 3.4 MB for a
+/// small schema and about 30 MB for one with long strings, so a client
+/// sending ever-new schemas would grow the worker until it runs out of
+/// memory. 64 of them is about 0.2–1.9 GB. Dropping the pipeline frees
+/// them, so once the budget is full and a new schema is refused, the engine
+/// rebuilds the pipeline (see [`RebuildState`]).
+const MAX_DISTINCT_SCHEMAS: usize = 64;
+
+/// The distinct schemas let through to GenAI since the pipeline was built
+/// (their text, at most 64 of the API's 64 KiB): past
+/// [`MAX_DISTINCT_SCHEMAS`] a new one is refused, one already let through
+/// still runs (GenAI compiles it from its cache). A rebuilt pipeline starts
+/// a new budget.
+#[derive(Default)]
+struct SchemaBudget {
+    seen: HashSet<String>,
+    /// New schemas refused since the budget filled.
+    refused: u64,
+    /// Times the budget-full warning was logged: once per pipeline.
+    full_warnings: u32,
+}
+
+/// [`SchemaBudget::check`] refused a new schema: the budget is full.
+#[derive(Debug, PartialEq, Eq)]
+struct BudgetFull;
+
+/// The schema [`SchemaBudget`] counts for `task`: a client's. json_object's
+/// fixed schema is one grammar per pipeline, compiled once, so it neither
+/// takes a slot nor is ever refused (the budget bounds the client schemas'
+/// grammars, plus that one).
+fn counted_schema(task: &GenerationTask) -> Option<&str> {
+    grammar_json_schema(task).filter(|s| *s != JSON_OBJECT_PROBE)
+}
+
+impl SchemaBudget {
+    /// Refuses `task` when its schema is new and the budget is full, and
+    /// counts the refusal. Checked before the request is handed to GenAI;
+    /// [`Self::record`] counts it once GenAI has taken it. The first refusal
+    /// is logged at WARN (once per pipeline), each one at DEBUG with the
+    /// running count. The caller answers the refusal with
+    /// [`budget_full_error`].
+    fn check(&mut self, task: &GenerationTask) -> Result<(), BudgetFull> {
+        let Some(schema) = counted_schema(task) else {
+            return Ok(());
+        };
+        if self.seen.contains(schema) || self.seen.len() < MAX_DISTINCT_SCHEMAS {
+            return Ok(());
+        }
+        self.refused += 1;
+        if self.full_warnings == 0 {
+            self.full_warnings += 1;
+            tracing::warn!(
+                distinct = self.seen.len(),
+                limit = MAX_DISTINCT_SCHEMAS,
+                "ov-genai: the response_format schema budget is full: new schemas are refused \
+                 until the pipeline is rebuilt (GenAI keeps every compiled grammar for the \
+                 pipeline's life); schemas already served keep working. Further refusals are \
+                 logged at debug"
+            );
+        }
+        tracing::debug!(
+            refused = self.refused,
+            limit = MAX_DISTINCT_SCHEMAS,
+            "ov-genai: refused a new response_format schema: the schema budget is full"
+        );
+        Err(BudgetFull)
+    }
+
+    /// Counts `task`'s schema as let through to GenAI.
+    fn record(&mut self, task: &GenerationTask) {
+        if let Some(schema) = counted_schema(task) {
+            if !self.seen.contains(schema) {
+                self.seen.insert(schema.to_owned());
+            }
+        }
+    }
+}
+
+/// How long a pipeline serves before the schema budget may rebuild it: at
+/// most one rebuild per this long (plus jitter), counted from when the
+/// pipeline was built. A rebuild reloads the model (about 6.5 s for a 1.5B
+/// model on a laptop CPU, 34 s on a 2-vCPU VM), so a client sending ever-new
+/// schemas costs the other clients at most that once per floor.
+const REBUILD_FLOOR: Duration = Duration::from_secs(10 * 60);
+
+/// Overrides [`REBUILD_FLOOR`] in whole seconds, at least
+/// [`REBUILD_FLOOR_MIN`]: a longer floor makes a client sending ever-new
+/// schemas cost fewer reloads, a shorter one lets a test drive many rebuilds.
+const REBUILD_FLOOR_ENV: &str = "CASCADIA_OV_GENAI_REBUILD_FLOOR_SECS";
+
+/// The shortest floor [`REBUILD_FLOOR_ENV`] may set.
+const REBUILD_FLOOR_MIN: Duration = Duration::from_secs(60);
+
+/// The longest floor [`REBUILD_FLOOR_ENV`] may set: a week, so the floor
+/// added to the clock can never overflow it.
+const REBUILD_FLOOR_MAX: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+/// The rebuild floor for a raw [`REBUILD_FLOOR_ENV`] value: the default
+/// when unset, empty or not a whole number of seconds, and between
+/// [`REBUILD_FLOOR_MIN`] and [`REBUILD_FLOOR_MAX`].
+fn rebuild_floor(raw: Option<&str>) -> Duration {
+    let Some(raw) = raw.map(str::trim).filter(|r| !r.is_empty()) else {
+        return REBUILD_FLOOR;
+    };
+    match raw.parse::<u64>() {
+        Ok(secs) if Duration::from_secs(secs) > REBUILD_FLOOR_MAX => {
+            warn!(
+                value = secs,
+                max_s = REBUILD_FLOOR_MAX.as_secs(),
+                "{REBUILD_FLOOR_ENV} is above the maximum; using the maximum"
+            );
+            REBUILD_FLOOR_MAX
+        }
+        Ok(secs) if Duration::from_secs(secs) >= REBUILD_FLOOR_MIN => Duration::from_secs(secs),
+        Ok(secs) => {
+            warn!(
+                value = secs,
+                min_s = REBUILD_FLOOR_MIN.as_secs(),
+                "{REBUILD_FLOOR_ENV} is below the minimum; using the minimum"
+            );
+            REBUILD_FLOOR_MIN
+        }
+        // One or more digits but too big for u64: a whole number above the
+        // maximum. A bare sign has no digits and falls through to the default.
+        Err(_)
+            if {
+                let digits = raw.strip_prefix('+').unwrap_or(raw);
+                !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+            } =>
+        {
+            warn!(
+                value = raw,
+                max_s = REBUILD_FLOOR_MAX.as_secs(),
+                "{REBUILD_FLOOR_ENV} is above the maximum; using the maximum"
+            );
+            REBUILD_FLOOR_MAX
+        }
+        Err(_) => {
+            warn!(
+                value = raw,
+                default_s = REBUILD_FLOOR.as_secs(),
+                "{REBUILD_FLOOR_ENV} is not a whole number of seconds; using the default"
+            );
+            REBUILD_FLOOR
+        }
+    }
+}
+
+/// "10 minutes", "1 minute", "90 s": a floor as a client reads it.
+fn floor_text(floor: Duration) -> String {
+    let secs = floor.as_secs();
+    match (secs % 60, secs / 60) {
+        (0, 1) => "1 minute".to_owned(),
+        (0, m) => format!("{m} minutes"),
+        _ => format!("{secs} s"),
+    }
+}
+
+/// Most random time added to [`REBUILD_FLOOR`], drawn for each pipeline, so
+/// workers whose budgets filled together do not all rebuild together.
+const REBUILD_JITTER_MAX: Duration = Duration::from_secs(60);
+
+/// Longest the CB engine waits for the requests in flight to finish before
+/// a rebuild. It admits nothing meanwhile (a retryable
+/// [`EngineError::Unavailable`]); those still running at the cap fail with
+/// the retryable [`cascadia_engine::PIPELINE_REBUILD_INTERRUPTED`]. The API
+/// keeps both out of its readiness latch.
+const REBUILD_DRAIN_CAP: Duration = Duration::from_secs(15);
+
+/// What a client of a refused new schema learns about the rebuild that
+/// clears the budget.
+enum RebuildNote {
+    /// The pipeline was rebuilt during this request, and the schemas still
+    /// queued filled the new budget at once.
+    Rebuilt,
+    /// The CB engine rebuilds once the requests in flight finish.
+    AfterDrain,
+    /// The rebuild floor (`floor`) holds: no rebuild may start for `wait`.
+    Wait { wait: Duration, floor: Duration },
+}
+
+/// The 400 for a new schema refused by a full [`SchemaBudget`]. Starts with
+/// "structured output is not available for this model": a node routes the
+/// refusal by that prefix.
+fn budget_full_error(note: RebuildNote) -> EngineError {
+    let next = match note {
+        RebuildNote::Rebuilt => "the worker has just rebuilt its pipeline to clear the limit, \
+             and the requests waiting their turn filled it again; retry the request once they \
+             finish"
+            .to_owned(),
+        RebuildNote::AfterDrain => format!(
+            "the worker rebuilds its pipeline to clear the limit once the requests in flight \
+             finish (within {} s); retry the request after that",
+            REBUILD_DRAIN_CAP.as_secs()
+        ),
+        RebuildNote::Wait { wait, floor } => format!(
+            "the worker rebuilds its pipeline to clear the limit at most once every {}; \
+             the next rebuild can start in {} s, on the first new schema after that",
+            floor_text(floor),
+            wait.as_secs() + u64::from(wait.subsec_nanos() > 0),
+        ),
+    };
+    EngineError::InvalidConfig(format!(
+        "structured output is not available for this model: this worker has reached its \
+         limit of {MAX_DISTINCT_SCHEMAS} distinct response_format schemas per pipeline (GenAI \
+         keeps each compiled grammar for the pipeline's life); schemas it has already served \
+         keep working, and {next}"
+    ))
+}
+
+/// The time source of the rebuild schedule. Injectable so the floor, its
+/// jitter and the CB drain cap are testable without waiting.
+trait RebuildClock: Send {
+    fn now(&self) -> Instant;
+    /// A random duration in `0..=max`.
+    fn jitter(&mut self, max: Duration) -> Duration;
+}
+
+/// The real clock, with jitter drawn from a randomly keyed hash.
+struct SystemClock {
+    keys: RandomState,
+    draws: u64,
+}
+
+impl SystemClock {
+    fn new() -> Self {
+        Self {
+            keys: RandomState::new(),
+            draws: 0,
+        }
+    }
+}
+
+impl RebuildClock for SystemClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+    fn jitter(&mut self, max: Duration) -> Duration {
+        self.draws += 1;
+        let span = u64::try_from(max.as_millis()).unwrap_or(u64::MAX);
+        Duration::from_millis(self.keys.hash_one(self.draws) % span.saturating_add(1))
+    }
+}
+
+/// Builds the pipeline again from the builder's [`PipelineRecipe`].
+type Rebuild<P> = Box<dyn FnMut() -> Result<Box<P>, OvError> + Send>;
+
+/// When an engine may rebuild its pipeline to clear a full [`SchemaBudget`],
+/// and how its rebuilds went. Shared by both engines; each runs the rebuild
+/// itself, at a point where nothing is in flight.
+struct RebuildState {
+    clock: Box<dyn RebuildClock>,
+    /// The rebuild floor: [`REBUILD_FLOOR`] unless [`REBUILD_FLOOR_ENV`]
+    /// sets it.
+    floor: Duration,
+    /// No rebuild starts before this: when the pipeline was built, plus
+    /// `floor` and up to [`REBUILD_JITTER_MAX`].
+    not_before: Instant,
+    /// CB only: since when the engine admits nothing, draining for a rebuild.
+    draining_since: Option<Instant>,
+    /// Rebuilds done. Engine-local, like [`SchemaBudget::refused`]: logged on
+    /// each rebuild.
+    rebuilds: u64,
+    /// Set when a rebuild failed: the engine has no pipeline and refuses
+    /// every request with this until the worker restarts.
+    failed: Option<String>,
+}
+
+impl RebuildState {
+    fn new(mut clock: Box<dyn RebuildClock>, floor: Duration) -> Self {
+        let not_before = clock.now() + floor + clock.jitter(REBUILD_JITTER_MAX);
+        Self {
+            clock,
+            floor,
+            not_before,
+            draining_since: None,
+            rebuilds: 0,
+            failed: None,
+        }
+    }
+
+    /// How long until a rebuild may start; `None` when one may start now.
+    fn wait(&self) -> Option<Duration> {
+        let now = self.clock.now();
+        (now < self.not_before).then(|| self.not_before - now)
+    }
+
+    /// A new pipeline was built: count it, and start its floor.
+    fn rebuilt(&mut self) {
+        self.rebuilds += 1;
+        self.not_before = self.clock.now() + self.floor + self.clock.jitter(REBUILD_JITTER_MAX);
+    }
+
+    /// The error every request gets once a rebuild failed: a 5xx, so the
+    /// API's readiness (`/health`) reports the worker degraded from the
+    /// first one on, and nothing ever succeeds to clear it.
+    fn refusal(&self) -> Option<EngineError> {
+        self.failed.clone().map(EngineError::Backend)
+    }
+
+    /// The message for a failed rebuild, logged in full.
+    fn fail(&mut self, err: OvError) {
+        let reason = client_message(err, "ov-genai pipeline rebuild failed");
+        tracing::error!(
+            reason = %reason,
+            "ov-genai: the pipeline rebuild failed; this worker serves no requests until it \
+             is restarted"
+        );
+        self.failed = Some(format!(
+            "ov-genai pipeline rebuild failed: {reason}; this worker serves no requests until \
+             it is restarted"
+        ));
+    }
+}
+
+/// Stands in for the pipeline while a rebuild builds the next one, and for
+/// good once a rebuild failed: every call fails.
+struct NoPipe;
+
+const NO_PIPE: &str = "no pipeline: it is being rebuilt or its rebuild failed";
+
+impl StatefulPipe for NoPipe {
+    fn generate(&self, _prompt: &str, _cfg: &GenConfig) -> Result<GenResult, OvError> {
+        Err(OvError::Native(NO_PIPE.into()))
+    }
+    fn count_tokens(&self, _text: &str) -> Option<u32> {
+        None
+    }
+    fn validate_json_schema(&self, _schema: &str) -> Result<(), OvError> {
+        Err(OvError::Native(NO_PIPE.into()))
+    }
 }
 
 pub struct OvGenaiEngine {
     pipe: Box<dyn StatefulPipe>,
+    /// The OpenVINO device string the pipeline was compiled for.
+    device: String,
+    /// Built with a draft model (speculative decoding), as opposed to prompt
+    /// lookup, which also sets `num_assistant_tokens`.
+    draft_model: bool,
     speculative_k: u32,
     prompt_lookup_ngram: u32,
     prompt_pretemplated: bool,
@@ -644,6 +1546,15 @@ pub struct OvGenaiEngine {
     /// The server's known context window: one `generate()` call makes the
     /// whole answer, so its limit is cut to what the prompt leaves of it.
     context_window: Option<u32>,
+    /// Set by the warmup probe when this model cannot do structured output;
+    /// tasks with a grammar are then refused at submit with this reason.
+    structured_unavailable: Option<String>,
+    /// The runtime version the warmup's [`version_gate`] reads.
+    ov_version: OvVersionSource,
+    schema_budget: SchemaBudget,
+    /// Builds the pipeline again when the schema budget is full.
+    build_pipe: Rebuild<dyn StatefulPipe>,
+    rebuild: RebuildState,
 }
 
 impl Engine for OvGenaiEngine {
@@ -653,6 +1564,7 @@ impl Engine for OvGenaiEngine {
             /*temperature*/ 0.0,
             /*enable_thinking*/ false,
             &SamplingParams::default(),
+            None,
         );
         match self.pipe.generate("Hi", &cfg) {
             Ok(_) => info!(
@@ -662,6 +1574,32 @@ impl Engine for OvGenaiEngine {
             ),
             Err(err) => warn!(error = %err, "ov-genai warmup failed"),
         }
+
+        // Structured-output probe: one real generation under the probe
+        // schema, through this engine's own config (prompt lookup included),
+        // so a model or pipeline that cannot run with an output constraint
+        // is found here rather than per request. A draft model skips it: see
+        // `draft_model_gate`.
+        if let Some(reason) = structured_gate(&self.device, self.draft_model, (self.ov_version)()) {
+            self.structured_unavailable = record_probe(Some(reason));
+            return;
+        }
+        let cfg = self.gen_config(
+            PROBE_MAX_TOKENS,
+            0.0,
+            false,
+            &SamplingParams::default(),
+            Some(PROBE_SCHEMA.to_owned()),
+        );
+        let result = probe_with_retry(|| {
+            self.pipe.generate(PROBE_PROMPT, &cfg).map(|r| {
+                match r.text.strip_prefix(PROBE_PROMPT) {
+                    Some(rest) => rest.to_owned(),
+                    None => r.text,
+                }
+            })
+        });
+        self.structured_unavailable = record_probe(probe_verdict(result));
     }
 
     fn submit(&mut self, task: GenerationTask) -> EngineResult<()> {
@@ -674,6 +1612,9 @@ impl Engine for OvGenaiEngine {
             return Err(EngineError::Backend(
                 "resume_unsupported: ov-genai has no forced-prefix path".to_string(),
             ));
+        }
+        if let Some(err) = self.rebuild.refusal() {
+            return Err(err);
         }
         if self.pending.iter().any(|t| t.task_id == task.task_id) {
             return Ok(());
@@ -693,6 +1634,23 @@ impl Engine for OvGenaiEngine {
             let n = self.pipe.count_tokens(&task.prompt);
             refuse_over_limit(&task.task_id, n, self.prompt_token_limit)?;
         }
+        check_grammar(&task, self.structured_unavailable.as_deref(), |s| {
+            self.pipe.validate_json_schema(s)
+        })?;
+        if self.schema_budget.check(&task).is_err() {
+            if let Some(err) = self.budget_full() {
+                return Err(err);
+            }
+            // Rebuilt: admitted on the new pipeline, whose check and budget
+            // (which counts the schemas still queued) it must pass too.
+            check_grammar(&task, self.structured_unavailable.as_deref(), |s| {
+                self.pipe.validate_json_schema(s)
+            })?;
+            if self.schema_budget.check(&task).is_err() {
+                return Err(budget_full_error(RebuildNote::Rebuilt));
+            }
+        }
+        self.schema_budget.record(&task);
         self.pending.push(task);
         Ok(())
     }
@@ -710,7 +1668,28 @@ impl Engine for OvGenaiEngine {
         if self.pending.is_empty() {
             return Ok(Vec::new());
         }
+        if let Some(reason) = &self.rebuild.failed {
+            // No pipeline: the tasks queued before the rebuild failed get
+            // its reason, as a failure (a 503).
+            return Ok(self
+                .pending
+                .drain(..)
+                .map(|t| (t.task_id.clone(), Chunk::error(t.task_id, reason.clone())))
+                .collect());
+        }
         let task = self.pending.remove(0);
+        // Queued before a rebuild whose structured-output check failed: refused
+        // as a new one would be at submit.
+        if let (Some(_), Some(reason)) = (
+            grammar_json_schema(&task),
+            self.structured_unavailable.as_deref(),
+        ) {
+            let msg = format!("structured output is not available for this model: {reason}");
+            return Ok(vec![(
+                task.task_id.clone(),
+                Chunk::rejected(task.task_id, msg),
+            )]);
+        }
         let max_new = if task.max_tokens > 0 {
             task.max_tokens
         } else {
@@ -725,6 +1704,7 @@ impl Engine for OvGenaiEngine {
             task.temperature,
             task.enable_thinking,
             &task.sampling,
+            genai_json_schema(&task),
         );
 
         let started = Instant::now();
@@ -732,14 +1712,15 @@ impl Engine for OvGenaiEngine {
             Ok(r) => r,
             Err(err) => {
                 warn!(task = %task.task_id, error = %err, "generate failed");
-                // Chunk::error, not an empty final_marker: the latter reads as
-                // a SUCCESSFUL empty completion, so the client got a 200 with
-                // no content and cascadia_tasks_failed_total never moved —
-                // the failure was booked as finish_reason="stop" with zero
-                // tokens. Same class as the poisoned-head bug guarded in
+                // An error chunk, not an empty final_marker: the latter reads
+                // as a SUCCESSFUL empty completion, so the client got a 200
+                // with no content and cascadia_tasks_failed_total never
+                // moved — the failure was booked as finish_reason="stop" with
+                // zero tokens. Same class as the poisoned-head bug guarded in
                 // qwen36.rs. This is the default engine, so it was the common
                 // failure that the failure metric could not see.
-                let final_chunk = Chunk::error(task.task_id.clone(), err.to_string());
+                let resource = cascadia_ov_genai_shim::last_error_resource_exhausted();
+                let final_chunk = generate_failure_chunk(&task, err, resource);
                 return Ok(vec![(task.task_id, final_chunk)]);
             }
         };
@@ -812,6 +1793,21 @@ const MAX_IDLE_STEPS: u32 = 2048;
 /// the device or its memory is gone.
 const MAX_REBUILD_FAILURES: u32 = 3;
 
+/// Step failures since the last successful step that are blamed on new
+/// schemas. A step that fails with a request whose schema has not yet
+/// produced output in flight is blamed on that schema, whatever else shares
+/// the step, and that schema is refused after its first or second such
+/// failure. At this many the engine checks the device itself with a canary
+/// on the rebuilt pipeline (see [`OvGenaiCbEngine::run_canary`]): if the
+/// canary succeeds the schemas keep the blame and the count starts over; if
+/// it fails the step is the device's, and no schema is blamed for it. Either
+/// way a failed step only rebuilds the pipeline: it never disables the
+/// worker (see [`MAX_REBUILD_FAILURES`]).
+const MAX_SUSPECT_FAILURES: u32 = 8;
+
+/// Token budget of the canary request.
+const CANARY_MAX_TOKENS: u32 = 4;
+
 /// The slice of [`CbPipeline`] the continuous-batching engine actually uses.
 ///
 /// Exists so the engine's state machine is testable without OpenVINO. The real
@@ -830,19 +1826,26 @@ trait CbPipe: Send {
     /// The tokens `add_request` hands the scheduler for `text`: with
     /// `apply_chat_template`, the rendered template's.
     fn count_tokens(&self, text: &str, apply_chat_template: bool) -> Option<u32>;
+    /// Must only be called from the engine's own `&mut self` methods: the
+    /// tokenizer's structured-output state is not safe to touch while a step
+    /// or add_request runs on the same pipeline.
+    fn validate_json_schema(&self, schema: &str) -> Result<(), OvError>;
 }
 
-/// Builds a fresh CB pipeline from the model path, device, scheduler and plugin
-/// config the engine was loaded with. The engine calls it after a failed scheduler
-/// iteration: GenAI 2026.5 has no reset on `ContinuousBatchingPipeline`, and a
-/// pipeline that failed one iteration keeps failing every later request.
-type CbPipeFactory = Box<dyn FnMut() -> Result<Box<dyn CbPipe>, OvError> + Send>;
-
-/// The CB engine's pipeline: ready to serve, or gone (a rebuild failed, or is under
-/// way) with the reason new work is refused.
-enum CbPipeSlot {
-    Ready(Box<dyn CbPipe>),
-    Unusable(String),
+/// Why the CB engine rebuilds its pipeline. Both go through
+/// [`OvGenaiCbEngine::rebuild_pipeline`]; they differ in what the new
+/// pipeline starts over with and in what a failed rebuild means.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RebuildCause {
+    /// A scheduler iteration failed: GenAI 2026.5 has no reset on
+    /// `ContinuousBatchingPipeline`, and a pipeline that failed one iteration
+    /// keeps failing every later request. A failed rebuild is retried at
+    /// `submit()` until [`MAX_REBUILD_FAILURES`] in a row.
+    FailedStep,
+    /// A new schema found the schema budget full (see
+    /// [`MAX_DISTINCT_SCHEMAS`]). A failed rebuild leaves the engine without
+    /// a pipeline until the worker restarts (see [`RebuildState::fail`]).
+    SchemaBudget,
 }
 
 /// One enrolled request, as the engine sees it.
@@ -868,6 +1871,29 @@ impl CbPipe for CbPipeline {
     fn count_tokens(&self, text: &str, apply_chat_template: bool) -> Option<u32> {
         CbPipeline::count_request_tokens(self, text, apply_chat_template)
     }
+    fn validate_json_schema(&self, schema: &str) -> Result<(), OvError> {
+        CbPipeline::validate_json_schema(self, schema)
+    }
+}
+
+impl CbPipe for NoPipe {
+    fn add_request(
+        &self,
+        _request_id: u64,
+        _prompt: &str,
+        _cfg: &GenConfig,
+    ) -> Result<Box<dyn CbReq>, OvError> {
+        Err(OvError::Native(NO_PIPE.into()))
+    }
+    fn step(&self) -> Result<(), OvError> {
+        Err(OvError::Native(NO_PIPE.into()))
+    }
+    fn count_tokens(&self, _text: &str, _apply_chat_template: bool) -> Option<u32> {
+        None
+    }
+    fn validate_json_schema(&self, _schema: &str) -> Result<(), OvError> {
+        Err(OvError::Native(NO_PIPE.into()))
+    }
 }
 
 impl CbReq for CbHandle {
@@ -889,6 +1915,11 @@ struct ActiveCbTask {
     /// `prompt_tokens` has ridden a chunk already (the first one).
     prompt_reported: bool,
     started: Instant,
+    /// Hash of the task's JSON schema; `None` without one and for the
+    /// json_object schema (the warmup probe already compiled that).
+    grammar_hash: Option<u64>,
+    /// False until a read returned at least one new token.
+    produced: bool,
 }
 
 /// Continuous-batching ov-genai engine (#20). Unlike [`OvGenaiEngine`]'s
@@ -908,9 +1939,14 @@ struct ActiveCbTask {
 /// no-progress guard relies on that distinction.
 pub struct OvGenaiCbEngine {
     active: Vec<ActiveCbTask>,
-    pipe: CbPipeSlot,
-    /// Replaces `pipe` after a failed scheduler iteration.
-    rebuild: CbPipeFactory,
+    /// The pipeline; [`NoPipe`] while a rebuild runs and after one failed.
+    pipe: Box<dyn CbPipe>,
+    /// Set when the rebuild after a failed step failed: why new work is
+    /// refused. `submit()` retries the rebuild until [`MAX_REBUILD_FAILURES`]
+    /// in a row.
+    unusable: Option<String>,
+    /// The OpenVINO device string the pipeline was compiled for.
+    device: String,
     prompt_pretemplated: bool,
     prompt_token_limit: u32,
     /// `max_num_batched_tokens` when split-fuse is off (a longer prompt fails
@@ -920,51 +1956,44 @@ pub struct OvGenaiCbEngine {
     max_tokens_default: u32,
     /// Consecutive iterations in which the whole batch produced nothing.
     idle_steps: u32,
-    /// Consecutive `pipe.step()` failures, for the logs; each one rebuilds the
-    /// pipeline.
+    /// `pipe.step()` failures blamed on no schema since the last successful
+    /// step or canary, for the logs: each failed step rebuilds the pipeline,
+    /// and none disables the worker.
     step_failures: u32,
     /// Consecutive failed rebuilds. At MAX_REBUILD_FAILURES the engine stops
     /// retrying and `submit()` refuses work until the worker restarts.
     rebuild_failures: u32,
-}
-
-impl OvGenaiCbEngine {
-    /// Swaps the failed pipeline for a fresh one. The old one is dropped first so
-    /// two KV caches never coexist; every handle on it is already gone (the
-    /// failed step drained `active`). A failed rebuild leaves the slot unusable;
-    /// `submit()` retries it until MAX_REBUILD_FAILURES in a row.
-    ///
-    /// Rebuilds are bounded by the request rate: one runs only after a step
-    /// fails (a step runs only with a request in flight) or when a request
-    /// arrives at an unusable slot, so a client sending bad requests costs a
-    /// rebuild per request, never a loop.
-    fn rebuild_pipe(&mut self) {
-        self.pipe = CbPipeSlot::Unusable("cb pipeline rebuild did not finish".into());
-        let started = Instant::now();
-        match (self.rebuild)() {
-            Ok(pipe) => {
-                warn!(
-                    elapsed_ms = started.elapsed().as_millis() as u64,
-                    consecutive_step_failures = self.step_failures,
-                    "cb pipeline rebuilt after a failed scheduler iteration"
-                );
-                self.rebuild_failures = 0;
-                self.pipe = CbPipeSlot::Ready(pipe);
-            }
-            Err(err) => {
-                self.rebuild_failures += 1;
-                warn!(
-                    error = %err,
-                    elapsed_ms = started.elapsed().as_millis() as u64,
-                    consecutive = self.rebuild_failures,
-                    "cb pipeline rebuild failed"
-                );
-                self.pipe = CbPipeSlot::Unusable(format!(
-                    "rebuild after a failed scheduler iteration failed: {err}"
-                ));
-            }
-        }
-    }
+    /// Step failures blamed on new schemas since the last successful step
+    /// or canary. At [`MAX_SUSPECT_FAILURES`] a canary decides.
+    suspect_failures: u32,
+    /// Schemas quarantined or struck during the current run of failures, with
+    /// the strikes each got in it. They are released (and only those strikes
+    /// taken back) if the run turns out to have been the device's fault.
+    blamed_in_run: HashMap<u64, u32>,
+    /// A canary failed during the current run of failures.
+    canary_failed_in_run: bool,
+    /// Set by the warmup probe when this model cannot do structured output.
+    structured_unavailable: Option<String>,
+    /// The runtime version the warmup's [`version_gate`] reads.
+    ov_version: OvVersionSource,
+    /// Schemas that recently took a scheduler iteration down with them.
+    quarantined: QuarantineSet,
+    /// Strikes against schemas that shared a failed step with others.
+    strikes: StrikeSet,
+    /// Schemas that recently produced output, so compiled: never a suspect
+    /// in a failed step.
+    compiled: QuarantineSet,
+    /// Random keys for [`Self::schema_hash`], drawn once per engine.
+    schema_keys: RandomState,
+    schema_budget: SchemaBudget,
+    /// Builds the pipeline again from the builder's recipe, after a failed
+    /// scheduler iteration or when the schema budget is full (see
+    /// [`RebuildCause`]).
+    build_pipe: Rebuild<dyn CbPipe>,
+    rebuild: RebuildState,
+    /// Error chunks for requests the rebuild's drain cut outside `step()`
+    /// (in `submit` or `cancel`); the next `step()` hands them out.
+    cut: Vec<(TaskId, Chunk)>,
 }
 
 impl Engine for OvGenaiCbEngine {
@@ -977,11 +2006,13 @@ impl Engine for OvGenaiCbEngine {
             /*temperature*/ 0.0,
             /*enable_thinking*/ false,
             &SamplingParams::default(),
+            None,
         );
-        let CbPipeSlot::Ready(pipe) = &self.pipe else {
+        if self.unusable.is_some() || self.rebuild.failed.is_some() {
             warn!("ov-genai cb warmup skipped: pipeline unusable");
             return;
-        };
+        }
+        let pipe = &self.pipe;
         // u64::MAX cannot collide with the sequential request-id counter.
         match pipe.add_request(u64::MAX, "Hi", &cfg) {
             Ok(mut handle) => {
@@ -1018,6 +2049,20 @@ impl Engine for OvGenaiCbEngine {
             }
             Err(err) => warn!(error = %err, "ov-genai cb warmup failed"),
         }
+
+        // `--cb` refuses a draft model at load, so only the device and the
+        // runtime decide here.
+        if let Some(reason) = structured_gate(&self.device, false, (self.ov_version)()) {
+            self.structured_unavailable = record_probe(Some(reason));
+            return;
+        }
+        let mut request_id = PROBE_REQUEST_ID;
+        let result = probe_with_retry(|| {
+            let r = self.run_structured_probe(request_id);
+            request_id -= 1;
+            r
+        });
+        self.structured_unavailable = record_probe(probe_verdict(result));
     }
 
     fn submit(&mut self, task: GenerationTask) -> EngineResult<()> {
@@ -1031,30 +2076,46 @@ impl Engine for OvGenaiCbEngine {
                 "resume_unsupported: ov-genai has no forced-prefix path".to_string(),
             ));
         }
+        if let Some(err) = self.rebuild.refusal() {
+            return Err(err);
+        }
         if self.active.iter().any(|t| t.task_id == task.task_id) {
             return Ok(());
         }
-        // A failed rebuild left no pipeline: retry it for this request, until
-        // MAX_REBUILD_FAILURES in a row say the device is gone. Then refuse up
-        // front rather than pay a rebuild per request forever.
-        if matches!(self.pipe, CbPipeSlot::Unusable(_))
-            && self.rebuild_failures < MAX_REBUILD_FAILURES
-        {
-            self.rebuild_pipe();
-        }
-        let pipe = match &self.pipe {
-            CbPipeSlot::Ready(pipe) => pipe,
-            CbPipeSlot::Unusable(reason) => {
-                let next = if self.rebuild_failures >= MAX_REBUILD_FAILURES {
-                    "restart the worker"
-                } else {
-                    "retrying on the next request"
-                };
-                return Err(EngineError::Backend(format!(
-                    "cb pipeline unusable: {reason}; {next}"
-                )));
+        // Draining for a rebuild (the schema budget is full): admit nothing
+        // until the requests in flight are gone, then rebuild before this
+        // request. The refusal is a retryable 503.
+        if self.rebuild.draining_since.is_some() {
+            // `step()` runs only while a stream reads, so the cap is held here
+            // too: a client that stopped reading must not hold the drain open.
+            self.end_drain_past_cap();
+            if !self.active.is_empty() {
+                return Err(EngineError::Unavailable(
+                    cascadia_engine::PIPELINE_REBUILDING.to_owned(),
+                ));
             }
-        };
+            self.rebuild_pipeline(RebuildCause::SchemaBudget);
+            if let Some(err) = self.rebuild.refusal() {
+                return Err(err);
+            }
+        }
+        // A failed rebuild after a failed step left no pipeline: retry it for
+        // this request, until MAX_REBUILD_FAILURES in a row say the device is
+        // gone. Then refuse up front rather than pay a rebuild per request
+        // forever.
+        if self.unusable.is_some() && self.rebuild_failures < MAX_REBUILD_FAILURES {
+            self.rebuild_pipeline(RebuildCause::FailedStep);
+        }
+        if let Some(reason) = &self.unusable {
+            let next = if self.rebuild_failures >= MAX_REBUILD_FAILURES {
+                "restart the worker"
+            } else {
+                "retrying on the next request"
+            };
+            return Err(EngineError::Backend(format!(
+                "cb pipeline unusable: {reason}; {next}"
+            )));
+        }
         if self.active.len() >= crate::dist_spec::MAX_PENDING_TASKS {
             tracing::warn!(
                 queued = self.active.len(),
@@ -1069,7 +2130,9 @@ impl Engine for OvGenaiCbEngine {
         // Count what add_request will hand the scheduler: the shim renders the
         // chat template itself unless the API already did, and the batch cap
         // applies to the rendered length.
-        let prompt_tokens = pipe.count_tokens(&task.prompt, !self.prompt_pretemplated);
+        let prompt_tokens = self
+            .pipe
+            .count_tokens(&task.prompt, !self.prompt_pretemplated);
         // No count means the tokenizer failed (the real pipeline always has
         // one), and add_request encodes with the same tokenizer. Without a count
         // the batch cap cannot be checked, and a prompt over it would fail the
@@ -1082,6 +2145,35 @@ impl Engine for OvGenaiCbEngine {
             )));
         }
         refuse_over_limit(&task.task_id, prompt_tokens, self.prompt_token_limit)?;
+        let schema = grammar_json_schema(&task);
+        let grammar_hash = schema
+            .filter(|s| *s != JSON_OBJECT_PROBE)
+            .map(|s| self.schema_hash(s));
+        if let Some(h) = grammar_hash {
+            if self.quarantined.contains(h, Instant::now()) {
+                return Err(EngineError::InvalidConfig(
+                    "response_format json_schema: this schema failed to compile on this \
+                     server; retry later or change the schema"
+                        .to_string(),
+                ));
+            }
+        }
+        check_grammar(&task, self.structured_unavailable.as_deref(), |s| {
+            self.pipe.validate_json_schema(s)
+        })?;
+        if self.schema_budget.check(&task).is_err() {
+            if let Some(err) = self.budget_full() {
+                return Err(err);
+            }
+            // Rebuilt: admitted on the new pipeline, whose check and budget
+            // (which counts the schemas still queued) it must pass too.
+            check_grammar(&task, self.structured_unavailable.as_deref(), |s| {
+                self.pipe.validate_json_schema(s)
+            })?;
+            if self.schema_budget.check(&task).is_err() {
+                return Err(budget_full_error(RebuildNote::Rebuilt));
+            }
+        }
         let max_tokens = if task.max_tokens > 0 {
             task.max_tokens
         } else {
@@ -1095,12 +2187,15 @@ impl Engine for OvGenaiCbEngine {
             task.temperature,
             task.enable_thinking,
             &task.sampling,
+            genai_json_schema(&task),
         );
         let request_id = self.next_request_id;
         self.next_request_id = self.next_request_id.wrapping_add(1);
-        let handle = pipe
+        let handle = self
+            .pipe
             .add_request(request_id, &task.prompt, &cfg)
             .map_err(map_ov_err)?;
+        self.schema_budget.record(&task);
         self.active.push(ActiveCbTask {
             prompt_tokens,
             prompt_reported: false,
@@ -1109,6 +2204,8 @@ impl Engine for OvGenaiCbEngine {
             total_tokens: 0,
             max_tokens,
             started: Instant::now(),
+            grammar_hash,
+            produced: false,
         });
         Ok(())
     }
@@ -1124,47 +2221,159 @@ impl Engine for OvGenaiCbEngine {
                 warn!(task = %task_id, error = %err, "cb cancel failed");
             }
         }
+        self.cut.retain(|(id, _)| id != task_id);
+        self.end_drain_past_cap();
     }
 
     fn step(&mut self) -> EngineResult<Vec<(TaskId, Chunk)>> {
+        self.end_drain_past_cap();
+        if !self.cut.is_empty() {
+            return Ok(std::mem::take(&mut self.cut));
+        }
         if self.active.is_empty() {
             return Ok(Vec::new());
         }
-        let stepped = match &self.pipe {
-            CbPipeSlot::Ready(pipe) => pipe.step(),
-            // Unreachable while submit refuses work on an unusable slot; fail
-            // anything in flight rather than step a dropped pipeline.
-            CbPipeSlot::Unusable(reason) => Err(OvError::Native(reason.clone())),
-        };
-        if let Err(err) = stepped {
+        // With no pipeline (a rebuild failed), NoPipe fails the step and
+        // whatever is in flight with it; submit refuses new work meanwhile.
+        if let Err(err) = self.pipe.step() {
             // A failed scheduler iteration poisons every in-flight request:
             // fail them all explicitly rather than spinning on a broken batch.
             // Each drained task still gets its own error chunk — that per-task
             // routing is why this returns Ok rather than an engine-level Err.
             // On GenAI 2026.5 it also poisons the pipeline itself (every later
             // request fails with the same error), so rebuild it once the
-            // in-flight handles are gone (see rebuild_pipe for the bound).
-            self.step_failures += 1;
+            // in-flight handles are gone (see rebuild_pipeline for the bound).
+            //
+            // OV compiles a request's grammar on its first sampled step, so a
+            // step that fails while such a request is new may have failed on
+            // that compile. Its schema is a suspect: the one suspect in a
+            // step is refused for a while, and with several there is no
+            // telling which one failed, so each gets a strike and a schema
+            // that keeps turning up in failed steps is refused anyway
+            // (pairing a failing schema with another does not dodge it).
+            // Resource exhaustion and json_object (the server's own schema)
+            // are never blamed on one.
+            //
+            // No failed step disables the worker: each one rebuilds the
+            // pipeline. Client work never decides whether the device is
+            // healthy: after MAX_SUSPECT_FAILURES steps blamed on schemas an
+            // internal canary on the rebuilt pipeline does, and a step it
+            // shows to be the device's blames no schema.
+            //
+            // A schema that already produced output (in this batch or
+            // recently) compiled, so it is never a suspect.
+            let resource = cascadia_ov_genai_shim::last_error_resource_exhausted();
+            let mut suspects: Vec<u64> = if resource {
+                Vec::new()
+            } else {
+                let now = Instant::now();
+                let streaming: HashSet<u64> = self
+                    .active
+                    .iter()
+                    .filter(|t| t.produced)
+                    .filter_map(|t| t.grammar_hash)
+                    .collect();
+                let mut new: Vec<u64> = self
+                    .active
+                    .iter()
+                    .filter(|t| !t.produced)
+                    .filter_map(|t| t.grammar_hash)
+                    .filter(|h| !streaming.contains(h))
+                    .collect();
+                new.retain(|h| !self.compiled.contains(*h, now));
+                new
+            };
+            // Several requests with one schema are one suspect.
+            suspects.sort_unstable();
+            suspects.dedup();
+            let drained: Vec<ActiveCbTask> = self.active.drain(..).collect();
+            for t in &drained {
+                // The canary below must run on its own.
+                let _ = t.handle.cancel();
+            }
+            // Each handle keeps the old pipeline alive: drop them first.
+            let failed_ids: Vec<(TaskId, Option<u64>)> = drained
+                .into_iter()
+                .map(|t| (t.task_id, t.grammar_hash))
+                .collect();
+            if self.rebuild.failed.is_none() && self.unusable.is_none() {
+                self.rebuild_pipeline(RebuildCause::FailedStep);
+            }
+            let excused = !suspects.is_empty() && {
+                self.suspect_failures += 1;
+                self.suspect_failures < MAX_SUSPECT_FAILURES || {
+                    // No pipeline to check: the device is not shown healthy.
+                    let healthy = self.unusable.is_none() && self.run_canary();
+                    if healthy {
+                        // A canary that failed earlier in this run means the
+                        // device, not the schemas, failed those steps.
+                        self.end_failure_run(self.canary_failed_in_run);
+                    } else {
+                        self.canary_failed_in_run = true;
+                    }
+                    healthy
+                }
+            };
+            let mut refused = 0;
+            if excused {
+                let now = Instant::now();
+                if let [h] = suspects[..] {
+                    self.quarantined.insert(h, now);
+                    self.blamed_in_run.entry(h).or_insert(0);
+                    refused = 1;
+                } else {
+                    for h in &suspects {
+                        if self.strikes.strike(*h, now) >= QUARANTINE_STRIKES {
+                            self.quarantined.insert(*h, now);
+                            refused += 1;
+                        }
+                        *self.blamed_in_run.entry(*h).or_insert(0) += 1;
+                    }
+                }
+            } else {
+                self.step_failures += 1;
+            }
+            // Only the client(s) of the one schema blamed for the step see
+            // the backend's reason (cleaned), and only when it reads as a
+            // grammar or schema error: any other reason (a device error) is
+            // not about their schema. With several suspects the reason may
+            // come from any of them, and anyone else's request did not cause
+            // it, so they get a fixed text: the reason can name another
+            // client's schema.
+            let grammar_error =
+                matches!(&err, OvError::Native(raw) if looks_like_grammar_error(raw));
+            let failed: Vec<(TaskId, Chunk)> = failed_ids
+                .into_iter()
+                .map(|(id, grammar_hash)| {
+                    let suspect = excused && grammar_hash.is_some_and(|h| suspects.contains(&h));
+                    let msg = match (suspect, suspects.len()) {
+                        (true, 1) if grammar_error => step_failure_message(&err),
+                        (true, _) => CB_BATCH_SCHEMA_SUSPECT.to_string(),
+                        (false, _) => CB_BATCH_FAILED.to_string(),
+                    };
+                    (id.clone(), Chunk::error(id, msg))
+                })
+                .collect();
+            if !suspects.is_empty() {
+                warn!(
+                    schemas = suspects.len(),
+                    refused,
+                    blamed = excused,
+                    suspect_failures = self.suspect_failures,
+                    "cb step failed with new schema-constrained requests in the batch"
+                );
+            }
             warn!(
                 error = %err,
-                in_flight = self.active.len(),
+                in_flight = failed.len(),
                 consecutive = self.step_failures,
                 "cb step failed"
             );
-            let failed = self
-                .active
-                .drain(..)
-                .map(|t| {
-                    let chunk = Chunk::error(t.task_id.clone(), format!("cb step failed: {err}"));
-                    (t.task_id, chunk)
-                })
-                .collect();
-            if matches!(self.pipe, CbPipeSlot::Ready(_)) {
-                self.rebuild_pipe();
-            }
             return Ok(failed);
         }
-        self.step_failures = 0;
+        // A canary that failed in this run means the device, not the schemas,
+        // failed those steps.
+        self.end_failure_run(self.canary_failed_in_run);
 
         let mut out = Vec::new();
         let mut idx = 0;
@@ -1187,6 +2396,17 @@ impl Engine for OvGenaiCbEngine {
                 );
             }
             self.active[idx].total_tokens += read.new_tokens;
+            if read.new_tokens > 0 && !self.active[idx].produced {
+                self.active[idx].produced = true;
+                // Output means the schema compiled, so it did not cause an
+                // earlier failed step it shared with others, and is not a
+                // suspect in a later one.
+                if let Some(h) = self.active[idx].grammar_hash {
+                    self.strikes.clear(h);
+                    self.quarantined.remove(h);
+                    self.compiled.refresh(h, Instant::now());
+                }
+            }
             match read.status {
                 CbStatus::Running => {
                     // Every chunk carries ITS OWN token increment in n_tokens
@@ -1357,8 +2577,290 @@ impl Engine for OvGenaiCbEngine {
     }
 }
 
+impl OvGenaiCbEngine {
+    /// A new schema on a full budget. Past the rebuild floor the pipeline
+    /// is rebuilt: at once when nothing is in flight (`None`: the caller
+    /// admits the request on the new pipeline if its check and budget
+    /// allow), else after a drain (see [`REBUILD_DRAIN_CAP`]), and the
+    /// request gets the 400. A failed rebuild answers it with the failure.
+    fn budget_full(&mut self) -> Option<EngineError> {
+        if let Some(wait) = self.rebuild.wait() {
+            return Some(budget_full_error(RebuildNote::Wait {
+                wait,
+                floor: self.rebuild.floor,
+            }));
+        }
+        if self.active.is_empty() {
+            self.rebuild_pipeline(RebuildCause::SchemaBudget);
+            return self.rebuild.refusal();
+        }
+        self.rebuild.draining_since = Some(self.rebuild.clock.now());
+        warn!(
+            in_flight = self.active.len(),
+            drain_cap_s = REBUILD_DRAIN_CAP.as_secs(),
+            "ov-genai cb: the response_format schema budget is full; admitting nothing until \
+             the requests in flight finish, then rebuilding the pipeline"
+        );
+        Some(budget_full_error(RebuildNote::AfterDrain))
+    }
+
+    /// Once the drain for a rebuild has run [`REBUILD_DRAIN_CAP`], cut what
+    /// still runs: abort each request (dropping its handle, which holds the
+    /// old pipeline alive) and queue its retryable error for the next
+    /// `step()`. The next request then rebuilds.
+    fn end_drain_past_cap(&mut self) {
+        let Some(since) = self.rebuild.draining_since else {
+            return;
+        };
+        if self.active.is_empty()
+            || self.rebuild.clock.now().saturating_duration_since(since) < REBUILD_DRAIN_CAP
+        {
+            return;
+        }
+        warn!(
+            in_flight = self.active.len(),
+            drain_cap_s = REBUILD_DRAIN_CAP.as_secs(),
+            "ov-genai cb: requests still running when the drain for the pipeline rebuild \
+             ended; failing them"
+        );
+        for t in self.active.drain(..) {
+            let _ = t.handle.cancel();
+            let chunk = Chunk::error(
+                t.task_id.clone(),
+                cascadia_engine::PIPELINE_REBUILD_INTERRUPTED,
+            );
+            self.cut.push((t.task_id, chunk));
+        }
+    }
+
+    /// Drop the pipeline and build it again from the recipe; the one rebuild
+    /// path for both [`RebuildCause`]s. Only with nothing in flight (each
+    /// request's handle keeps the old pipeline alive). The old pipeline is
+    /// dropped first so two KV caches never coexist.
+    ///
+    /// Either way the new pipeline holds no compiled grammar, so the schema
+    /// budget starts over. After a full schema budget everything else starts
+    /// over too: no quarantined, struck or compiled schemas, no run of
+    /// failures, and the warmup, structured-output check included, runs
+    /// again; a failed rebuild leaves the engine without a pipeline until the
+    /// worker restarts. After a failed step what the engine learned about
+    /// schemas stays, and a failed rebuild leaves the engine unusable until a
+    /// later request's rebuild succeeds (see [`MAX_REBUILD_FAILURES`]).
+    ///
+    /// Rebuilds after failed steps are bounded by the request rate: one runs
+    /// only after a step fails (a step runs only with a request in flight) or
+    /// when a request arrives at an unusable engine, so a client sending bad
+    /// requests costs a rebuild per request, never a loop.
+    fn rebuild_pipeline(&mut self, cause: RebuildCause) {
+        debug_assert!(self.active.is_empty());
+        let started = Instant::now();
+        let cleared = self.schema_budget.seen.len();
+        if cause == RebuildCause::SchemaBudget {
+            warn!(
+                cleared,
+                refused = self.schema_budget.refused,
+                "ov-genai cb: rebuilding the pipeline to clear the response_format schema \
+                 budget (GenAI frees compiled grammars only with the pipeline)"
+            );
+        }
+        self.rebuild.draining_since = None;
+        // GenAI frees a cut or cancelled request's KV blocks only on its next
+        // step; a pipeline dropped before one logs them as leaked
+        // ("BlockManager leaked sequence block tables"). One step with
+        // nothing running lets it release them first. Its failure changes
+        // nothing: the pipeline is dropped next either way. Not after a
+        // failed step: that pipeline is dropped as it is, as before, and its
+        // requests were already cancelled.
+        if cause == RebuildCause::SchemaBudget {
+            let _ = self.pipe.step();
+        }
+        // The old pipeline goes first: a GPU may not hold two.
+        drop(std::mem::replace(&mut self.pipe, Box::new(NoPipe)));
+        match ((self.build_pipe)(), cause) {
+            (Ok(pipe), _) => {
+                self.pipe = pipe;
+                self.unusable = None;
+                self.rebuild_failures = 0;
+            }
+            (Err(err), RebuildCause::SchemaBudget) => {
+                self.rebuild.fail(err);
+                return;
+            }
+            (Err(err), RebuildCause::FailedStep) => {
+                self.rebuild_failures += 1;
+                warn!(
+                    error = %err,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    consecutive = self.rebuild_failures,
+                    "cb pipeline rebuild failed"
+                );
+                self.unusable = Some(format!(
+                    "rebuild after a failed scheduler iteration failed: {err}"
+                ));
+                return;
+            }
+        }
+        self.schema_budget = SchemaBudget::default();
+        self.idle_steps = 0;
+        if cause == RebuildCause::FailedStep {
+            warn!(
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                consecutive_step_failures = self.step_failures,
+                cleared,
+                "cb pipeline rebuilt after a failed scheduler iteration"
+            );
+            return;
+        }
+        self.quarantined = QuarantineSet::default();
+        self.strikes = StrikeSet::default();
+        self.compiled = QuarantineSet::default();
+        self.blamed_in_run.clear();
+        self.canary_failed_in_run = false;
+        self.step_failures = 0;
+        self.suspect_failures = 0;
+        self.structured_unavailable = None;
+        self.warmup();
+        self.rebuild.rebuilt();
+        warn!(
+            duration_s = started.elapsed().as_secs_f64(),
+            cleared,
+            rebuilds = self.rebuild.rebuilds,
+            "ov-genai cb: pipeline rebuilt; the response_format schema budget is reset"
+        );
+    }
+
+    /// Check the device with an internal canary: a short plain request (no
+    /// schema), run on its own, as the warmup does. True when it finishes.
+    /// Only ever called with nothing else in flight.
+    fn run_canary(&mut self) -> bool {
+        let cfg = build_gen_config(
+            0,
+            0,
+            self.prompt_pretemplated,
+            CANARY_MAX_TOKENS,
+            0.0,
+            false,
+            &SamplingParams::default(),
+            None,
+        );
+        // A sequential id: a canary abandoned by a failed step can never
+        // collide with the next one.
+        let request_id = self.next_request_id;
+        self.next_request_id = self.next_request_id.wrapping_add(1);
+        let mut handle = match self.pipe.add_request(request_id, "Hi", &cfg) {
+            Ok(h) => h,
+            Err(err) => {
+                warn!(error = %err, "cb health check could not start");
+                return false;
+            }
+        };
+        for _ in 0..WARMUP_MAX_STEPS {
+            if let Err(err) = self.pipe.step() {
+                warn!(error = %err, "cb health check step failed");
+                let _ = handle.cancel();
+                // A failed iteration poisons the pipeline like any other:
+                // rebuild it, so the next request does not fail on it.
+                drop(handle);
+                self.rebuild_pipeline(RebuildCause::FailedStep);
+                return false;
+            }
+            match handle.read() {
+                Ok(r) if r.status == CbStatus::Running => {}
+                Ok(r) if r.status == CbStatus::Finished => return true,
+                Ok(r) => {
+                    warn!(status = ?r.status, "cb health check did not finish");
+                    return false;
+                }
+                Err(err) => {
+                    warn!(error = %err, "cb health check read failed");
+                    let _ = handle.cancel();
+                    return false;
+                }
+            }
+        }
+        warn!(
+            max_steps = WARMUP_MAX_STEPS,
+            "cb health check never finished"
+        );
+        let _ = handle.cancel();
+        false
+    }
+
+    /// The key the schema sets above use for `body`. Keyed with this
+    /// engine's random keys, so a client cannot craft a schema that collides
+    /// with another's. Kept in memory only: never logged, stored or sent.
+    fn schema_hash(&self, body: &str) -> u64 {
+        self.schema_keys.hash_one(body)
+    }
+
+    /// End the current run of failures: a step or canary succeeded. With
+    /// `release` (the device was at fault during the run) the schemas blamed
+    /// in it are released; otherwise they stay refused.
+    fn end_failure_run(&mut self, release: bool) {
+        if release {
+            for (h, strikes) in self.blamed_in_run.drain() {
+                self.quarantined.remove(h);
+                self.strikes.take_back(h, strikes);
+            }
+        }
+        self.blamed_in_run.clear();
+        self.canary_failed_in_run = false;
+        self.step_failures = 0;
+        self.suspect_failures = 0;
+    }
+
+    /// Run the warmup structured-output probe: one request under the probe
+    /// schema, driven to a terminal status within [`WARMUP_MAX_STEPS`].
+    /// Returns the text it produced, or nothing when the scheduler dropped
+    /// or cancelled it (an incomplete probe proves nothing).
+    fn run_structured_probe(&mut self, request_id: u64) -> Result<String, OvError> {
+        let cfg = build_gen_config(
+            0,
+            0,
+            self.prompt_pretemplated,
+            PROBE_MAX_TOKENS,
+            0.0,
+            false,
+            &SamplingParams::default(),
+            Some(PROBE_SCHEMA.to_owned()),
+        );
+        let mut handle = self.pipe.add_request(request_id, PROBE_PROMPT, &cfg)?;
+        let mut text = String::new();
+        for _ in 0..WARMUP_MAX_STEPS {
+            if let Err(err) = self.pipe.step() {
+                let _ = handle.cancel();
+                return Err(err);
+            }
+            let r = match handle.read() {
+                Ok(r) => r,
+                Err(err) => {
+                    let _ = handle.cancel();
+                    return Err(err);
+                }
+            };
+            text.push_str(&r.text_delta);
+            match r.status {
+                CbStatus::Running => {}
+                CbStatus::Finished => return Ok(text),
+                CbStatus::Ignored | CbStatus::Cancelled => {
+                    warn!(
+                        status = ?r.status,
+                        "structured output probe did not complete; treating it as inconclusive"
+                    );
+                    return Ok(String::new());
+                }
+            }
+        }
+        // Not finished in time: judge what it produced so far, and free it.
+        let _ = handle.cancel();
+        Ok(text)
+    }
+}
+
 /// Shared `GenConfig` assembly for both ov-genai engines (the CB engine
 /// passes 0 for the speculative knobs — the CB scheduler owns batching).
+/// `json_schema` constrains the output to that schema; `None` leaves it free.
+#[allow(clippy::too_many_arguments)]
 fn build_gen_config(
     speculative_k: u32,
     prompt_lookup_ngram: u32,
@@ -1367,6 +2869,7 @@ fn build_gen_config(
     temperature: f32,
     _enable_thinking: bool,
     sampling: &SamplingParams,
+    json_schema: Option<String>,
 ) -> GenConfig {
     let do_sample = temperature > 0.0;
     let mut cfg = GenConfig {
@@ -1396,6 +2899,7 @@ fn build_gen_config(
         frequency_penalty: sampling.frequency_penalty,
         presence_penalty: sampling.presence_penalty,
         seed: sampling.seed,
+        json_schema,
     };
     if speculative_k > 0 {
         cfg.num_assistant_tokens = speculative_k;
@@ -1408,6 +2912,61 @@ fn build_gen_config(
 }
 
 impl OvGenaiEngine {
+    /// A new schema on a full budget. Past the rebuild floor the pipeline
+    /// is rebuilt (`None`: the caller admits the request on the new
+    /// pipeline if its check and budget allow): nothing is in flight
+    /// between steps (one generation runs per `step()`, the rest wait in
+    /// `pending`), so no answer is cut. A failed rebuild answers the
+    /// request with the failure.
+    fn budget_full(&mut self) -> Option<EngineError> {
+        if let Some(wait) = self.rebuild.wait() {
+            return Some(budget_full_error(RebuildNote::Wait {
+                wait,
+                floor: self.rebuild.floor,
+            }));
+        }
+        self.rebuild_pipeline();
+        self.rebuild.refusal()
+    }
+
+    /// Drop the pipeline, build it again from the recipe, start a new
+    /// schema budget (the queued tasks' schemas count against it) and run
+    /// the warmup, structured-output check included, again. On failure the
+    /// engine has no pipeline and refuses everything.
+    fn rebuild_pipeline(&mut self) {
+        let started = Instant::now();
+        let cleared = self.schema_budget.seen.len();
+        warn!(
+            cleared,
+            refused = self.schema_budget.refused,
+            queued = self.pending.len(),
+            "ov-genai: rebuilding the pipeline to clear the response_format schema budget \
+             (GenAI frees compiled grammars only with the pipeline)"
+        );
+        // The old pipeline goes first: a GPU may not hold two.
+        drop(std::mem::replace(&mut self.pipe, Box::new(NoPipe)));
+        match (self.build_pipe)() {
+            Ok(pipe) => self.pipe = pipe,
+            Err(err) => {
+                self.rebuild.fail(err);
+                return;
+            }
+        }
+        self.schema_budget = SchemaBudget::default();
+        for t in &self.pending {
+            self.schema_budget.record(t);
+        }
+        self.structured_unavailable = None;
+        self.warmup();
+        self.rebuild.rebuilt();
+        warn!(
+            duration_s = started.elapsed().as_secs_f64(),
+            cleared,
+            rebuilds = self.rebuild.rebuilds,
+            "ov-genai: pipeline rebuilt; the response_format schema budget is reset"
+        );
+    }
+
     /// SEED CAVEAT (validated on-HW, OpenVINO GenAI 2026.1; not re-checked on
     /// the current 2026.2 floor): `seed` is forwarded to
     /// `GenerationConfig.rng_seed`, but it does NOT make ov-genai reproducible
@@ -1429,8 +2988,9 @@ impl OvGenaiEngine {
         temperature: f32,
         enable_thinking: bool,
         sampling: &SamplingParams,
+        json_schema: Option<String>,
     ) -> GenConfig {
-        build_gen_config(
+        stateful_gen_config(
             self.speculative_k,
             self.prompt_lookup_ngram,
             self.prompt_pretemplated,
@@ -1438,8 +2998,34 @@ impl OvGenaiEngine {
             temperature,
             enable_thinking,
             sampling,
+            json_schema,
         )
     }
+}
+
+/// The stateful engine's `GenConfig` (see [`OvGenaiEngine::gen_config`]); a
+/// free function so it is testable without a pipeline.
+#[allow(clippy::too_many_arguments)]
+fn stateful_gen_config(
+    speculative_k: u32,
+    prompt_lookup_ngram: u32,
+    prompt_pretemplated: bool,
+    max_tokens: u32,
+    temperature: f32,
+    enable_thinking: bool,
+    sampling: &SamplingParams,
+    json_schema: Option<String>,
+) -> GenConfig {
+    build_gen_config(
+        speculative_k,
+        prompt_lookup_ngram,
+        prompt_pretemplated,
+        max_tokens,
+        temperature,
+        enable_thinking,
+        sampling,
+        json_schema,
+    )
 }
 
 #[cfg(test)]
@@ -1546,6 +3132,21 @@ mod tests {
         fn count_tokens(&self, text: &str) -> Option<u32> {
             Some(if text == "hello" { 1000 } else { 1 })
         }
+        fn validate_json_schema(&self, _schema: &str) -> Result<(), OvError> {
+            Ok(())
+        }
+    }
+
+    /// The recipe `load` keeps for a plain `LLMPipeline`, for builders whose
+    /// pipe a test sets without loading.
+    fn plain_recipe() -> PipelineRecipe {
+        PipelineRecipe {
+            model_path: "no-model".into(),
+            device: "CPU".into(),
+            plugin: PluginConfig::new(),
+            kind: PipelineKind::Plain,
+            disable_prefix_caching: false,
+        }
     }
 
     /// The window set on the builder reaches the pipeline as the token limit,
@@ -1559,6 +3160,7 @@ mod tests {
                 limits: limits.clone(),
                 finish: CbFinish::Unknown,
             }));
+            b.recipe = Some(plain_recipe());
             let mut e = Box::new(b).build().unwrap();
             e.submit(task("t1", 4096)).unwrap();
             let out = e.step().unwrap();
@@ -1582,6 +3184,7 @@ mod tests {
                 limits: Arc::default(),
                 finish,
             }));
+            b.recipe = Some(plain_recipe());
             let mut e = Box::new(b).build().unwrap();
             e.submit(task("t1", 8)).unwrap();
             let out = e.step().unwrap();
@@ -1619,9 +3222,29 @@ mod tests {
         count_none: bool,
         /// What `count_tokens` reports; 7 when unset.
         prompt_tokens: Option<u32>,
+        /// The failed step's backend text, when not the default.
+        step_err: Option<String>,
+        /// With `step_fails`, fail a step only when the request added last
+        /// carries a schema: bad schemas on a healthy device.
+        fail_only_with_grammar: bool,
+        last_added_grammar: bool,
+        /// The schema text the last added request handed to GenAI.
+        last_schema: Option<String>,
         steps: usize,
         added: Vec<u64>,
         cancelled: Vec<u64>,
+        /// Returned by `validate_json_schema` when set.
+        validate_err: Option<String>,
+        validate_calls: usize,
+        /// Pipelines dropped and built, in order: "drop", "build".
+        events: Vec<&'static str>,
+        /// `steps` when each request was cancelled, and when each pipeline
+        /// was dropped: GenAI frees a cancelled request's KV blocks only on a
+        /// later step.
+        steps_at_cancel: Vec<usize>,
+        steps_at_drop: Vec<usize>,
+        /// The next rebuild fails with this.
+        build_err: Option<String>,
     }
 
     struct MockPipe {
@@ -1638,10 +3261,12 @@ mod tests {
             &self,
             request_id: u64,
             _prompt: &str,
-            _cfg: &GenConfig,
+            cfg: &GenConfig,
         ) -> Result<Box<dyn CbReq>, OvError> {
             let mut st = self.st.lock().unwrap();
             st.added.push(request_id);
+            st.last_added_grammar = cfg.json_schema.is_some();
+            st.last_schema = cfg.json_schema.clone();
             let idx = st.added.len() - 1;
             while st.reads.len() <= idx {
                 st.reads.push(VecDeque::new());
@@ -1659,8 +3284,12 @@ mod tests {
                 st.fail_next_steps -= 1;
                 return Err(OvError::Native("mock step failure".into()));
             }
-            if st.step_fails {
-                Err(OvError::Native("mock step failure".into()))
+            if st.step_fails && (!st.fail_only_with_grammar || st.last_added_grammar) {
+                Err(OvError::Native(
+                    st.step_err
+                        .clone()
+                        .unwrap_or_else(|| "mock step failure".into()),
+                ))
             } else {
                 Ok(())
             }
@@ -1676,6 +3305,14 @@ mod tests {
             } else {
                 raw
             })
+        }
+        fn validate_json_schema(&self, _schema: &str) -> Result<(), OvError> {
+            let mut st = self.st.lock().unwrap();
+            st.validate_calls += 1;
+            match &st.validate_err {
+                Some(m) => Err(OvError::Native(m.clone())),
+                None => Ok(()),
+            }
         }
     }
 
@@ -1694,6 +3331,74 @@ mod tests {
             // unwinding, and a second panic here would abort the whole run.
             let mut g = self.st.lock().unwrap_or_else(|e| e.into_inner());
             g.live_pipes -= 1;
+            g.events.push("drop");
+            let steps = g.steps;
+            g.steps_at_drop.push(steps);
+        }
+    }
+
+    /// Builds the next [`MockPipe`] on the same script; fails with
+    /// `build_err`, or while `rebuild_fails_left` lasts.
+    fn mock_rebuild(st: &Arc<Mutex<MockState>>) -> Rebuild<dyn CbPipe> {
+        let st = st.clone();
+        Box::new(move || {
+            {
+                let mut s = st.lock().unwrap();
+                s.events.push("build");
+                s.rebuilds += 1;
+                if let Some(m) = s.build_err.clone() {
+                    return Err(OvError::Native(m));
+                }
+                if s.rebuild_fails_left > 0 {
+                    s.rebuild_fails_left -= 1;
+                    return Err(OvError::Native("mock rebuild failure".into()));
+                }
+            }
+            Ok(Box::new(MockPipe::new(&st)) as Box<dyn CbPipe>)
+        })
+    }
+
+    /// The rebuild schedule's clock, moved by hand. Jitter is fixed.
+    #[derive(Clone)]
+    struct FakeClock {
+        now: Arc<Mutex<Instant>>,
+        jitter: Duration,
+    }
+
+    impl FakeClock {
+        fn new(jitter: Duration) -> Self {
+            Self {
+                now: Arc::new(Mutex::new(Instant::now())),
+                jitter,
+            }
+        }
+        fn advance(&self, by: Duration) {
+            *self.now.lock().unwrap() += by;
+        }
+    }
+
+    /// A GenAI version whose runtime build string is `runtime`.
+    fn ov_version_at(runtime: &str) -> Result<cascadia_ov_genai_shim::OvVersion, OvError> {
+        Ok(cascadia_ov_genai_shim::OvVersion {
+            built_genai: "2026.4.1".into(),
+            built_core: "2026.4.1".into(),
+            runtime_genai: runtime.into(),
+            runtime_core: runtime.into(),
+        })
+    }
+
+    /// The version every mock engine reads at warmup: one that can do
+    /// structured output, whatever runtime the test host has.
+    fn supported_ov_version() -> Result<cascadia_ov_genai_shim::OvVersion, OvError> {
+        ov_version_at("2026.4.1.0-3408-ab01d1771e4")
+    }
+
+    impl RebuildClock for FakeClock {
+        fn now(&self) -> Instant {
+            *self.now.lock().unwrap()
+        }
+        fn jitter(&mut self, max: Duration) -> Duration {
+            self.jitter.min(max)
         }
     }
 
@@ -1709,7 +3414,10 @@ mod tests {
             }
         }
         fn cancel(&self) -> Result<(), OvError> {
-            self.st.lock().unwrap().cancelled.push(self.id);
+            let mut st = self.st.lock().unwrap();
+            st.cancelled.push(self.id);
+            let steps = st.steps;
+            st.steps_at_cancel.push(steps);
             Ok(())
         }
     }
@@ -1731,25 +3439,15 @@ mod tests {
     }
 
     fn mock_engine(st: &Arc<Mutex<MockState>>) -> OvGenaiCbEngine {
+        mock_engine_at(st, &FakeClock::new(Duration::ZERO))
+    }
+
+    fn mock_engine_at(st: &Arc<Mutex<MockState>>, clock: &FakeClock) -> OvGenaiCbEngine {
         OvGenaiCbEngine {
             active: Vec::new(),
-            pipe: CbPipeSlot::Ready(Box::new(MockPipe::new(st))),
-            rebuild: {
-                let st = st.clone();
-                Box::new(move || {
-                    let fails = {
-                        let mut g = st.lock().unwrap();
-                        g.rebuilds += 1;
-                        let fails = g.rebuild_fails_left > 0;
-                        g.rebuild_fails_left = g.rebuild_fails_left.saturating_sub(1);
-                        fails
-                    };
-                    if fails {
-                        return Err(OvError::Native("mock rebuild failure".into()));
-                    }
-                    Ok(Box::new(MockPipe::new(&st)) as Box<dyn CbPipe>)
-                })
-            },
+            pipe: Box::new(MockPipe::new(st)),
+            unusable: None,
+            device: "CPU".into(),
             prompt_pretemplated: false,
             prompt_token_limit: 0,
             batch_token_cap: 0,
@@ -1758,6 +3456,19 @@ mod tests {
             idle_steps: 0,
             step_failures: 0,
             rebuild_failures: 0,
+            suspect_failures: 0,
+            blamed_in_run: HashMap::new(),
+            canary_failed_in_run: false,
+            structured_unavailable: None,
+            ov_version: supported_ov_version,
+            quarantined: QuarantineSet::default(),
+            strikes: StrikeSet::default(),
+            compiled: QuarantineSet::default(),
+            schema_keys: RandomState::new(),
+            schema_budget: SchemaBudget::default(),
+            build_pipe: mock_rebuild(st),
+            rebuild: RebuildState::new(Box::new(clock.clone()), REBUILD_FLOOR),
+            cut: Vec::new(),
         }
     }
 
@@ -2351,6 +4062,63 @@ mod tests {
         assert_eq!(e.rebuild_failures, 0);
     }
 
+    /// The rebuild after a failed step is the schema-budget rebuild's routine
+    /// with the failed step's rules: the new pipeline holds no compiled
+    /// grammar (a new budget), what the engine learned about schemas stays,
+    /// no warmup runs, the budget rebuild's floor is untouched, and the
+    /// failed pipeline is not stepped again before it is dropped.
+    #[test]
+    fn cb_failed_step_rebuild_resets_the_budget_and_keeps_the_quarantine() {
+        let st = Arc::new(Mutex::new(MockState {
+            fail_next_steps: 1,
+            ..Default::default()
+        }));
+        let mut e = mock_engine(&st);
+        e.submit(schema_task("s", SCHEMA_A)).unwrap();
+        assert_eq!(e.schema_budget.seen.len(), 1);
+        let added = st.lock().unwrap().added.len();
+        let out = e.step().unwrap();
+        assert!(out[0].1.error.is_some(), "{out:?}");
+        {
+            let g = st.lock().unwrap();
+            assert_eq!(g.events, vec!["drop", "build"]);
+            assert_eq!(g.steps, 1, "the failed pipeline is not stepped again");
+            assert_eq!(g.added.len(), added, "no warmup on the new pipeline");
+        }
+        assert!(
+            e.schema_budget.seen.is_empty(),
+            "a new pipeline, a new budget"
+        );
+        assert!(
+            e.submit(schema_task("again", SCHEMA_A)).is_err(),
+            "the one suspect of the failed step stays refused"
+        );
+        assert_eq!(
+            e.rebuild.rebuilds, 0,
+            "the budget rebuild's count and floor"
+        );
+        assert!(e.rebuild.wait().is_some());
+    }
+
+    /// A failed rebuild after a failed step is retried at submit (see
+    /// [`MAX_REBUILD_FAILURES`]); one after a full schema budget is not
+    /// (see [`RebuildState::fail`]): each trigger keeps its own rule.
+    #[test]
+    fn cb_only_a_failed_step_rebuild_is_retried_at_submit() {
+        let st = Arc::new(Mutex::new(MockState {
+            fail_next_steps: 1,
+            rebuild_fails_left: 1,
+            ..Default::default()
+        }));
+        let mut e = mock_engine(&st);
+        e.submit(task("t1", 8)).unwrap();
+        let _ = e.step().unwrap();
+        assert!(e.unusable.is_some());
+        assert!(e.rebuild.failed.is_none());
+        e.submit(task("t2", 8)).expect("rebuilt at submit");
+        assert!(e.unusable.is_none());
+    }
+
     /// A step can fail because of what one request sent. As long as the
     /// pipeline rebuilds, any number of such failures in a row must not
     /// disable the worker: the next good request is served.
@@ -2516,6 +4284,1461 @@ mod tests {
     }
     use cascadia_engine::EngineError;
     use cascadia_types::{PeerEndpoint, PeerLayout, ShardSpec};
+
+    // ---- structured output (JSON schema) ------------------------------------
+
+    fn schema_task(id: &str, body: &str) -> GenerationTask {
+        task(id, 8).with_grammar(cascadia_types::GrammarSpec {
+            kind: cascadia_types::GrammarKind::JsonSchema,
+            body: body.to_string(),
+        })
+    }
+
+    const SCHEMA_A: &str = r#"{"type":"object","properties":{"a":{"type":"integer"}}}"#;
+
+    #[test]
+    fn stateful_generate_failure_is_a_client_error_only_when_it_names_the_grammar() {
+        for raw in [
+            "xgrammar: failed to compile the schema",
+            "Invalid JSON Schema: unsupported keyword",
+            "bad json_schema",
+            "Grammar construction failed",
+        ] {
+            let c = generate_failure_chunk(
+                &schema_task("s", SCHEMA_A),
+                OvError::Native(raw.into()),
+                false,
+            );
+            assert!(c.invalid_request, "{raw}");
+            assert_eq!(
+                c.error,
+                Some(format!("response_format json_schema: {raw}")),
+                "{raw}"
+            );
+        }
+        let raw = "Exception from src/plugins/intel_gpu/src/runtime/ocl/ocl_stream.cpp:1: \
+                   [GPU] CL_DEVICE_NOT_AVAILABLE: device lost";
+        let c = generate_failure_chunk(
+            &schema_task("s", SCHEMA_A),
+            OvError::Native(raw.into()),
+            false,
+        );
+        assert!(
+            !c.invalid_request,
+            "a device error with a schema stays a 503"
+        );
+        assert_eq!(c.error, Some(OvError::Native(raw.into()).to_string()));
+    }
+
+    #[test]
+    fn stateful_generate_failure_with_a_schema_is_a_client_error() {
+        let err = || {
+            OvError::Native(
+                "Exception from src/core.cpp:1:\n[10:00:00] src/grammar.cc:42: bad schema\n".into(),
+            )
+        };
+        let c = generate_failure_chunk(&schema_task("s", SCHEMA_A), err(), false);
+        assert!(c.invalid_request);
+        assert!(c.is_final);
+        assert_eq!(
+            c.error.as_deref(),
+            Some("response_format json_schema: bad schema")
+        );
+
+        // Not the client's schema, or not the schema's fault: unchanged.
+        for (t, resource) in [
+            (task("p", 8), false),
+            (schema_task("j", JSON_OBJECT_PROBE), false),
+            (schema_task("r", SCHEMA_A), true),
+        ] {
+            let c = generate_failure_chunk(&t, err(), resource);
+            assert!(!c.invalid_request, "{}", t.task_id);
+            assert_eq!(c.error, Some(err().to_string()), "{}", t.task_id);
+        }
+    }
+    const SCHEMA_B: &str = r#"{"type":"object","properties":{"b":{"type":"string"}}}"#;
+
+    #[test]
+    fn build_gen_config_sets_json_schema() {
+        let sp = SamplingParams::default();
+        let cfg = build_gen_config(0, 0, false, 8, 0.0, false, &sp, Some(SCHEMA_A.to_owned()));
+        assert_eq!(cfg.json_schema.as_deref(), Some(SCHEMA_A));
+        let cfg = build_gen_config(0, 0, false, 8, 0.0, false, &sp, None);
+        assert_eq!(cfg.json_schema, None);
+    }
+
+    #[test]
+    fn stateful_gen_config_keeps_speculative_knobs_with_a_schema() {
+        let cfg = stateful_gen_config(
+            3,
+            2,
+            false,
+            16,
+            0.0,
+            false,
+            &SamplingParams::default(),
+            Some(SCHEMA_A.to_owned()),
+        );
+        assert_eq!(cfg.json_schema.as_deref(), Some(SCHEMA_A));
+        assert_eq!(cfg.num_assistant_tokens, 5);
+        assert_eq!(cfg.max_ngram_size, 2);
+        assert_eq!(cfg.max_new_tokens, 16);
+    }
+
+    /// An integer with no bound goes to GenAI with the `i64` range, so a
+    /// small model can't repeat digits until max_tokens; a bound the client set is
+    /// kept, nested and `$ref`'d integers and `["integer","null"]` are bounded,
+    /// and key order stays the client's.
+    #[test]
+    fn a_schema_with_too_many_integers_goes_to_genai_as_written() {
+        // Each bounded integer is a range xgrammar compiles on its own: 1000
+        // of them took 1.37 s against 0.10 s unbounded (xgrammar 0.1.31,
+        // Qwen2.5 tokenizer, one thread). The cap keeps that extra compile
+        // small; past it the client's schema goes as written.
+        let many = |n: usize| {
+            let props: Vec<String> = (0..n)
+                .map(|i| format!(r#""p{i}":{{"type":"integer"}}"#))
+                .collect();
+            format!(
+                r#"{{"type":"object","properties":{{{}}}}}"#,
+                props.join(",")
+            )
+        };
+        let at_cap = many(GENAI_MAX_BOUNDED_INTEGERS);
+        assert_ne!(
+            genai_json_schema(&schema_task("s", &at_cap)).unwrap(),
+            at_cap,
+            "up to the cap, integers are bounded"
+        );
+        let over = many(GENAI_MAX_BOUNDED_INTEGERS + 1);
+        assert_eq!(genai_json_schema(&schema_task("s", &over)).unwrap(), over);
+    }
+
+    #[test]
+    fn the_schema_sent_to_genai_bounds_its_integers() {
+        let (max, min) = (
+            cascadia_grammar::ADDED_INTEGER_MAXIMUM,
+            cascadia_grammar::ADDED_INTEGER_MINIMUM,
+        );
+        let sent = genai_json_schema(&schema_task("s", SCHEMA_A)).unwrap();
+        assert_eq!(
+            sent,
+            r#"{"type":"object","properties":{"a":{"type":"integer","maximum":9223372036854775807,"minimum":-9223372036854775807}}}"#
+        );
+        let body = r##"{"type":"object","properties":{"z":{"$ref":"#/$defs/N"},"y":{"type":["integer","null"]},"x":{"type":"array","items":{"type":"integer","minimum":0}},"w":{"type":"number"}},"$defs":{"N":{"type":"integer","maximum":7}}}"##;
+        let sent: serde_json::Value =
+            serde_json::from_str(&genai_json_schema(&schema_task("s", body)).unwrap()).unwrap();
+        assert_eq!(
+            sent["$defs"]["N"],
+            serde_json::json!({"type":"integer","maximum":7,"minimum":min})
+        );
+        assert_eq!(sent["properties"]["y"]["maximum"], max);
+        assert_eq!(
+            sent["properties"]["x"]["items"],
+            serde_json::json!({"type":"integer","minimum":0,"maximum":max})
+        );
+        assert_eq!(
+            sent["properties"]["w"],
+            serde_json::json!({"type":"number"})
+        );
+        let keys: Vec<&str> = sent["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, ["z", "y", "x", "w"]);
+        // Not JSON: sent as it is, for GenAI to report.
+        assert_eq!(
+            genai_json_schema(&schema_task("s", "{nope")).as_deref(),
+            Some("{nope")
+        );
+        assert_eq!(genai_json_schema(&task("p", 8)), None);
+    }
+
+    /// The CB engine hands GenAI the bounded schema and checks that text,
+    /// while its budget of distinct schemas counts the client's text.
+    #[test]
+    fn the_cb_engine_sends_and_checks_the_bounded_schema() {
+        let st = Arc::new(Mutex::new(MockState::default()));
+        let mut e = mock_engine(&st);
+        e.submit(schema_task("s", SCHEMA_A)).unwrap();
+        let sent = st.lock().unwrap().last_schema.clone().unwrap();
+        assert!(sent.contains(r#""maximum":9223372036854775807"#), "{sent}");
+        assert!(e.schema_budget.seen.contains(SCHEMA_A));
+        let mut validated = None;
+        check_grammar(&schema_task("s", SCHEMA_A), None, |s| {
+            validated = Some(s.to_owned());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(validated.as_deref(), Some(sent.as_str()));
+    }
+
+    /// The xgrammar guard prices a bounded integer per digit of its bounds
+    /// and refuses a bound past `int64`: the `i64` range the bounding adds
+    /// passes it, for a signed and a non-negative integer.
+    #[test]
+    fn a_bounded_integer_passes_the_xgrammar_guard() {
+        for body in [
+            r#"{"type":"object","properties":{"id":{"type":"integer"}}}"#,
+            r#"{"type":"object","properties":{"id":{"type":"integer","minimum":0}}}"#,
+            r#"{"type":"object","properties":{"id":{"type":["integer","null"],"exclusiveMinimum":0}}}"#,
+        ] {
+            let mut validated = None;
+            check_grammar(&schema_task("s", body), None, |s| {
+                validated = Some(s.to_owned());
+                Ok(())
+            })
+            .unwrap_or_else(|e| panic!("{body}: {e}"));
+            let sent: serde_json::Value = serde_json::from_str(&validated.unwrap()).unwrap();
+            assert_eq!(
+                sent["properties"]["id"]["maximum"], 9223372036854775807i64,
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn check_grammar_paths() {
+        // No grammar: validate must not run.
+        let plain = task("p", 8);
+        assert!(check_grammar(&plain, Some("x"), |_| panic!("validate called")).is_ok());
+
+        let t = schema_task("s", SCHEMA_A);
+        let err = check_grammar(&t, Some("no xgrammar"), |_| Ok(())).unwrap_err();
+        match err {
+            EngineError::InvalidConfig(m) => assert_eq!(
+                m,
+                "structured output is not available for this model: no xgrammar"
+            ),
+            other => panic!("{other:?}"),
+        }
+
+        let err =
+            check_grammar(&t, None, |_| Err(OvError::Native("bad schema".into()))).unwrap_err();
+        match err {
+            EngineError::InvalidConfig(m) => {
+                assert_eq!(m, "response_format json_schema: bad schema")
+            }
+            other => panic!("{other:?}"),
+        }
+
+        let mut seen = None;
+        assert!(check_grammar(&t, None, |s| {
+            seen = Some(s.to_owned());
+            Ok(())
+        })
+        .is_ok());
+        assert_eq!(
+            seen.as_deref(),
+            genai_json_schema(&t).as_deref(),
+            "validates the schema GenAI is sent"
+        );
+    }
+
+    #[test]
+    fn cb_submit_rejects_an_invalid_schema_before_enrolling() {
+        let st = Arc::new(Mutex::new(MockState {
+            validate_err: Some("unsupported keyword".into()),
+            ..Default::default()
+        }));
+        let mut e = mock_engine(&st);
+        let err = e.submit(schema_task("t1", SCHEMA_A)).unwrap_err();
+        assert!(matches!(err, EngineError::InvalidConfig(_)), "{err:?}");
+        assert!(err.to_string().contains("unsupported keyword"), "{err}");
+        assert!(st.lock().unwrap().added.is_empty());
+        assert!(e.active.is_empty());
+        // A plain task never runs the validator.
+        e.submit(task("t2", 8)).unwrap();
+        assert_eq!(st.lock().unwrap().validate_calls, 1);
+    }
+
+    #[test]
+    fn a_new_schema_past_the_budget_is_refused_and_a_seen_one_still_runs() {
+        let st = Arc::new(Mutex::new(MockState::default()));
+        let mut e = mock_engine(&st);
+        let body = |i: usize| {
+            format!(r#"{{"type":"object","properties":{{"f{i}":{{"type":"integer"}}}}}}"#)
+        };
+        for i in 0..MAX_DISTINCT_SCHEMAS {
+            e.submit(schema_task(&format!("t{i}"), &body(i))).unwrap();
+        }
+        // One more distinct schema: refused, in the class a gateway moves to
+        // another node.
+        match e.submit(schema_task("over", &body(MAX_DISTINCT_SCHEMAS))) {
+            Err(EngineError::InvalidConfig(m)) => assert_eq!(m, BUDGET_FULL_400),
+            other => panic!("expected InvalidConfig, got {other:?}"),
+        }
+        // A schema it already let through is served from GenAI's cache.
+        e.submit(schema_task("again", &body(0))).unwrap();
+        // Plain requests are never counted or refused.
+        e.submit(GenerationTask::new("plain", "hi")).unwrap();
+    }
+
+    /// The 400 a new schema gets once the budget is full, before the
+    /// rebuild floor of a pipeline built at the mock clock's start has
+    /// passed (no jitter). The node maps it by its prefix, "structured
+    /// output is not available".
+    const BUDGET_FULL_400: &str = "structured output is not available for this model: \
+        this worker has reached its limit of 64 distinct response_format schemas per pipeline \
+        (GenAI keeps each compiled grammar for the pipeline's life); schemas it has already \
+        served keep working, and the worker rebuilds its pipeline to clear the limit at most \
+        once every 10 minutes; the next rebuild can start in 600 s, on the first new schema \
+        after that";
+
+    /// The 400 for a new schema that rebuilt the pipeline and found the
+    /// new budget already filled by the schemas still queued.
+    const BUDGET_FULL_REBUILT_400: &str = "structured output is not available for this model: \
+        this worker has reached its limit of 64 distinct response_format schemas per pipeline \
+        (GenAI keeps each compiled grammar for the pipeline's life); schemas it has already \
+        served keep working, and the worker has just rebuilt its pipeline to clear the limit, \
+        and the requests waiting their turn filled it again; retry the request once they \
+        finish";
+
+    /// The 400 for the new schema whose refusal starts a CB drain.
+    const BUDGET_FULL_DRAIN_400: &str = "structured output is not available for this model: \
+        this worker has reached its limit of 64 distinct response_format schemas per pipeline \
+        (GenAI keeps each compiled grammar for the pipeline's life); schemas it has already \
+        served keep working, and the worker rebuilds its pipeline to clear the limit once the \
+        requests in flight finish (within 15 s); retry the request after that";
+
+    /// A full budget refuses each new schema with the same 400, counts every
+    /// refusal, and warns once, however many it refuses.
+    #[test]
+    fn a_full_budget_refuses_with_the_limit_counts_and_warns_once() {
+        // The budget as the stateful engine's submit uses it (check, then record).
+        let mut budget = SchemaBudget::default();
+        for i in 0..MAX_DISTINCT_SCHEMAS {
+            let t = schema_task("t", &full_budget_body(i));
+            budget.check(&t).unwrap();
+            budget.record(&t);
+        }
+        assert_eq!((budget.refused, budget.full_warnings), (0, 0));
+        for n in 1..=5u64 {
+            let t = schema_task("over", &full_budget_body(1000 + n as usize));
+            assert_eq!(budget.check(&t), Err(BudgetFull));
+            assert_eq!(budget.refused, n);
+        }
+        assert_eq!(budget.full_warnings, 1);
+        // A schema already served is not a refusal.
+        budget
+            .check(&schema_task("again", &full_budget_body(0)))
+            .unwrap();
+        assert_eq!(budget.refused, 5);
+
+        // The CB engine.
+        let st = Arc::new(Mutex::new(MockState::default()));
+        let mut e = mock_engine(&st);
+        for i in 0..MAX_DISTINCT_SCHEMAS {
+            e.submit(schema_task(&format!("t{i}"), &full_budget_body(i)))
+                .unwrap();
+        }
+        for n in 1..=3u64 {
+            match e.submit(schema_task("over", &full_budget_body(1000 + n as usize))) {
+                Err(EngineError::InvalidConfig(m)) => assert_eq!(m, BUDGET_FULL_400),
+                other => panic!("expected InvalidConfig, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            (e.schema_budget.refused, e.schema_budget.full_warnings),
+            (3, 1)
+        );
+    }
+
+    fn full_budget_body(i: usize) -> String {
+        format!(r#"{{"type":"object","properties":{{"f{i}":{{"type":"integer"}}}}}}"#)
+    }
+
+    /// json_object is one fixed grammar per pipeline: a full budget never
+    /// refuses it, even as its first request, and it takes no slot. The API
+    /// sends this same text for `json_object` and for a `json_schema` whose
+    /// schema is missing, `null`, `true` or `{}` (pinned in cascadia-api's
+    /// `every_any_object_spelling_reaches_the_engine_as_the_fixed_text`).
+    #[test]
+    fn a_full_schema_budget_never_refuses_json_object() {
+        // The CB engine.
+        let st = Arc::new(Mutex::new(MockState::default()));
+        let mut e = mock_engine(&st);
+        for i in 0..MAX_DISTINCT_SCHEMAS {
+            e.submit(schema_task(&format!("t{i}"), &full_budget_body(i)))
+                .unwrap();
+        }
+        e.submit(schema_task("obj", JSON_OBJECT_PROBE)).unwrap();
+        assert_eq!(e.schema_budget.seen.len(), MAX_DISTINCT_SCHEMAS);
+        // The budget as the stateful engine's submit uses it (check, then record).
+        let mut budget = SchemaBudget::default();
+        for i in 0..MAX_DISTINCT_SCHEMAS {
+            let t = schema_task("t", &full_budget_body(i));
+            budget.check(&t).unwrap();
+            budget.record(&t);
+        }
+        assert!(budget
+            .check(&schema_task("over", &full_budget_body(999)))
+            .is_err());
+        let obj = schema_task("obj", JSON_OBJECT_PROBE);
+        budget.check(&obj).unwrap();
+        budget.record(&obj);
+        assert!(!budget.seen.contains(JSON_OBJECT_PROBE));
+    }
+
+    #[test]
+    fn check_grammar_refuses_a_schema_xgrammar_would_take_minutes_on() {
+        // 6000 optional properties: the schema that held a worker in
+        // xgrammar's compile for over 15 minutes.
+        let props: Vec<String> = (0..6000).map(|i| format!("\"p{i}\":{{}}")).collect();
+        let wide = format!(
+            r#"{{"type":"object","properties":{{{}}}}}"#,
+            props.join(",")
+        );
+        let t = schema_task("w", &wide);
+        let err = check_grammar(&t, None, |_| panic!("validate called")).unwrap_err();
+        match err {
+            EngineError::InvalidConfig(m) => assert!(
+                m.starts_with(
+                    "response_format json_schema: xgrammar would take too long to compile a \
+                     grammar for this schema"
+                ),
+                "{m}"
+            ),
+            other => panic!("{other:?}"),
+        }
+
+        // Through submit: refused before `validate`, nothing enrolled.
+        let st = Arc::new(Mutex::new(MockState::default()));
+        let mut e = mock_engine(&st);
+        let err = e.submit(schema_task("t1", &wide)).unwrap_err();
+        assert!(
+            err.to_string().contains("xgrammar would take too long"),
+            "{err}"
+        );
+        assert_eq!(st.lock().unwrap().validate_calls, 0);
+        assert!(st.lock().unwrap().added.is_empty());
+        // An ordinary schema still reaches `validate`.
+        e.submit(schema_task("t2", SCHEMA_A)).unwrap();
+        assert_eq!(st.lock().unwrap().validate_calls, 1);
+    }
+
+    #[test]
+    fn cb_submit_validates_after_queue_cap() {
+        let st = Arc::new(Mutex::new(MockState {
+            default_read: Some(idle_read()),
+            ..Default::default()
+        }));
+        let mut e = mock_engine(&st);
+        for i in 0..crate::dist_spec::MAX_PENDING_TASKS {
+            e.submit(task(&format!("f{i}"), 8)).unwrap();
+        }
+        let err = e.submit(schema_task("s", SCHEMA_A)).unwrap_err();
+        assert!(matches!(err, EngineError::QueueFull { .. }), "{err:?}");
+        assert_eq!(st.lock().unwrap().validate_calls, 0);
+    }
+
+    /// A new schema whose step fails beside plain requests: every request in
+    /// the step fails, the failure is blamed on the schema (refused at once)
+    /// and not counted as the device's, and the worker keeps admitting.
+    #[test]
+    fn cb_a_new_schema_failing_beside_plain_requests_is_blamed_not_counted() {
+        let st = Arc::new(Mutex::new(MockState {
+            step_fails: true,
+            ..Default::default()
+        }));
+        let mut e = mock_engine(&st);
+        // A few rounds in a row, so each one starts after a failed step.
+        for i in 0..4 {
+            let schema = numbered_schema(i);
+            e.submit(schema_task(&format!("s{i}"), &schema)).unwrap();
+            e.submit(task(&format!("p{i}"), 8)).unwrap();
+            let out = e.step().unwrap();
+            assert_eq!(out.len(), 2, "every in-flight request still fails");
+            assert_eq!(e.step_failures, 0, "a new schema in the step: not counted");
+            let err = e.submit(schema_task("again", &schema)).unwrap_err();
+            assert!(matches!(err, EngineError::InvalidConfig(_)), "{err:?}");
+            assert!(err.to_string().contains("failed to compile"), "{err}");
+        }
+        e.submit(task("plain", 8)).unwrap();
+        e.submit(schema_task("other", SCHEMA_B)).unwrap();
+    }
+
+    #[test]
+    fn cb_step_failure_after_the_grammar_task_produced_still_counts() {
+        let st = Arc::new(Mutex::new(MockState::default()));
+        st.lock()
+            .unwrap()
+            .reads
+            .push(VecDeque::from(vec![Ok(read_of(
+                CbStatus::Running,
+                1,
+                "{",
+                CbFinish::Unknown,
+            ))]));
+        let mut e = mock_engine(&st);
+        e.submit(schema_task("t1", SCHEMA_A)).unwrap();
+        let out = e.step().unwrap();
+        assert!(out[0].1.error.is_none());
+        st.lock().unwrap().step_fails = true;
+        let _ = e.step().unwrap();
+        assert_eq!(e.step_failures, 1);
+        st.lock().unwrap().step_fails = false;
+        e.submit(schema_task("t2", SCHEMA_A)).unwrap();
+    }
+
+    /// A distinct schema per `i`.
+    fn numbered_schema(i: u32) -> String {
+        format!(r#"{{"type":"object","properties":{{"p{i}":{{"type":"string"}}}}}}"#)
+    }
+
+    /// Failed steps in a row, each with a new schema: each failure is blamed
+    /// on its schema (one alone in its failed step is refused from then on)
+    /// and counted as suspect, not as the device's, and the worker keeps
+    /// admitting plain and new-schema requests.
+    #[test]
+    fn cb_failures_with_new_schemas_quarantine_each_schema_and_keep_admitting() {
+        let st = Arc::new(Mutex::new(MockState {
+            step_fails: true,
+            ..Default::default()
+        }));
+        let mut e = mock_engine(&st);
+        e.submit(schema_task("t1", SCHEMA_A)).unwrap();
+        let _ = e.step().unwrap();
+        e.submit(schema_task("t2", SCHEMA_B)).unwrap();
+        let _ = e.step().unwrap();
+        assert_eq!(e.step_failures, 0);
+        // B was the only schema in its failed step: refused from then on.
+        let err = e.submit(schema_task("t3", SCHEMA_B)).unwrap_err();
+        assert!(err.to_string().contains("failed to compile"), "{err}");
+        for (i, id) in ["t4", "t5"].into_iter().enumerate() {
+            e.submit(schema_task(id, &numbered_schema(i as u32)))
+                .unwrap();
+            let _ = e.step().unwrap();
+        }
+        assert_eq!(e.step_failures, 0);
+        assert_eq!(e.suspect_failures, 4);
+        e.submit(task("plain", 8)).unwrap();
+        e.submit(schema_task("t6", SCHEMA_C)).unwrap();
+    }
+
+    fn finished_read() -> CbRead {
+        read_of(CbStatus::Finished, 1, "", CbFinish::Stop)
+    }
+
+    /// Drive `n` failed steps, each with one new plain request.
+    fn fail_plain_steps(e: &mut OvGenaiCbEngine, n: u32, tag: &str) {
+        for i in 0..n {
+            e.submit(task(&format!("{tag}{i}"), 8)).unwrap();
+            let _ = e.step().unwrap();
+        }
+    }
+
+    /// Ten failed steps, each with a new schema, on a device whose canary
+    /// succeeds: every schema is blamed, one canary runs at the eighth
+    /// suspect failure and restarts the count, none is counted as the
+    /// device's, and a plain request is still admitted.
+    #[test]
+    fn cb_new_schema_failures_on_a_healthy_device_blame_each_schema_and_run_one_canary() {
+        let st = Arc::new(Mutex::new(MockState {
+            step_fails: true,
+            fail_only_with_grammar: true,
+            default_read: Some(finished_read()),
+            ..Default::default()
+        }));
+        let mut e = mock_engine(&st);
+        for i in 0..10 {
+            let schema = numbered_schema(i);
+            e.submit(schema_task(&format!("s{i}"), &schema)).unwrap();
+            let _ = e.step().unwrap();
+            assert_eq!(e.step_failures, 0, "failure {}", i + 1);
+            assert!(
+                e.submit(schema_task("again", &schema)).is_err(),
+                "schema {i} is blamed"
+            );
+        }
+        // Ten client requests and one canary at the eighth failure.
+        assert_eq!(st.lock().unwrap().added.len(), 11);
+        assert_eq!(e.suspect_failures, 2);
+        e.submit(task("plain", 8)).unwrap();
+    }
+
+    /// Eight failed steps with new schemas, then a failed canary: the eighth
+    /// counts as the device's step failure (a log counter, nothing latches)
+    /// and blames no schema: that step's schema is still admitted.
+    #[test]
+    fn cb_a_failed_canary_counts_the_step_and_blames_no_schema() {
+        let st = Arc::new(Mutex::new(MockState {
+            step_fails: true,
+            default_read: Some(finished_read()),
+            ..Default::default()
+        }));
+        let mut e = mock_engine(&st);
+        for i in 0..MAX_SUSPECT_FAILURES {
+            e.submit(schema_task(&format!("s{i}"), &numbered_schema(i)))
+                .unwrap();
+            let _ = e.step().unwrap();
+        }
+        assert_eq!(e.step_failures, 1, "the canary failed: the eighth counts");
+        // The counted failure blamed no schema.
+        let last = numbered_schema(MAX_SUSPECT_FAILURES - 1);
+        st.lock().unwrap().step_fails = false;
+        e.submit(schema_task("last", &last)).unwrap();
+    }
+
+    /// Failed plain steps never latch the worker and never run a canary:
+    /// each one rebuilds the pipeline, and the next request is admitted.
+    #[test]
+    fn cb_failed_plain_steps_never_latch_or_run_a_canary() {
+        let st = Arc::new(Mutex::new(MockState {
+            step_fails: true,
+            default_read: Some(finished_read()),
+            ..Default::default()
+        }));
+        let mut e = mock_engine(&st);
+        fail_plain_steps(&mut e, MAX_REBUILD_FAILURES + 2, "t");
+        assert_eq!(e.step_failures, MAX_REBUILD_FAILURES + 2);
+        let before = st.lock().unwrap().added.len();
+        st.lock().unwrap().step_fails = false;
+        e.submit(task("next", 8)).expect("admitted");
+        assert_eq!(
+            st.lock().unwrap().added.len(),
+            before + 1,
+            "only the client request was enrolled"
+        );
+        let out = e.step().unwrap();
+        assert!(out[0].1.error.is_none(), "{out:?}");
+        assert_eq!(e.step_failures, 0);
+        assert_eq!(e.suspect_failures, 0);
+    }
+
+    #[test]
+    fn cb_schemas_blamed_while_the_device_was_failing_are_released() {
+        // A failed canary, then a successful one, ends the run.
+        let st = Arc::new(Mutex::new(MockState {
+            step_fails: true,
+            default_read: Some(finished_read()),
+            ..Default::default()
+        }));
+        let mut e = mock_engine(&st);
+        for i in 0..MAX_SUSPECT_FAILURES {
+            e.submit(schema_task(&format!("s{i}"), &numbered_schema(i)))
+                .unwrap();
+            let _ = e.step().unwrap();
+        }
+        assert!(e.submit(schema_task("x", &numbered_schema(0))).is_err());
+        st.lock().unwrap().fail_only_with_grammar = true;
+        e.submit(schema_task("n", SCHEMA_A)).unwrap();
+        let _ = e.step().unwrap();
+        assert_eq!(e.step_failures, 0, "the canary succeeded");
+        e.submit(schema_task("x", &numbered_schema(0)))
+            .expect("released");
+        e.cancel(&"x".to_string());
+        let err = e.submit(schema_task("a", SCHEMA_A)).unwrap_err();
+        assert!(err.to_string().contains("failed to compile"), "{err}");
+    }
+
+    #[test]
+    fn cb_ordinary_success_after_a_failed_canary_releases_the_blame() {
+        let st = Arc::new(Mutex::new(MockState {
+            step_fails: true,
+            default_read: Some(finished_read()),
+            ..Default::default()
+        }));
+        let mut e = mock_engine(&st);
+        for i in 0..MAX_SUSPECT_FAILURES {
+            e.submit(schema_task(&format!("s{i}"), &numbered_schema(i)))
+                .unwrap();
+            let _ = e.step().unwrap();
+        }
+        assert!(e.canary_failed_in_run);
+        assert!(e.submit(schema_task("x", &numbered_schema(0))).is_err());
+        st.lock().unwrap().step_fails = false;
+        st.lock().unwrap().default_read = Some(idle_read());
+        e.submit(task("p", 8)).unwrap();
+        let _ = e.step().unwrap();
+        e.submit(schema_task("x", &numbered_schema(0)))
+            .expect("released: the device failed during that run");
+        assert!(e.blamed_in_run.is_empty());
+        assert!(!e.canary_failed_in_run);
+    }
+
+    #[test]
+    fn cb_release_keeps_strikes_from_earlier_runs() {
+        let st = Arc::new(Mutex::new(MockState {
+            step_fails: true,
+            default_read: Some(finished_read()),
+            ..Default::default()
+        }));
+        let mut e = mock_engine(&st);
+        let a = e.schema_hash(SCHEMA_A);
+        // Earlier run, ended by an ordinary success: A keeps one strike.
+        e.submit(schema_task("a1", SCHEMA_A)).unwrap();
+        e.submit(schema_task("b1", SCHEMA_B)).unwrap();
+        let _ = e.step().unwrap();
+        st.lock().unwrap().step_fails = false;
+        e.submit(task("p", 8)).unwrap();
+        let _ = e.step().unwrap();
+        e.cancel(&"p".to_string());
+        assert_eq!(e.strikes.strikes.get(&a).map(|s| s.0), Some(1));
+
+        // A run on a failing device: A is struck again (and refused), then a
+        // failed and a successful canary release what this run added.
+        st.lock().unwrap().step_fails = true;
+        e.submit(schema_task("a2", SCHEMA_A)).unwrap();
+        e.submit(schema_task("c2", SCHEMA_C)).unwrap();
+        let _ = e.step().unwrap();
+        assert!(e.submit(schema_task("a3", SCHEMA_A)).is_err());
+        for i in 1..MAX_SUSPECT_FAILURES {
+            e.submit(schema_task(&format!("s{i}"), &numbered_schema(i)))
+                .unwrap();
+            let _ = e.step().unwrap();
+        }
+        assert!(e.canary_failed_in_run);
+        st.lock().unwrap().fail_only_with_grammar = true;
+        e.submit(schema_task("n", &numbered_schema(100))).unwrap();
+        let _ = e.step().unwrap();
+        assert!(!e.canary_failed_in_run);
+        assert_eq!(
+            e.strikes.strikes.get(&a).map(|s| s.0),
+            Some(1),
+            "the earlier run's strike stays"
+        );
+        assert_eq!(e.strikes.strikes.get(&e.schema_hash(SCHEMA_C)), None);
+        e.submit(schema_task("a4", SCHEMA_A)).expect("released");
+    }
+
+    #[test]
+    fn cb_schemas_blamed_before_an_ordinary_success_stay_refused() {
+        let st = Arc::new(Mutex::new(MockState {
+            step_fails: true,
+            default_read: Some(idle_read()),
+            ..Default::default()
+        }));
+        let mut e = mock_engine(&st);
+        e.submit(schema_task("s", SCHEMA_A)).unwrap();
+        let _ = e.step().unwrap();
+        st.lock().unwrap().step_fails = false;
+        e.submit(task("p", 8)).unwrap();
+        let _ = e.step().unwrap();
+        assert!(e.submit(schema_task("s2", SCHEMA_A)).is_err());
+    }
+
+    #[test]
+    fn cb_suspect_failures_count_once_the_backstop_is_reached() {
+        let st = Arc::new(Mutex::new(MockState {
+            step_fails: true,
+            ..Default::default()
+        }));
+        let mut e = mock_engine(&st);
+        for i in 0..MAX_SUSPECT_FAILURES {
+            e.submit(schema_task(&format!("t{i}"), &numbered_schema(i)))
+                .unwrap();
+            let _ = e.step().unwrap();
+            let want = u32::from(i + 1 >= MAX_SUSPECT_FAILURES);
+            assert_eq!(e.step_failures, want, "failure {}", i + 1);
+        }
+        assert_eq!(e.suspect_failures, MAX_SUSPECT_FAILURES);
+
+        // A successful step resets both counters.
+        st.lock().unwrap().step_fails = false;
+        st.lock().unwrap().default_read = Some(idle_read());
+        e.submit(task("plain", 8)).unwrap();
+        let _ = e.step().unwrap();
+        assert_eq!(e.step_failures, 0);
+        assert_eq!(e.suspect_failures, 0);
+    }
+
+    #[test]
+    fn cb_step_failure_with_json_object_counts() {
+        let st = Arc::new(Mutex::new(MockState {
+            step_fails: true,
+            ..Default::default()
+        }));
+        let mut e = mock_engine(&st);
+        e.submit(schema_task("t1", JSON_OBJECT_PROBE)).unwrap();
+        let _ = e.step().unwrap();
+        assert_eq!(e.step_failures, 1);
+        st.lock().unwrap().step_fails = false;
+        e.submit(schema_task("t2", JSON_OBJECT_PROBE)).unwrap();
+    }
+
+    #[test]
+    fn cb_step_failure_without_grammar_counts_but_never_latches() {
+        let st = Arc::new(Mutex::new(MockState {
+            step_fails: true,
+            ..Default::default()
+        }));
+        let mut e = mock_engine(&st);
+        for i in 0..MAX_REBUILD_FAILURES + 1 {
+            e.submit(task(&format!("t{i}"), 8)).unwrap();
+            let _ = e.step().unwrap();
+            assert_eq!(e.step_failures, i + 1);
+        }
+        e.submit(task("late", 8))
+            .expect("a failed step never disables the worker");
+    }
+
+    #[test]
+    fn quarantine_set_is_bounded_and_expires() {
+        let now = Instant::now();
+        let mut q = QuarantineSet::default();
+        for h in 0..300u64 {
+            q.insert(h, now);
+        }
+        assert_eq!(q.len(), 256);
+        for h in 0..44u64 {
+            assert!(!q.contains(h, now), "{h} should have been dropped");
+        }
+        for h in 44..300u64 {
+            assert!(q.contains(h, now), "{h} should be kept");
+        }
+
+        let mut q = QuarantineSet::default();
+        q.insert(7, now);
+        q.insert(7, now);
+        assert_eq!(q.len(), 1);
+        assert!(q.contains(7, now + std::time::Duration::from_secs(9 * 60)));
+        assert!(!q.contains(7, now + std::time::Duration::from_secs(11 * 60)));
+        assert_eq!(q.len(), 0, "expired entries are pruned");
+    }
+
+    #[test]
+    fn probe_verdict_cases() {
+        assert_eq!(probe_verdict(Ok(" {\"k\": \"zq\"}\n".into())), None);
+        assert_eq!(probe_verdict(Ok("   \n".into())), None, "inconclusive");
+        assert_eq!(probe_verdict(Ok(String::new())), None, "inconclusive");
+        // The budget ran out part-way through the one allowed answer.
+        for text in [
+            "{",
+            "\n{ \"k\"",
+            "{\"k\" :\n \"z",
+            "{\"k\":\"zq\"",
+            "{\"k\":\"zq\" ",
+        ] {
+            assert_eq!(
+                probe_verdict(Ok(text.into())),
+                None,
+                "{text:?} is inconclusive"
+            );
+        }
+        for text in [
+            "hello",
+            "{\"a\":1}",
+            "{\"k\":\"zz\"}",
+            "{\"k\":\"z q",
+            "{\"k\":\"zq\"}}",
+            "[",
+        ] {
+            let r = probe_verdict(Ok(text.into())).expect("must fail");
+            assert_eq!(r, format!("the output constraint was not applied: {text}"));
+        }
+        let long = "x".repeat(100);
+        let r = probe_verdict(Ok(long)).expect("must fail");
+        assert_eq!(
+            r,
+            format!("the output constraint was not applied: {}", "x".repeat(40))
+        );
+        let r = probe_verdict(Err(OvError::Native(
+            "Exception from src/core.cpp:1:\n[10:00:00] src/grammar.cc:42: no grammar backend\n"
+                .into(),
+        )))
+        .expect("must fail");
+        assert_eq!(r, "no grammar backend");
+    }
+
+    #[test]
+    fn probe_is_retried_once_after_an_error() {
+        let mut calls = 0;
+        let r = probe_with_retry(|| {
+            calls += 1;
+            if calls == 1 {
+                Err(OvError::Native("transient".into()))
+            } else {
+                Ok("{}".into())
+            }
+        });
+        assert_eq!(r.unwrap(), "{}");
+        assert_eq!(calls, 2);
+
+        let mut calls = 0;
+        let r = probe_with_retry(|| {
+            calls += 1;
+            Err(OvError::Native(format!("fail {calls}")))
+        });
+        assert_eq!(ov_message(r.unwrap_err()), "fail 2");
+        assert_eq!(calls, 2);
+
+        let mut calls = 0;
+        let _ = probe_with_retry(|| {
+            calls += 1;
+            Ok(String::new())
+        });
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn structured_gate_skips_the_probe_on_npu_and_with_a_draft_model() {
+        const NPU: &str = "not reliable on NPU with this OpenVINO GenAI version (the output \
+                           constraint is not fully applied); use GPU or CPU for response_format";
+        const DRAFT: &str = "not supported with a draft model (speculative decoding); \
+                             run without --draft-model for response_format";
+        let gate = |b: &OvGenaiBuilder| {
+            structured_gate(&b.device, b.draft_model_path.is_some(), Err(OvError::Stub))
+        };
+        let builder = |device: &str| OvGenaiBuilder::new("m", device);
+        for device in ["NPU", "npu", "NPU.0", "HETERO:GPU,NPU", "AUTO:NPU.1,CPU"] {
+            assert_eq!(gate(&builder(device)).as_deref(), Some(NPU), "{device}");
+        }
+        for device in ["GPU", "GPU.1", "CPU", "HETERO:GPU,CPU", "AUTO"] {
+            assert_eq!(gate(&builder(device)), None, "{device}: the probe runs");
+        }
+        assert_eq!(
+            gate(&builder("GPU").with_draft("d", "GPU", 3)).as_deref(),
+            Some(DRAFT)
+        );
+        assert_eq!(
+            gate(&builder("CPU").with_prompt_lookup(3)),
+            None,
+            "prompt lookup keeps the probe"
+        );
+        let old = cascadia_ov_genai_shim::OvVersion {
+            built_genai: "2026.4.1".into(),
+            built_core: "2026.4.1".into(),
+            runtime_genai: "2026.2.0".into(),
+            runtime_core: "2026.2.0".into(),
+        };
+        assert_eq!(
+            structured_gate("GPU", false, Ok(old)).as_deref(),
+            Some("needs OpenVINO GenAI 2026.4 or newer; this runtime is 2026.2.0")
+        );
+    }
+
+    #[test]
+    fn runtime_version_gate() {
+        assert_eq!(
+            runtime_older_than_2026_4("2026.2.0.0-21903-abc"),
+            Some(true)
+        );
+        assert_eq!(runtime_older_than_2026_4("2025.9.1"), Some(true));
+        assert_eq!(
+            runtime_older_than_2026_4("2026.4.1.0-3408-ab01d1771e4"),
+            Some(false)
+        );
+        assert_eq!(runtime_older_than_2026_4("2026.4"), Some(false));
+        assert_eq!(runtime_older_than_2026_4("2027.0.0"), Some(false));
+        for garbage in ["", "garbage", "2026", "x.4.1", "2026.y"] {
+            assert_eq!(runtime_older_than_2026_4(garbage), None, "{garbage}");
+        }
+
+        let v = |runtime: &str| cascadia_ov_genai_shim::OvVersion {
+            built_genai: "2026.4.1".into(),
+            built_core: "2026.4.1".into(),
+            runtime_genai: runtime.into(),
+            runtime_core: runtime.into(),
+        };
+        assert_eq!(
+            version_gate(Ok(v("2026.2.0.0-21903-abc"))).as_deref(),
+            Some("needs OpenVINO GenAI 2026.4 or newer; this runtime is 2026.2.0.0-21903-abc")
+        );
+        assert_eq!(version_gate(Ok(v("2026.4.1.0-3408-ab01d1771e4"))), None);
+        assert_eq!(version_gate(Ok(v("unknown"))), None);
+        assert_eq!(version_gate(Err(OvError::Stub)), None);
+    }
+
+    #[test]
+    fn check_grammar_cleans_the_backend_message() {
+        let t = schema_task("s", SCHEMA_A);
+        let err = check_grammar(&t, None, |_| {
+            Err(OvError::Native(
+                "Exception from src/x.cpp:3:\n[12:00:01] src/json_schema.cc:77: bad schema\n"
+                    .into(),
+            ))
+        })
+        .unwrap_err();
+        match err {
+            EngineError::InvalidConfig(m) => {
+                assert_eq!(m, "response_format json_schema: bad schema")
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn cb_step_failure_with_two_new_schemas_quarantines_neither() {
+        let st = Arc::new(Mutex::new(MockState {
+            step_fails: true,
+            ..Default::default()
+        }));
+        let mut e = mock_engine(&st);
+        e.submit(schema_task("t1", SCHEMA_A)).unwrap();
+        e.submit(schema_task("t2", SCHEMA_B)).unwrap();
+        let out = e.step().unwrap();
+        assert_eq!(out.len(), 2);
+        assert_eq!(e.step_failures, 0, "only new schemas in the step");
+        assert_eq!(e.quarantined.len(), 0);
+        st.lock().unwrap().step_fails = false;
+        e.submit(schema_task("t3", SCHEMA_A)).unwrap();
+        e.submit(schema_task("t4", SCHEMA_B)).unwrap();
+    }
+
+    const SCHEMA_C: &str = r#"{"type":"object","properties":{"c":{"type":"boolean"}}}"#;
+
+    #[test]
+    fn cb_step_failure_with_one_schema_twice_quarantines_it() {
+        let st = Arc::new(Mutex::new(MockState {
+            step_fails: true,
+            ..Default::default()
+        }));
+        let mut e = mock_engine(&st);
+        e.submit(schema_task("t1", SCHEMA_A)).unwrap();
+        e.submit(schema_task("t2", SCHEMA_A)).unwrap();
+        let _ = e.step().unwrap();
+        assert_eq!(e.step_failures, 0);
+        st.lock().unwrap().step_fails = false;
+        assert!(e.submit(schema_task("t3", SCHEMA_A)).is_err());
+    }
+
+    #[test]
+    fn cb_schema_failing_in_two_shared_steps_is_quarantined() {
+        let st = Arc::new(Mutex::new(MockState {
+            step_fails: true,
+            default_read: Some(idle_read()),
+            ..Default::default()
+        }));
+        let mut e = mock_engine(&st);
+        e.submit(schema_task("t1", SCHEMA_A)).unwrap();
+        e.submit(schema_task("t2", SCHEMA_B)).unwrap();
+        let _ = e.step().unwrap();
+        assert_eq!(e.quarantined.len(), 0);
+
+        // A successful step re-arms the excuse.
+        st.lock().unwrap().step_fails = false;
+        e.submit(task("plain", 8)).unwrap();
+        let _ = e.step().unwrap();
+        assert_eq!(e.suspect_failures, 0);
+        e.cancel(&"plain".to_string());
+
+        st.lock().unwrap().step_fails = true;
+        e.submit(schema_task("t3", SCHEMA_A)).unwrap();
+        e.submit(schema_task("t4", SCHEMA_C)).unwrap();
+        let _ = e.step().unwrap();
+        assert_eq!(e.step_failures, 0);
+        st.lock().unwrap().step_fails = false;
+        let err = e.submit(schema_task("t5", SCHEMA_A)).unwrap_err();
+        assert!(err.to_string().contains("failed to compile"), "{err}");
+        e.submit(schema_task("t6", SCHEMA_C)).unwrap();
+        e.submit(schema_task("t7", SCHEMA_B)).unwrap();
+    }
+
+    #[test]
+    fn cb_schema_that_produced_output_loses_its_strikes() {
+        let st = Arc::new(Mutex::new(MockState {
+            step_fails: true,
+            default_read: Some(idle_read()),
+            ..Default::default()
+        }));
+        let mut e = mock_engine(&st);
+        e.submit(schema_task("t1", SCHEMA_A)).unwrap();
+        e.submit(schema_task("t2", SCHEMA_B)).unwrap();
+        let _ = e.step().unwrap();
+
+        // A request under schema A produces a token: A compiled fine.
+        {
+            let mut s = st.lock().unwrap();
+            s.step_fails = false;
+            assert_eq!(s.reads.len(), 2, "t3 is the third request");
+            s.reads.push(VecDeque::from(vec![Ok(read_of(
+                CbStatus::Running,
+                1,
+                "{",
+                CbFinish::Unknown,
+            ))]));
+        }
+        e.submit(schema_task("t3", SCHEMA_A)).unwrap();
+        let out = e.step().unwrap();
+        assert!(out.iter().all(|(_, c)| c.error.is_none()), "{out:?}");
+
+        st.lock().unwrap().step_fails = true;
+        e.submit(schema_task("t4", SCHEMA_A)).unwrap();
+        e.submit(schema_task("t5", SCHEMA_C)).unwrap();
+        let _ = e.step().unwrap();
+        st.lock().unwrap().step_fails = false;
+        // A compiled, so C was the one suspect in that step.
+        e.submit(schema_task("t6", SCHEMA_A)).unwrap();
+        assert!(e.submit(schema_task("t7", SCHEMA_C)).is_err());
+    }
+
+    /// One scripted read that produces a token, for request `n` (enrollment
+    /// order).
+    fn script_output(st: &Arc<Mutex<MockState>>, n: usize, status: CbStatus) {
+        let mut s = st.lock().unwrap();
+        while s.reads.len() <= n {
+            s.reads.push(VecDeque::new());
+        }
+        s.reads[n].push_back(Ok(read_of(status, 1, "{", CbFinish::Unknown)));
+    }
+
+    #[test]
+    fn cb_schema_streaming_for_one_client_is_not_blamed_for_a_failed_step() {
+        let st = Arc::new(Mutex::new(MockState {
+            default_read: Some(idle_read()),
+            ..Default::default()
+        }));
+        let mut e = mock_engine(&st);
+        script_output(&st, 0, CbStatus::Running);
+        e.submit(schema_task("a", SCHEMA_A)).unwrap();
+        let out = e.step().unwrap();
+        assert!(out.iter().all(|(_, c)| c.error.is_none()), "{out:?}");
+        assert!(e.active[0].produced);
+
+        // Client B, same schema, joins; an unrelated failure hits the step.
+        e.submit(schema_task("b", SCHEMA_A)).unwrap();
+        st.lock().unwrap().step_fails = true;
+        let out = e.step().unwrap();
+        assert_eq!(out.len(), 2);
+        assert_eq!(e.quarantined.len(), 0, "the schema compiled already");
+        assert_eq!(e.strikes.len(), 0, "the schema compiled already");
+        assert_eq!(e.suspect_failures, 0);
+        assert_eq!(e.step_failures, 1, "no suspect: counts as any failure");
+        st.lock().unwrap().step_fails = false;
+        e.submit(schema_task("c", SCHEMA_A)).unwrap();
+    }
+
+    #[test]
+    fn cb_schema_that_produced_earlier_is_not_blamed_later() {
+        let st = Arc::new(Mutex::new(MockState {
+            default_read: Some(idle_read()),
+            ..Default::default()
+        }));
+        let mut e = mock_engine(&st);
+        script_output(&st, 0, CbStatus::Finished);
+        e.submit(schema_task("a", SCHEMA_A)).unwrap();
+        let _ = e.step().unwrap();
+        assert!(e.active.is_empty(), "the first request finished");
+
+        // Later, A and C are new together in a failed step: only C is a
+        // suspect, so C alone is refused.
+        st.lock().unwrap().step_fails = true;
+        e.submit(schema_task("a2", SCHEMA_A)).unwrap();
+        e.submit(schema_task("c", SCHEMA_C)).unwrap();
+        let _ = e.step().unwrap();
+        assert_eq!(e.step_failures, 0);
+        assert_eq!(e.strikes.len(), 0);
+        st.lock().unwrap().step_fails = false;
+        e.submit(schema_task("a3", SCHEMA_A)).unwrap();
+        let err = e.submit(schema_task("c2", SCHEMA_C)).unwrap_err();
+        assert!(err.to_string().contains("failed to compile"), "{err}");
+    }
+
+    #[test]
+    fn cb_schema_that_produced_leaves_quarantine() {
+        let st = Arc::new(Mutex::new(MockState {
+            default_read: Some(idle_read()),
+            ..Default::default()
+        }));
+        let mut e = mock_engine(&st);
+        // A request admitted before its schema was quarantined produces.
+        e.submit(schema_task("a", SCHEMA_A)).unwrap();
+        let h = e.schema_hash(SCHEMA_A);
+        e.quarantined.insert(h, Instant::now());
+        script_output(&st, 0, CbStatus::Running);
+        let _ = e.step().unwrap();
+        assert_eq!(e.quarantined.len(), 0);
+        e.submit(schema_task("b", SCHEMA_A)).unwrap();
+    }
+
+    #[test]
+    fn cb_step_failure_message_is_cleaned_for_clients() {
+        let err = OvError::Native(
+            "Exception from src/core.cpp:12:\n[09:00:01] /build/xgrammar-src/cpp/grammar.cc:88: \
+             bad grammar near {\"secret\":1}\n"
+                .into(),
+        );
+        assert_eq!(
+            step_failure_message(&err),
+            "cb step failed: bad grammar near {\"secret\":1}"
+        );
+        assert_eq!(
+            step_failure_message(&OvError::Native("mock step failure".into())),
+            "cb step failed: mock step failure"
+        );
+
+        let st = Arc::new(Mutex::new(MockState {
+            step_fails: true,
+            ..Default::default()
+        }));
+        let mut e = mock_engine(&st);
+        e.submit(task("plain", 8)).unwrap();
+        let out = e.step().unwrap();
+        assert_eq!(out[0].1.error.as_deref(), Some(CB_BATCH_FAILED));
+    }
+
+    /// Backend text naming a build path and a schema fragment.
+    const RAW_STEP_ERR: &str = "Exception from src/core.cpp:12:\n[09:00:01] \
+        /build/xgrammar-src/cpp/grammar.cc:88: bad grammar near {\"secret\":1}\n";
+
+    /// Each task's error text in `out`, by task id.
+    fn errors_by_task(out: &[(TaskId, Chunk)]) -> HashMap<String, String> {
+        out.iter()
+            .map(|(id, c)| (id.to_string(), c.error.clone().expect("an error chunk")))
+            .collect()
+    }
+
+    #[test]
+    fn cb_only_the_blamed_schema_sees_the_backend_reason() {
+        let st = Arc::new(Mutex::new(MockState {
+            default_read: Some(idle_read()),
+            ..Default::default()
+        }));
+        let mut e = mock_engine(&st);
+        // Schema B has compiled: its task is streaming.
+        script_output(&st, 0, CbStatus::Running);
+        e.submit(schema_task("other", SCHEMA_B)).unwrap();
+        let _ = e.step().unwrap();
+        e.submit(schema_task("suspect", SCHEMA_A)).unwrap();
+        e.submit(task("plain", 8)).unwrap();
+        e.submit(schema_task("json", JSON_OBJECT_PROBE)).unwrap();
+        {
+            let mut s = st.lock().unwrap();
+            s.step_fails = true;
+            s.step_err = Some(RAW_STEP_ERR.into());
+        }
+        let errors = errors_by_task(&e.step().unwrap());
+        assert_eq!(
+            errors["suspect"],
+            "cb step failed: bad grammar near {\"secret\":1}"
+        );
+        for id in ["other", "plain", "json"] {
+            assert_eq!(errors[id], CB_BATCH_FAILED, "{id}");
+        }
+        assert_eq!(e.quarantined.len(), 1, "the suspect's schema was blamed");
+    }
+
+    #[test]
+    fn cb_the_blamed_schema_sees_the_reason_only_for_a_grammar_error() {
+        // A device error in the step that compiled the suspect's schema is
+        // not about that schema: its client gets the suspect text, not the
+        // backend's reason.
+        let st = Arc::new(Mutex::new(MockState {
+            step_fails: true,
+            step_err: Some(
+                "Exception from src/plugin.cpp:7:\n/build/gpu/queue.cpp:3: device lost\n".into(),
+            ),
+            ..Default::default()
+        }));
+        let mut e = mock_engine(&st);
+        e.submit(schema_task("suspect", SCHEMA_A)).unwrap();
+        e.submit(task("plain", 8)).unwrap();
+        let errors = errors_by_task(&e.step().unwrap());
+        assert_eq!(errors["suspect"], CB_BATCH_SCHEMA_SUSPECT);
+        assert_eq!(errors["plain"], CB_BATCH_FAILED);
+        assert_eq!(e.quarantined.len(), 1, "the suspect's schema was blamed");
+    }
+
+    #[test]
+    fn cb_two_suspects_do_not_see_the_backend_reason() {
+        let st = Arc::new(Mutex::new(MockState {
+            step_fails: true,
+            step_err: Some(RAW_STEP_ERR.into()),
+            ..Default::default()
+        }));
+        let mut e = mock_engine(&st);
+        e.submit(schema_task("a", SCHEMA_A)).unwrap();
+        e.submit(schema_task("b", SCHEMA_B)).unwrap();
+        e.submit(task("plain", 8)).unwrap();
+        let errors = errors_by_task(&e.step().unwrap());
+        assert_eq!(e.strikes.len(), 2);
+        // Either schema may have failed the step, so neither client is
+        // shown the backend's reason: it may come from the other's schema.
+        for id in ["a", "b"] {
+            assert_eq!(errors[id], CB_BATCH_SCHEMA_SUSPECT, "{id}");
+        }
+        assert_eq!(errors["plain"], CB_BATCH_FAILED);
+        assert!(
+            errors.values().all(|m| !m.contains("grammar")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn cb_failure_with_no_suspect_gives_every_client_the_fixed_text() {
+        let st = Arc::new(Mutex::new(MockState {
+            default_read: Some(idle_read()),
+            ..Default::default()
+        }));
+        let mut e = mock_engine(&st);
+        script_output(&st, 0, CbStatus::Running);
+        e.submit(schema_task("compiled", SCHEMA_A)).unwrap();
+        let _ = e.step().unwrap();
+        e.submit(task("plain", 8)).unwrap();
+        e.submit(schema_task("json", JSON_OBJECT_PROBE)).unwrap();
+        e.submit(schema_task("same", SCHEMA_A)).unwrap();
+        {
+            let mut s = st.lock().unwrap();
+            s.step_fails = true;
+            s.step_err = Some(RAW_STEP_ERR.into());
+        }
+        let out = e.step().unwrap();
+        assert_eq!(out.len(), 4);
+        for (id, msg) in errors_by_task(&out) {
+            assert_eq!(msg, CB_BATCH_FAILED, "{id}");
+        }
+        assert_eq!(e.step_failures, 1);
+    }
+
+    #[test]
+    fn cb_schema_hash_is_keyed_per_engine() {
+        let st = Arc::new(Mutex::new(MockState::default()));
+        let (e1, e2) = (mock_engine(&st), mock_engine(&st));
+        assert_eq!(e1.schema_hash(SCHEMA_A), e1.schema_hash(SCHEMA_A));
+        assert_ne!(e1.schema_hash(SCHEMA_A), e1.schema_hash(SCHEMA_B));
+        assert_ne!(
+            e1.schema_hash(SCHEMA_A),
+            e2.schema_hash(SCHEMA_A),
+            "two engines must not share hash keys"
+        );
+        use std::hash::{Hash, Hasher};
+        let mut fixed = std::hash::DefaultHasher::new();
+        SCHEMA_A.hash(&mut fixed);
+        assert_ne!(
+            e1.schema_hash(SCHEMA_A),
+            fixed.finish(),
+            "not the unkeyed hash"
+        );
+    }
+
+    #[test]
+    fn strike_set_counts_within_the_window_and_is_bounded() {
+        let now = Instant::now();
+        let mut s = StrikeSet::default();
+        assert_eq!(s.strike(1, now), 1);
+        assert_eq!(s.strike(1, now), 2);
+        let later = now + std::time::Duration::from_secs(11 * 60);
+        assert_eq!(s.strike(1, later), 1, "an old strike has expired");
+        let mut s = StrikeSet::default();
+        for h in 0..300u64 {
+            s.strike(h, now + std::time::Duration::from_millis(h));
+        }
+        assert_eq!(s.len(), 256);
+        assert_eq!(s.strike(0, now + std::time::Duration::from_secs(1)), 1);
+        assert_eq!(s.strike(299, now + std::time::Duration::from_secs(1)), 2);
+    }
+
+    /// A CB engine whose plain warmup request finishes at once, with
+    /// `probe` scripted as the reads of each probe attempt in turn.
+    fn cb_warmup_with(
+        probe: Vec<Vec<Result<CbRead, OvError>>>,
+    ) -> (OvGenaiCbEngine, Arc<Mutex<MockState>>) {
+        let st = Arc::new(Mutex::new(MockState::default()));
+        {
+            let mut s = st.lock().unwrap();
+            s.reads.push(VecDeque::from(vec![Ok(read_of(
+                CbStatus::Finished,
+                1,
+                "hi",
+                CbFinish::Stop,
+            ))]));
+            for reads in probe {
+                s.reads.push(VecDeque::from(reads));
+            }
+        }
+        let mut e = mock_engine(&st);
+        e.warmup();
+        (e, st)
+    }
+
+    #[test]
+    fn cb_warmup_probe_verdicts() {
+        let finished = |text: &str| Ok(read_of(CbStatus::Finished, 6, text, CbFinish::Stop));
+        let (e, _) = cb_warmup_with(vec![vec![finished("{\"k\":\"zq\"}")]]);
+        assert_eq!(e.structured_unavailable, None);
+
+        let (e, _) = cb_warmup_with(vec![vec![finished("Hello there!")]]);
+        assert_eq!(
+            e.structured_unavailable.as_deref(),
+            Some("the output constraint was not applied: Hello there!")
+        );
+
+        // A probe the scheduler dropped proves nothing either way.
+        let (e, _) = cb_warmup_with(vec![vec![Ok(read_of(
+            CbStatus::Ignored,
+            2,
+            "{\"k",
+            CbFinish::Unknown,
+        ))]]);
+        assert_eq!(e.structured_unavailable, None);
+
+        // A failed attempt is retried once, under a fresh request id.
+        let (e, st) = cb_warmup_with(vec![
+            vec![Err(OvError::Native("transient".into()))],
+            vec![finished("{\"k\":\"zq\"}")],
+        ]);
+        assert_eq!(e.structured_unavailable, None);
+        let st = st.lock().unwrap();
+        assert_eq!(
+            st.added,
+            vec![u64::MAX, PROBE_REQUEST_ID, PROBE_REQUEST_ID - 1]
+        );
+        drop(st);
+
+        let (e, _) = cb_warmup_with(vec![
+            vec![Err(OvError::Native("first".into()))],
+            vec![Err(OvError::Native(
+                "[01:02:03] src/x.cpp:9: second".into(),
+            ))],
+        ]);
+        assert_eq!(e.structured_unavailable.as_deref(), Some("second"));
+    }
+
+    /// Both engines' warmup reads the runtime version through the injected
+    /// source: on GenAI 2026.2 structured output is refused before the probe,
+    /// on 2026.4.1 the probe decides.
+    #[test]
+    fn warmup_refuses_structured_output_on_a_runtime_older_than_2026_4() {
+        const OLD: &str =
+            "needs OpenVINO GenAI 2026.4 or newer; this runtime is 2026.2.0.0-3121-adf73e80e66";
+        let old: OvVersionSource = || ov_version_at("2026.2.0.0-3121-adf73e80e66");
+        for (version, want) in [(old, Some(OLD)), (supported_ov_version, None)] {
+            let st = Arc::new(Mutex::new(MockState::default()));
+            {
+                let mut s = st.lock().unwrap();
+                s.reads.push(VecDeque::from(vec![Ok(read_of(
+                    CbStatus::Finished,
+                    1,
+                    "hi",
+                    CbFinish::Stop,
+                ))]));
+                s.reads.push(VecDeque::from(vec![Ok(read_of(
+                    CbStatus::Finished,
+                    6,
+                    "{\"k\":\"zq\"}",
+                    CbFinish::Stop,
+                ))]));
+            }
+            let mut e = mock_engine(&st);
+            e.ov_version = version;
+            e.warmup();
+            assert_eq!(e.structured_unavailable.as_deref(), want, "cb");
+
+            let st = Arc::new(Mutex::new(LlmState::default()));
+            let mut e = stateful_engine_at(&st, &FakeClock::new(Duration::ZERO));
+            e.ov_version = version;
+            e.warmup();
+            assert_eq!(e.structured_unavailable.as_deref(), want, "stateful");
+        }
+    }
+
+    #[test]
+    fn stateful_finish_reports_length_when_either_count_hits_the_cap() {
+        // A whitespace run re-tokenises into far fewer tokens than were
+        // generated: the generated count still says the cap was reached.
+        let f = |text: u32, generated: u32, max_new: u32| {
+            stateful_finish(CbFinish::Unknown, max_new, generated, Some(text))
+        };
+        assert_eq!(f(100, 4096, 4096), FinishReason::Length);
+        assert_eq!(f(4096, 4096, 4096), FinishReason::Length);
+        assert_eq!(f(50, 50, 4096), FinishReason::Stop);
+        // No generated count (perf metrics unavailable): the tokenizer decides.
+        assert_eq!(f(4096, 0, 4096), FinishReason::Length);
+        assert_eq!(f(50, 0, 4096), FinishReason::Stop);
+    }
 
     #[test]
     fn ov_properties_reach_plugin_config() {
@@ -2811,14 +6034,703 @@ mod tests {
         }
     }
 
+    // ---- Rebuilding the pipeline when the schema budget is full ------------
+
+    /// Submit `n` new schemas starting at body `from`, and finish them all.
+    fn cb_fill_and_finish(e: &mut OvGenaiCbEngine, st: &Arc<Mutex<MockState>>, from: usize) {
+        st.lock().unwrap().default_read = Some(finished_read());
+        for i in from..from + MAX_DISTINCT_SCHEMAS {
+            e.submit(schema_task(&format!("t{i}"), &full_budget_body(i)))
+                .unwrap();
+        }
+        let out = e.step().unwrap();
+        assert_eq!(out.len(), MAX_DISTINCT_SCHEMAS);
+        assert!(e.active.is_empty());
+    }
+
+    /// A CB engine whose budget is full, with nothing in flight, its rebuild
+    /// floor (with the clock's jitter) passed.
+    fn cb_full_budget(clock: &FakeClock) -> (OvGenaiCbEngine, Arc<Mutex<MockState>>) {
+        let st = Arc::new(Mutex::new(MockState::default()));
+        let mut e = mock_engine_at(&st, clock);
+        cb_fill_and_finish(&mut e, &st, 0);
+        clock.advance(REBUILD_FLOOR + clock.jitter);
+        (e, st)
+    }
+
+    fn refusal(r: EngineResult<()>) -> String {
+        match r {
+            Err(EngineError::InvalidConfig(m)) => m,
+            other => panic!("expected a 400, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cb_full_budget_on_an_idle_engine_rebuilds_at_once_and_admits_the_new_schema() {
+        let clock = FakeClock::new(Duration::from_secs(30));
+        let (mut e, st) = cb_full_budget(&clock);
+        let now = Instant::now();
+        e.quarantined.insert(1, now);
+        e.strikes.strike(2, now);
+        assert_eq!(e.compiled.len(), MAX_DISTINCT_SCHEMAS);
+        let added = st.lock().unwrap().added.len();
+
+        // The new schema that found the budget full rebuilds the pipeline
+        // and is admitted on the new one: the old one dropped before the new
+        // one was built, and the warmup ran again on it (the plain request,
+        // then the structured-output probe), before the request was added.
+        e.submit(schema_task("new", &full_budget_body(1000)))
+            .unwrap();
+        {
+            let s = st.lock().unwrap();
+            assert_eq!(s.events, vec!["drop", "build"]);
+            assert_eq!(s.added[added..added + 2], [u64::MAX, PROBE_REQUEST_ID]);
+            assert_eq!(s.added.len(), added + 3);
+        }
+        assert_eq!(e.rebuild.rebuilds, 1);
+        assert_eq!(e.active.len(), 1);
+        // It counts against the new budget.
+        assert_eq!(e.schema_budget.seen.len(), 1);
+        assert!(e.schema_budget.seen.contains(&full_budget_body(1000)));
+        assert_eq!(e.schema_budget.refused, 0);
+        assert_eq!(
+            (e.quarantined.len(), e.strikes.len(), e.compiled.len()),
+            (0, 0, 0)
+        );
+        assert_eq!(e.structured_unavailable, None);
+
+        // The next new schema is admitted.
+        e.submit(schema_task("next", &full_budget_body(1001)))
+            .unwrap();
+        assert_eq!(e.active.len(), 2);
+        assert_eq!(e.schema_budget.seen.len(), 2);
+    }
+
+    /// With requests in flight, a full budget makes the CB engine stop
+    /// admitting work until they finish, then it rebuilds.
+    #[test]
+    fn cb_full_budget_with_requests_in_flight_admits_nothing_until_they_finish_then_rebuilds() {
+        let clock = FakeClock::new(Duration::ZERO);
+        let (mut e, st) = cb_full_budget(&clock);
+        st.lock().unwrap().default_read =
+            Some(read_of(CbStatus::Running, 1, "x", CbFinish::Unknown));
+        e.submit(task("a", 8)).unwrap();
+        e.submit(task("b", 8)).unwrap();
+
+        assert_eq!(
+            refusal(e.submit(schema_task("new", &full_budget_body(1000)))),
+            BUDGET_FULL_DRAIN_400
+        );
+        assert!(st.lock().unwrap().events.is_empty(), "nothing is cut");
+        // Nothing is admitted meanwhile, plain or schema: a retryable 503
+        // that says why, and that the API's readiness ignores.
+        for t in [task("c", 8), schema_task("d", &full_budget_body(0))] {
+            match e.submit(t) {
+                Err(EngineError::Unavailable(m)) => {
+                    assert_eq!(m, cascadia_engine::PIPELINE_REBUILDING)
+                }
+                other => panic!("admitted during the drain: {other:?}"),
+            }
+        }
+        // The two keep streaming until they finish.
+        clock.advance(REBUILD_DRAIN_CAP - Duration::from_secs(1));
+        let out = e.step().unwrap();
+        assert_eq!(out.len(), 2);
+        assert!(out.iter().all(|(_, c)| c.error.is_none() && !c.is_final));
+        st.lock().unwrap().default_read = Some(finished_read());
+        let out = e.step().unwrap();
+        assert_eq!(out.len(), 2);
+        assert!(out.iter().all(|(_, c)| c.error.is_none() && c.is_final));
+        assert!(e.active.is_empty());
+        assert!(st.lock().unwrap().events.is_empty());
+
+        // The next request finds nothing in flight: the pipeline is rebuilt,
+        // then the request is admitted, a new schema included.
+        e.submit(schema_task("next", &full_budget_body(1000)))
+            .unwrap();
+        assert_eq!(st.lock().unwrap().events, vec!["drop", "build"]);
+        assert_eq!(e.rebuild.rebuilds, 1);
+        assert_eq!(e.rebuild.draining_since, None);
+        assert_eq!(e.active.len(), 1);
+        assert_eq!(e.schema_budget.seen.len(), 1);
+    }
+
+    #[test]
+    fn cb_requests_still_running_at_the_drain_cap_fail_retryably_then_the_pipeline_is_rebuilt() {
+        let clock = FakeClock::new(Duration::ZERO);
+        let (mut e, st) = cb_full_budget(&clock);
+        st.lock().unwrap().default_read =
+            Some(read_of(CbStatus::Running, 1, "x", CbFinish::Unknown));
+        e.submit(task("a", 8)).unwrap();
+        e.submit(task("b", 8)).unwrap();
+        let ids: Vec<u64> = st.lock().unwrap().added[MAX_DISTINCT_SCHEMAS..].to_vec();
+        refusal(e.submit(schema_task("new", &full_budget_body(1000))));
+
+        clock.advance(REBUILD_DRAIN_CAP);
+        let out = e.step().unwrap();
+        let mut failed: Vec<&str> = out.iter().map(|(id, _)| id.as_str()).collect();
+        failed.sort_unstable();
+        assert_eq!(failed, ["a", "b"]);
+        for (_, c) in &out {
+            assert!(c.is_final);
+            assert!(!c.invalid_request, "retryable: a 503, not a 400");
+            assert_eq!(
+                c.error.as_deref(),
+                Some(cascadia_engine::PIPELINE_REBUILD_INTERRUPTED)
+            );
+        }
+        assert!(e.active.is_empty());
+        {
+            let s = st.lock().unwrap();
+            for id in &ids {
+                assert!(s.cancelled.contains(id), "request {id} not aborted");
+            }
+            assert!(s.events.is_empty());
+        }
+
+        st.lock().unwrap().default_read = Some(finished_read());
+        e.submit(task("next", 8)).unwrap();
+        assert_eq!(st.lock().unwrap().events, vec!["drop", "build"]);
+        assert_eq!(e.rebuild.rebuilds, 1);
+        assert_eq!(e.active.len(), 1);
+        // GenAI frees a cancelled request's KV blocks on its next step; a
+        // pipeline dropped before one logs them as leaked. One step runs
+        // between the cut and the drop.
+        let s = st.lock().unwrap();
+        let last_cancel = *s.steps_at_cancel.iter().max().unwrap();
+        assert!(
+            s.steps_at_drop[0] > last_cancel,
+            "no step between the cancels (at step {last_cancel}) and the drop (at step {})",
+            s.steps_at_drop[0]
+        );
+    }
+
+    /// At most one rebuild per pipeline per floor (plus its jitter), counted
+    /// from when the pipeline was built: meanwhile a new schema on a full
+    /// budget keeps getting the 400, with the time left.
+    #[test]
+    fn a_second_rebuild_waits_for_the_floor_and_the_refusal_continues_meanwhile() {
+        let jitter = Duration::from_secs(30);
+        let clock = FakeClock::new(jitter);
+        let (mut e, st) = cb_full_budget(&clock);
+        e.submit(schema_task("new", &full_budget_body(1000)))
+            .unwrap();
+        // "new" holds one slot of the new budget: fill the rest, and finish.
+        st.lock().unwrap().default_read = Some(finished_read());
+        for i in 2000..2000 + MAX_DISTINCT_SCHEMAS - 1 {
+            e.submit(schema_task(&format!("t{i}"), &full_budget_body(i)))
+                .unwrap();
+        }
+        assert_eq!(e.step().unwrap().len(), MAX_DISTINCT_SCHEMAS);
+
+        let wait_400 =
+            |secs: u64| BUDGET_FULL_400.replace("start in 600 s", &format!("start in {secs} s"));
+        assert_eq!(
+            refusal(e.submit(schema_task("x", &full_budget_body(3000)))),
+            wait_400(630)
+        );
+        clock.advance(REBUILD_FLOOR + jitter - Duration::from_secs(1));
+        assert_eq!(
+            refusal(e.submit(schema_task("y", &full_budget_body(3001)))),
+            wait_400(1)
+        );
+        assert_eq!(e.rebuild.rebuilds, 1);
+        assert_eq!(st.lock().unwrap().events.len(), 2);
+        assert_eq!(e.schema_budget.refused, 2);
+
+        clock.advance(Duration::from_secs(1));
+        e.submit(schema_task("z", &full_budget_body(3002))).unwrap();
+        assert_eq!(e.rebuild.rebuilds, 2);
+        assert_eq!(
+            st.lock().unwrap().events,
+            vec!["drop", "build", "drop", "build"]
+        );
+    }
+
+    #[test]
+    fn the_rebuild_floor_env_sets_whole_seconds_between_the_minimum_and_the_maximum() {
+        assert_eq!(rebuild_floor(None), REBUILD_FLOOR);
+        assert_eq!(rebuild_floor(Some("")), REBUILD_FLOOR);
+        assert_eq!(rebuild_floor(Some("  ")), REBUILD_FLOOR);
+        assert_eq!(rebuild_floor(Some("1800")), Duration::from_secs(1800));
+        assert_eq!(rebuild_floor(Some(" 90 ")), Duration::from_secs(90));
+        assert_eq!(rebuild_floor(Some("60")), REBUILD_FLOOR_MIN);
+        assert_eq!(rebuild_floor(Some("5")), REBUILD_FLOOR_MIN);
+        assert_eq!(rebuild_floor(Some("0")), REBUILD_FLOOR_MIN);
+        assert_eq!(rebuild_floor(Some("-5")), REBUILD_FLOOR);
+        assert_eq!(rebuild_floor(Some("1.5")), REBUILD_FLOOR);
+        assert_eq!(rebuild_floor(Some("ten")), REBUILD_FLOOR);
+        // A sign with no digits is not a number: the default, not the maximum.
+        assert_eq!(rebuild_floor(Some("+")), REBUILD_FLOOR);
+        assert_eq!(rebuild_floor(Some(" + ")), REBUILD_FLOOR);
+        assert_eq!(rebuild_floor(Some("-")), REBUILD_FLOOR);
+        assert_eq!(rebuild_floor(Some("++5")), REBUILD_FLOOR);
+        assert_eq!(rebuild_floor(Some("604800")), REBUILD_FLOOR_MAX);
+        assert_eq!(rebuild_floor(Some("604801")), REBUILD_FLOOR_MAX);
+        assert_eq!(
+            rebuild_floor(Some("18446744073709551615")),
+            REBUILD_FLOOR_MAX
+        );
+        // Too big for u64: still a whole number, above the maximum.
+        assert_eq!(
+            rebuild_floor(Some("99999999999999999999999")),
+            REBUILD_FLOOR_MAX
+        );
+        assert_eq!(
+            rebuild_floor(Some("+99999999999999999999999")),
+            REBUILD_FLOOR_MAX
+        );
+        // The largest floor still adds to the clock without overflowing.
+        let _ = Instant::now() + REBUILD_FLOOR_MAX + REBUILD_JITTER_MAX;
+        assert_eq!(floor_text(REBUILD_FLOOR), "10 minutes");
+        assert_eq!(floor_text(Duration::from_secs(60)), "1 minute");
+        assert_eq!(floor_text(Duration::from_secs(90)), "90 s");
+    }
+
+    #[test]
+    fn a_shorter_floor_rebuilds_sooner_and_names_itself_in_the_400() {
+        let clock = FakeClock::new(Duration::ZERO);
+        let st = Arc::new(Mutex::new(MockState::default()));
+        let mut e = mock_engine_at(&st, &clock);
+        let floor = Duration::from_secs(90);
+        e.rebuild = RebuildState::new(Box::new(clock.clone()), floor);
+        cb_fill_and_finish(&mut e, &st, 0);
+
+        let refused = refusal(e.submit(schema_task("early", &full_budget_body(1000))));
+        assert!(
+            refused.contains("at most once every 90 s; the next rebuild can start in 90 s"),
+            "{refused}"
+        );
+        assert_eq!(e.rebuild.rebuilds, 0);
+
+        clock.advance(floor);
+        e.submit(schema_task("due", &full_budget_body(1001)))
+            .unwrap();
+        assert_eq!(e.rebuild.rebuilds, 1);
+        assert_eq!(e.rebuild.wait(), Some(floor));
+    }
+
+    #[test]
+    fn a_failed_rebuild_refuses_every_request_with_a_clear_error() {
+        let clock = FakeClock::new(Duration::ZERO);
+        let (mut e, st) = cb_full_budget(&clock);
+        st.lock().unwrap().build_err = Some("device lost".into());
+        const FAILED: &str = "backend error: ov-genai pipeline rebuild failed: device lost; \
+            this worker serves no requests until it is restarted";
+
+        // A 5xx, not the 400: the API's readiness latches on it.
+        let err = e
+            .submit(schema_task("new", &full_budget_body(1000)))
+            .unwrap_err();
+        assert!(matches!(err, EngineError::Backend(_)), "{err:?}");
+        assert_eq!(err.to_string(), FAILED);
+        assert_eq!(st.lock().unwrap().events, vec!["drop", "build"]);
+        assert_eq!(e.rebuild.rebuilds, 0);
+        // Everything after it gets the same error, a seen schema too.
+        for t in [task("p", 8), schema_task("s", &full_budget_body(0))] {
+            assert_eq!(e.submit(t).unwrap_err().to_string(), FAILED);
+        }
+        assert!(e.step().unwrap().is_empty());
+    }
+
+    /// A CB engine whose budget is full and floor passed, with "a" and "b"
+    /// in flight (still running) and the drain for a rebuild started.
+    fn cb_draining(clock: &FakeClock) -> (OvGenaiCbEngine, Arc<Mutex<MockState>>, Vec<u64>) {
+        let (mut e, st) = cb_full_budget(clock);
+        st.lock().unwrap().default_read =
+            Some(read_of(CbStatus::Running, 1, "x", CbFinish::Unknown));
+        e.submit(task("a", 8)).unwrap();
+        e.submit(task("b", 8)).unwrap();
+        let ids = st.lock().unwrap().added[MAX_DISTINCT_SCHEMAS..].to_vec();
+        assert_eq!(
+            refusal(e.submit(schema_task("new", &full_budget_body(1000)))),
+            BUDGET_FULL_DRAIN_400
+        );
+        st.lock().unwrap().default_read = Some(finished_read());
+        (e, st, ids)
+    }
+
+    fn assert_interrupted(out: &[(TaskId, Chunk)], want: &[&str]) {
+        let mut got: Vec<&str> = out.iter().map(|(id, _)| id.as_str()).collect();
+        got.sort_unstable();
+        assert_eq!(got, want);
+        for (_, c) in out {
+            assert!(c.is_final && !c.invalid_request);
+            assert_eq!(
+                c.error.as_deref(),
+                Some(cascadia_engine::PIPELINE_REBUILD_INTERRUPTED)
+            );
+        }
+    }
+
+    /// `step()` runs only while some stream reads, so a client that stops
+    /// reading must not hold the drain open: the cap holds on the next
+    /// submit too, which cuts what still runs, rebuilds and is admitted.
+    /// The cut requests get their retryable error on the next step.
+    #[test]
+    fn cb_drain_cap_holds_on_submit_when_nothing_steps() {
+        let clock = FakeClock::new(Duration::ZERO);
+        let (mut e, st, ids) = cb_draining(&clock);
+        clock.advance(REBUILD_DRAIN_CAP - Duration::from_secs(1));
+        assert!(matches!(
+            e.submit(task("early", 8)),
+            Err(EngineError::Unavailable(_))
+        ));
+        clock.advance(Duration::from_secs(1));
+        e.submit(schema_task("next", &full_budget_body(1000)))
+            .unwrap();
+        {
+            let s = st.lock().unwrap();
+            assert_eq!(s.events, vec!["drop", "build"]);
+            for id in &ids {
+                assert!(s.cancelled.contains(id), "request {id} not aborted");
+            }
+        }
+        assert_eq!(e.rebuild.rebuilds, 1);
+        assert_eq!(e.active.len(), 1);
+        assert_interrupted(&e.step().unwrap(), &["a", "b"]);
+        // Then the new pipeline's request carries on.
+        let out = e.step().unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].0, "next");
+    }
+
+    #[test]
+    fn cb_cancel_during_the_drain() {
+        // Cancelling what runs ends the drain: the next submit rebuilds.
+        let clock = FakeClock::new(Duration::ZERO);
+        let (mut e, st, _) = cb_draining(&clock);
+        e.cancel(&"a".to_string());
+        assert!(matches!(
+            e.submit(task("early", 8)),
+            Err(EngineError::Unavailable(_))
+        ));
+        e.cancel(&"b".to_string());
+        e.submit(task("next", 8)).unwrap();
+        assert_eq!(st.lock().unwrap().events, vec!["drop", "build"]);
+        assert_eq!(e.active.len(), 1);
+
+        // A cancel past the cap cuts the rest; the next step reports them.
+        let (mut e, st, _) = cb_draining(&clock);
+        clock.advance(REBUILD_DRAIN_CAP);
+        e.cancel(&"a".to_string());
+        assert!(e.active.is_empty());
+        assert_interrupted(&e.step().unwrap(), &["b"]);
+        assert!(e.step().unwrap().is_empty());
+        e.submit(task("next", 8)).unwrap();
+        assert_eq!(st.lock().unwrap().events, vec!["drop", "build"]);
+    }
+
+    #[test]
+    fn cb_failed_rebuild_after_a_drain_refuses_everything() {
+        let clock = FakeClock::new(Duration::ZERO);
+        let (mut e, st, _) = cb_draining(&clock);
+        let out = e.step().unwrap();
+        assert!(out.iter().all(|(_, c)| c.is_final && c.error.is_none()));
+        st.lock().unwrap().build_err = Some("device lost".into());
+        const FAILED: &str = "backend error: ov-genai pipeline rebuild failed: device lost; \
+            this worker serves no requests until it is restarted";
+        for t in [task("p", 8), schema_task("s", &full_budget_body(0))] {
+            assert_eq!(e.submit(t).unwrap_err().to_string(), FAILED);
+        }
+        assert_eq!(st.lock().unwrap().events, vec!["drop", "build"]);
+        assert_eq!(e.rebuild.rebuilds, 0);
+    }
+
+    #[test]
+    fn cb_rebuild_whose_structured_check_fails_refuses_schemas_and_serves_plain() {
+        let clock = FakeClock::new(Duration::ZERO);
+        let (mut e, st) = cb_full_budget(&clock);
+        {
+            // The rebuilt pipeline's warmup request finishes; its probe
+            // answers without the constraint.
+            let mut s = st.lock().unwrap();
+            let n = s.added.len();
+            s.reads.resize_with(n, VecDeque::new);
+            s.reads.push(VecDeque::from(vec![Ok(finished_read())]));
+            s.reads.push(VecDeque::from(vec![Ok(read_of(
+                CbStatus::Finished,
+                3,
+                "Hello there!",
+                CbFinish::Stop,
+            ))]));
+        }
+        // Rebuilt, but the new pipeline's check failed: the request gets
+        // the check's 400.
+        assert_eq!(
+            refusal(e.submit(schema_task("new", &full_budget_body(1000)))),
+            "structured output is not available for this model: the output constraint was \
+             not applied: Hello there!"
+        );
+        assert_eq!(e.rebuild.rebuilds, 1);
+        assert_eq!(
+            e.structured_unavailable.as_deref(),
+            Some("the output constraint was not applied: Hello there!")
+        );
+        assert_eq!(
+            refusal(e.submit(schema_task("next", &full_budget_body(1001)))),
+            "structured output is not available for this model: the output constraint was \
+             not applied: Hello there!"
+        );
+        e.submit(task("plain", 8)).unwrap();
+    }
+
+    // The stateful engine, through the StatefulPipe seam.
+
+    #[derive(Default)]
+    struct LlmState {
+        /// "p<n>: <prompt>" per generate on pipeline n, "drop p<n>", "build".
+        events: Vec<String>,
+        builds: usize,
+        /// The next rebuild fails with this.
+        build_err: Option<String>,
+        /// What the structured-output probe returns; its one answer if unset.
+        probe_answer: Option<String>,
+    }
+
+    struct MockLlm {
+        st: Arc<Mutex<LlmState>>,
+        id: usize,
+    }
+
+    impl StatefulPipe for MockLlm {
+        fn generate(&self, prompt: &str, cfg: &GenConfig) -> Result<GenResult, OvError> {
+            let mut st = self.st.lock().unwrap();
+            st.events.push(format!("p{}: {prompt}", self.id));
+            let text = if cfg.json_schema.as_deref() == Some(PROBE_SCHEMA) {
+                st.probe_answer
+                    .clone()
+                    .unwrap_or_else(|| PROBE_ANSWER.to_owned())
+            } else {
+                "ok".to_owned()
+            };
+            Ok(GenResult {
+                text,
+                generated_tokens: 1,
+                finish: CbFinish::Stop,
+            })
+        }
+        fn count_tokens(&self, _text: &str) -> Option<u32> {
+            Some(1)
+        }
+        fn validate_json_schema(&self, _schema: &str) -> Result<(), OvError> {
+            Ok(())
+        }
+    }
+
+    impl Drop for MockLlm {
+        fn drop(&mut self) {
+            if let Ok(mut st) = self.st.lock() {
+                st.events.push(format!("drop p{}", self.id));
+            }
+        }
+    }
+
+    fn stateful_engine_at(st: &Arc<Mutex<LlmState>>, clock: &FakeClock) -> OvGenaiEngine {
+        let rebuild_st = st.clone();
+        OvGenaiEngine {
+            pipe: Box::new(MockLlm {
+                st: st.clone(),
+                id: 0,
+            }),
+            device: "CPU".into(),
+            draft_model: false,
+            speculative_k: 0,
+            prompt_lookup_ngram: 0,
+            prompt_pretemplated: false,
+            prompt_token_limit: 0,
+            context_window: None,
+            pending: Vec::new(),
+            max_tokens_default: 256,
+            structured_unavailable: None,
+            ov_version: supported_ov_version,
+            schema_budget: SchemaBudget::default(),
+            build_pipe: Box::new(move || {
+                let mut s = rebuild_st.lock().unwrap();
+                s.events.push("build".into());
+                if let Some(m) = s.build_err.clone() {
+                    return Err(OvError::Native(m));
+                }
+                s.builds += 1;
+                Ok(Box::new(MockLlm {
+                    st: rebuild_st.clone(),
+                    id: s.builds,
+                }) as Box<dyn StatefulPipe>)
+            }),
+            rebuild: RebuildState::new(Box::new(clock.clone()), REBUILD_FLOOR),
+        }
+    }
+
+    /// A stateful engine whose budget is full, its queue empty and its
+    /// rebuild floor passed.
+    fn stateful_full_budget(clock: &FakeClock) -> (OvGenaiEngine, Arc<Mutex<LlmState>>) {
+        let st = Arc::new(Mutex::new(LlmState::default()));
+        let mut e = stateful_engine_at(&st, clock);
+        for i in 0..MAX_DISTINCT_SCHEMAS {
+            e.submit(schema_task(&format!("t{i}"), &full_budget_body(i)))
+                .unwrap();
+        }
+        for _ in 0..MAX_DISTINCT_SCHEMAS {
+            assert_eq!(e.step().unwrap().len(), 1);
+        }
+        assert!(e.pending.is_empty());
+        st.lock().unwrap().events.clear();
+        clock.advance(REBUILD_FLOOR + clock.jitter);
+        (e, st)
+    }
+
+    /// A rebuild whose new budget the queued schemas fill at once: the new
+    /// schema that started it gets the 400, and the queue proceeds.
+    #[test]
+    fn stateful_rebuild_whose_queue_fills_the_new_budget_refuses_the_new_schema() {
+        let clock = FakeClock::new(Duration::ZERO);
+        let st = Arc::new(Mutex::new(LlmState::default()));
+        let mut e = stateful_engine_at(&st, &clock);
+        for i in 0..MAX_DISTINCT_SCHEMAS {
+            e.submit(schema_task(&format!("t{i}"), &full_budget_body(i)))
+                .unwrap();
+        }
+        clock.advance(REBUILD_FLOOR + clock.jitter);
+        assert_eq!(
+            refusal(e.submit(schema_task("new", &full_budget_body(1000)))),
+            BUDGET_FULL_REBUILT_400
+        );
+        assert_eq!(e.rebuild.rebuilds, 1);
+        assert_eq!(e.pending.len(), MAX_DISTINCT_SCHEMAS);
+        assert_eq!(e.schema_budget.seen.len(), MAX_DISTINCT_SCHEMAS);
+    }
+
+    /// The stateful engine runs one generation per step and queues the
+    /// rest, so it rebuilds between two answers: nothing is cut, and the
+    /// queue carries on on the new pipeline.
+    #[test]
+    fn stateful_rebuilds_between_answers_and_the_queue_proceeds_on_the_new_pipeline() {
+        let clock = FakeClock::new(Duration::ZERO);
+        let (mut e, st) = stateful_full_budget(&clock);
+        e.submit(GenerationTask::new("q1", "first")).unwrap();
+        e.submit(GenerationTask::new("q2", "second")).unwrap();
+        e.submit(schema_task("q3", &full_budget_body(5))).unwrap();
+        let out = e.step().unwrap();
+        assert_eq!(out[0].0, "q1");
+
+        // Rebuilt, and admitted on the new pipeline, behind the queue.
+        e.submit(schema_task("new", &full_budget_body(1000)))
+            .unwrap();
+        assert_eq!(e.rebuild.rebuilds, 1);
+        // The schema still queued and the new one count against the new budget.
+        assert_eq!(e.schema_budget.seen.len(), 2);
+        assert!(e.schema_budget.seen.contains(&full_budget_body(5)));
+        assert!(e.schema_budget.seen.contains(&full_budget_body(1000)));
+
+        for want in ["q2", "q3", "new"] {
+            let out = e.step().unwrap();
+            assert_eq!(out[0].0, want);
+            assert!(out[0].1.is_final && out[0].1.error.is_none());
+        }
+        assert_eq!(
+            st.lock().unwrap().events,
+            vec![
+                "p0: first",
+                "drop p0",
+                "build",
+                // The warmup, then the structured-output probe, again.
+                "p1: Hi",
+                &format!("p1: {PROBE_PROMPT}"),
+                "p1: second",
+                "p1: hello",
+                "p1: hello",
+            ]
+        );
+        e.submit(schema_task("next", &full_budget_body(1001)))
+            .unwrap();
+    }
+
+    #[test]
+    fn stateful_warmup_reruns_after_a_rebuild_and_its_verdict_holds() {
+        let clock = FakeClock::new(Duration::ZERO);
+        let (mut e, st) = stateful_full_budget(&clock);
+        // The rebuilt pipeline fails the structured-output check.
+        st.lock().unwrap().probe_answer = Some("Hello".into());
+        refusal(e.submit(schema_task("new", &full_budget_body(1000))));
+        assert_eq!(
+            e.structured_unavailable.as_deref(),
+            Some("the output constraint was not applied: Hello")
+        );
+        assert_eq!(
+            refusal(e.submit(schema_task("next", &full_budget_body(1001)))),
+            "structured output is not available for this model: the output constraint was \
+             not applied: Hello"
+        );
+    }
+
+    #[test]
+    fn stateful_failed_rebuild_fails_the_queue_and_refuses_everything() {
+        let clock = FakeClock::new(Duration::ZERO);
+        let (mut e, st) = stateful_full_budget(&clock);
+        e.submit(GenerationTask::new("q1", "first")).unwrap();
+        st.lock().unwrap().build_err = Some("device lost".into());
+        const FAILED: &str = "ov-genai pipeline rebuild failed: device lost; this worker \
+            serves no requests until it is restarted";
+
+        let err = e
+            .submit(schema_task("new", &full_budget_body(1000)))
+            .unwrap_err();
+        assert!(
+            matches!(&err, EngineError::Backend(m) if m == FAILED),
+            "{err:?}"
+        );
+        // The queued request fails (a 503), with the same reason.
+        let out = e.step().unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].0, "q1");
+        assert!(!out[0].1.invalid_request);
+        assert_eq!(out[0].1.error.as_deref(), Some(FAILED));
+        assert!(e.step().unwrap().is_empty());
+        assert!(matches!(
+            e.submit(GenerationTask::new("p", "hi")),
+            Err(EngineError::Backend(m)) if m == FAILED
+        ));
+        assert_eq!(st.lock().unwrap().events, vec!["drop p0", "build"]);
+    }
+
+    /// A rebuild whose structured-output check fails: schema tasks queued
+    /// before it are refused when their turn comes, as a new one would be at
+    /// submit; plain ones still run.
+    #[test]
+    fn stateful_queued_schema_tasks_are_refused_when_the_rebuilt_check_fails() {
+        let clock = FakeClock::new(Duration::ZERO);
+        let (mut e, st) = stateful_full_budget(&clock);
+        e.submit(schema_task("q1", &full_budget_body(5))).unwrap();
+        e.submit(GenerationTask::new("q2", "second")).unwrap();
+        st.lock().unwrap().probe_answer = Some("Hello".into());
+        refusal(e.submit(schema_task("new", &full_budget_body(1000))));
+
+        let out = e.step().unwrap();
+        assert_eq!(out[0].0, "q1");
+        assert!(out[0].1.invalid_request, "a 400");
+        assert_eq!(
+            out[0].1.error.as_deref(),
+            Some(
+                "structured output is not available for this model: the output constraint \
+                 was not applied: Hello"
+            )
+        );
+        let out = e.step().unwrap();
+        assert_eq!(out[0].0, "q2");
+        assert!(out[0].1.error.is_none());
+        let events = st.lock().unwrap().events.clone();
+        assert_eq!(events.last().map(String::as_str), Some("p1: second"));
+        assert!(!events.iter().any(|e| e == "p1: hello"), "{events:?}");
+    }
+
     #[test]
     fn build_gen_config_skips_chat_template_when_pretemplated_even_with_thinking() {
         let sampling = SamplingParams::default();
-        let cfg_think = build_gen_config(0, 0, true, 128, 0.0, true, &sampling);
+        let cfg_think = build_gen_config(0, 0, true, 128, 0.0, true, &sampling, None);
         assert!(cfg_think.skip_chat_template);
-        let cfg_nothink = build_gen_config(0, 0, true, 128, 0.0, false, &sampling);
+        let cfg_nothink = build_gen_config(0, 0, true, 128, 0.0, false, &sampling, None);
         assert!(cfg_nothink.skip_chat_template);
-        let cfg_raw = build_gen_config(0, 0, false, 128, 0.0, true, &sampling);
+        let cfg_raw = build_gen_config(0, 0, false, 128, 0.0, true, &sampling, None);
         assert!(!cfg_raw.skip_chat_template);
     }
 }

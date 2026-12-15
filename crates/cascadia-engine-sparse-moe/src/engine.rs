@@ -29,17 +29,16 @@ use tokenizers::Tokenizer;
 use tokio::sync::Mutex as TokioMutex;
 use tracing::{info, warn};
 
+use crate::constrained::{activate, commit, unconfirmed_step, GrammarSlot, StageMasks};
 use crate::dist::{close_injected_links_on_latch, reattach_target};
 use crate::dist::{
     forward_reset, recv_forward_batch_body_server, recv_forward_body_server, recv_key_body_server,
-    recv_kind_client, recv_kind_server, recv_stream_close_body_server,
-    recv_stream_decode_body_server, recv_stream_feed_body_server, recv_stream_open_body_server,
-    recv_stream_tokens_body_client, recv_stream_tokens_reply, recv_token_batch_body_client,
-    recv_token_body_client, send_cache_prefix, send_forward, send_forward_batch,
+    recv_kind_server, recv_stream_close_body_server, recv_stream_tokens_body_client,
+    recv_token_batch_body_client, send_cache_prefix, send_forward, send_forward_batch,
     send_forward_batch_prefill, send_forward_batch_prefill_nosample, send_forward_nosample,
-    send_forward_prefill, send_reset, send_restore_prefix, send_stream_close, send_stream_decode,
-    send_stream_feed, send_stream_open, send_stream_tokens_upstream, send_token_batch_upstream,
-    send_token_upstream, FrameKind, StageTransport, STREAM_FEED_FINAL, STREAM_FEED_OPEN,
+    send_forward_prefill, send_reset, send_restore_prefix, send_stream_close, send_stream_feed,
+    send_stream_tokens_upstream, send_token_batch_upstream, send_token_upstream, FrameKind,
+    StageTransport, STREAM_FEED_FINAL, STREAM_FEED_OPEN,
 };
 #[cfg(feature = "kv_coord")]
 use crate::dist::{
@@ -48,9 +47,11 @@ use crate::dist::{
     send_capture_ack_upstream, send_restore, send_restore_ack_upstream, send_restore_carry,
     CAPTURE_ACK_TIMEOUT,
 };
+use crate::dist::{MaskCols, MASK_ACK};
 use crate::kv_prefix_cache::KvPrefixCache;
 use crate::manifest::Manifest;
 use crate::ov_moe::OvMoeRunner;
+use cascadia_grammar::{CompiledGrammar, GrammarMask};
 use std::num::NonZeroUsize;
 
 use crate::runner::{LayerRange, Runner, RunnerError, RunnerOptions};
@@ -358,6 +359,9 @@ pub struct SparseMoEBuilder {
     /// Expert-parallel worker: its expert shard, loaded in `load`.
     ep_bank: Option<crate::inkling::ep::ExpertBank>,
     tokenizer: Option<Tokenizer>,
+    /// Structured output: set up next to rank 0's tokenizer with the EOS ids
+    /// the engine stops on; the factory is built on the first json task.
+    grammar: GrammarSlot,
     listen_host: String,
     listen_port: Option<u16>,
     transport: StageTransport,
@@ -449,7 +453,9 @@ pub fn context_budget(
 impl SparseMoEBuilder {
     /// Rank 0 (the API rank) needs the tokenizer; workers drive themselves from
     /// the hidden states on the wire. Shared by every Rust-shell family.
-    fn load_rank0_tokenizer(&mut self, rank: u32, family: &str) -> EngineResult<()> {
+    /// `eos` is every id the engine stops on, for the structured-output
+    /// grammar factory (built from the same file on the first json task).
+    fn load_rank0_tokenizer(&mut self, rank: u32, family: &str, eos: &[u32]) -> EngineResult<()> {
         if rank != 0 {
             return Ok(());
         }
@@ -459,6 +465,7 @@ impl SparseMoEBuilder {
                 Tokenizer::from_file(&tok_path)
                     .map_err(|e| EngineError::Backend(format!("load tokenizer.json: {e}")))?,
             );
+            self.grammar = GrammarSlot::from_tokenizer_file(tok_path, eos.to_vec());
         } else {
             warn!(
                 "no tokenizer.json at {} — {family} engine will only accept pre-tokenized inputs",
@@ -481,6 +488,7 @@ impl SparseMoEBuilder {
             ep_server: None,
             ep_bank: None,
             tokenizer: None,
+            grammar: GrammarSlot::default(),
             listen_host: "0.0.0.0".into(),
             listen_port: None,
             transport: StageTransport::default(),
@@ -741,7 +749,7 @@ impl Builder for SparseMoEBuilder {
                 shard.layer_end,
             )
             .map_err(|e| EngineError::Backend(format!("dsv4 load: {e}")))?;
-            self.load_rank0_tokenizer(rank, "dsv4")?;
+            self.load_rank0_tokenizer(rank, "dsv4", runner.eos_token_ids())?;
             self.dsv4_runner = Some(runner);
             return Ok(Box::pin(stream::iter(vec![LoadProgress::message(
                 "loaded DeepSeek-V4 stage (dsv4 Rust shell)",
@@ -838,7 +846,7 @@ impl Builder for SparseMoEBuilder {
                 remote,
             )
             .map_err(|e| EngineError::Backend(format!("inkling load: {e}")))?;
-            self.load_rank0_tokenizer(rank, "inkling")?;
+            self.load_rank0_tokenizer(rank, "inkling", runner.eos_token_ids())?;
             self.inkling_runner = Some(runner);
             return Ok(Box::pin(stream::iter(vec![LoadProgress::message(
                 "loaded inkling stage (Inkling Rust shell)",
@@ -871,7 +879,7 @@ impl Builder for SparseMoEBuilder {
                 ),
             )
             .map_err(|e| EngineError::Backend(format!("glm5 load: {e}")))?;
-            self.load_rank0_tokenizer(rank, "glm5")?;
+            self.load_rank0_tokenizer(rank, "glm5", runner.eos_token_ids())?;
             self.glm_runner = Some(runner);
             return Ok(Box::pin(stream::iter(vec![LoadProgress::message(
                 "loaded glm5 stage (glm5 Rust shell)",
@@ -895,7 +903,7 @@ impl Builder for SparseMoEBuilder {
                 self.config.prefix_cache_depth,
             )
             .map_err(|e| EngineError::Backend(format!("qwen4_moe load: {e}")))?;
-            self.load_rank0_tokenizer(rank, "qwen4_moe")?;
+            self.load_rank0_tokenizer(rank, "qwen4_moe", runner.eos_token_ids())?;
             self.qwen4_runner = Some(runner);
             return Ok(Box::pin(stream::iter(vec![LoadProgress::message(
                 "loaded Qwen4-MoE stage (qwen4_moe Rust shell)",
@@ -956,6 +964,10 @@ impl Builder for SparseMoEBuilder {
                         Some(Tokenizer::from_file(&tok_path).map_err(|e| {
                             EngineError::Backend(format!("load tokenizer.json: {e}"))
                         })?);
+                    self.grammar = GrammarSlot::from_tokenizer_file(
+                        tok_path,
+                        ov_runner.eos_token_ids().to_vec(),
+                    );
                 } else {
                     warn!(
                         "no tokenizer.json at {} — engine will only accept pre-tokenized inputs",
@@ -1058,6 +1070,8 @@ impl Builder for SparseMoEBuilder {
                 let t = Tokenizer::from_file(&tok_path)
                     .map_err(|e| EngineError::Backend(format!("load tokenizer.json: {e}")))?;
                 self.tokenizer = Some(t);
+                let eos = runner.manifest.eos_token_ids.clone();
+                self.grammar = GrammarSlot::from_tokenizer_file(tok_path, eos);
             } else {
                 warn!(
                     "no tokenizer.json at {} — engine will only accept pre-tokenized inputs",
@@ -1097,7 +1111,7 @@ impl Builder for SparseMoEBuilder {
             let runtime_handle = tokio::runtime::Handle::try_current()
                 .map_err(|_| EngineError::Backend("Builder::build outside tokio context".into()))?;
             info!(rank, total, "built DeepSeek-V4 dsv4 engine");
-            return Ok(Box::new(Dsv4Engine::new(
+            let mut engine = Dsv4Engine::new(
                 runner,
                 self.tokenizer,
                 self.transport,
@@ -1107,7 +1121,9 @@ impl Builder for SparseMoEBuilder {
                 // dsv4 has no config-threaded prefix cache; `None` keeps its
                 // existing env-only behaviour byte-for-byte.
                 None,
-            )));
+            );
+            engine.set_grammar_slot(self.grammar);
+            return Ok(Box::new(engine));
         }
         if let Some(runner) = self.inkling_runner {
             let total = self.config.total.max(1);
@@ -1134,6 +1150,7 @@ impl Builder for SparseMoEBuilder {
             // handed `EpClient::new` — so reattach_streams can swap a dead
             // worker's stream in place. Empty when not an EP driver.
             .with_ep_links(self.ep_clients.clone());
+            engine.set_grammar_slot(self.grammar);
             // `CASCADIA_STREAMS=N`: decode up to N requests together, on a
             // single stage or across the pipeline. Every rank must set the
             // same N. Off by default.
@@ -1167,7 +1184,7 @@ impl Builder for SparseMoEBuilder {
             let runtime_handle = tokio::runtime::Handle::try_current()
                 .map_err(|_| EngineError::Backend("Builder::build outside tokio context".into()))?;
             info!(rank, total, "built glm5 engine");
-            return Ok(Box::new(PipelineEngine::new(
+            let mut engine = PipelineEngine::new(
                 runner,
                 self.tokenizer,
                 self.transport,
@@ -1177,7 +1194,9 @@ impl Builder for SparseMoEBuilder {
                 // Same value the per-rank SliceKvCache got, so the rank-0 index
                 // and the per-rank caches stay in lockstep.
                 self.config.prefix_cache_depth.map(|d| d as usize),
-            )));
+            );
+            engine.set_grammar_slot(self.grammar);
+            return Ok(Box::new(engine));
         }
         if let Some(runner) = self.qwen4_runner {
             let total = self.config.total.max(1);
@@ -1199,7 +1218,7 @@ impl Builder for SparseMoEBuilder {
                 std::env::var("CASCADIA_QWEN4_PREFIX_CACHE").ok(),
                 total,
             );
-            return Ok(Box::new(PipelineEngine::new(
+            let mut engine = PipelineEngine::new(
                 runner,
                 self.tokenizer,
                 self.transport,
@@ -1207,7 +1226,9 @@ impl Builder for SparseMoEBuilder {
                 rank,
                 total,
                 Some(cache_depth),
-            )));
+            );
+            engine.set_grammar_slot(self.grammar);
+            return Ok(Box::new(engine));
         }
         if let Some(ov) = self.ov_runner {
             let total = self.config.total.max(1);
@@ -1253,7 +1274,7 @@ impl Builder for SparseMoEBuilder {
                     rank, total, "OvMoe kv-prefix-cache enabled (warm-resume)"
                 );
             }
-            return Ok(Box::new(OvMoeEngine::new(
+            let mut engine = OvMoeEngine::new(
                 ov,
                 self.tokenizer,
                 self.transport,
@@ -1262,7 +1283,9 @@ impl Builder for SparseMoEBuilder {
                 total,
                 ov_kv_cache,
                 self.config.context_window,
-            )));
+            );
+            engine.grammar = self.grammar;
+            return Ok(Box::new(engine));
         }
         let runner = self.runner.ok_or(EngineError::NotLoaded)?;
         let total = self.config.total.max(1);
@@ -1348,7 +1371,7 @@ impl Builder for SparseMoEBuilder {
                 );
             }
         }
-        Ok(Box::new(SparseMoEEngine::new(
+        let mut engine = SparseMoEEngine::new(
             runner,
             self.tokenizer,
             self.transport,
@@ -1358,7 +1381,9 @@ impl Builder for SparseMoEBuilder {
             spec_decode_k,
             self.config.context_window,
             kv_prefix_cache,
-        )))
+        );
+        engine.grammar = self.grammar;
+        Ok(Box::new(engine))
     }
 }
 
@@ -1380,8 +1405,10 @@ fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
 /// cap is `length`; stopping short of it (EOS / stop sequence) is `stop`. The
 /// runner returns the generated ids excluding EOS, so `n >= max_new` means the
 /// cap was the limiter. An EOS landing exactly at the cap reports `length`.
-fn finish_reason_for(n_tokens: usize, max_new: usize) -> FinishReason {
-    if n_tokens >= max_new {
+/// A completed structured-output grammar is a natural stop, also when its
+/// last token is the last one the cap allowed.
+fn finish_reason_for(n_tokens: usize, max_new: usize, grammar_finished: bool) -> FinishReason {
+    if n_tokens >= max_new && !grammar_finished {
         FinishReason::Length
     } else {
         FinishReason::Stop
@@ -1397,6 +1424,259 @@ fn one_shot_max_new(max_new: usize, prompt: usize, window: Option<u32>) -> usize
         Some(window) if prompt < window => max_new.min(window - prompt),
         _ => max_new,
     }
+}
+
+/// A resumed json task on a path with no forced-prefix support: decline it
+/// with the sentinel (the caller re-routes) instead of generating a fresh
+/// JSON document that would be spliced after the client's partial one.
+/// Plain resumed tasks keep their existing behaviour on these paths.
+fn decline_resumed_grammar_task(id: &TaskId) -> (TaskId, Chunk) {
+    (
+        id.clone(),
+        Chunk::error(
+            id.clone(),
+            "resume_unsupported: structured output on this engine has no forced-prefix path"
+                .to_string(),
+        ),
+    )
+}
+
+/// Last stage, a row that arrived with mask columns: the token sampled under
+/// the row's mask, or `None` when the row's mask is unusable (no mask words,
+/// a frame this stage can't serve) or allows nothing in the logits row. The
+/// caller answers `None` with an acknowledged `-1`.
+fn sample_wire_masked(
+    logits: &[f32],
+    history: &[i64],
+    cfg: &crate::sampling::SamplingConfig,
+    rng: &mut u64,
+    cols: &MaskCols,
+    row: usize,
+) -> Option<i64> {
+    let Some(words) = cols.words(row) else {
+        warn!(
+            row,
+            width = cols.width(),
+            "masked row carries no usable mask"
+        );
+        return None;
+    };
+    match crate::sampling::sample_with_words(logits, history, cfg, rng, words) {
+        Ok(t) => Some(t),
+        Err(e) => {
+            warn!(row, error = %e, "masked row allows no token");
+            None
+        }
+    }
+}
+
+/// The token a last stage answers for a masked row it could not sample: the
+/// mask-miss token for a repeat marker with no mask to repeat, else `-1`.
+fn miss_or_nack(cols: Option<&MaskCols>) -> i64 {
+    if cols.is_some_and(MaskCols::is_repeat) {
+        i64::from(cascadia_grammar::MASK_MISS_TOKEN)
+    } else {
+        -1
+    }
+}
+
+/// Rank 0: the mask columns of a `rows`-row frame whose last row picks the
+/// next token of `gm`'s task, and that row's tag. A dead end is the task's
+/// error.
+fn stage_mask_cols(
+    masks: &mut StageMasks,
+    slot: &GrammarSlot,
+    gm: &mut GrammarMask,
+    rows: usize,
+) -> Result<(MaskCols, u32), String> {
+    if slot.mask_width().is_none() {
+        return Err("structured output: no grammar factory on this stage".to_string());
+    }
+    masks.last_row(gm, rows).map_err(|e| e.to_string())
+}
+
+/// Rank 0, a masked single-row step: send the masked `Forward` and wait for
+/// its acknowledged reply. The sampled token, or the task's error (the
+/// latch is set on a reply without the acknowledgement, and on a failed
+/// link or no reply in time only without `evidence` that every stage
+/// masks).
+#[allow(clippy::too_many_arguments)]
+async fn masked_forward_exchange(
+    down: &TokioMutex<ActivationClient>,
+    masks: &StageMasks,
+    past_seq_len: u32,
+    cfg: &crate::sampling::SamplingConfig,
+    hidden: &[f32],
+    shape: [u32; 3],
+    cols: &MaskCols,
+    tag: u32,
+    deadline: std::time::Duration,
+    link: &crate::dist::MaskSendLink,
+    evidence: bool,
+) -> Result<i64, String> {
+    crate::dist::send_forward_step(
+        down,
+        FrameKind::Forward,
+        past_seq_len,
+        cfg,
+        hidden,
+        shape,
+        true,
+        Some(cols),
+        Some(link),
+    )
+    .await
+    .map_err(|e| format!("send_forward: {e}"))?;
+    let reply = crate::dist::recv_token_reply_masked(down, deadline, tag, &masks.latch).await;
+    // Any failed step: the stage below may not hold this mask.
+    masks.outcome(reply, evidence).inspect_err(|_| link.clear())
+}
+
+/// A json task's error when the downstream link failed at its admission:
+/// a dead or out-of-step link, which says nothing about the stages' builds.
+const PROBE_LINK_FAILED: &str =
+    "structured output: the downstream pipeline link failed before the request started; retry it";
+
+/// Rank 0, a json task just taken off the queue, the link idle: its
+/// refusal while the latch holds, after the late probe answer already on
+/// the link is read (see [`refuse_while_latched`]). `down` is the
+/// downstream link (`None` on a single stage).
+pub(crate) fn refuse_dequeued_json(
+    handle: &tokio::runtime::Handle,
+    down: Option<&Arc<TokioMutex<ActivationClient>>>,
+    masks: &mut StageMasks,
+    owed: &crate::dist::OwedLateReply,
+) -> Result<(), String> {
+    match down {
+        Some(down) => cascadia_runner::run_async(handle, refuse_while_latched(down, masks, owed)),
+        None => masks.refusal().map_or(Ok(()), Err),
+    }
+}
+
+/// Rank 0, a json task on a multi-stage link, the link idle: read a slow
+/// stage's late probe answer already on the link (an acknowledged one
+/// clears the latch), then refuse while the latch holds. `Err` is the
+/// task's error.
+async fn refuse_while_latched(
+    down: &TokioMutex<ActivationClient>,
+    masks: &mut StageMasks,
+    owed: &crate::dist::OwedLateReply,
+) -> Result<(), String> {
+    if owed.is_owed() {
+        let alive = crate::dist::drain_idle_link(&mut *down.lock().await, owed).await;
+        if !alive {
+            // The late answer owed on the dead link never comes: the next
+            // request re-dials it before its probe.
+            owed.settle();
+            masks.latch.forget_link();
+            return Err(PROBE_LINK_FAILED.to_string());
+        }
+        if owed.take_acked() && masks.latch.is_set() {
+            info!("a late acknowledged answer to the mask-support probe arrived; json requests accepted again");
+            masks.latch.clear();
+        }
+    }
+    masks.refusal().map_or(Ok(()), Err)
+}
+
+/// Rank 0, a json task's admission on a multi-stage link: read a slow
+/// stage's late probe answer already on the idle link (it clears the
+/// latch), refuse while the latch holds, and probe a link without
+/// `evidence` that every stage masks (see
+/// [`crate::dist::probe_mask_support`]), waiting `probe_timeout`. An
+/// unanswered probe latches for a minute and leaves a late answer owed.
+/// `Err` is the task's error. The link must be idle.
+pub(crate) async fn admit_json_task(
+    down: &TokioMutex<ActivationClient>,
+    hidden: usize,
+    probe_timeout: Duration,
+    masks: &mut StageMasks,
+    evidence: &mut bool,
+    owed: &crate::dist::OwedLateReply,
+) -> Result<(), String> {
+    refuse_while_latched(down, masks, owed).await?;
+    if *evidence {
+        return Ok(());
+    }
+    let tag = masks.next_tag();
+    let t0 = Instant::now();
+    let probed =
+        crate::dist::probe_mask_support(down, hidden, probe_timeout, tag, &masks.latch).await;
+    info!(
+        ok = probed.is_ok(),
+        took_ms = t0.elapsed().as_millis() as u64,
+        "mask-support probe answered"
+    );
+    match probed {
+        Ok(()) => {
+            *evidence = true;
+            Ok(())
+        }
+        Err(crate::dist::ProbeFailure::Link(reason)) => {
+            warn!(%reason, "the downstream link failed the mask-support probe");
+            Err(format!("{PROBE_LINK_FAILED} ({reason})"))
+        }
+        Err(crate::dist::ProbeFailure::Unanswered(reason)) => {
+            masks.latch.set_probe();
+            // A slow but new stage may still answer: read that answer as a
+            // late reply, not as a dead link.
+            owed.owe_until(Instant::now() + cascadia_grammar::MASK_PROBE_REPROBE_AFTER);
+            warn!(%reason, "mask-support probe not acknowledged; json requests refused for a while");
+            Err(unconfirmed_step(&reason))
+        }
+        Err(crate::dist::ProbeFailure::ClosedAtProbe(reason)) => {
+            // An older stage dropped its links on the probe: latched like an
+            // unanswered probe, with no late answer owed (the link is gone).
+            // The next request re-dials the closed link before it sends.
+            masks.latch.set_probe_closed();
+            owed.settle();
+            warn!(%reason, "mask-support probe answered by a closed link; json requests refused for a while");
+            Err(unconfirmed_step(&reason))
+        }
+    }
+}
+
+/// Last stage, a masked sampling row: the token to answer with (`-1` when
+/// the row can't be served, see [`sample_wire_masked`]) and the row's tag.
+/// A sampled token joins `history` when `push` (a kept token).
+fn masked_tail_reply(
+    logits: &[f32],
+    history: &mut Vec<i64>,
+    cfg: &crate::sampling::SamplingConfig,
+    rng: &mut u64,
+    cols: &MaskCols,
+    row: usize,
+    push: bool,
+) -> (i64, u32) {
+    let token = sample_wire_masked(logits, history, cfg, rng, cols, row);
+    if let (Some(t), true) = (token, push) {
+        history.push(t);
+    }
+    (token.unwrap_or(-1), cols.tag(row))
+}
+
+/// A middle stage's budget for a masked single-row `Forward`, shorter than
+/// rank 0's (see [`crate::dist::mid_mask_budget`]). Rank 0 waits on the
+/// prefill budget for the first sampled step after a reset (the prompt's
+/// last token, behind the streamed prefill) and on the decode budget after
+/// that, so `sampled` (cleared on Reset) tracks which this is; a sampling
+/// frame sets it.
+fn mid_forward_budget(sampled: &mut bool, sample: bool, rank: u32, total: u32) -> Duration {
+    let head = if *sampled {
+        decode_reply_deadline()
+    } else {
+        prefill_reply_deadline()
+    };
+    if sample {
+        *sampled = true;
+    }
+    crate::dist::mid_mask_budget(head, rank, total)
+}
+
+/// Whether a single-stage task runs n-gram speculative decoding: configured,
+/// greedy, and not a structured-output task (those decode plainly, masked).
+fn use_spec_decode(spec_decode_k: Option<u32>, temperature: f32, has_grammar: bool) -> bool {
+    spec_decode_k.is_some() && temperature <= 0.0 && !has_grammar
 }
 
 /// Incremental UTF-8-safe streaming delta. `full` is the whole output decoded so
@@ -1620,7 +1900,8 @@ async fn relink_worker(
     wait: Duration,
 ) -> cascadia_transport::TransportResult<bool> {
     let mut srv = up.lock().await;
-    srv.disconnect().await;
+    // Never a silent close: the rank above may be waiting on a probe.
+    crate::dist::drop_upstream_link_down(&mut srv).await;
     if let Some(d) = down {
         d.lock().await.close().await;
     }
@@ -1637,12 +1918,37 @@ async fn relink_worker(
             )),
         };
         if let Err(e) = dialed {
-            // Half a chain serves nothing: drop the new upstream so it re-dials later.
-            srv.disconnect().await;
+            // Half a chain serves nothing: drop the new upstream so it re-dials
+            // later, telling it the link below is down (it may be probing).
+            crate::dist::drop_upstream_link_down(&mut srv).await;
+            refuse_queued_upstreams(&mut srv).await;
             return Err(e);
         }
     }
     Ok(true)
+}
+
+/// How long [`refuse_queued_upstreams`] waits for each connection already
+/// queued on the listener.
+const QUEUED_ACCEPT_WAIT: Duration = Duration::from_millis(50);
+
+/// At most this many queued connections are refused per re-link step.
+const MAX_QUEUED_REFUSALS: usize = 32;
+
+/// A worker whose re-dial below failed: tell every connection already queued
+/// on its listener that the link below is down, and drop it. One re-link
+/// step accepts one connection, and each step spends the whole re-dial
+/// budget, so rank 0's re-dial queued behind others (a port prober's, a
+/// stale one) would wait several steps; a mask-support probe it sent
+/// meanwhile would then read silence, which says "upgrade every stage",
+/// instead of the failed link it is.
+async fn refuse_queued_upstreams(srv: &mut ActivationServer) {
+    for _ in 0..MAX_QUEUED_REFUSALS {
+        match tokio::time::timeout(QUEUED_ACCEPT_WAIT, srv.accept()).await {
+            Ok(Ok(())) => crate::dist::drop_upstream_link_down(srv).await,
+            _ => return,
+        }
+    }
 }
 
 /// Whether a frame that failed on a worker leaves the previous rank waiting for a
@@ -1706,7 +2012,11 @@ fn relink_worker_step(
     transport: &StageTransport,
     handle: &tokio::runtime::Handle,
     rank: u32,
+    below: &crate::dist::MaskLatch,
 ) -> bool {
+    // The connection below is closed and re-dialed: the stages behind the
+    // new one have acknowledged nothing yet.
+    below.forget_below();
     let Some(up) = transport.upstream.clone() else {
         // Closed by the engine's own teardown.
         std::thread::sleep(WORKER_BACKOFF);
@@ -1877,6 +2187,11 @@ const WORKER_BACKOFF: Duration = Duration::from_millis(200);
 /// stall every step for the whole connect budget.
 const REDIAL_BUDGET: Duration = Duration::from_secs(2);
 const REDIAL_INTERVAL: Duration = Duration::from_secs(3);
+/// How long a json request may wait for an idle link to probe (streams
+/// mode, no mask evidence yet) while plain requests behind it keep being
+/// admitted. After that no new stream is admitted until the running ones
+/// drain, so the probe goes out.
+const JSON_PROBE_PATIENCE: Duration = Duration::from_secs(5);
 /// How often rank 0's link keeper looks at the downstream link while no
 /// request is in progress.
 const IDLE_LINK_CHECK: Duration = Duration::from_secs(2);
@@ -1912,6 +2227,10 @@ struct SparseActive {
     prompt_ids: Vec<i64>,
     #[cfg_attr(not(feature = "kv_coord"), allow(dead_code))]
     tenant: String,
+    /// Structured output: the task's matcher (json tasks only), advanced
+    /// over each token the last rank returns, and whether the JSON is done.
+    grammar: Option<GrammarMask>,
+    grammar_finished: bool,
 }
 
 pub struct SparseMoEEngine {
@@ -1950,6 +2269,9 @@ pub struct SparseMoEEngine {
     /// from the first Forward frame's `SamplingConfig.seed` after a
     /// `Reset` so deterministic-seed mode reproduces across runs.
     last_rank_rng: u64,
+    /// Middle rank: a sampling Forward was relayed since the last Reset (the
+    /// first one is the prompt's last token, owed the prefill budget).
+    mid_sampled: bool,
     last_rank_rng_seeded: bool,
     /// If `Some(k > 0)`, single-stage path runs n-gram speculative
     /// decode with draft K. Only honored when `total == 1` — checked at
@@ -2000,6 +2322,28 @@ pub struct SparseMoEEngine {
     pub(crate) kv_handoff_mailbox: std::sync::Arc<cascadia_engine::kv_handoff::KvHandoffMailbox>,
     /// In-flight multi-stage generation, streamed one token per `step()`.
     active: Option<SparseActive>,
+    /// Structured output: the grammar factory, and each queued json task's
+    /// grammar (compiled at `submit`, taken when the task starts).
+    grammar: GrammarSlot,
+    grammars: HashMap<TaskId, CompiledGrammar>,
+    /// Rank 0 of a pipeline: tags of masked steps and the "can't mask" latch.
+    stage_masks: StageMasks,
+    /// Middle rank: a late acknowledged reply it dropped, owed upstream.
+    mid_late: crate::dist::MaskLatch,
+    /// Rank 0 and middles: the last single-row mask sent downstream, so a
+    /// repeat goes as the short marker.
+    mask_send: crate::dist::MaskSendLink,
+    /// Workers: the last single-row mask decoded from upstream, which a
+    /// marker stands for.
+    mask_recv: crate::dist::MaskRecvLink,
+    /// Rank 0: the downstream link acknowledged a mask-support probe or a
+    /// masked step, so every stage on it masks.
+    mask_evidence: bool,
+    /// How long rank 0 waits for the answer to a mask-support probe; a
+    /// middle waits its share of it ([`crate::dist::mid_mask_budget`]).
+    mask_probe_timeout: Duration,
+    /// Rank 0: a late probe answer the downstream link still owes.
+    owed_late: crate::dist::OwedLateReply,
 }
 
 impl SparseMoEEngine {
@@ -2043,6 +2387,7 @@ impl SparseMoEEngine {
             last_rank_history: Vec::new(),
             last_rank_rng: 0,
             last_rank_rng_seeded: false,
+            mid_sampled: false,
             spec_decode_k,
             context_window,
             kv_prefix_cache,
@@ -2063,6 +2408,15 @@ impl SparseMoEEngine {
                 cascadia_engine::kv_handoff::KvHandoffMailbox::new(),
             ),
             active: None,
+            grammar: GrammarSlot::default(),
+            grammars: HashMap::new(),
+            stage_masks: StageMasks::default(),
+            mid_late: crate::dist::MaskLatch::default(),
+            mask_send: crate::dist::MaskSendLink::default(),
+            mask_recv: crate::dist::MaskRecvLink::default(),
+            mask_evidence: false,
+            mask_probe_timeout: cascadia_grammar::MASK_PROBE_TIMEOUT,
+            owed_late: crate::dist::OwedLateReply::default(),
         }
     }
 
@@ -2131,6 +2485,34 @@ impl SparseMoEEngine {
     }
 }
 
+/// Issue #76 x structured output: a re-attach replaces whole connections,
+/// possibly to a different peer (an older or an upgraded build), so the mask
+/// state learned on a replaced side goes with it; a kept side keeps its own.
+/// Above: the last mask decoded and a middle's late ack owed up. Below: what
+/// `PipelineEngine::forget_old_connection` forgets on a re-dial (evidence,
+/// a late probe answer owed, the latch unless a probe-closed one still
+/// holds), an acknowledged late answer the old peer sent, a middle's
+/// evidence from below, and the last mask sent. A macro
+/// because the three stage engines hold the same fields.
+macro_rules! forget_replaced_mask_links {
+    ($eng:expr, $up:expr, $down:expr) => {{
+        if $up {
+            $eng.mask_recv.clear();
+            let _ = $eng.mid_late.take_owed();
+        }
+        if $down {
+            $eng.mask_evidence = false;
+            $eng.owed_late.settle();
+            // A late acknowledged answer read from the old peer proves
+            // nothing about the fresh one.
+            let _ = $eng.owed_late.take_acked();
+            $eng.stage_masks.latch.forget_link();
+            $eng.mid_late.forget_below();
+            $eng.mask_send.clear();
+        }
+    }};
+}
+
 impl Engine for SparseMoEEngine {
     fn warmup(&mut self) {
         // Only rank 0 has a tokenizer and the driver loop; the workers
@@ -2170,6 +2552,9 @@ impl Engine for SparseMoEEngine {
                 cap: MAX_PENDING_TASKS,
             });
         }
+        if let Some(compiled) = self.grammar.compile(&task)? {
+            self.grammars.insert(task.task_id.clone(), compiled);
+        }
         self.pending.push_back(task);
         Ok(())
     }
@@ -2189,6 +2574,7 @@ impl Engine for SparseMoEEngine {
                                 // cancelled task-ids)
         }
         self.pending.retain(|t| &t.task_id != task_id);
+        self.grammars.remove(task_id);
     }
 
     fn step(&mut self) -> EngineResult<Vec<(TaskId, Chunk)>> {
@@ -2255,7 +2641,9 @@ impl Engine for SparseMoEEngine {
         // Validate the pipeline shape + swap each supplied side in place.
         // Every error from here (`PeerRejected`, or `Backend` if a validated
         // handle were missing) is raised before any swap; nothing below fails.
+        let (up, down) = (links.upstream.is_some(), links.downstream.is_some());
         self.transport.reattach(&self.runtime_handle, links)?;
+        forget_replaced_mask_links!(self, up, down);
         // Clean between-requests state — unconditionally, never via cancel().
         self.peer_disconnected = false;
         // An attached upstream arrives connected (see `new`), and a kept one was
@@ -2328,6 +2716,7 @@ impl SparseMoEEngine {
             Some(t) => t,
             None => return Vec::new(),
         };
+        let compiled = self.grammars.remove(&task.task_id);
         #[cfg(feature = "kv_coord")]
         self.kv_set_turn_tenant(&task.tenant);
         let tokenizer = match self.tokenizer.as_ref() {
@@ -2370,6 +2759,21 @@ impl SparseMoEEngine {
             }
         }
         append_resume_ids(&mut prompt_ids, resume.as_deref());
+        // Structured output: the matcher starts past the resumed prefix.
+        let mut grammar = match compiled {
+            Some(c) => {
+                let seed: Vec<u32> = resume.iter().flatten().map(|&i| i as u32).collect();
+                match activate(&c, &seed) {
+                    Ok(gm) => Some(gm),
+                    Err(e) => {
+                        warn!(task = %task.task_id, error = %e, "structured output failed; task aborted");
+                        let id = task.task_id.clone();
+                        return vec![(id.clone(), Chunk::error(id, e.to_string()))];
+                    }
+                }
+            }
+            None => None,
+        };
         // Non-resume keeps the base contract: max_tokens == 0 still yields one
         // token (`.max(1)`, matching gemma4/ov-runtime; qwen36 instead falls back
         // to its configured max_tokens_default). Only a RESUMED
@@ -2408,7 +2812,12 @@ impl SparseMoEEngine {
         // the plain generate path: the spec-decode helper consumes
         // KV-cache state internally, so wiring prefix-cache replay into
         // it would need extra plumbing — deferred.
-        let use_spec = self.spec_decode_k.is_some() && sampling_cfg.temperature <= 0.0;
+        let use_spec = use_spec_decode(
+            self.spec_decode_k,
+            sampling_cfg.temperature,
+            grammar.is_some(),
+        );
+        let mut grammar_finished = false;
         let generated = if use_spec {
             let k = self.spec_decode_k.unwrap();
             let mut draft = crate::ngram_draft::Draft::new().with_draft_k(k as usize);
@@ -2435,11 +2844,17 @@ impl SparseMoEEngine {
             } else {
                 None
             };
-            match self
-                .runner
-                .generate_with_cache(&prompt_ids, max_new, &sampling_cfg, cache_opt)
-            {
-                Ok(g) => g,
+            match self.runner.generate_with_cache(
+                &prompt_ids,
+                max_new,
+                &sampling_cfg,
+                cache_opt,
+                grammar.as_mut(),
+            ) {
+                Ok((g, finished)) => {
+                    grammar_finished = finished;
+                    g
+                }
                 Err(e) => {
                     warn!(task = %task.task_id, "runner failed: {e}");
                     let final_chunk =
@@ -2529,7 +2944,11 @@ impl SparseMoEEngine {
         chunk.n_tokens = Some(n_tokens);
         chunk.prompt_tokens = Some(prompt_ids.len() as u32);
         chunk.token_ids = generated;
-        chunk.finish_reason = Some(finish_reason_for(n_tokens as usize, max_new));
+        chunk.finish_reason = Some(finish_reason_for(
+            n_tokens as usize,
+            max_new,
+            grammar_finished,
+        ));
         vec![(task.task_id.clone(), chunk)]
     }
 
@@ -2559,6 +2978,18 @@ impl SparseMoEEngine {
             Some(t) => t,
             None => return Some(Vec::new()),
         };
+        let compiled = self.grammars.remove(&task.task_id);
+        if compiled.is_some() {
+            if let Err(msg) = refuse_dequeued_json(
+                &self.runtime_handle,
+                self.transport.downstream.as_ref(),
+                &mut self.stage_masks,
+                &self.owed_late,
+            ) {
+                let id = task.task_id.clone();
+                return Some(vec![(id.clone(), Chunk::error(id, msg))]);
+            }
+        }
         #[cfg(feature = "kv_coord")]
         self.kv_set_turn_tenant(&task.tenant);
         let started = std::time::Instant::now();
@@ -2598,6 +3029,24 @@ impl SparseMoEEngine {
                 let id = task.task_id.clone();
                 return Some(vec![(id.clone(), Chunk::error(id, e))]);
             }
+        };
+        // Structured output: the matcher starts past the resumed prefix.
+        let mut grammar = match compiled.as_ref() {
+            Some(c) => {
+                let seed = seed_opt
+                    .as_ref()
+                    .map(|s| s.generated_u32.as_slice())
+                    .unwrap_or(&[]);
+                match activate(c, seed) {
+                    Ok(gm) => Some(gm),
+                    Err(e) => {
+                        warn!(task = %task.task_id, error = %e, "structured output failed; task aborted");
+                        let id = task.task_id.clone();
+                        return Some(vec![(id.clone(), Chunk::error(id, e.to_string()))]);
+                    }
+                }
+            }
+            None => None,
         };
         if prompt_ids.is_empty() {
             return Some(vec![(
@@ -2658,13 +3107,42 @@ impl SparseMoEEngine {
 
         // The next rank may have re-linked since the last task (it drops its
         // links on a lost upstream); a dead link here would fail this task.
-        if let Err(e) = self.block_on(relink_idle_downstream(&downstream)) {
+        let relinked = self.block_on(relink_idle_downstream(&downstream));
+        if let Ok(true) = relinked {
+            // A new connection: what the old one proved does not carry over.
+            self.mask_evidence = false;
+            self.mask_send.clear();
+        }
+        if let Err(e) = relinked {
             warn!(task = %task.task_id, "downstream re-dial: {e}");
             return Some(vec![(
                 task.task_id.clone(),
                 Chunk::error(task.task_id, format!("downstream re-dial: {e}")),
             )]);
         }
+        // Structured output: probe a link without evidence that every stage
+        // masks before the task's first frame (see `admit_json_task`).
+        if grammar.is_some() {
+            let hidden = self.runner.manifest.hidden_size as usize;
+            let admitted = cascadia_runner::run_async(
+                &self.runtime_handle.clone(),
+                admit_json_task(
+                    &downstream,
+                    hidden,
+                    self.mask_probe_timeout,
+                    &mut self.stage_masks,
+                    &mut self.mask_evidence,
+                    &self.owed_late,
+                ),
+            );
+            if let Err(msg) = admitted {
+                return Some(vec![(
+                    task.task_id.clone(),
+                    Chunk::error(task.task_id, msg),
+                )]);
+            }
+        }
+
         // RESET downstream so workers clear their KV caches.
         self.runner.reset_kv();
         if let Err(e) = self.block_on(send_reset(&downstream)) {
@@ -2682,7 +3160,8 @@ impl SparseMoEEngine {
         // forced prefix is honored; spec-decode is an optimization only.
         let use_spec = self.spec_decode_k.map(|k| k > 0).unwrap_or(false)
             && sampling_cfg.temperature <= 0.0
-            && seed_opt.is_none();
+            && seed_opt.is_none()
+            && grammar.is_none();
 
         // Issue-34 consume (§8): SAME-CHAIN warm-resume. On a kv-prefix-cache hit, restore the head's
         // own rank-0 slice and RESTORE the whole downstream chain (all-or-nothing); on success skip
@@ -2809,7 +3288,7 @@ impl SparseMoEEngine {
             chunk.n_tokens = Some(n_tokens);
             chunk.prompt_tokens = Some(prompt_ids.len() as u32);
             chunk.token_ids = result_tokens;
-            chunk.finish_reason = Some(finish_reason_for(n_tokens as usize, max_new));
+            chunk.finish_reason = Some(finish_reason_for(n_tokens as usize, max_new, false));
             return Some(vec![(task.task_id.clone(), chunk)]);
         }
 
@@ -2855,6 +3334,7 @@ impl SparseMoEEngine {
                     &downstream,
                     true,
                     prefill_reply_deadline(),
+                    grammar.as_mut(),
                 ) {
                     Ok(t) => token_back = t,
                     Err(e) => {
@@ -2872,6 +3352,7 @@ impl SparseMoEEngine {
                     &downstream,
                     false,
                     prefill_reply_deadline(),
+                    None,
                 ) {
                     return Some(vec![(
                         task.task_id.clone(),
@@ -2900,6 +3381,14 @@ impl SparseMoEEngine {
                 Chunk::error(task.task_id, "prefill produced no token"),
             )]);
         }
+        let grammar_finished = match commit(grammar.as_mut(), token_back) {
+            Ok(f) => f,
+            Err(e) => {
+                warn!(task = %task.task_id, error = %e, "structured output failed; task aborted");
+                let id = task.task_id.clone();
+                return Some(vec![(id.clone(), Chunk::error(id, e.to_string()))]);
+            }
+        };
 
         // SparseMoE EXCLUDES the EOS token: `active` is not set yet at this
         // point, so an EOS on the very first generated token can't route
@@ -2909,7 +3398,7 @@ impl SparseMoEEngine {
         if eos.contains(&token_back) {
             let mut chunk = Chunk::final_marker(task.task_id.clone(), "");
             chunk.n_tokens = Some(0);
-            chunk.finish_reason = Some(finish_reason_for(0, max_new));
+            chunk.finish_reason = Some(finish_reason_for(0, max_new, false));
             return Some(vec![(task.task_id, chunk)]);
         }
 
@@ -2932,6 +3421,8 @@ impl SparseMoEEngine {
             next: token_back,
             prompt_ids,
             tenant: task.tenant.clone(),
+            grammar,
+            grammar_finished,
         });
         None
     }
@@ -3007,11 +3498,15 @@ impl SparseMoEEngine {
                 token_chunk.prompt_tokens = Some(a.prompt_ids.len() as u32);
             }
         }
-        let (gen_new, max_new) = {
+        let (gen_new, max_new, grammar_finished) = {
             let a = self.active.as_ref().unwrap();
-            (a.generated.len() - a.resume_seed_len, a.max_new)
+            (
+                a.generated.len() - a.resume_seed_len,
+                a.max_new,
+                a.grammar_finished,
+            )
         };
-        if gen_new >= max_new {
+        if gen_new >= max_new || grammar_finished {
             let mut out = vec![(id, token_chunk)];
             out.extend(self.finalize_sparse(true));
             return out;
@@ -3022,18 +3517,35 @@ impl SparseMoEEngine {
         // memcpy over the turn. forward only reads the slice; put it back on
         // success (the Err arm drops the whole slot, history with it).
         let history = std::mem::take(&mut self.active.as_mut().unwrap().history);
+        let mut gm = self.active.as_mut().unwrap().grammar.take();
         match self.forward_one_token_first(
             &history,
             &cfg,
             &downstream,
             true,
             decode_reply_deadline(),
+            gm.as_mut(),
         ) {
             Ok(tok_back) => {
+                let committed = commit(gm.as_mut(), tok_back);
                 let a = self.active.as_mut().unwrap();
                 a.history = history;
                 a.next = tok_back;
-                vec![(id, token_chunk)]
+                a.grammar = gm;
+                match committed {
+                    Ok(finished) => {
+                        a.grammar_finished = finished;
+                        vec![(id, token_chunk)]
+                    }
+                    Err(e) => {
+                        warn!(task = %id, error = %e, "structured output failed; task aborted");
+                        self.active = None;
+                        vec![
+                            (id.clone(), token_chunk),
+                            (id.clone(), Chunk::error(id, e.to_string())),
+                        ]
+                    }
+                }
             }
             Err(e) => {
                 // A mid-decode forward failure is the chain-death signal
@@ -3101,7 +3613,12 @@ impl SparseMoEEngine {
                             send_capture(downstream, epoch, &captured, tenant)
                                 .await
                                 .map_err(|e| format!("send_capture: {e}"))?;
-                            match recv_kind_client(downstream).await {
+                            match crate::dist::recv_kind_client_noting(
+                                downstream,
+                                Some(&self.stage_masks.latch),
+                            )
+                            .await
+                            {
                                 Ok(Some(FrameKind::CaptureAck)) => {
                                     recv_capture_ack_body_client(downstream)
                                         .await
@@ -3187,7 +3704,11 @@ impl SparseMoEEngine {
         chunk.n_tokens = Some(0);
         // Prompt as fed (resume ids included), as the first token reports it.
         chunk.prompt_tokens = Some(a.prompt_ids.len() as u32);
-        chunk.finish_reason = Some(finish_reason_for(n_new as usize, a.max_new));
+        chunk.finish_reason = Some(finish_reason_for(
+            n_new as usize,
+            a.max_new,
+            a.grammar_finished,
+        ));
         vec![(a.id, chunk)]
     }
 
@@ -3281,6 +3802,7 @@ impl SparseMoEEngine {
         downstream: &Arc<TokioMutex<ActivationClient>>,
         sample_back: bool,
         reply_deadline: std::time::Duration,
+        grammar: Option<&mut GrammarMask>,
     ) -> Result<i64, String> {
         let hidden = self.runner.manifest.hidden_size as usize;
         let past_seq_len: u32 = history
@@ -3288,6 +3810,16 @@ impl SparseMoEEngine {
             .checked_sub(1)
             .ok_or_else(|| "forward_one_token_first: empty history".to_string())?
             as u32;
+        // Structured output: this step's mask, computed before any KV moves.
+        let masked = match grammar {
+            Some(gm) => Some(stage_mask_cols(
+                &mut self.stage_masks,
+                &self.grammar,
+                gm,
+                1,
+            )?),
+            None => None,
+        };
 
         // Layer 0 (stateful) on the most recently appended token.
         // The history grows by one each prefill/decode step, so each
@@ -3306,6 +3838,21 @@ impl SparseMoEEngine {
 
         // Send hidden downstream and wait for token to come back.
         let wire_t0 = Instant::now();
+        if let Some((cols, tag)) = masked {
+            return self.block_on(masked_forward_exchange(
+                downstream,
+                &self.stage_masks,
+                past_seq_len,
+                cfg,
+                &h_after_shells,
+                [1, 1, hidden as u32],
+                &cols,
+                tag,
+                reply_deadline,
+                &self.mask_send,
+                self.mask_evidence,
+            ));
+        }
         let result = self.block_on(async {
             if sample_back {
                 send_forward(
@@ -3334,7 +3881,12 @@ impl SparseMoEEngine {
             // BOUNDED reply wait (closes the connection on elapse — the late
             // Token would otherwise pair with the next request). See
             // `decode_reply_deadline` for why a dead peer never errors here.
-            let token = crate::dist::recv_token_reply(downstream, reply_deadline).await?;
+            let token = crate::dist::recv_token_reply_with(
+                downstream,
+                reply_deadline,
+                Some(&self.stage_masks.latch),
+            )
+            .await?;
             Ok((token, send_done_us))
         });
         match result {
@@ -3349,7 +3901,11 @@ impl SparseMoEEngine {
                 );
                 Ok(token)
             }
-            Err(e) => Err(e),
+            Err(e) => {
+                // A failed step: the next masked frame goes full.
+                self.mask_send.clear();
+                Err(e)
+            }
         }
     }
 
@@ -3405,6 +3961,7 @@ impl SparseMoEEngine {
                     downstream,
                     i + 1 == prompt_ids.len(),
                     prefill_reply_deadline(),
+                    None,
                 )
                 .map_err(|e| format!("spec prefill step {i}: {e}"))?;
             if i + 1 == prompt_ids.len() {
@@ -3439,6 +3996,7 @@ impl SparseMoEEngine {
                         downstream,
                         true,
                         decode_reply_deadline(),
+                        None,
                     )
                     .map_err(|e| format!("spec fallback step: {e}"))?;
                 if eos.contains(&token_back) {
@@ -3481,6 +4039,7 @@ impl SparseMoEEngine {
                     downstream,
                     true,
                     decode_reply_deadline(),
+                    None,
                 )
                 .map_err(|e| format!("spec bonus forward (round {n_rounds}): {e}"))?
             };
@@ -3650,7 +4209,12 @@ impl SparseMoEEngine {
             // same late-pairing hazard) — a parked bridge leg never errors
             // this recv on its own; see `decode_reply_deadline`.
             match tokio::time::timeout(decode_reply_deadline(), async {
-                match recv_kind_client(downstream).await {
+                match crate::dist::recv_kind_client_noting(
+                    downstream,
+                    Some(&self.stage_masks.latch),
+                )
+                .await
+                {
                     Ok(Some(FrameKind::TokenBatch)) => {
                         let tokens = recv_token_batch_body_client(downstream)
                             .await
@@ -3710,7 +4274,12 @@ impl SparseMoEEngine {
     /// while the runner is being torn down by the operator.
     fn step_worker(&mut self) -> Vec<(TaskId, Chunk)> {
         if self.peer_disconnected {
-            if !relink_worker_step(&self.transport, &self.runtime_handle, self.rank) {
+            if !relink_worker_step(
+                &self.transport,
+                &self.runtime_handle,
+                self.rank,
+                &self.mid_late,
+            ) {
                 return Vec::new();
             }
             self.peer_disconnected = false;
@@ -3730,6 +4299,8 @@ impl SparseMoEEngine {
             Ok(_) => Vec::new(),
             Err(e) => {
                 warn!(rank = self.rank, "worker frame failed: {e}");
+                // A failed step: the next masked frame downstream goes full.
+                self.mask_send.clear();
                 if latch_failed_frame(&self.transport, &self.runtime_handle, kind) {
                     self.peer_disconnected = true;
                 } else {
@@ -3811,7 +4382,7 @@ impl SparseMoEEngine {
                     send_capture(down, epoch, tokens, tenant)
                         .await
                         .map_err(|e| format!("send_capture: {e}"))?;
-                    match recv_kind_client(down).await {
+                    match crate::dist::recv_kind_client_noting(down, Some(&self.mid_late)).await {
                         Ok(Some(FrameKind::CaptureAck)) => recv_capture_ack_body_client(down)
                             .await
                             .map(|_| ())
@@ -3888,7 +4459,7 @@ impl SparseMoEEngine {
             }
             // Bounded + close-on-timeout: RESTORE runs at admission, so an unbounded wait
             // here stalls every warm-hit request behind a silent downstream.
-            recv_restore_verdict(&down).await
+            recv_restore_verdict(&down, Some(&self.stage_masks.latch)).await
         });
         match verdict {
             Ok(v) => v,
@@ -3939,6 +4510,7 @@ impl SparseMoEEngine {
                 // rep-penalty history + an unseeded RNG.
                 self.last_rank_history.clear();
                 self.last_rank_rng_seeded = false;
+                self.mid_sampled = false;
                 if let Some(down) = downstream.as_ref() {
                     self.block_on(forward_reset(down))
                         .map_err(|e| format!("forward_reset: {e}"))?;
@@ -3965,10 +4537,48 @@ impl SparseMoEEngine {
                 // and acks with a dummy Token(-1) — keeps phantom prefill
                 // samples out of the penalty history.
                 let sample = matches!(k, FrameKind::Forward);
-                let (past_seq_len, sampling_cfg, push_history, hidden_f32, in_shape) = self
-                    .block_on(recv_forward_body_server(upstream))
+                let (past_seq_len, sampling_cfg, push_history, step) = self
+                    .block_on(crate::dist::recv_forward_step_body_server(upstream))
                     .map_err(|e| format!("recv_forward: {e}"))?;
                 let hidden = self.runner.manifest.hidden_size as usize;
+                // Structured output: a masked step carries mask columns after
+                // the hidden (sampling frames only).
+                let (hidden_f32, in_shape, cols) =
+                    step.split(hidden).inspect_err(|_| self.mask_recv.clear())?;
+                if cols.is_some() && !sample {
+                    self.mask_recv.clear();
+                    return Err(format!("{k:?} frame carries a mask; only sampling frames may"));
+                }
+                // A repeat marker resolves here, before any layer runs; one
+                // with no mask to repeat is answered at once.
+                let cols = cols.map(|c| self.mask_recv.resolve(c));
+                if let Some(c) = cols.as_ref().filter(|c| c.is_repeat()) {
+                    return self
+                        .block_on(crate::dist::send_mask_miss_upstream(upstream, c.tag(0)))
+                        .map_err(|e| format!("send_token_ack (mask miss): {e}"));
+                }
+                // The mask-support probe: answered (the last rank) or passed
+                // on (a middle) before any layer runs or any state moves.
+                if let Some(c) = cols.as_ref().filter(|c| crate::dist::is_mask_probe(c)) {
+                    let down = if self.is_last() {
+                        None
+                    } else {
+                        Some(downstream.ok_or("mid rank missing downstream")?)
+                    };
+                    let budget =
+                        crate::dist::mid_mask_budget(self.mask_probe_timeout, self.rank, self.total);
+                    return self.block_on(crate::dist::answer_mask_probe(
+                        upstream,
+                        down.as_deref(),
+                        c,
+                        past_seq_len,
+                        &sampling_cfg,
+                        &hidden_f32,
+                        push_history,
+                        budget,
+                        &self.mid_late,
+                    ));
+                }
                 if in_shape[0] != 1 || in_shape[1] != 1 || in_shape[2] as usize != hidden {
                     return Err(format!(
                         "forward shape unexpected {:?} vs hidden {}",
@@ -4006,7 +4616,23 @@ impl SparseMoEEngine {
                         self.last_rank_rng = crate::sampling::init_rng(sampling_cfg.seed);
                         self.last_rank_rng_seeded = true;
                     }
-                    let token = crate::sampling::sample(
+                    if let Some(cols) = cols.as_ref() {
+                        let (token, tag) = masked_tail_reply(
+                            &logits,
+                            &mut self.last_rank_history,
+                            &sampling_cfg,
+                            &mut self.last_rank_rng,
+                            cols,
+                            0,
+                            true,
+                        );
+                        return self
+                            .block_on(crate::dist::send_token_ack_upstream(
+                                upstream, token, tag, MASK_ACK,
+                            ))
+                            .map_err(|e| format!("send_token_ack: {e}"));
+                    }
+                    let token = crate::sampling::sample_unmasked(
                         &logits,
                         &self.last_rank_history,
                         &sampling_cfg,
@@ -4019,6 +4645,43 @@ impl SparseMoEEngine {
                 } else {
                     let down =
                         downstream.ok_or_else(|| "mid rank missing downstream".to_string())?;
+                    // A masked step's wait here must end before the one upstream does,
+                    // so an unacknowledged step reaches rank 0 as such: the head's
+                    // budget for this step, shortened by this rank's place.
+                    let mid_budget = mid_forward_budget(
+                        &mut self.mid_sampled,
+                        sample,
+                        self.rank,
+                        self.total,
+                    );
+                    if let Some(cols) = cols {
+                        // Relay the mask; pass the reply up only as acknowledged
+                        // by the stages below.
+                        return self.block_on(async {
+                            crate::dist::send_forward_step(
+                                &down,
+                                FrameKind::Forward,
+                                past_seq_len,
+                                &sampling_cfg,
+                                &h_after,
+                                [1, 1, hidden as u32],
+                                push_history,
+                                Some(&cols),
+                                Some(&self.mask_send),
+                            )
+                            .await
+                            .map_err(|e| format!("send_forward: {e}"))?;
+                            crate::dist::relay_masked_token_reply(
+                                upstream,
+                                &down,
+                                mid_budget,
+                                cols.tag(0),
+                                &self.mid_late,
+                                Some(&self.mask_send),
+                            )
+                            .await
+                        });
+                    }
                     self.block_on(async {
                         if sample {
                             send_forward(
@@ -4042,16 +4705,11 @@ impl SparseMoEEngine {
                             .await
                             .map_err(|e| format!("send_forward_nosample: {e}"))?;
                         }
-                        let token = match recv_kind_client(&down).await {
-                            Ok(Some(FrameKind::Token)) => recv_token_body_client(&down)
-                                .await
-                                .map_err(|e| format!("recv_token: {e}"))?,
-                            Ok(Some(other)) => {
-                                return Err(format!("unexpected mid-rank frame: {other:?}"));
-                            }
-                            Ok(None) => return Err("downstream closed mid-frame".into()),
-                            Err(e) => return Err(format!("recv_kind: {e}")),
-                        };
+                        let token =
+                            crate::dist::recv_token_relay(&down, Some(&self.mid_late)).await?;
+                        crate::dist::send_owed_late_ack(upstream, &self.mid_late)
+                    .await
+                    .map_err(|e| format!("relay late ack: {e}"))?;
                         send_token_upstream(upstream, token)
                             .await
                             .map_err(|e| format!("send_token: {e}"))
@@ -4060,7 +4718,7 @@ impl SparseMoEEngine {
                 }
             }
             FrameKind::ForwardBatch => self.handle_forward_batch_frame(upstream, downstream),
-            FrameKind::Token => Err(format!(
+            FrameKind::Token | FrameKind::TokenAck | FrameKind::StreamTokensAck => Err(format!(
                 "rank {} received unexpected TOKEN from upstream",
                 self.rank
             )),
@@ -4145,7 +4803,7 @@ impl SparseMoEEngine {
                         send_restore(down, epoch)
                             .await
                             .map_err(|e| format!("send_restore: {e}"))?;
-                        recv_restore_verdict(down).await
+                        recv_restore_verdict(down, Some(&self.mid_late)).await
                     })
                     .unwrap_or_else(|e| {
                         warn!(
@@ -4214,7 +4872,7 @@ impl SparseMoEEngine {
                         send_restore(down, epoch)
                             .await
                             .map_err(|e| format!("send_restore: {e}"))?;
-                        recv_restore_verdict(down).await
+                        recv_restore_verdict(down, Some(&self.mid_late)).await
                     })
                     .unwrap_or_else(|e| {
                         // Verdict-0 cold fallback is the designed outcome, but the
@@ -4311,7 +4969,7 @@ impl SparseMoEEngine {
                     .runner
                     .forward_head_last(&h_after, 1)
                     .map_err(|e| format!("forward_head (batch step {i}): {e}"))?;
-                let token = crate::sampling::sample(
+                let token = crate::sampling::sample_unmasked(
                     &logits,
                     &self.last_rank_history,
                     &sampling_cfg,
@@ -4346,18 +5004,19 @@ impl SparseMoEEngine {
                 )
                 .await
                 .map_err(|e| format!("send_forward_batch: {e}"))?;
-                let tokens = match recv_kind_client(&down).await {
-                    Ok(Some(FrameKind::TokenBatch)) => recv_token_batch_body_client(&down)
-                        .await
-                        .map_err(|e| format!("recv_token_batch: {e}"))?,
-                    Ok(Some(other)) => {
-                        return Err(format!(
-                            "unexpected mid-rank frame after ForwardBatch: {other:?}"
-                        ));
-                    }
-                    Ok(None) => return Err("downstream closed mid-batch".into()),
-                    Err(e) => return Err(format!("recv_kind (batch): {e}")),
-                };
+                let tokens =
+                    match crate::dist::recv_kind_client_noting(&down, Some(&self.mid_late)).await {
+                        Ok(Some(FrameKind::TokenBatch)) => recv_token_batch_body_client(&down)
+                            .await
+                            .map_err(|e| format!("recv_token_batch: {e}"))?,
+                        Ok(Some(other)) => {
+                            return Err(format!(
+                                "unexpected mid-rank frame after ForwardBatch: {other:?}"
+                            ));
+                        }
+                        Ok(None) => return Err("downstream closed mid-batch".into()),
+                        Err(e) => return Err(format!("recv_kind (batch): {e}")),
+                    };
                 send_token_batch_upstream(upstream, &tokens)
                     .await
                     .map_err(|e| format!("send_token_batch (relay): {e}"))
@@ -4408,6 +5067,10 @@ struct OvMoeActive {
     prompt_ids: Vec<u32>,
     #[cfg_attr(not(feature = "kv_coord"), allow(dead_code))]
     tenant: String,
+    /// Structured output: the task's matcher (json tasks only), advanced
+    /// over each token the last rank returns, and whether the JSON is done.
+    grammar: Option<GrammarMask>,
+    grammar_finished: bool,
 }
 
 pub struct OvMoeEngine {
@@ -4439,6 +5102,9 @@ pub struct OvMoeEngine {
     /// (`repetition_penalty == 1.0`) is unaffected, so a greedy pipeline
     /// run matches the single-stage greedy output exactly.
     last_rank_history: Vec<i64>,
+    /// Middle rank: a sampling Forward was relayed since the last Reset (the
+    /// first one is the prompt's last token, owed the prefill budget).
+    mid_sampled: bool,
     last_rank_rng: u64,
     last_rank_rng_seeded: bool,
     /// Multi-stage warm-resume (Issue-34 §8): head (rank 0) maps a prompt
@@ -4478,6 +5144,28 @@ pub struct OvMoeEngine {
     kv_handoff_mailbox: std::sync::Arc<cascadia_engine::kv_handoff::KvHandoffMailbox>,
     /// In-flight multi-stage generation, streamed one token per `step()`.
     active_ov: Option<OvMoeActive>,
+    /// Structured output: the grammar factory, and each queued json task's
+    /// grammar (compiled at `submit`, taken when the task starts).
+    grammar: GrammarSlot,
+    grammars: HashMap<TaskId, CompiledGrammar>,
+    /// Rank 0 of a pipeline: tags of masked steps and the "can't mask" latch.
+    stage_masks: StageMasks,
+    /// Middle rank: a late acknowledged reply it dropped, owed upstream.
+    mid_late: crate::dist::MaskLatch,
+    /// Rank 0 and middles: the last single-row mask sent downstream, so a
+    /// repeat goes as the short marker.
+    mask_send: crate::dist::MaskSendLink,
+    /// Workers: the last single-row mask decoded from upstream, which a
+    /// marker stands for.
+    mask_recv: crate::dist::MaskRecvLink,
+    /// Rank 0: the downstream link acknowledged a mask-support probe, so
+    /// every stage on it masks.
+    mask_evidence: bool,
+    /// How long rank 0 waits for the answer to a mask-support probe; a
+    /// middle waits its share of it ([`crate::dist::mid_mask_budget`]).
+    mask_probe_timeout: Duration,
+    /// Rank 0: a late probe answer the downstream link still owes.
+    owed_late: crate::dist::OwedLateReply,
 }
 
 impl OvMoeEngine {
@@ -4515,6 +5203,7 @@ impl OvMoeEngine {
             upstream_injected,
             last_rank_history: Vec::new(),
             last_rank_rng: 0,
+            mid_sampled: false,
             last_rank_rng_seeded: false,
             kv_prefix_cache,
             context_window,
@@ -4535,6 +5224,15 @@ impl OvMoeEngine {
                 cascadia_engine::kv_handoff::KvHandoffMailbox::new(),
             ),
             active_ov: None,
+            grammar: GrammarSlot::default(),
+            grammars: HashMap::new(),
+            stage_masks: StageMasks::default(),
+            mid_late: crate::dist::MaskLatch::default(),
+            mask_send: crate::dist::MaskSendLink::default(),
+            mask_recv: crate::dist::MaskRecvLink::default(),
+            mask_evidence: false,
+            mask_probe_timeout: cascadia_grammar::MASK_PROBE_TIMEOUT,
+            owed_late: crate::dist::OwedLateReply::default(),
         }
     }
 
@@ -4591,6 +5289,7 @@ impl OvMoeEngine {
             Some(t) => t,
             None => return Vec::new(),
         };
+        let compiled = self.grammars.remove(&task.task_id);
         #[cfg(feature = "kv_coord")]
         self.kv_set_turn_tenant(&task.tenant);
         let Some(tok) = self.tokenizer.as_ref() else {
@@ -4639,20 +5338,37 @@ impl OvMoeEngine {
             } else {
                 None
             };
-        let (generated, _cached) =
-            match self
-                .runner
-                .generate_with_cache(&prompt_ids, max_new, &sampling_cfg, cache_opt)
-            {
-                Ok(pair) => pair,
-                Err(e) => {
-                    warn!(task = %task.task_id, "MiniMax-M2 generate failed: {e}");
-                    return vec![(
-                        task.task_id.clone(),
-                        Chunk::error(task.task_id, format!("MiniMax-M2 generate failed: {e}")),
-                    )];
-                }
-            };
+        // Structured output: a fresh matcher (this path declines resumed turns above).
+        let mut grammar = match compiled.as_ref().map(|c| activate(c, &[])).transpose() {
+            Ok(g) => g,
+            Err(e) => {
+                warn!(task = %task.task_id, error = %e, "structured output failed; task aborted");
+                return vec![(
+                    task.task_id.clone(),
+                    Chunk::error(task.task_id, e.to_string()),
+                )];
+            }
+        };
+        let crate::ov_moe::OvMoeGeneration {
+            tokens: generated,
+            cached: _cached,
+            grammar_finished,
+        } = match self.runner.generate_with_cache(
+            &prompt_ids,
+            max_new,
+            &sampling_cfg,
+            cache_opt,
+            grammar.as_mut(),
+        ) {
+            Ok(g) => g,
+            Err(e) => {
+                warn!(task = %task.task_id, "MiniMax-M2 generate failed: {e}");
+                return vec![(
+                    task.task_id.clone(),
+                    Chunk::error(task.task_id, format!("MiniMax-M2 generate failed: {e}")),
+                )];
+            }
+        };
         #[cfg(feature = "kv_coord")]
         if let Some(snap) = _cached {
             let fp = self.runner.fingerprint();
@@ -4676,7 +5392,11 @@ impl OvMoeEngine {
         let mut chunk = Chunk::final_marker(task.task_id.clone(), text);
         chunk.n_tokens = Some(n_tokens);
         chunk.prompt_tokens = Some(prompt_ids.len() as u32);
-        chunk.finish_reason = Some(finish_reason_for(n_tokens as usize, max_new));
+        chunk.finish_reason = Some(finish_reason_for(
+            n_tokens as usize,
+            max_new,
+            grammar_finished,
+        ));
         vec![(task.task_id.clone(), chunk)]
     }
 
@@ -4685,6 +5405,7 @@ impl OvMoeEngine {
     /// `sample_back = false` sends ForwardNoSample (prefill-intermediate):
     /// the last rank advances state but skips head/sample/record so
     /// discarded prefill tokens never pollute its penalty history.
+    #[allow(clippy::too_many_arguments)]
     fn forward_one_token_first(
         &mut self,
         token: u32,
@@ -4693,7 +5414,18 @@ impl OvMoeEngine {
         downstream: &Arc<TokioMutex<ActivationClient>>,
         sample_back: bool,
         reply_deadline: std::time::Duration,
+        grammar: Option<&mut GrammarMask>,
     ) -> Result<i64, String> {
+        // Structured output: this step's mask, computed before any KV moves.
+        let masked = match grammar {
+            Some(gm) => Some(stage_mask_cols(
+                &mut self.stage_masks,
+                &self.grammar,
+                gm,
+                1,
+            )?),
+            None => None,
+        };
         let hidden = self
             .runner
             .embed_token(token)
@@ -4703,7 +5435,22 @@ impl OvMoeEngine {
             .forward_layers(hidden, pos)
             .map_err(|e| format!("forward: {e}"))?;
         let h = self.runner.hidden_size() as u32;
-        self.block_on(async {
+        if let Some((cols, tag)) = masked {
+            return self.block_on(masked_forward_exchange(
+                downstream,
+                &self.stage_masks,
+                pos as u32,
+                cfg,
+                &hidden,
+                [1, 1, h],
+                &cols,
+                tag,
+                reply_deadline,
+                &self.mask_send,
+                self.mask_evidence,
+            ));
+        }
+        let plain = self.block_on(async {
             if sample_back {
                 send_forward(downstream, pos as u32, cfg, &hidden, [1, 1, h], true)
                     .await
@@ -4715,8 +5462,15 @@ impl OvMoeEngine {
             }
             // BOUNDED reply wait — see `decode_reply_deadline` for why a dead
             // peer never errors this recv on its own (bridge parks the leg).
-            crate::dist::recv_token_reply(downstream, reply_deadline).await
-        })
+            crate::dist::recv_token_reply_with(
+                downstream,
+                reply_deadline,
+                Some(&self.stage_masks.latch),
+            )
+            .await
+        });
+        // A failed step: the next masked frame goes full.
+        plain.inspect_err(|_| self.mask_send.clear())
     }
 
     /// Rank 0 driver: token-streaming state machine (mirrors
@@ -4746,6 +5500,18 @@ impl OvMoeEngine {
             Some(t) => t,
             None => return Some(Vec::new()),
         };
+        let compiled = self.grammars.remove(&task.task_id);
+        if compiled.is_some() {
+            if let Err(msg) = refuse_dequeued_json(
+                &self.runtime_handle,
+                self.transport.downstream.as_ref(),
+                &mut self.stage_masks,
+                &self.owed_late,
+            ) {
+                let id = task.task_id.clone();
+                return Some(vec![(id.clone(), Chunk::error(id, msg))]);
+            }
+        }
         #[cfg(feature = "kv_coord")]
         self.kv_set_turn_tenant(&task.tenant);
         let id = task.task_id.clone();
@@ -4797,6 +5563,23 @@ impl OvMoeEngine {
                 return Some(vec![(id.clone(), Chunk::error(id, e))]);
             }
         };
+        // Structured output: the matcher starts past the resumed prefix.
+        let mut grammar = match compiled.as_ref() {
+            Some(c) => {
+                let seed = seed_opt
+                    .as_ref()
+                    .map(|s| s.generated_u32.as_slice())
+                    .unwrap_or(&[]);
+                match activate(c, seed) {
+                    Ok(gm) => Some(gm),
+                    Err(e) => {
+                        warn!(task = %id, error = %e, "structured output failed; task aborted");
+                        return Some(vec![(id.clone(), Chunk::error(id, e.to_string()))]);
+                    }
+                }
+            }
+            None => None,
+        };
         if prompt64.is_empty() {
             return Some(vec![(id.clone(), Chunk::final_marker(id, ""))]);
         }
@@ -4833,13 +5616,39 @@ impl OvMoeEngine {
 
         // The next rank may have re-linked since the last task (it drops its
         // links on a lost upstream); a dead link here would fail this task.
-        if let Err(e) = self.block_on(relink_idle_downstream(&downstream)) {
+        let relinked = self.block_on(relink_idle_downstream(&downstream));
+        if let Ok(true) = relinked {
+            // A new connection: what the old one proved does not carry over.
+            self.mask_evidence = false;
+            self.mask_send.clear();
+        }
+        if let Err(e) = relinked {
             warn!(task = %id, "downstream re-dial: {e}");
             return Some(vec![(
                 id.clone(),
                 Chunk::error(id, format!("downstream re-dial: {e}")),
             )]);
         }
+        // Structured output: probe a link without evidence that every stage
+        // masks before the task's first frame (see `admit_json_task`).
+        if grammar.is_some() {
+            let hidden = self.runner.hidden_size();
+            let admitted = cascadia_runner::run_async(
+                &self.runtime_handle.clone(),
+                admit_json_task(
+                    &downstream,
+                    hidden,
+                    self.mask_probe_timeout,
+                    &mut self.stage_masks,
+                    &mut self.mask_evidence,
+                    &self.owed_late,
+                ),
+            );
+            if let Err(msg) = admitted {
+                return Some(vec![(id.clone(), Chunk::error(id, msg))]);
+            }
+        }
+
         // Reset KV across the whole pipeline before the new generation.
         self.runner.reset();
         if let Err(e) = self.block_on(send_reset(&downstream)) {
@@ -4911,6 +5720,7 @@ impl OvMoeEngine {
         let n_prompt = prompt_ids.len();
         for (i, &t) in prompt_ids.iter().enumerate().skip(warm_prefix) {
             let sample_back = i + 1 == n_prompt;
+            let gm = if sample_back { grammar.as_mut() } else { None };
             match self.forward_one_token_first(
                 t,
                 pos,
@@ -4918,6 +5728,7 @@ impl OvMoeEngine {
                 &downstream,
                 sample_back,
                 prefill_reply_deadline(),
+                gm,
             ) {
                 Ok(tok_back) => next = tok_back,
                 Err(e) => {
@@ -4927,6 +5738,14 @@ impl OvMoeEngine {
             }
             pos += 1;
         }
+
+        let grammar_finished = match commit(grammar.as_mut(), next) {
+            Ok(f) => f,
+            Err(e) => {
+                warn!(task = %id, error = %e, "structured output failed; task aborted");
+                return Some(vec![(id.clone(), Chunk::error(id, e.to_string()))]);
+            }
+        };
 
         // Non-spec path: PREFILL ONLY. `next` is the first generated token
         // (stashed below); `decode_step_ovmoe` pushes it (OvMoe INCLUDES
@@ -4951,6 +5770,8 @@ impl OvMoeEngine {
             pos,
             prompt_ids,
             tenant: task.tenant.clone(),
+            grammar,
+            grammar_finished,
         });
         None
     }
@@ -5018,22 +5839,24 @@ impl OvMoeEngine {
                 token_chunk.prompt_tokens = Some(a.prompt_ids.len() as u32);
             }
         }
-        let (gen_new, max_new, is_eos, pos) = {
+        let (gen_new, max_new, is_eos, pos, grammar_finished) = {
             let a = self.active_ov.as_ref().unwrap();
             (
                 a.generated.len() - a.resume_seed_len,
                 a.max_new,
                 a.eos.contains(&next_u),
                 a.pos,
+                a.grammar_finished,
             )
         };
-        if gen_new >= max_new || is_eos {
+        if gen_new >= max_new || is_eos || grammar_finished {
             let mut out = vec![(id, token_chunk)];
             out.extend(self.finalize_ovmoe(true));
             return out;
         }
         let downstream = self.active_ov.as_ref().unwrap().downstream.clone();
         let cfg = self.active_ov.as_ref().unwrap().cfg.clone();
+        let mut gm = self.active_ov.as_mut().unwrap().grammar.take();
         match self.forward_one_token_first(
             next_u,
             pos,
@@ -5041,12 +5864,28 @@ impl OvMoeEngine {
             &downstream,
             true,
             decode_reply_deadline(),
+            gm.as_mut(),
         ) {
             Ok(tok_back) => {
+                let committed = commit(gm.as_mut(), tok_back);
                 let a = self.active_ov.as_mut().unwrap();
                 a.next = tok_back;
                 a.pos += 1;
-                vec![(id, token_chunk)]
+                a.grammar = gm;
+                match committed {
+                    Ok(finished) => {
+                        a.grammar_finished = finished;
+                        vec![(id, token_chunk)]
+                    }
+                    Err(e) => {
+                        warn!(task = %id, error = %e, "structured output failed; task aborted");
+                        self.active_ov = None;
+                        vec![
+                            (id.clone(), token_chunk),
+                            (id.clone(), Chunk::error(id, e.to_string())),
+                        ]
+                    }
+                }
             }
             Err(e) => {
                 // Same rationale as decode_step_sparse: an error chunk, never a
@@ -5110,7 +5949,12 @@ impl OvMoeEngine {
                                 send_capture(&a.downstream, epoch, &captured, &a.tenant)
                                     .await
                                     .map_err(|e| format!("send_capture: {e}"))?;
-                                match recv_kind_client(&a.downstream).await {
+                                match crate::dist::recv_kind_client_noting(
+                                    &a.downstream,
+                                    Some(&self.stage_masks.latch),
+                                )
+                                .await
+                                {
                                     Ok(Some(FrameKind::CaptureAck)) => {
                                         recv_capture_ack_body_client(&a.downstream)
                                             .await
@@ -5180,7 +6024,11 @@ impl OvMoeEngine {
         chunk.n_tokens = Some(0);
         // Prompt as fed (resume ids included), as the first token reports it.
         chunk.prompt_tokens = Some(a.prompt_ids.len() as u32);
-        chunk.finish_reason = Some(finish_reason_for(n_new as usize, a.max_new));
+        chunk.finish_reason = Some(finish_reason_for(
+            n_new as usize,
+            a.max_new,
+            a.grammar_finished,
+        ));
         vec![(a.id, chunk)]
     }
 
@@ -5282,7 +6130,7 @@ impl OvMoeEngine {
             }
             // Bounded + close-on-timeout: RESTORE runs at admission, so an unbounded wait
             // here stalls every warm-hit request behind a silent downstream.
-            recv_restore_verdict(&down).await
+            recv_restore_verdict(&down, Some(&self.stage_masks.latch)).await
         });
         match verdict {
             Ok(v) => v,
@@ -5323,7 +6171,7 @@ impl OvMoeEngine {
                     send_capture(down, epoch, &tokens, &tenant)
                         .await
                         .map_err(|e| format!("send_capture: {e}"))?;
-                    match recv_kind_client(down).await {
+                    match crate::dist::recv_kind_client_noting(down, Some(&self.mid_late)).await {
                         Ok(Some(FrameKind::CaptureAck)) => recv_capture_ack_body_client(down)
                             .await
                             .map(|_| ())
@@ -5390,7 +6238,7 @@ impl OvMoeEngine {
                 send_restore(down, epoch)
                     .await
                     .map_err(|e| format!("send_restore: {e}"))?;
-                recv_restore_verdict(down).await
+                recv_restore_verdict(down, Some(&self.mid_late)).await
             })
             .unwrap_or_else(|e| {
                 warn!(
@@ -5444,7 +6292,7 @@ impl OvMoeEngine {
                 send_restore(down, epoch)
                     .await
                     .map_err(|e| format!("send_restore: {e}"))?;
-                recv_restore_verdict(down).await
+                recv_restore_verdict(down, Some(&self.mid_late)).await
             })
             .unwrap_or_else(|e| {
                 warn!(
@@ -5467,7 +6315,12 @@ impl OvMoeEngine {
     /// Worker rank (rank > 0): service one frame from upstream per call.
     fn step_worker(&mut self) -> Vec<(TaskId, Chunk)> {
         if self.peer_disconnected {
-            if !relink_worker_step(&self.transport, &self.runtime_handle, self.rank) {
+            if !relink_worker_step(
+                &self.transport,
+                &self.runtime_handle,
+                self.rank,
+                &self.mid_late,
+            ) {
                 return Vec::new();
             }
             self.peer_disconnected = false;
@@ -5505,6 +6358,7 @@ impl OvMoeEngine {
                 self.runner.reset();
                 self.last_rank_history.clear();
                 self.last_rank_rng_seeded = false;
+                self.mid_sampled = false;
                 match downstream.as_ref() {
                     Some(down) => self
                         .block_on(forward_reset(down))
@@ -5534,6 +6388,8 @@ impl OvMoeEngine {
         };
         if let Err(e) = res {
             warn!("worker frame failed: {e}");
+            // A failed step: the next masked frame downstream goes full.
+            self.mask_send.clear();
             if latch_failed_frame(&self.transport, &self.runtime_handle, Some(kind)) {
                 self.peer_disconnected = true;
             } else {
@@ -5555,9 +6411,48 @@ impl OvMoeEngine {
         downstream: Option<&Arc<TokioMutex<ActivationClient>>>,
         sample: bool,
     ) -> Result<(), String> {
-        let (past_seq_len, sampling_cfg, push_history, hidden_f32, _shape) = self
-            .block_on(recv_forward_body_server(upstream))
+        let (past_seq_len, sampling_cfg, push_history, step) = self
+            .block_on(crate::dist::recv_forward_step_body_server(upstream))
             .map_err(|e| format!("recv_forward_body: {e}"))?;
+        // Structured output: a masked step carries mask columns after the
+        // hidden (sampling frames only).
+        let (hidden_f32, _shape, cols) = step
+            .split(self.runner.hidden_size())
+            .inspect_err(|_| self.mask_recv.clear())?;
+        if cols.is_some() && !sample {
+            self.mask_recv.clear();
+            return Err("a ForwardNoSample frame carries a mask; only sampling frames may".into());
+        }
+        // A repeat marker resolves here, before any layer runs; one with no
+        // mask to repeat is answered at once.
+        let cols = cols.map(|c| self.mask_recv.resolve(c));
+        if let Some(c) = cols.as_ref().filter(|c| c.is_repeat()) {
+            return self
+                .block_on(crate::dist::send_mask_miss_upstream(upstream, c.tag(0)))
+                .map_err(|e| format!("send_token_ack (mask miss): {e}"));
+        }
+        // The mask-support probe: answered (the last rank) or passed on (a
+        // middle) before any layer runs or any state moves.
+        if let Some(c) = cols.as_ref().filter(|c| crate::dist::is_mask_probe(c)) {
+            let down = if self.is_last() {
+                None
+            } else {
+                Some(downstream.ok_or("mid rank missing downstream")?)
+            };
+            let budget =
+                crate::dist::mid_mask_budget(self.mask_probe_timeout, self.rank, self.total);
+            return self.block_on(crate::dist::answer_mask_probe(
+                upstream,
+                down.map(|d| &**d),
+                c,
+                past_seq_len,
+                &sampling_cfg,
+                &hidden_f32,
+                push_history,
+                budget,
+                &self.mid_late,
+            ));
+        }
         let pos = past_seq_len as usize;
         let hidden = self
             .runner
@@ -5577,6 +6472,22 @@ impl OvMoeEngine {
                 self.last_rank_rng = crate::sampling::init_rng(sampling_cfg.seed);
                 self.last_rank_rng_seeded = true;
             }
+            if let Some(cols) = cols.as_ref() {
+                let (token, tag) = masked_tail_reply(
+                    &logits,
+                    &mut self.last_rank_history,
+                    &sampling_cfg,
+                    &mut self.last_rank_rng,
+                    cols,
+                    0,
+                    push_history,
+                );
+                return self
+                    .block_on(crate::dist::send_token_ack_upstream(
+                        upstream, token, tag, MASK_ACK,
+                    ))
+                    .map_err(|e| format!("send_token_ack: {e}"));
+            }
             // A DISCARDED prefill sample must not advance the RNG. `sample` draws one uniform per
             // call when temperature > 0, and a warm-resumed run skips `warm_prefix` of these
             // forwards — so drawing here left the warm run's RNG at a different offset and made
@@ -5584,7 +6495,7 @@ impl OvMoeEngine {
             // head throws these tokens away, so take the deterministic argmax via a temperature-0
             // config, which returns before touching the RNG.
             let token = if push_history {
-                crate::sampling::sample(
+                crate::sampling::sample_unmasked(
                     &logits,
                     &self.last_rank_history,
                     &sampling_cfg,
@@ -5593,7 +6504,7 @@ impl OvMoeEngine {
             } else {
                 let mut discard_cfg = sampling_cfg.clone();
                 discard_cfg.temperature = 0.0;
-                crate::sampling::sample(
+                crate::sampling::sample_unmasked(
                     &logits,
                     &self.last_rank_history,
                     &discard_cfg,
@@ -5612,6 +6523,39 @@ impl OvMoeEngine {
         } else {
             let down = downstream.ok_or("mid rank missing downstream")?;
             let h = self.runner.hidden_size() as u32;
+            // A masked step's wait here must end before the one upstream does,
+            // so an unacknowledged step reaches rank 0 as such: the head's
+            // budget for this step, shortened by this rank's place.
+            let mid_budget =
+                mid_forward_budget(&mut self.mid_sampled, sample, self.rank, self.total);
+            if let Some(cols) = cols {
+                // Relay the mask; pass the reply up only as acknowledged by
+                // the stages below.
+                return self.block_on(async {
+                    crate::dist::send_forward_step(
+                        down,
+                        FrameKind::Forward,
+                        past_seq_len,
+                        &sampling_cfg,
+                        &hidden,
+                        [1, 1, h],
+                        push_history,
+                        Some(&cols),
+                        Some(&self.mask_send),
+                    )
+                    .await
+                    .map_err(|e| format!("send_forward: {e}"))?;
+                    crate::dist::relay_masked_token_reply(
+                        upstream,
+                        down,
+                        mid_budget,
+                        cols.tag(0),
+                        &self.mid_late,
+                        Some(&self.mask_send),
+                    )
+                    .await
+                });
+            }
             self.block_on(async {
                 if sample {
                     send_forward(
@@ -5629,20 +6573,14 @@ impl OvMoeEngine {
                         .await
                         .map_err(|e| format!("send_forward_nosample: {e}"))?;
                 }
-                match recv_kind_client(down).await {
-                    Ok(Some(FrameKind::Token)) => {
-                        let t = recv_token_body_client(down)
-                            .await
-                            .map_err(|e| format!("recv_token: {e}"))?;
-                        send_token_upstream(upstream, t)
-                            .await
-                            .map_err(|e| format!("relay token: {e}"))?;
-                        Ok(())
-                    }
-                    Ok(Some(other)) => Err(format!("mid rank expected Token, got {other:?}")),
-                    Ok(None) => Err("downstream closed before Token".into()),
-                    Err(e) => Err(format!("recv_kind: {e}")),
-                }
+                let t = crate::dist::recv_token_relay(down, Some(&self.mid_late)).await?;
+                crate::dist::send_owed_late_ack(upstream, &self.mid_late)
+                    .await
+                    .map_err(|e| format!("relay late ack: {e}"))?;
+                send_token_upstream(upstream, t)
+                    .await
+                    .map_err(|e| format!("relay token: {e}"))?;
+                Ok(())
             })
         }
     }
@@ -5678,6 +6616,9 @@ impl Engine for OvMoeEngine {
                 cap: OV_MAX_PENDING,
             });
         }
+        if let Some(compiled) = self.grammar.compile(&task)? {
+            self.grammars.insert(task.task_id.clone(), compiled);
+        }
         self.pending.push_back(task);
         Ok(())
     }
@@ -5690,6 +6631,7 @@ impl Engine for OvMoeEngine {
             self.active_ov = None;
         }
         self.pending.retain(|t| &t.task_id != task_id);
+        self.grammars.remove(task_id);
     }
 
     fn step(&mut self) -> EngineResult<Vec<(TaskId, Chunk)>> {
@@ -5726,7 +6668,9 @@ impl Engine for OvMoeEngine {
     /// Issue #76: see `SparseMoEEngine::reattach_streams`. OvMoe resets KV via
     /// `OvMoeRunner::reset` (the same call its Reset-frame handler uses).
     fn reattach_streams(&mut self, links: cascadia_engine::StreamLinks) -> EngineResult<()> {
+        let (up, down) = (links.upstream.is_some(), links.downstream.is_some());
         self.transport.reattach(&self.runtime_handle, links)?;
+        forget_replaced_mask_links!(self, up, down);
         self.peer_disconnected = false;
         // See `SparseMoEEngine::reattach_streams`.
         self.upstream_injected = self.transport.injected_sides().0;
@@ -6060,6 +7004,39 @@ pub struct PipelineEngine<R: StagedRunner> {
     /// can swap a dead worker's link inside the `Arc` the `EpClient` holds.
     /// Empty on every non-EP-driver stage.
     ep_links: Vec<Arc<TokioMutex<ActivationClient>>>,
+    /// Structured output: the grammar factory, and each queued json task's
+    /// grammar (compiled at `submit`, taken when the task starts).
+    grammar: GrammarSlot,
+    grammars: HashMap<TaskId, CompiledGrammar>,
+    /// Rank 0 of a pipeline: tags of masked steps and the "can't mask" latch.
+    stage_masks: StageMasks,
+    /// Middle rank: a late acknowledged reply it dropped, owed upstream.
+    mid_late: crate::dist::MaskLatch,
+    /// Rank 0 and middles: the last single-row mask sent downstream, so a
+    /// repeat goes as the short marker.
+    mask_send: crate::dist::MaskSendLink,
+    /// Workers: the last single-row mask decoded from upstream, which a
+    /// marker stands for.
+    mask_recv: crate::dist::MaskRecvLink,
+    /// Rank 0: the current downstream link acknowledged a masked single-row
+    /// `Forward`, so every stage on it masks. Until then only that frame
+    /// carries a mask: a stage on an older build survives a masked `Forward`
+    /// it can't decode, but exits on a batched or stream frame it can't
+    /// decode, and its stage reloads. Cleared on every re-dial.
+    mask_evidence: bool,
+    /// Rank 0 with streams: since when the json request at the front of
+    /// `pending` has waited for an idle link to probe (see
+    /// [`JSON_PROBE_PATIENCE`]).
+    probe_wait_since: Option<Instant>,
+    /// How long rank 0 waits for the answer to a mask-support probe; a
+    /// middle waits its share of it ([`crate::dist::mid_mask_budget`]).
+    mask_probe_timeout: Duration,
+    /// Rank 0: a late answer its downstream link still owes after a probe
+    /// went unanswered, which the idle checks read instead of taking the
+    /// link for dead. Shared with the link keeper.
+    owed_late: Arc<crate::dist::OwedLateReply>,
+    /// How often the link keeper looks at an idle downstream link.
+    link_check_every: Duration,
 }
 
 /// Per-slot sampling state on the last rank (the driver keeps the tokens).
@@ -6125,6 +7102,8 @@ struct StreamInFlight {
     slots: Vec<usize>,
     open: bool,
     sent_at: Instant,
+    /// The frame carried masks: its reply must be acknowledged.
+    masked: bool,
 }
 
 /// Where a multi-stream pipeline rank's wall time goes, logged once per
@@ -6337,6 +7316,10 @@ struct StreamActive {
     emitted: usize,
     /// Pipeline, long prompts: the prompt tokens not sent yet (`Feeding`).
     feed: VecDeque<u32>,
+    /// Structured output: the stream's matcher (json tasks only), advanced
+    /// over `next` when it is sampled, and whether the JSON is complete.
+    grammar: Option<GrammarMask>,
+    grammar_finished: bool,
 }
 
 /// Rank-0 per-token streaming state: everything the decode loop threaded as
@@ -6364,6 +7347,10 @@ struct PipeActive {
     generated: Vec<u32>,
     emitted: usize,
     hit_context_cap: bool,
+    /// Structured output: the task's matcher (json tasks only), advanced
+    /// over each token the last rank returns, and whether the JSON is done.
+    grammar: Option<GrammarMask>,
+    grammar_finished: bool,
 }
 
 impl<R: StagedRunner> PipelineEngine<R> {
@@ -6383,6 +7370,9 @@ impl<R: StagedRunner> PipelineEngine<R> {
         // An injected upstream (#76) arrives connected: `NotConnected` on it
         // is a dropped link, never a previous rank that has yet to dial in.
         let upstream_injected = transport.injected_sides().0;
+        // The link keeper and `redial_downstream` bump this under the
+        // client's lock on every new connection.
+        let link_epoch = Arc::new(std::sync::atomic::AtomicU64::new(0));
         Self {
             runner,
             tokenizer,
@@ -6396,7 +7386,7 @@ impl<R: StagedRunner> PipelineEngine<R> {
             upstream_injected,
             redial_next: None,
             link_busy: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            link_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            link_epoch: link_epoch.clone(),
             seen_link_epoch: 0,
             link_keeper: None,
             disconnect_reported: false,
@@ -6423,6 +7413,17 @@ impl<R: StagedRunner> PipelineEngine<R> {
             stream_log: (0, Duration::ZERO, 0),
             stage_profile: None,
             ep_links: Vec::new(),
+            grammar: GrammarSlot::default(),
+            grammars: HashMap::new(),
+            stage_masks: StageMasks::default(),
+            mid_late: crate::dist::MaskLatch::default(),
+            mask_send: crate::dist::MaskSendLink::on_link(link_epoch.clone()),
+            mask_recv: crate::dist::MaskRecvLink::default(),
+            mask_evidence: false,
+            probe_wait_since: None,
+            mask_probe_timeout: cascadia_grammar::MASK_PROBE_TIMEOUT,
+            owed_late: Arc::default(),
+            link_check_every: IDLE_LINK_CHECK,
         }
     }
 
@@ -6435,6 +7436,11 @@ impl<R: StagedRunner> PipelineEngine<R> {
     ) -> Self {
         self.ep_links = ep_links;
         self
+    }
+
+    /// Structured output: the factory built from rank 0's tokenizer.
+    pub(crate) fn set_grammar_slot(&mut self, slot: GrammarSlot) {
+        self.grammar = slot;
     }
 
     /// Enable multi-stream decode with up to `n` concurrent tasks, on a single
@@ -6531,9 +7537,11 @@ impl<R: StagedRunner> PipelineEngine<R> {
         self.link_keeper = Some(token);
         let busy = self.link_busy.clone();
         let epoch = self.link_epoch.clone();
+        let owed = self.owed_late.clone();
+        let every = self.link_check_every;
         self.runtime_handle.spawn(async move {
             use std::sync::atomic::Ordering::SeqCst;
-            let mut tick = tokio::time::interval(IDLE_LINK_CHECK);
+            let mut tick = tokio::time::interval(every);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut down_since: Option<Instant> = None;
             // Last time a failed re-dial was logged (rate limit).
@@ -6551,10 +7559,8 @@ impl<R: StagedRunner> PipelineEngine<R> {
                 if busy.load(SeqCst) != 0 {
                     continue;
                 }
-                let dead = tokio::time::timeout(Duration::from_millis(1), client.wait_readable())
-                    .await
-                    .is_ok();
-                if !dead {
+                // A late reply still owed is read, not taken for a dead link.
+                if crate::dist::drain_idle_link(&mut client, &owed).await {
                     continue;
                 }
                 if down_since.is_none() {
@@ -6608,10 +7614,17 @@ impl<R: StagedRunner> PipelineEngine<R> {
         // every group's frame is in flight at once, which is the overlap.
         let mut out: Vec<(TaskId, Chunk)> = Vec::new();
         let groups = self.stream_groups.max(1);
+        let was_down = self.peer_disconnected;
         loop {
             for g in 0..groups {
                 let done = self.step_stream_group(g, &mut out);
                 if !done {
+                    return out;
+                }
+                // A link a json admission found dead in this turn takes
+                // nothing more: the next step re-dials it first. (While a
+                // re-dial is still failing, requests fail fast as before.)
+                if self.peer_disconnected && !was_down {
                     return out;
                 }
             }
@@ -6647,17 +7660,37 @@ impl<R: StagedRunner> PipelineEngine<R> {
                 Self::reply_deadline() * groups as u32
             };
             let wait_started = Instant::now();
-            let (bid, toks) = match self.block_on(recv_stream_tokens_reply(&down, deadline)) {
+            let reply = match self.block_on(crate::dist::recv_stream_reply(
+                &down,
+                deadline,
+                f.batch_id,
+                Some(&self.stage_masks.latch),
+            )) {
                 Ok(r) => r,
                 Err(e) => {
-                    self.fail_streams_into(out, e, true);
+                    // A masked frame's link is dropped like any other on a
+                    // failed reply (other groups' frames share the reply
+                    // order); without mask evidence on the link, json
+                    // requests are refused for a while.
+                    let msg = if f.masked {
+                        self.stage_masks.stream_failure(e, self.mask_evidence)
+                    } else {
+                        e
+                    };
+                    self.fail_streams_into(out, msg, true);
                     return false;
                 }
             };
+            // Every frame in flight went down after the last probe (it needs
+            // the idle link), so its late answer was in front of this reply:
+            // read and dropped by the wait (an acknowledged one cleared the
+            // latch), or never coming.
+            self.owed_late.settle();
             if let Some(p) = self.stage_profile.as_mut() {
                 p.wait += wait_started.elapsed();
                 p.replied(f.sent_at.elapsed());
             }
+            let (bid, toks) = (reply.batch_id, reply.tokens);
             if bid != f.batch_id || toks.len() != f.slots.len() {
                 let msg = format!(
                     "stream reply mismatch: batch {bid} vs {}, {} rows vs {}",
@@ -6668,6 +7701,26 @@ impl<R: StagedRunner> PipelineEngine<R> {
                 self.fail_streams_into(out, msg, true);
                 return false;
             }
+            // Structured output: a masked frame's reply must be acknowledged
+            // by every stage, and only a masked frame's may be.
+            match (f.masked, reply.ack) {
+                (true, Some(MASK_ACK)) | (false, None) => {}
+                (true, other) => {
+                    self.stage_masks.latch.set();
+                    let reason = match other {
+                        None => "a reply without acknowledgement".to_string(),
+                        Some(s) => format!("acknowledgement status 0x{s:08x}"),
+                    };
+                    self.fail_streams_into(out, unconfirmed_step(&reason), true);
+                    return false;
+                }
+                (false, Some(_)) => {
+                    let msg = "stream reply acknowledges a frame without masks".to_string();
+                    self.fail_streams_into(out, msg, true);
+                    return false;
+                }
+            }
+            let mut failed: Vec<(usize, String)> = Vec::new();
             for (&slot, &(wslot, token)) in f.slots.iter().zip(&toks) {
                 if wslot as usize != slot {
                     let msg = format!("stream reply row names slot {wslot}, expected {slot}");
@@ -6675,12 +7728,33 @@ impl<R: StagedRunner> PipelineEngine<R> {
                     return false;
                 }
                 if let Some(st) = self.streams.iter_mut().find(|s| s.slot == slot) {
+                    if token == i64::from(cascadia_grammar::MASK_MISS_TOKEN) {
+                        // A stage lost its mask state: this stream fails, no
+                        // latch (the others keep going).
+                        failed.push((slot, cascadia_grammar::MASK_MISS_MESSAGE.to_string()));
+                        continue;
+                    }
+                    if token < 0 {
+                        // An acknowledged row the last stage could not serve.
+                        failed.push((slot, crate::constrained::REFUSED_STEP.to_string()));
+                        continue;
+                    }
+                    match commit(st.grammar.as_mut(), token) {
+                        Ok(finished) => st.grammar_finished = finished,
+                        Err(e) => {
+                            failed.push((slot, e.to_string()));
+                            continue;
+                        }
+                    }
                     st.next = token;
                     if !f.open {
                         st.pos += 1;
                     }
                     st.state = StreamState::Ready;
                 }
+            }
+            for (slot, msg) in failed {
+                self.fail_stream_slot(slot, msg, &down, out);
             }
         }
         // ---- 2. admissions into this group ----
@@ -6713,10 +7787,78 @@ impl<R: StagedRunner> PipelineEngine<R> {
             && !self.pending.is_empty()
             && self.group_is_emptiest(g)
         {
-            let task = self.pending.pop_front().expect("non-empty");
+            // Structured output: a stream frame carries a mask only on a link
+            // with evidence that every stage masks. Get it with the probe,
+            // which needs the link to itself: a json request waits until no
+            // frame is in flight. Plain requests behind it keep being
+            // admitted for up to `JSON_PROBE_PATIENCE`; after that no new
+            // stream is admitted, so the running ones drain.
+            //
+            // A latch an unanswered probe set, its late answer still owed,
+            // waits the same way: that answer is read off the idle link
+            // here, or by the first stream reply's wait (it is in front of
+            // that reply), and an acknowledged one clears the latch.
+            let latched = self.stage_masks.refusal().is_some();
+            let owed = latched && self.owed_late.is_owed();
+            let probing = !self.mask_evidence && !latched;
+            let waits =
+                |t: &GenerationTask| (probing || owed) && self.grammars.contains_key(&t.task_id);
+            let mut at = 0;
+            if self.pending.front().is_some_and(waits) {
+                let idle =
+                    self.streams.is_empty() && self.stream_inflight.iter().all(|q| q.is_empty());
+                if idle {
+                    self.probe_wait_since = None;
+                    if owed && !self.read_idle_replies() {
+                        let task = self.pending.pop_front().expect("non-empty");
+                        self.grammars.remove(&task.task_id);
+                        let msg = PROBE_LINK_FAILED.to_string();
+                        out.push((task.task_id.clone(), Chunk::error(task.task_id, msg)));
+                        // Dead: the next step re-dials before anything
+                        // else goes down it.
+                        warn!(
+                            rank = self.rank,
+                            "downstream link found dead at a json admission; re-dialing"
+                        );
+                        self.peer_disconnected = true;
+                        self.redial_next = None;
+                        break;
+                    }
+                    // Still latched: refused at its admission below.
+                    let probe = !self.mask_evidence && self.stage_masks.refusal().is_none();
+                    let probed = if probe {
+                        self.probe_link(&down)
+                    } else {
+                        Ok(())
+                    };
+                    if let Err(msg) = probed {
+                        let task = self.pending.pop_front().expect("non-empty");
+                        admitted += 1;
+                        self.grammars.remove(&task.task_id);
+                        out.push((task.task_id.clone(), Chunk::error(task.task_id, msg)));
+                        if self.peer_disconnected {
+                            break;
+                        }
+                        continue;
+                    }
+                } else {
+                    let since = *self.probe_wait_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= JSON_PROBE_PATIENCE {
+                        break;
+                    }
+                    match self.pending.iter().position(|t| !waits(t)) {
+                        Some(i) => at = i,
+                        None => break,
+                    }
+                }
+            } else {
+                self.probe_wait_since = None;
+            }
+            let task = self.pending.remove(at).expect("non-empty");
             admitted += 1;
             let admit_started = Instant::now();
-            let prompt_rows = match self.admit_stream_pipeline(task, g, &down) {
+            let compiled = self.grammars.remove(&task.task_id);
+            let prompt_rows = match self.admit_stream_pipeline(task, g, &down, compiled) {
                 Ok(rows) => rows,
                 Err((id, chunk)) => {
                     out.push((id, chunk));
@@ -6773,7 +7915,7 @@ impl<R: StagedRunner> PipelineEngine<R> {
             }
             out.push((st.id.clone(), c));
             let n = st.generated.len();
-            let natural_stop = n >= st.max_new || eos.contains(&t);
+            let natural_stop = n >= st.max_new || eos.contains(&t) || st.grammar_finished;
             let cap_stop = !natural_stop && st.pos >= max_seq;
             if natural_stop || cap_stop {
                 let mut chunk = Chunk::final_marker(st.id.clone(), String::new());
@@ -6782,7 +7924,7 @@ impl<R: StagedRunner> PipelineEngine<R> {
                 chunk.finish_reason = Some(if cap_stop {
                     FinishReason::Length
                 } else {
-                    finish_reason_for(n, st.max_new)
+                    finish_reason_for(n, st.max_new, st.grammar_finished)
                 });
                 out.push((st.id.clone(), chunk));
                 let decode_s = st.decode_started.elapsed().as_secs_f64();
@@ -6808,6 +7950,27 @@ impl<R: StagedRunner> PipelineEngine<R> {
             }
         }
         // ---- 4. one decode micro-batch for this group's survivors ----
+        // Structured output: each json row's mask for its token after `next`;
+        // a stream at a grammar dead end ends here.
+        let mut row_masks: HashMap<usize, Vec<u32>> = HashMap::new();
+        let mut dead: Vec<(usize, String)> = Vec::new();
+        for st in self
+            .streams
+            .iter_mut()
+            .filter(|st| st.group == g && st.state == StreamState::Ready)
+        {
+            if let Some(gm) = st.grammar.as_mut() {
+                match crate::constrained::mask_words(gm) {
+                    Ok(w) => {
+                        row_masks.insert(st.slot, w);
+                    }
+                    Err(e) => dead.push((st.slot, e.to_string())),
+                }
+            }
+        }
+        for (slot, msg) in dead {
+            self.fail_stream_slot(slot, msg, &down, out);
+        }
         let rows_idx: Vec<usize> = self
             .streams
             .iter()
@@ -6856,11 +8019,31 @@ impl<R: StagedRunner> PipelineEngine<R> {
                 return false;
             }
         };
+        let cols = if row_masks.is_empty() {
+            None
+        } else {
+            // Every json row's words come from the same factory.
+            let words = row_masks.values().next().map_or(0, Vec::len);
+            let mut c = MaskCols::new(rows_idx.len(), words);
+            for (r, &i) in rows_idx.iter().enumerate() {
+                if let Some(w) = row_masks.get(&self.streams[i].slot) {
+                    let tag = self.stage_masks.next_tag();
+                    c.set(r, tag, w);
+                }
+            }
+            Some(c)
+        };
         self.stream_batch_seq = self.stream_batch_seq.wrapping_add(1);
         let batch_id = self.stream_batch_seq;
         let send_started = Instant::now();
-        if let Err(e) = self.block_on(send_stream_decode(
-            &down, batch_id, &wire_rows, &h, hs as u32,
+        if let Err(e) = self.block_on(crate::dist::send_stream_decode_step(
+            &down,
+            batch_id,
+            &wire_rows,
+            &h,
+            hs as u32,
+            cols.as_ref(),
+            Some(&self.mask_send),
         )) {
             self.fail_streams_into(out, format!("send_stream_decode: {e}"), true);
             return false;
@@ -6877,6 +8060,7 @@ impl<R: StagedRunner> PipelineEngine<R> {
             slots,
             open: false,
             sent_at: Instant::now(),
+            masked: cols.is_some(),
         });
         // ---- aggregate log ----
         let rows = rows_idx.len();
@@ -6898,6 +8082,88 @@ impl<R: StagedRunner> PipelineEngine<R> {
         }
         self.flush_stage_profile();
         true
+    }
+
+    /// Rank 0: get evidence that every stage on the link masks, with the
+    /// mask-support probe (see [`crate::dist::probe_mask_support`]). `Err`
+    /// is the json task's error; the latch is set then.
+    fn probe_link(&mut self, down: &Arc<TokioMutex<ActivationClient>>) -> Result<(), String> {
+        let tag = self.stage_masks.next_tag();
+        let h = self.runner.hidden_size();
+        let t0 = Instant::now();
+        let probed = self.block_on(crate::dist::probe_mask_support(
+            down,
+            h,
+            self.mask_probe_timeout,
+            tag,
+            &self.stage_masks.latch,
+        ));
+        info!(
+            ok = probed.is_ok(),
+            took_ms = t0.elapsed().as_millis() as u64,
+            "mask-support probe answered"
+        );
+        match probed {
+            Ok(()) => {
+                self.mask_evidence = true;
+                Ok(())
+            }
+            Err(crate::dist::ProbeFailure::Link(reason)) => {
+                warn!(%reason, "the downstream link failed the mask-support probe");
+                // On the stream path the next step re-dials before anything
+                // else goes down it; the one-task path re-dials it at the
+                // next task's start (`relink_idle_downstream`).
+                self.peer_disconnected = true;
+                self.redial_next = None;
+                Err(format!("{PROBE_LINK_FAILED} ({reason})"))
+            }
+            Err(crate::dist::ProbeFailure::Unanswered(reason)) => {
+                self.stage_masks.latch.set_probe();
+                // A slow but new stage may still answer: read that answer
+                // as a late reply, not as a dead link.
+                self.owed_late
+                    .owe_until(Instant::now() + cascadia_grammar::MASK_PROBE_REPROBE_AFTER);
+                warn!(%reason, "mask-support probe not acknowledged; json requests refused for a while");
+                Err(unconfirmed_step(&reason))
+            }
+            Err(crate::dist::ProbeFailure::ClosedAtProbe(reason)) => {
+                // An older stage dropped its links on the probe: latched like
+                // an unanswered probe (the latch outlives the re-dial), with
+                // no late answer owed; the link is re-dialed as after any
+                // close, so plain requests go on.
+                self.stage_masks.latch.set_probe_closed();
+                self.owed_late.settle();
+                self.peer_disconnected = true;
+                self.redial_next = None;
+                warn!(%reason, "mask-support probe answered by a closed link; json requests refused for a while");
+                Err(unconfirmed_step(&reason))
+            }
+        }
+    }
+
+    /// End one pipeline stream with an error (its slot freed here and on the
+    /// ranks behind), leaving the others running.
+    fn fail_stream_slot(
+        &mut self,
+        slot: usize,
+        msg: String,
+        down: &Arc<TokioMutex<ActivationClient>>,
+        out: &mut Vec<(TaskId, Chunk)>,
+    ) {
+        let Some(i) = self.streams.iter().position(|s| s.slot == slot) else {
+            return;
+        };
+        let st = self.streams.swap_remove(i);
+        warn!(task = %st.id, error = %msg, "stream aborted");
+        // A failed step on the link: the next masked frame goes full.
+        self.mask_send.clear();
+        self.runner.close_stream(st.slot);
+        if let Err(e) = self.block_on(send_stream_close(down, st.slot as u32)) {
+            warn!(slot = st.slot, "stream close not relayed: {e}");
+        }
+        if !st.cancelled {
+            out.push((st.id.clone(), Chunk::error(st.id, msg)));
+        }
     }
 
     /// Whether a new stream may join group `g` now: only the emptiest group
@@ -6936,8 +8202,29 @@ impl<R: StagedRunner> PipelineEngine<R> {
         task: GenerationTask,
         g: usize,
         down: &Arc<TokioMutex<ActivationClient>>,
+        compiled: Option<CompiledGrammar>,
     ) -> Result<usize, (TaskId, Chunk)> {
         let started = Instant::now();
+        // Structured output: no forced-prefix path here, refused at once
+        // while the pipeline is known not to mask, else a fresh matcher.
+        if compiled.is_some() {
+            if task.resume_ids().is_some() {
+                return Err(decline_resumed_grammar_task(&task.task_id));
+            }
+            if let Some(msg) = self.stage_masks.refusal() {
+                return Err((task.task_id.clone(), Chunk::error(task.task_id, msg)));
+            }
+        }
+        let mut grammar = match compiled.as_ref().map(|c| activate(c, &[])).transpose() {
+            Ok(g) => g,
+            Err(e) => {
+                warn!(task = %task.task_id, error = %e, "structured output failed; task aborted");
+                return Err((
+                    task.task_id.clone(),
+                    Chunk::error(task.task_id, e.to_string()),
+                ));
+            }
+        };
         let Some(tok) = self.tokenizer.as_ref() else {
             let e = Chunk::error(task.task_id.clone(), "engine has no tokenizer".to_string());
             return Err((task.task_id, e));
@@ -6981,6 +8268,18 @@ impl<R: StagedRunner> PipelineEngine<R> {
             feed.extend(prompt_ids.drain(window..));
         }
         let rows = prompt_ids.len();
+        // A whole prompt in one `StreamOpen` samples its last row: masked for
+        // a json task (a windowed prompt masks its final window instead).
+        let cols = match grammar.as_mut().filter(|_| !windowed) {
+            Some(gm) => match stage_mask_cols(&mut self.stage_masks, &self.grammar, gm, rows) {
+                Ok((c, _)) => Some(c),
+                Err(e) => {
+                    self.runner.close_stream(slot);
+                    return Err((task.task_id.clone(), Chunk::error(task.task_id, e)));
+                }
+            },
+            None => None,
+        };
         let mut hidden = Vec::with_capacity(rows * hs);
         for &t in &prompt_ids {
             hidden.extend(self.runner.embed_token(t));
@@ -7013,7 +8312,7 @@ impl<R: StagedRunner> PipelineEngine<R> {
                 hs as u32,
             ))
         } else {
-            self.block_on(send_stream_open(
+            self.block_on(crate::dist::send_stream_open_step(
                 down,
                 batch_id,
                 slot as u32,
@@ -7021,6 +8320,8 @@ impl<R: StagedRunner> PipelineEngine<R> {
                 &h,
                 rows as u32,
                 hs as u32,
+                cols.as_ref(),
+                Some(&self.mask_send),
             ))
         };
         if let Err(e) = sent {
@@ -7038,6 +8339,7 @@ impl<R: StagedRunner> PipelineEngine<R> {
                 slots: vec![slot],
                 open: true,
                 sent_at: Instant::now(),
+                masked: cols.is_some(),
             });
         }
         let prefill_s = started.elapsed().as_secs_f64();
@@ -7074,6 +8376,8 @@ impl<R: StagedRunner> PipelineEngine<R> {
             generated: Vec::new(),
             emitted: 0,
             feed,
+            grammar,
+            grammar_finished: false,
         });
         Ok(rows)
     }
@@ -7132,11 +8436,25 @@ impl<R: StagedRunner> PipelineEngine<R> {
                 return Err(fail(self, msg));
             }
         };
+        // Structured output: a json prompt's final window samples its last
+        // row under the mask.
+        let cols = match self.streams[i].grammar.as_mut().filter(|_| last) {
+            Some(gm) => match stage_mask_cols(&mut self.stage_masks, &self.grammar, gm, rows) {
+                Ok((c, _)) => Some(c),
+                Err(msg) => {
+                    if let Err(e) = self.block_on(send_stream_close(down, slot as u32)) {
+                        warn!(slot, "stream close not relayed: {e}");
+                    }
+                    return Err(fail(self, msg));
+                }
+            },
+            None => None,
+        };
         self.stream_batch_seq = self.stream_batch_seq.wrapping_add(1);
         let batch_id = self.stream_batch_seq;
         let cfg = self.streams[i].cfg.clone();
         let flags = if last { STREAM_FEED_FINAL } else { 0 };
-        if let Err(e) = self.block_on(send_stream_feed(
+        if let Err(e) = self.block_on(crate::dist::send_stream_feed_step(
             down,
             batch_id,
             slot as u32,
@@ -7145,6 +8463,8 @@ impl<R: StagedRunner> PipelineEngine<R> {
             &h,
             rows as u32,
             hs as u32,
+            cols.as_ref(),
+            Some(&self.mask_send),
         )) {
             warn!(task = %id, "send_stream_feed failed: {e}");
             self.peer_disconnected = true;
@@ -7160,6 +8480,7 @@ impl<R: StagedRunner> PipelineEngine<R> {
                 slots: vec![slot],
                 open: true,
                 sent_at: Instant::now(),
+                masked: cols.is_some(),
             });
         }
         Ok(rows)
@@ -7172,17 +8493,44 @@ impl<R: StagedRunner> PipelineEngine<R> {
     /// would have hit the dead socket is served on a fresh one instead of
     /// failing; on Linux a send to a peer that closed even succeeds, and the
     /// failure would only surface on the reply.
-    fn downstream_idle_dead(&self) -> bool {
+    ///
+    /// A late reply still owed after an unanswered probe is read instead
+    /// (see [`crate::dist::drain_idle_link`]); an acknowledged one clears
+    /// the latch.
+    fn downstream_idle_dead(&mut self) -> bool {
+        !self.read_idle_replies()
+    }
+
+    /// Rank 0, the link idle: read the late replies already on it (see
+    /// [`crate::dist::drain_idle_link`]), clearing the latch when one was
+    /// acknowledged, a slow but new stage's. Returns whether the link is
+    /// alive.
+    fn read_idle_replies(&mut self) -> bool {
         let Some(down) = self.transport.downstream.clone() else {
-            return false;
+            return true;
         };
-        self.block_on(async {
+        let owed = self.owed_late.clone();
+        let alive = self.block_on(async {
             let mut c = down.lock().await;
-            // Timing out means nothing to read: idle and alive.
-            tokio::time::timeout(Duration::from_millis(1), c.wait_readable())
-                .await
-                .is_ok()
-        })
+            crate::dist::drain_idle_link(&mut c, &owed).await
+        });
+        if owed.take_acked() && self.stage_masks.latch.is_set() {
+            info!("a late acknowledged answer to the mask-support probe arrived; json requests accepted again");
+            self.stage_masks.latch.clear();
+        }
+        alive
+    }
+
+    /// A new downstream connection: what the old one proved does not carry
+    /// over, and a late probe answer owed on the old one never arrives on
+    /// it, so the latch that answer would have cleared goes too (the next
+    /// json request probes the new connection). A latch a stage set by
+    /// closing the link at the probe stays for its time: the re-dial is that
+    /// close's own.
+    fn forget_old_connection(&mut self) {
+        self.mask_evidence = false;
+        self.owed_late.settle();
+        self.stage_masks.latch.forget_link();
     }
 
     /// Rank 0 only. The downstream link dropped: a neighbour restarted, or the
@@ -7203,14 +8551,24 @@ impl<R: StagedRunner> PipelineEngine<R> {
         if !self.streams.is_empty() || self.stream_inflight.iter().any(|q| !q.is_empty()) {
             self.fail_streams_into(out, "downstream link lost; stream aborted".into(), true);
         }
+        let epoch = self.link_epoch.clone();
         let res = self.block_on(async {
             let mut c = down.lock().await;
             c.close().await;
-            c.connect_with_timeout(REDIAL_BUDGET).await
+            let res = c.connect_with_timeout(REDIAL_BUDGET).await;
+            // A new connection, counted under the lock like the keeper's:
+            // the next masked frame on it goes full. A failed dial is no
+            // connection (counting it would read as the keeper's re-dial and
+            // drop this retry's backoff).
+            if res.is_ok() {
+                epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            res
         });
         match res {
             Ok(()) => {
                 info!(rank = self.rank, "downstream link re-dialed; resuming");
+                self.forget_old_connection();
                 self.peer_disconnected = false;
                 self.disconnect_reported = false;
                 self.redial_next = None;
@@ -7237,6 +8595,8 @@ impl<R: StagedRunner> PipelineEngine<R> {
     /// link for the idle check or the next request to find. If one of these
     /// reads or sends fails, the failure is a wire failure.
     fn fail_streams_into(&mut self, out: &mut Vec<(TaskId, Chunk)>, msg: String, wire: bool) {
+        // Failed steps on the link: the next masked frame goes full.
+        self.mask_send.clear();
         let wire = wire || !self.drain_stream_link();
         if wire {
             self.peer_disconnected = true;
@@ -7276,9 +8636,18 @@ impl<R: StagedRunner> PipelineEngine<R> {
             } else {
                 Self::reply_deadline() * groups
             };
-            match self.block_on(recv_stream_tokens_reply(&down, deadline)) {
-                Ok((bid, _)) if bid == f.batch_id => {}
-                Ok((bid, _)) => {
+            match self.block_on(crate::dist::recv_stream_reply(
+                &down,
+                deadline,
+                f.batch_id,
+                Some(&self.stage_masks.latch),
+            )) {
+                Ok(r) if r.batch_id == f.batch_id => {
+                    if f.masked && r.ack != Some(MASK_ACK) {
+                        self.stage_masks.latch.set();
+                    }
+                }
+                Ok(crate::dist::StreamReply { batch_id: bid, .. }) => {
                     warn!(
                         batch = bid,
                         expected = f.batch_id,
@@ -7287,6 +8656,11 @@ impl<R: StagedRunner> PipelineEngine<R> {
                     return false;
                 }
                 Err(e) => {
+                    let e = if f.masked {
+                        self.stage_masks.stream_failure(e, self.mask_evidence)
+                    } else {
+                        e
+                    };
                     warn!(error = %e, "stale stream reply not read");
                     return false;
                 }
@@ -7321,7 +8695,8 @@ impl<R: StagedRunner> PipelineEngine<R> {
         {
             let task = self.pending.pop_front().expect("non-empty");
             admitted += 1;
-            match self.admit_stream(task) {
+            let compiled = self.grammars.remove(&task.task_id);
+            match self.admit_stream(task, compiled) {
                 Ok(()) => {}
                 Err((id, chunk)) => out.push((id, chunk)),
             }
@@ -7366,7 +8741,7 @@ impl<R: StagedRunner> PipelineEngine<R> {
             }
             out.push((st.id.clone(), c));
             let n = st.generated.len();
-            let natural_stop = n >= st.max_new || eos.contains(&t);
+            let natural_stop = n >= st.max_new || eos.contains(&t) || st.grammar_finished;
             // The cache cannot hold position `max_seq`: stop before forwarding
             // there (the token sampled at the last in-range position is still
             // emitted) and report `length`, as the one-task path does.
@@ -7378,7 +8753,7 @@ impl<R: StagedRunner> PipelineEngine<R> {
                 chunk.finish_reason = Some(if cap_stop {
                     FinishReason::Length
                 } else {
-                    finish_reason_for(n, st.max_new)
+                    finish_reason_for(n, st.max_new, st.grammar_finished)
                 });
                 out.push((st.id.clone(), chunk));
                 let decode_s = st.decode_started.elapsed().as_secs_f64();
@@ -7437,10 +8812,32 @@ impl<R: StagedRunner> PipelineEngine<R> {
             }
         };
         let vocab = logits.len() / rows;
+        let mut failed: Vec<(usize, String)> = Vec::new();
         for (i, st) in self.streams.iter_mut().enumerate() {
             let l = &logits[i * vocab..(i + 1) * vocab];
-            st.next = crate::sampling::sample(l, &st.history, &st.cfg, &mut st.rng);
+            if let Some(gm) = st.grammar.as_mut() {
+                // A json stream: masked pick, committed now (the next
+                // emission always sends it); a failure ends this stream only.
+                let picked =
+                    crate::sampling::sample(l, &st.history, &st.cfg, &mut st.rng, Some(gm))
+                        .and_then(|next| Ok((next, commit(Some(gm), next)?)));
+                match picked {
+                    Ok((next, finished)) => {
+                        st.next = next;
+                        st.grammar_finished = finished;
+                    }
+                    Err(e) => failed.push((i, e.to_string())),
+                }
+            } else {
+                st.next = crate::sampling::sample_unmasked(l, &st.history, &st.cfg, &mut st.rng);
+            }
             st.pos += 1;
+        }
+        for (i, msg) in failed.into_iter().rev() {
+            let st = self.streams.swap_remove(i);
+            warn!(task = %st.id, error = %msg, "structured output failed; stream aborted");
+            self.runner.close_stream(st.slot);
+            out.push((st.id.clone(), Chunk::error(st.id, msg)));
         }
         // ---- aggregate log every ~16 steps ----
         let (ref mut toks, ref mut wall, ref mut steps) = self.stream_log;
@@ -7464,8 +8861,15 @@ impl<R: StagedRunner> PipelineEngine<R> {
     /// Tokenize, prefill and seed one task as a stream. On failure the task's
     /// terminal chunk is returned instead.
     #[allow(clippy::result_large_err)]
-    fn admit_stream(&mut self, task: GenerationTask) -> Result<(), (TaskId, Chunk)> {
+    fn admit_stream(
+        &mut self,
+        task: GenerationTask,
+        compiled: Option<CompiledGrammar>,
+    ) -> Result<(), (TaskId, Chunk)> {
         let started = Instant::now();
+        if compiled.is_some() && task.resume_ids().is_some() {
+            return Err(decline_resumed_grammar_task(&task.task_id));
+        }
         let Some(tok) = self.tokenizer.as_ref() else {
             let e = Chunk::error(task.task_id.clone(), "engine has no tokenizer".to_string());
             return Err((task.task_id, e));
@@ -7522,7 +8926,32 @@ impl<R: StagedRunner> PipelineEngine<R> {
                 return Err((task.task_id.clone(), Chunk::error(task.task_id, msg)));
             }
         };
-        let next = crate::sampling::sample(&logits, &history, &cfg, &mut rng);
+        // Structured output: the first token is masked and committed here,
+        // every later one in `step_streams`.
+        let mut grammar = None;
+        let mut grammar_finished = false;
+        let next = if let Some(compiled) = compiled {
+            let picked = activate(&compiled, &[]).and_then(|mut gm| {
+                let next =
+                    crate::sampling::sample(&logits, &history, &cfg, &mut rng, Some(&mut gm))?;
+                grammar_finished = commit(Some(&mut gm), next)?;
+                grammar = Some(gm);
+                Ok(next)
+            });
+            match picked {
+                Ok(next) => next,
+                Err(e) => {
+                    warn!(task = %task.task_id, error = %e, "structured output failed; task aborted");
+                    self.runner.close_stream(slot);
+                    return Err((
+                        task.task_id.clone(),
+                        Chunk::error(task.task_id, e.to_string()),
+                    ));
+                }
+            }
+        } else {
+            crate::sampling::sample_unmasked(&logits, &history, &cfg, &mut rng)
+        };
         let prefill_s = started.elapsed().as_secs_f64();
         info!(
             task = %task.task_id,
@@ -7551,6 +8980,8 @@ impl<R: StagedRunner> PipelineEngine<R> {
             generated: Vec::new(),
             emitted: 0,
             feed: VecDeque::new(),
+            grammar,
+            grammar_finished,
         });
         Ok(())
     }
@@ -7677,6 +9108,10 @@ impl<R: StagedRunner> PipelineEngine<R> {
             Some(t) => t,
             None => return Vec::new(),
         };
+        let compiled = self.grammars.remove(&task.task_id);
+        if compiled.is_some() && task.resume_ids().is_some() {
+            return vec![decline_resumed_grammar_task(&task.task_id)];
+        }
         let Some(tok) = self.tokenizer.as_ref() else {
             warn!(task = %task.task_id, "dsv4 engine has no tokenizer");
             let e = Chunk::error(task.task_id.clone(), "engine has no tokenizer".to_string());
@@ -7763,21 +9198,61 @@ impl<R: StagedRunner> PipelineEngine<R> {
             && self.runner.save_prompt_end_prefix()
             && self.prefix_save_fits(&task.task_id, n_prefill))
         .then(|| self.prefix_remember(&task.tenant, &prompt_ids[..n_prefill]));
+        // Whether the runner cached the prompt-end key: a structured-output
+        // failure before the prefill (the grammar not activating) leaves it
+        // indexed but not cached.
+        let mut prompt_end_cached = false;
+        let mut after_prefill = |r: &mut R| {
+            if let Some(key) = prompt_end_key {
+                r.cache_prefix(key);
+                prompt_end_cached = true;
+            }
+        };
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.runner.generate_reason_timed_from(
-                &prompt_ids,
-                base,
-                max_new,
-                &sampling_cfg,
-                &mut |r: &mut R| {
-                    if let Some(key) = prompt_end_key {
-                        r.cache_prefix(key);
-                    }
-                },
-            )
+            match compiled.as_ref() {
+                // Structured output: a masked run that ends when the JSON does.
+                Some(c) => activate(c, &[]).and_then(|mut gm| {
+                    self.runner.generate_grammar_timed(
+                        &prompt_ids,
+                        base,
+                        max_new,
+                        &sampling_cfg,
+                        &mut after_prefill,
+                        &mut gm,
+                    )
+                }),
+                None => {
+                    let (tokens, hit_context_cap, timing) = self.runner.generate_reason_timed_from(
+                        &prompt_ids,
+                        base,
+                        max_new,
+                        &sampling_cfg,
+                        &mut after_prefill,
+                    );
+                    Ok(crate::staged::Generation {
+                        tokens,
+                        hit_context_cap,
+                        grammar_finished: false,
+                        timing,
+                    })
+                }
+            }
         }));
-        let (generated, hit_context_cap, timing) = match outcome {
-            Ok(r) => r,
+        let (generated, hit_context_cap, grammar_finished, timing) = match outcome {
+            Ok(Ok(g)) => (g.tokens, g.hit_context_cap, g.grammar_finished, g.timing),
+            Ok(Err(e)) => {
+                warn!(task = %task.task_id, error = %e, "structured output failed; task aborted");
+                self.runner.reset();
+                // A prompt-end key indexed but never cached breaks the
+                // index/slice lockstep; see `prefix_index_forget_all`.
+                if prompt_end_key.is_some() && !prompt_end_cached {
+                    self.prefix_index_forget_all(&task.task_id, "structured output failed");
+                }
+                return vec![(
+                    task.task_id.clone(),
+                    Chunk::error(task.task_id, e.to_string()),
+                )];
+            }
             Err(payload) => {
                 let msg = payload
                     .downcast_ref::<String>()
@@ -7857,7 +9332,7 @@ impl<R: StagedRunner> PipelineEngine<R> {
         chunk.finish_reason = Some(if hit_context_cap {
             FinishReason::Length
         } else {
-            finish_reason_for(n_tokens as usize, max_new)
+            finish_reason_for(n_tokens as usize, max_new, grammar_finished)
         });
         out.push((task.task_id.clone(), chunk));
         out
@@ -7868,6 +9343,7 @@ impl<R: StagedRunner> PipelineEngine<R> {
     /// `sample_back = false` sends ForwardNoSample (prefill-intermediate):
     /// the last rank advances state but must NOT head/sample/record, so
     /// discarded prefill tokens never pollute its penalty history.
+    #[allow(clippy::too_many_arguments)]
     fn forward_one_token_first(
         &mut self,
         token: u32,
@@ -7876,11 +9352,41 @@ impl<R: StagedRunner> PipelineEngine<R> {
         downstream: &Arc<TokioMutex<ActivationClient>>,
         sample_back: bool,
         reply_deadline: std::time::Duration,
+        grammar: Option<&mut GrammarMask>,
     ) -> Result<i64, String> {
+        // Structured output: this step's mask, computed before any KV moves.
+        let masked = match grammar {
+            Some(gm) => Some(stage_mask_cols(
+                &mut self.stage_masks,
+                &self.grammar,
+                gm,
+                1,
+            )?),
+            None => None,
+        };
         let hidden = self.runner.embed_token(token);
         let hidden = self.runner.forward_layers(hidden, pos, Some(token));
         let h = self.runner.hidden_size() as u32;
-        self.block_on(async {
+        if let Some((cols, tag)) = masked {
+            let token = self.block_on(masked_forward_exchange(
+                downstream,
+                &self.stage_masks,
+                pos as u32,
+                cfg,
+                &hidden,
+                [1, 1, h],
+                &cols,
+                tag,
+                reply_deadline,
+                &self.mask_send,
+                self.mask_evidence,
+            ))?;
+            // An acknowledged single-row step: every stage of this link
+            // masks, so batched and stream frames may carry masks too.
+            self.mask_evidence = true;
+            return Ok(token);
+        }
+        let plain = self.block_on(async {
             if sample_back {
                 send_forward(downstream, pos as u32, cfg, &hidden, [1, 1, h], true)
                     .await
@@ -7894,8 +9400,15 @@ impl<R: StagedRunner> PipelineEngine<R> {
             // a strict deadline (never the idle ceiling) so a downstream that dies
             // mid-request surfaces as a fast error instead of wedging the task and
             // every upstream rank; see [`crate::dist::recv_token_reply`].
-            crate::dist::recv_token_reply(downstream, reply_deadline).await
-        })
+            crate::dist::recv_token_reply_with(
+                downstream,
+                reply_deadline,
+                Some(&self.stage_masks.latch),
+            )
+            .await
+        });
+        // A failed step: the next masked frame goes full.
+        plain.inspect_err(|_| self.mask_send.clear())
     }
 
     /// Strict deadline for the Token reply owed to one forwarded token.
@@ -7963,6 +9476,7 @@ impl<R: StagedRunner> PipelineEngine<R> {
             Some(t) => t,
             None => return Some(Vec::new()),
         };
+        let compiled = self.grammars.remove(&task.task_id);
         // No forced-prefix path here: silently ignoring the ids would regenerate
         // from scratch and the caller would splice that after the client's
         // already-received prefix as if it were the resumed tail. Decline with the
@@ -8012,13 +9526,60 @@ impl<R: StagedRunner> PipelineEngine<R> {
         if prompt_ids.is_empty() {
             return Some(vec![(id.clone(), Chunk::final_marker(id, ""))]);
         }
+        // Structured output: refused at once while the pipeline is known not
+        // to mask (after reading a slow stage's late answer, which clears
+        // that); probed first on a link without evidence that it masks; else
+        // a fresh matcher (this path declines resumed turns).
+        if compiled.is_some() {
+            if self.owed_late.is_owed() && !self.read_idle_replies() {
+                // A dead link, not an older stage: say so. The late answer
+                // owed on it never comes; the next request re-dials it below
+                // (a json one before its probe).
+                self.forget_old_connection();
+                self.peer_disconnected = true;
+                return Some(vec![(
+                    id.clone(),
+                    Chunk::error(id, PROBE_LINK_FAILED.to_string()),
+                )]);
+            }
+            if let Some(msg) = self.stage_masks.refusal() {
+                return Some(vec![(id.clone(), Chunk::error(id, msg))]);
+            }
+            if !self.mask_evidence {
+                // A link the last probe found dead is re-dialed first (as
+                // below for every task), or json-only traffic would probe
+                // the dead link forever.
+                if self.peer_disconnected {
+                    if let Ok(true) = self.block_on(relink_idle_downstream(&downstream)) {
+                        self.mask_send.clear();
+                        self.peer_disconnected = false;
+                    }
+                }
+                if let Err(msg) = self.probe_link(&downstream) {
+                    return Some(vec![(id.clone(), Chunk::error(id, msg))]);
+                }
+            }
+        }
+        let mut grammar = match compiled.as_ref().map(|c| activate(c, &[])).transpose() {
+            Ok(g) => g,
+            Err(e) => {
+                warn!(task = %id, error = %e, "structured output failed; task aborted");
+                return Some(vec![(id.clone(), Chunk::error(id, e.to_string()))]);
+            }
+        };
         let max_new = task.max_tokens.max(1) as usize;
         let cfg = sampling_from_task(&task);
         let eos = self.runner.eos_token_ids().to_vec();
 
         // The next rank may have re-linked since the last task (it drops its
         // links on a lost upstream); a dead link here would fail this task.
-        if let Err(e) = self.block_on(relink_idle_downstream(&downstream)) {
+        let relinked = self.block_on(relink_idle_downstream(&downstream));
+        if let Ok(true) = relinked {
+            // A new connection: what the old one proved does not carry over.
+            self.mask_evidence = false;
+            self.mask_send.clear();
+        }
+        if let Err(e) = relinked {
             warn!(task = %id, "downstream re-dial: {e}");
             return Some(vec![(
                 id.clone(),
@@ -8119,12 +9680,25 @@ impl<R: StagedRunner> PipelineEngine<R> {
             // final ForwardBatchPrefill samples the first generated token — so no
             // mid-prompt row is recorded into the last rank's rep-penalty history.
             let suffix = &prompt_ids[reuse..n_prefill];
+            // Structured output on a link without evidence that it masks:
+            // the batch carries every row but the last unmasked and unsampled,
+            // and the last row goes as a masked single-row `Forward` (see
+            // `mask_evidence`).
+            let row_last = grammar.is_some() && !self.mask_evidence && !suffix.is_empty();
+            let (suffix, last_row) = if row_last {
+                let (body, last) = suffix.split_at(suffix.len() - 1);
+                (body, Some(last[0]))
+            } else {
+                (suffix, None)
+            };
             let win = crate::dist::MAX_BATCH_COUNT as usize;
             let n_windows = suffix.len().div_ceil(win);
             let mut wbase = reuse;
             for (wi, chunk) in suffix.chunks(win).enumerate() {
-                let is_last = wi + 1 == n_windows;
-                match self.forward_prompt_batch_first(chunk, wbase, &cfg, &downstream, is_last) {
+                let is_last = wi + 1 == n_windows && last_row.is_none();
+                let gm = if is_last { grammar.as_mut() } else { None };
+                match self.forward_prompt_batch_first(chunk, wbase, &cfg, &downstream, is_last, gm)
+                {
                     Ok(tok_back) => {
                         if is_last {
                             next = tok_back;
@@ -8142,10 +9716,28 @@ impl<R: StagedRunner> PipelineEngine<R> {
                 }
                 wbase += chunk.len();
             }
+            if let Some(t) = last_row {
+                match self.forward_one_token_first(
+                    t,
+                    n_prefill - 1,
+                    &cfg,
+                    &downstream,
+                    true,
+                    Self::reply_deadline(),
+                    grammar.as_mut(),
+                ) {
+                    Ok(tok_back) => next = tok_back,
+                    Err(e) => {
+                        warn!(task = %id, "prefill final row failed: {e}");
+                        return Some(vec![(id.clone(), Chunk::error(id, e))]);
+                    }
+                }
+            }
             pos = n_prefill;
         } else {
             for (i, &t) in prompt_ids.iter().take(n_prefill).enumerate() {
                 let sample_back = i + 1 == n_prefill;
+                let gm = if sample_back { grammar.as_mut() } else { None };
                 match self.forward_one_token_first(
                     t,
                     pos,
@@ -8153,6 +9745,7 @@ impl<R: StagedRunner> PipelineEngine<R> {
                     &downstream,
                     sample_back,
                     Self::reply_deadline(),
+                    gm,
                 ) {
                     Ok(tok_back) => next = tok_back,
                     Err(e) => {
@@ -8195,6 +9788,14 @@ impl<R: StagedRunner> PipelineEngine<R> {
             }
         }
 
+        let grammar_finished = match commit(grammar.as_mut(), next) {
+            Ok(f) => f,
+            Err(e) => {
+                warn!(task = %id, error = %e, "structured output failed; task aborted");
+                return Some(vec![(id.clone(), Chunk::error(id, e.to_string()))]);
+            }
+        };
+
         // Prefill produced the first token (`next`) at KV position `pos`. Stash
         // the in-flight state; `decode_step` emits `next` on the next (this)
         // call and drives one token per `step` from here.
@@ -8214,6 +9815,8 @@ impl<R: StagedRunner> PipelineEngine<R> {
             generated: Vec::with_capacity(max_new),
             emitted: 0,
             hit_context_cap: false,
+            grammar,
+            grammar_finished,
         });
         None
     }
@@ -8267,7 +9870,7 @@ impl<R: StagedRunner> PipelineEngine<R> {
             }
         }
 
-        let (gen_len, max_new, is_eos, pos, max_seq) = {
+        let (gen_len, max_new, is_eos, pos, max_seq, grammar_finished) = {
             let a = self.active.as_ref().unwrap();
             (
                 a.generated.len(),
@@ -8275,11 +9878,12 @@ impl<R: StagedRunner> PipelineEngine<R> {
                 a.eos.contains(&next_u),
                 a.pos,
                 a.max_seq,
+                a.grammar_finished,
             )
         };
-        // Stop on the token cap or an EOS (checked after the push, as the loop
-        // did): the just-emitted token was the last one.
-        if gen_len >= max_new || is_eos {
+        // Stop on the token cap, an EOS or a completed JSON (checked after the
+        // push, as the loop did): the just-emitted token was the last one.
+        if gen_len >= max_new || is_eos || grammar_finished {
             let mut out = vec![(id, token_chunk)];
             out.extend(self.finalize_pipeline(true));
             return out;
@@ -8297,6 +9901,8 @@ impl<R: StagedRunner> PipelineEngine<R> {
         // Forward the emitted token to sample the next one.
         let downstream = self.active.as_ref().unwrap().downstream.clone();
         let cfg = self.active.as_ref().unwrap().cfg.clone();
+        let mut gm = self.active.as_mut().unwrap().grammar.take();
+        let json = gm.is_some();
         match self.forward_one_token_first(
             next_u,
             pos,
@@ -8304,12 +9910,35 @@ impl<R: StagedRunner> PipelineEngine<R> {
             &downstream,
             true,
             Self::reply_deadline(),
+            gm.as_mut(),
         ) {
             Ok(tok_back) => {
+                let committed = commit(gm.as_mut(), tok_back);
                 let a = self.active.as_mut().unwrap();
                 a.next = tok_back;
                 a.pos += 1;
-                vec![(id, token_chunk)]
+                a.grammar = gm;
+                match committed {
+                    Ok(finished) => {
+                        a.grammar_finished = finished;
+                        vec![(id, token_chunk)]
+                    }
+                    Err(e) => {
+                        warn!(task = %id, error = %e, "structured output failed; task aborted");
+                        self.active = None;
+                        vec![
+                            (id.clone(), token_chunk),
+                            (id.clone(), Chunk::error(id, e.to_string())),
+                        ]
+                    }
+                }
+            }
+            Err(e) if json => {
+                // A json task never ends as a clean completion on a failed
+                // step: its output is an unfinished JSON document.
+                warn!(task = %id, "decode forward failed: {e}");
+                self.active = None;
+                vec![(id.clone(), token_chunk), (id.clone(), Chunk::error(id, e))]
             }
             Err(e) => {
                 // A mid-decode wire failure emits the partial output as a clean
@@ -8386,14 +10015,19 @@ impl<R: StagedRunner> PipelineEngine<R> {
         chunk.finish_reason = Some(if a.hit_context_cap {
             FinishReason::Length
         } else {
-            finish_reason_for(n_tokens as usize, a.max_new)
+            finish_reason_for(n_tokens as usize, a.max_new, a.grammar_finished)
         });
         vec![(a.id, chunk)]
     }
 
     fn step_worker(&mut self) -> Vec<(TaskId, Chunk)> {
         if self.peer_disconnected {
-            if !relink_worker_step(&self.transport, &self.runtime_handle, self.rank) {
+            if !relink_worker_step(
+                &self.transport,
+                &self.runtime_handle,
+                self.rank,
+                &self.mid_late,
+            ) {
                 return Vec::new();
             }
             self.peer_disconnected = false;
@@ -8441,15 +10075,57 @@ impl<R: StagedRunner> PipelineEngine<R> {
                     Ok(Ready::Down) => {
                         let relay_started = Instant::now();
                         let down = relay.as_ref().expect("Ready::Down only with a downstream");
+                        let mid_late = &self.mid_late;
+                        let mid_send = &self.mask_send;
                         let res = self.block_on(async {
-                            match recv_kind_client(down).await {
+                            match crate::dist::recv_kind_client_raw(down).await {
                                 Ok(Some(FrameKind::StreamTokens)) => {
                                     let (bid, toks) = recv_stream_tokens_body_client(down)
                                         .await
                                         .map_err(|e| format!("recv_stream_tokens: {e}"))?;
+                                    crate::dist::send_owed_late_ack(&upstream, mid_late)
+                                        .await
+                                        .map_err(|e| format!("relay late ack: {e}"))?;
                                     send_stream_tokens_upstream(&upstream, bid, &toks)
                                         .await
                                         .map_err(|e| format!("relay stream tokens: {e}"))
+                                }
+                                // A masked frame's reply goes up as it came:
+                                // acknowledged only by the stages that masked.
+                                Ok(Some(FrameKind::StreamTokensAck)) => {
+                                    let (bid, status, toks) =
+                                        crate::dist::recv_stream_tokens_ack_body_client(down)
+                                            .await
+                                            .map_err(|e| format!("recv_stream_tokens_ack: {e}"))?;
+                                    // A row below failed (a mask miss included):
+                                    // the next masked frame goes full.
+                                    if status != MASK_ACK || toks.iter().any(|&(_, t)| t < 0) {
+                                        mid_send.clear();
+                                    }
+                                    crate::dist::send_owed_late_ack(&upstream, mid_late)
+                                        .await
+                                        .map_err(|e| format!("relay late ack: {e}"))?;
+                                    crate::dist::send_stream_tokens_ack_upstream(
+                                        &upstream, bid, status, &toks,
+                                    )
+                                    .await
+                                    .map_err(|e| format!("relay stream tokens ack: {e}"))
+                                }
+                                // The late reply to a probe or masked step
+                                // this stage already answered upstream: the
+                                // stage behind it does mask. Dropped here and
+                                // passed on before the next stream reply.
+                                Ok(Some(FrameKind::TokenAck)) => {
+                                    let (stale_token, _, status) =
+                                        crate::dist::recv_token_ack_body_client(down)
+                                            .await
+                                            .map_err(|e| format!("recv_token_ack: {e}"))?;
+                                    crate::dist::note_stale_ack(
+                                        Some(mid_late),
+                                        status,
+                                        &[stale_token],
+                                    );
+                                    Ok(())
                                 }
                                 Ok(Some(other)) => Err(format!(
                                     "expected StreamTokens from downstream, got {other:?}"
@@ -8594,6 +10270,8 @@ impl<R: StagedRunner> PipelineEngine<R> {
         };
         if let Err(e) = res {
             warn!("worker frame failed: {e}");
+            // A failed step: the next masked frame downstream goes full.
+            self.mask_send.clear();
             if latch_failed_frame(&self.transport, &self.runtime_handle, Some(kind)) {
                 // No reply goes up for the failed frame: latch, so the link
                 // closes and rank 0 reads EOF now instead of waiting out its
@@ -8609,6 +10287,46 @@ impl<R: StagedRunner> PipelineEngine<R> {
     }
 
     // ---- multi-stream pipeline: worker side ------------------------------
+
+    /// Last rank, a masked sampling frame: sample `row` under its mask and
+    /// answer `TokenAck` (an acknowledged `-1` when the row can't be served).
+    fn answer_masked_row(
+        &mut self,
+        upstream: &Arc<TokioMutex<ActivationServer>>,
+        logits: &[f32],
+        cfg: &crate::sampling::SamplingConfig,
+        cols: &MaskCols,
+        row: usize,
+    ) -> Result<(), String> {
+        let (token, tag) = masked_tail_reply(
+            logits,
+            &mut self.last_rank_history,
+            cfg,
+            &mut self.last_rank_rng,
+            cols,
+            row,
+            true,
+        );
+        self.block_on(crate::dist::send_token_ack_upstream(
+            upstream, token, tag, MASK_ACK,
+        ))
+        .map_err(|e| format!("send_token_ack: {e}"))
+    }
+
+    /// A stream frame whose repeat marker this rank can't resolve. The last
+    /// rank answers that row with the mask-miss token (the others in the
+    /// frame are served as usual). A middle can't pass the row on without a
+    /// mask, nor serve the rows next to it without running them, so the frame
+    /// fails like a malformed one: the link closes and rank 0 fails the
+    /// streams on it. Neither can happen while the two ends of the link stay
+    /// in step.
+    fn stream_mask_miss(&mut self, cols: Option<&MaskCols>) -> Result<(), String> {
+        if self.is_last() || !cols.is_some_and(MaskCols::is_repeat) {
+            return Ok(());
+        }
+        self.peer_disconnected = true;
+        Err(cascadia_grammar::MASK_MISS_MESSAGE.to_string())
+    }
 
     /// A stream frame that names a slot this rank cannot hold is a protocol
     /// violation (rank 0 and the workers must share `CASCADIA_STREAMS`).
@@ -8632,8 +10350,8 @@ impl<R: StagedRunner> PipelineEngine<R> {
         downstream: Option<&Arc<TokioMutex<ActivationClient>>>,
     ) -> Result<(), String> {
         let recv_started = Instant::now();
-        let (batch_id, slot, rows, sampling_cfg, hidden_f32) = self
-            .block_on(recv_stream_open_body_server(upstream))
+        let (batch_id, slot, rows, sampling_cfg, step) = self
+            .block_on(crate::dist::recv_stream_open_step_body_server(upstream))
             .map_err(|e| format!("recv_stream_open: {e}"))?;
         let window = StreamWindow {
             batch_id,
@@ -8642,7 +10360,7 @@ impl<R: StagedRunner> PipelineEngine<R> {
             flags: None,
             sampling_cfg,
         };
-        self.stream_prefill_window(upstream, downstream, window, hidden_f32, recv_started)
+        self.stream_prefill_window(upstream, downstream, window, step, recv_started)
     }
 
     /// `StreamFeed`: one window of a long prompt (see [`FrameKind::StreamFeed`]).
@@ -8652,8 +10370,8 @@ impl<R: StagedRunner> PipelineEngine<R> {
         downstream: Option<&Arc<TokioMutex<ActivationClient>>>,
     ) -> Result<(), String> {
         let recv_started = Instant::now();
-        let (batch_id, slot, rows, flags, sampling_cfg, hidden_f32) = self
-            .block_on(recv_stream_feed_body_server(upstream))
+        let (batch_id, slot, rows, flags, sampling_cfg, step) = self
+            .block_on(crate::dist::recv_stream_feed_step_body_server(upstream))
             .map_err(|e| format!("recv_stream_feed: {e}"))?;
         let window = StreamWindow {
             batch_id,
@@ -8662,7 +10380,7 @@ impl<R: StagedRunner> PipelineEngine<R> {
             flags: Some(flags),
             sampling_cfg,
         };
-        self.stream_prefill_window(upstream, downstream, window, hidden_f32, recv_started)
+        self.stream_prefill_window(upstream, downstream, window, step, recv_started)
     }
 
     /// Prompt rows of one slot through my layers. A `StreamOpen` is the whole
@@ -8674,7 +10392,7 @@ impl<R: StagedRunner> PipelineEngine<R> {
         upstream: &Arc<TokioMutex<ActivationServer>>,
         downstream: Option<&Arc<TokioMutex<ActivationClient>>>,
         w: StreamWindow,
-        hidden_f32: Vec<f32>,
+        step: crate::dist::StepTensor,
         recv_started: Instant,
     ) -> Result<(), String> {
         let received = Instant::now();
@@ -8691,6 +10409,35 @@ impl<R: StagedRunner> PipelineEngine<R> {
         };
         let s = self.stream_slot_ok(slot)?;
         let hs = self.runner.hidden_size();
+        // Structured output: a json prompt's sampled window carries mask
+        // columns after the hidden.
+        let (hidden_f32, _, cols) = match step.split(hs) {
+            Ok(parts) => parts,
+            Err(e) => {
+                self.mask_recv.clear();
+                self.peer_disconnected = true;
+                return Err(format!("stream prefill: {e}"));
+            }
+        };
+        // A repeat marker resolves here, before any layer runs (see
+        // `stream_mask_miss`).
+        let cols = cols.map(|c| self.mask_recv.resolve(c));
+        self.stream_mask_miss(cols.as_ref())?;
+        // The last rank: the window's only masked row is its sampled one, so a
+        // miss is answered at once, with the slot left as it was and no layer
+        // run (rank 0 fails this stream and closes the slot).
+        if self.is_last() && cols.as_ref().is_some_and(MaskCols::is_repeat) {
+            let row = [(slot, i64::from(cascadia_grammar::MASK_MISS_TOKEN))];
+            warn!(
+                slot,
+                "a repeat token mask arrived with no mask to repeat; answering a mask miss"
+            );
+            return self
+                .block_on(crate::dist::send_stream_tokens_ack_upstream(
+                    upstream, batch_id, MASK_ACK, &row,
+                ))
+                .map_err(|e| format!("send_stream_tokens_ack (mask miss): {e}"));
+        }
         let have = if open {
             Some(0)
         } else {
@@ -8735,18 +10482,38 @@ impl<R: StagedRunner> PipelineEngine<R> {
                 history: Vec::new(),
                 rng,
             };
-            let token =
-                crate::sampling::sample(&logits, &sampler.history, &sampler.cfg, &mut sampler.rng);
-            sampler.history.push(token);
+            let token = match cols.as_ref() {
+                Some(c) => sample_wire_masked(
+                    &logits,
+                    &sampler.history,
+                    &sampler.cfg,
+                    &mut sampler.rng,
+                    c,
+                    rows as usize - 1,
+                ),
+                None => Some(crate::sampling::sample_unmasked(
+                    &logits,
+                    &sampler.history,
+                    &sampler.cfg,
+                    &mut sampler.rng,
+                )),
+            };
+            if let Some(t) = token {
+                sampler.history.push(t);
+            }
             self.stream_samplers.insert(s, sampler);
             let send_started = Instant::now();
-            let sent = self
-                .block_on(send_stream_tokens_upstream(
-                    upstream,
-                    batch_id,
-                    &[(slot, token)],
-                ))
-                .map_err(|e| format!("send_stream_tokens: {e}"));
+            let row = [(slot, token.unwrap_or(-1))];
+            let sent = match cols {
+                Some(_) => self
+                    .block_on(crate::dist::send_stream_tokens_ack_upstream(
+                        upstream, batch_id, MASK_ACK, &row,
+                    ))
+                    .map_err(|e| format!("send_stream_tokens_ack: {e}")),
+                None => self
+                    .block_on(send_stream_tokens_upstream(upstream, batch_id, &row))
+                    .map_err(|e| format!("send_stream_tokens: {e}")),
+            };
             if let Some(p) = self.stage_profile.as_mut() {
                 p.head += send_started - computed;
                 p.send += send_started.elapsed();
@@ -8758,7 +10525,7 @@ impl<R: StagedRunner> PipelineEngine<R> {
             // `step_worker` and is relayed upstream there.
             let sent = match flags {
                 None => self
-                    .block_on(send_stream_open(
+                    .block_on(crate::dist::send_stream_open_step(
                         down,
                         batch_id,
                         slot,
@@ -8766,10 +10533,12 @@ impl<R: StagedRunner> PipelineEngine<R> {
                         &hidden,
                         rows,
                         hs as u32,
+                        cols.as_ref(),
+                        Some(&self.mask_send),
                     ))
                     .map_err(|e| format!("send_stream_open: {e}")),
                 Some(f) => self
-                    .block_on(send_stream_feed(
+                    .block_on(crate::dist::send_stream_feed_step(
                         down,
                         batch_id,
                         slot,
@@ -8778,6 +10547,8 @@ impl<R: StagedRunner> PipelineEngine<R> {
                         &hidden,
                         rows,
                         hs as u32,
+                        cols.as_ref(),
+                        Some(&self.mask_send),
                     ))
                     .map_err(|e| format!("send_stream_feed: {e}")),
             };
@@ -8796,11 +10567,26 @@ impl<R: StagedRunner> PipelineEngine<R> {
         downstream: Option<&Arc<TokioMutex<ActivationClient>>>,
     ) -> Result<(), String> {
         let recv_started = Instant::now();
-        let (batch_id, rows, hidden_f32) = self
-            .block_on(recv_stream_decode_body_server(upstream))
+        let (batch_id, rows, step) = self
+            .block_on(crate::dist::recv_stream_decode_step_body_server(upstream))
             .map_err(|e| format!("recv_stream_decode: {e}"))?;
         let received = Instant::now();
         let hs = self.runner.hidden_size();
+        // Structured output: json rows carry mask columns after the hidden.
+        let (hidden_f32, _, cols) = match step.split(hs) {
+            Ok(parts) => parts,
+            Err(e) => {
+                self.mask_recv.clear();
+                self.peer_disconnected = true;
+                return Err(format!("stream decode: {e}"));
+            }
+        };
+        // A repeat marker resolves here, before any layer runs (see
+        // `stream_mask_miss`).
+        // The last rank still runs this frame's layers on a miss: the other
+        // rows share the batch. Only the missed row goes unsampled (-2).
+        let cols = cols.map(|c| self.mask_recv.resolve(c));
+        self.stream_mask_miss(cols.as_ref())?;
         if hidden_f32.len() != rows.len() * hs {
             self.peer_disconnected = true;
             return Err(format!(
@@ -8843,15 +10629,42 @@ impl<R: StagedRunner> PipelineEngine<R> {
                     format!("stream decode: slot {s} has no sampler (no StreamOpen seen)")
                 })?;
                 let l = &logits[i * vocab..(i + 1) * vocab];
-                let token =
-                    crate::sampling::sample(l, &sampler.history, &sampler.cfg, &mut sampler.rng);
-                sampler.history.push(token);
-                toks.push((s as u32, token));
+                let token = match cols.as_ref().filter(|c| c.tag(i) != 0) {
+                    // A marker with no mask to repeat: the mask-miss token
+                    // for this row only.
+                    Some(c) if c.is_repeat() => None,
+                    Some(c) => sample_wire_masked(
+                        l,
+                        &sampler.history,
+                        &sampler.cfg,
+                        &mut sampler.rng,
+                        c,
+                        i,
+                    ),
+                    None => Some(crate::sampling::sample_unmasked(
+                        l,
+                        &sampler.history,
+                        &sampler.cfg,
+                        &mut sampler.rng,
+                    )),
+                };
+                if let Some(t) = token {
+                    sampler.history.push(t);
+                }
+                let miss = cols.as_ref().filter(|c| c.tag(i) != 0);
+                toks.push((s as u32, token.unwrap_or(miss_or_nack(miss))));
             }
             let send_started = Instant::now();
-            let sent = self
-                .block_on(send_stream_tokens_upstream(upstream, batch_id, &toks))
-                .map_err(|e| format!("send_stream_tokens: {e}"));
+            let sent = match cols {
+                Some(_) => self
+                    .block_on(crate::dist::send_stream_tokens_ack_upstream(
+                        upstream, batch_id, MASK_ACK, &toks,
+                    ))
+                    .map_err(|e| format!("send_stream_tokens_ack: {e}")),
+                None => self
+                    .block_on(send_stream_tokens_upstream(upstream, batch_id, &toks))
+                    .map_err(|e| format!("send_stream_tokens: {e}")),
+            };
             if let Some(p) = self.stage_profile.as_mut() {
                 p.head += send_started - computed;
                 p.send += send_started.elapsed();
@@ -8860,8 +10673,14 @@ impl<R: StagedRunner> PipelineEngine<R> {
         } else {
             let down = downstream.ok_or("mid rank missing downstream")?;
             let sent = self
-                .block_on(send_stream_decode(
-                    down, batch_id, &rows, &hidden, hs as u32,
+                .block_on(crate::dist::send_stream_decode_step(
+                    down,
+                    batch_id,
+                    &rows,
+                    &hidden,
+                    hs as u32,
+                    cols.as_ref(),
+                    Some(&self.mask_send),
                 ))
                 .map_err(|e| format!("send_stream_decode: {e}"));
             if let Some(p) = self.stage_profile.as_mut() {
@@ -8903,10 +10722,55 @@ impl<R: StagedRunner> PipelineEngine<R> {
         downstream: Option<&Arc<TokioMutex<ActivationClient>>>,
         sample: bool,
     ) -> Result<(), String> {
-        let (past_seq_len, sampling_cfg, push_history, hidden_f32, _shape) = self
-            .block_on(recv_forward_body_server(upstream))
+        let (past_seq_len, sampling_cfg, push_history, step) = self
+            .block_on(crate::dist::recv_forward_step_body_server(upstream))
             .map_err(|e| format!("recv_forward_body: {e}"))?;
         let pos = past_seq_len as usize;
+        // Structured output: a masked step carries mask columns after the
+        // hidden (sampling frames only).
+        let (hidden_f32, _shape, cols) = match step.split(self.runner.hidden_size()) {
+            Ok(parts) => parts,
+            Err(e) => {
+                self.mask_recv.clear();
+                self.peer_disconnected = true;
+                return Err(format!("forward frame: {e}"));
+            }
+        };
+        if cols.is_some() && !sample {
+            self.mask_recv.clear();
+            self.peer_disconnected = true;
+            return Err("a ForwardNoSample frame carries a mask; only sampling frames may".into());
+        }
+        // A repeat marker resolves here, before any layer runs; one with no
+        // mask to repeat is answered at once. The probe passes untouched.
+        let cols = cols.map(|c| self.mask_recv.resolve(c));
+        if let Some(c) = cols.as_ref().filter(|c| c.is_repeat()) {
+            return self
+                .block_on(crate::dist::send_mask_miss_upstream(upstream, c.tag(0)))
+                .map_err(|e| format!("send_token_ack (mask miss): {e}"));
+        }
+        // The mask-support probe: acknowledged without running any layer or
+        // touching any state; a middle passes it on unchanged.
+        if let Some(c) = cols.as_ref().filter(|c| crate::dist::is_mask_probe(c)) {
+            let down = if self.is_last() {
+                None
+            } else {
+                Some(downstream.ok_or("mid rank missing downstream")?)
+            };
+            let budget =
+                crate::dist::mid_mask_budget(self.mask_probe_timeout, self.rank, self.total);
+            return self.block_on(crate::dist::answer_mask_probe(
+                upstream,
+                down.map(|d| &**d),
+                c,
+                past_seq_len,
+                &sampling_cfg,
+                &hidden_f32,
+                push_history,
+                budget,
+                &self.mid_late,
+            ));
+        }
         // A malformed or over-range frame is a protocol violation we cannot
         // serve: forwarding a wrong-width hidden, or one at a position the
         // caches can't hold, would panic (OOB) mid-pipeline. Latch the peer as
@@ -8941,7 +10805,10 @@ impl<R: StagedRunner> PipelineEngine<R> {
                 self.last_rank_rng = crate::sampling::init_rng(sampling_cfg.seed);
                 self.last_rank_rng_seeded = true;
             }
-            let token = crate::sampling::sample(
+            if let Some(cols) = cols.as_ref() {
+                return self.answer_masked_row(upstream, &logits, &sampling_cfg, cols, 0);
+            }
+            let token = crate::sampling::sample_unmasked(
                 &logits,
                 &self.last_rank_history,
                 &sampling_cfg,
@@ -8954,6 +10821,34 @@ impl<R: StagedRunner> PipelineEngine<R> {
         } else {
             let down = downstream.ok_or("mid rank missing downstream")?;
             let h = self.runner.hidden_size() as u32;
+            if let Some(cols) = cols {
+                // Relay the mask; pass the reply up only as acknowledged by
+                // the stages below.
+                return self.block_on(async {
+                    crate::dist::send_forward_step(
+                        down,
+                        FrameKind::Forward,
+                        past_seq_len,
+                        &sampling_cfg,
+                        &hidden,
+                        [1, 1, h],
+                        push_history,
+                        Some(&cols),
+                        Some(&self.mask_send),
+                    )
+                    .await
+                    .map_err(|e| format!("send_forward: {e}"))?;
+                    crate::dist::relay_masked_token_reply(
+                        upstream,
+                        down,
+                        crate::dist::mid_mask_budget(Self::reply_deadline(), self.rank, self.total),
+                        cols.tag(0),
+                        &self.mid_late,
+                        Some(&self.mask_send),
+                    )
+                    .await
+                });
+            }
             // Same design rule as rank 0's head: the Token reply is owed to a frame
             // we just forwarded, so bound the wait on the strict deadline. If our
             // own downstream is dead, the error makes step_worker drop both links
@@ -8977,7 +10872,12 @@ impl<R: StagedRunner> PipelineEngine<R> {
                         .await
                         .map_err(|e| format!("send_forward_nosample: {e}"))?;
                 }
-                let t = crate::dist::recv_token_reply(down, reply_deadline).await?;
+                let t =
+                    crate::dist::recv_token_reply_with(down, reply_deadline, Some(&self.mid_late))
+                        .await?;
+                crate::dist::send_owed_late_ack(upstream, &self.mid_late)
+                    .await
+                    .map_err(|e| format!("relay late ack: {e}"))?;
                 send_token_upstream(upstream, t)
                     .await
                     .map_err(|e| format!("relay token: {e}"))
@@ -8998,10 +10898,26 @@ impl<R: StagedRunner> PipelineEngine<R> {
         downstream: Option<&Arc<TokioMutex<ActivationClient>>>,
         sample: bool,
     ) -> Result<(), String> {
-        let (base, batch_count, sampling_cfg, hidden_f32, in_shape) = self
-            .block_on(recv_forward_batch_body_server(upstream))
+        let (base, batch_count, sampling_cfg, step) = self
+            .block_on(crate::dist::recv_forward_batch_step_body_server(upstream))
             .map_err(|e| format!("recv_forward_batch(prefill): {e}"))?;
         let hidden = self.runner.hidden_size();
+        // Structured output: a masked final window carries mask columns after
+        // the hidden; only its last row is masked.
+        let (hidden_f32, in_shape, cols) = match step.split(hidden) {
+            Ok(parts) => parts,
+            Err(e) => {
+                self.peer_disconnected = true;
+                return Err(format!("forward_batch_prefill: {e}"));
+            }
+        };
+        if cols.is_some() && !sample {
+            self.peer_disconnected = true;
+            return Err(
+                "a ForwardBatchPrefillNoSample frame carries a mask; only sampling frames may"
+                    .into(),
+            );
+        }
         let rows = batch_count as usize;
         let base = base as usize;
         if in_shape[0] != 1 || in_shape[1] != batch_count || in_shape[2] as usize != hidden {
@@ -9042,7 +10958,10 @@ impl<R: StagedRunner> PipelineEngine<R> {
                 self.last_rank_rng = crate::sampling::init_rng(sampling_cfg.seed);
                 self.last_rank_rng_seeded = true;
             }
-            let token = crate::sampling::sample(
+            if let Some(cols) = cols.as_ref() {
+                return self.answer_masked_row(upstream, &logits, &sampling_cfg, cols, rows - 1);
+            }
+            let token = crate::sampling::sample_unmasked(
                 &logits,
                 &self.last_rank_history,
                 &sampling_cfg,
@@ -9053,6 +10972,39 @@ impl<R: StagedRunner> PipelineEngine<R> {
                 .map_err(|e| format!("send_token (batch prefill): {e}"))
         } else {
             let down = downstream.ok_or("mid rank missing downstream")?;
+            if let Some(cols) = cols {
+                // Relay the mask; pass the reply up only as acknowledged by
+                // the stages below.
+                return self.block_on(async {
+                    crate::dist::send_forward_batch_step(
+                        FrameKind::ForwardBatchPrefill,
+                        down,
+                        base as u32,
+                        batch_count,
+                        &sampling_cfg,
+                        &h,
+                        [1, batch_count, hidden as u32],
+                        Some(&cols),
+                    )
+                    .await
+                    .map_err(|e| format!("send_forward_batch_prefill: {e}"))?;
+                    crate::dist::relay_masked_token_reply(
+                        upstream,
+                        down,
+                        crate::dist::mid_mask_budget(
+                            Self::reply_deadline_prefill(),
+                            self.rank,
+                            self.total,
+                        ),
+                        cols.tag(rows - 1),
+                        &self.mid_late,
+                        // Batched frames never record a mask; a failed one
+                        // still clears this link's.
+                        Some(&self.mask_send),
+                    )
+                    .await
+                });
+            }
             self.block_on(async {
                 // Relay with the matching kind so the last rank knows whether to
                 // sample this window.
@@ -9087,7 +11039,15 @@ impl<R: StagedRunner> PipelineEngine<R> {
                 // `ActivationClient::sock` for good (only `Builder::connect`
                 // redials it) — killing this link, and every rank upstream of
                 // it, for the rest of the process.
-                let t = crate::dist::recv_token_reply(down, Self::reply_deadline_prefill()).await?;
+                let t = crate::dist::recv_token_reply_with(
+                    down,
+                    Self::reply_deadline_prefill(),
+                    Some(&self.mid_late),
+                )
+                .await?;
+                crate::dist::send_owed_late_ack(upstream, &self.mid_late)
+                    .await
+                    .map_err(|e| format!("relay late ack: {e}"))?;
                 send_token_upstream(upstream, t)
                     .await
                     .map_err(|e| format!("relay token: {e}"))
@@ -9106,9 +11066,21 @@ impl<R: StagedRunner> PipelineEngine<R> {
         cfg: &crate::sampling::SamplingConfig,
         downstream: &Arc<TokioMutex<ActivationClient>>,
         sample: bool,
+        grammar: Option<&mut GrammarMask>,
     ) -> Result<i64, String> {
         let hidden = self.runner.hidden_size();
         let rows = prompt.len();
+        // Structured output: the final row's mask (only the final window of
+        // a json task's prompt samples).
+        let masked = match grammar {
+            Some(gm) => Some(stage_mask_cols(
+                &mut self.stage_masks,
+                &self.grammar,
+                gm,
+                rows,
+            )?),
+            None => None,
+        };
         let mut batch = vec![0.0f32; rows * hidden];
         for (r, &t) in prompt.iter().enumerate() {
             batch[r * hidden..(r + 1) * hidden].copy_from_slice(&self.runner.embed_token(t));
@@ -9121,6 +11093,32 @@ impl<R: StagedRunner> PipelineEngine<R> {
             .runner
             .forward_layers_batch_with_tokens(batch, base, rows, Some(prompt));
         let cfg = cfg.clone();
+        if let Some((cols, tag)) = masked {
+            let stage_masks = &self.stage_masks;
+            let evidence = self.mask_evidence;
+            return self.block_on(async {
+                crate::dist::send_forward_batch_step(
+                    FrameKind::ForwardBatchPrefill,
+                    downstream,
+                    base as u32,
+                    rows as u32,
+                    &cfg,
+                    &h,
+                    [1, rows as u32, hidden as u32],
+                    Some(&cols),
+                )
+                .await
+                .map_err(|e| format!("send_forward_batch_prefill: {e}"))?;
+                let reply = crate::dist::recv_token_reply_masked(
+                    downstream,
+                    Self::reply_deadline_prefill(),
+                    tag,
+                    &stage_masks.latch,
+                )
+                .await;
+                stage_masks.outcome(reply, evidence)
+            });
+        }
         self.block_on(async {
             if sample {
                 send_forward_batch_prefill(
@@ -9151,7 +11149,12 @@ impl<R: StagedRunner> PipelineEngine<R> {
             // per-token one — and never the raw, unbounded recv (see the
             // comment on the mid-rank relay above `handle_forward_batch_prefill`
             // for why that's connection-fatal, not just slow).
-            crate::dist::recv_token_reply(downstream, Self::reply_deadline_prefill()).await
+            crate::dist::recv_token_reply_with(
+                downstream,
+                Self::reply_deadline_prefill(),
+                Some(&self.stage_masks.latch),
+            )
+            .await
         })
     }
 }
@@ -9228,6 +11231,9 @@ impl<R: StagedRunner> Engine for PipelineEngine<R> {
                 )));
             }
         }
+        if let Some(compiled) = self.grammar.compile(&task)? {
+            self.grammars.insert(task.task_id.clone(), compiled);
+        }
         self.pending.push_back(task);
         self.note_link_busy();
         Ok(())
@@ -9242,6 +11248,7 @@ impl<R: StagedRunner> Engine for PipelineEngine<R> {
         // `begin_generation` issues a fresh reset + send_reset, so abandoning
         // mid-sequence leaves no stale KV state to clean up here.
         self.pending.retain(|t| &t.task_id != task_id);
+        self.grammars.remove(task_id);
         if self.active.as_ref().is_some_and(|a| &a.id == task_id) {
             self.active = None;
         }
@@ -9326,6 +11333,7 @@ impl<R: StagedRunner> Engine for PipelineEngine<R> {
         // or exactly `self.ep_links.len()` long; a `None` entry keeps that
         // worker's stream.
         let ep = self.ep_links.iter().zip(links.ep_workers);
+        let (up_replaced, down_replaced) = (up.is_some(), down.is_some());
         // Swap in place through the shared transport helpers.
         cascadia_runner::run_async(&self.runtime_handle, async move {
             if let Some((srv, s)) = up {
@@ -9340,6 +11348,7 @@ impl<R: StagedRunner> Engine for PipelineEngine<R> {
                 }
             }
         });
+        forget_replaced_mask_links!(self, up_replaced, down_replaced);
         // Clean between-requests state — unconditionally, never via cancel().
         self.peer_disconnected = false;
         // The attached upstream arrived connected (see `new`); see
@@ -9376,6 +11385,9 @@ impl<R: StagedRunner> Engine for PipelineEngine<R> {
                     self.peer_disconnected = false;
                     self.disconnect_reported = false;
                     self.redial_next = None;
+                }
+                if epoch != self.seen_link_epoch {
+                    self.forget_old_connection();
                 }
                 self.seen_link_epoch = epoch;
                 let idle =
@@ -9647,7 +11659,7 @@ mod tests {
         // The default limit is the whole window: 3000 of 4096 leave 1096.
         assert_eq!(one_shot_max_new(4096, 3000, Some(4096)), 1096);
         assert_eq!(
-            finish_reason_for(1096, one_shot_max_new(4096, 3000, Some(4096))),
+            finish_reason_for(1096, one_shot_max_new(4096, 3000, Some(4096)), false),
             FinishReason::Length
         );
         assert_eq!(one_shot_max_new(100, 3000, Some(4096)), 100);
@@ -10043,10 +12055,49 @@ mod tests {
             .await
             .is_err());
         assert!(!up.lock().await.is_connected());
+        // Rank 0 is told the link below is down before the close, so a probe
+        // it sent is never read as answered by a close.
+        let kind = rank0.lock().await.recv_raw(4).await.unwrap();
+        assert_eq!(
+            u32::from_be_bytes([kind[0], kind[1], kind[2], kind[3]]),
+            FrameKind::TokenAck as u32
+        );
+        let (token, tag, status) = crate::dist::recv_token_ack_body_client(&rank0)
+            .await
+            .unwrap();
+        assert_eq!((token, tag, status), (-1, 0, crate::dist::MASK_LINK_DOWN));
         assert!(matches!(
             rank0.lock().await.recv_raw(4).await,
             Err(cascadia_transport::TransportError::SocketClosed)
         ));
+    }
+
+    /// The next rank is gone and rank 0's re-dial is queued behind another
+    /// connection on the listener (one the worker accepts first, as a port
+    /// prober's): rank 0 is still told the link below is down in the same
+    /// re-link step, so the mask-support probe it sends reads a failed link,
+    /// not silence ("upgrade every stage") once a few re-link steps outlast
+    /// its probe wait (hardware run 2026-12-15, sparse-moe 3-stage drop row).
+    #[tokio::test]
+    async fn moe_worker_relink_tells_every_queued_upstream_the_link_below_is_down() {
+        let (worker_srv, worker_port) = listening().await;
+        let next_port = listening().await.1; // bound, then dropped
+        let up = TokioMutex::new(worker_srv);
+        let down = TokioMutex::new(ActivationClient::new("127.0.0.1", next_port));
+        let mut other = ActivationClient::new("127.0.0.1", worker_port);
+        other.try_connect().await.unwrap();
+        let rank0 = TokioMutex::new(ActivationClient::new("127.0.0.1", worker_port));
+        rank0.lock().await.try_connect().await.unwrap();
+        assert!(relink_worker(&up, Some(&down), Duration::from_secs(1))
+            .await
+            .is_err());
+        let latch = crate::dist::MaskLatch::default();
+        let got =
+            crate::dist::probe_mask_support(&rank0, 4, Duration::from_millis(500), 3, &latch).await;
+        assert!(
+            matches!(got, Err(crate::dist::ProbeFailure::Link(_))),
+            "{got:?}"
+        );
     }
 
     /// Rank 0 before a task: an idle live link is kept; one whose peer
@@ -11264,6 +13315,8 @@ mod tests {
             next: 3,
             prompt_ids: vec![1],
             tenant: String::new(),
+            grammar: None,
+            grammar_finished: false,
         }
     }
 
@@ -11283,6 +13336,8 @@ mod tests {
             pos: 2,
             prompt_ids: vec![1],
             tenant: String::new(),
+            grammar: None,
+            grammar_finished: false,
         }
     }
 
@@ -11555,6 +13610,118 @@ mod tests {
             "pipeline latches the dropped socket"
         );
         waits(pipe.step(), "pipeline re-accept");
+    }
+
+    /// The mask state belongs to one connection: a re-attach that replaces
+    /// the upstream forgets the last mask decoded from it and the late ack
+    /// owed to it; one that replaces the downstream forgets the evidence, the
+    /// latch, the late probe answer owed, a middle's evidence from below and
+    /// the last mask sent. A kept downstream keeps all of it. Every stage
+    /// engine of the crate, as a relay.
+    #[test]
+    fn reattach_forgets_the_mask_state_of_a_replaced_link() {
+        macro_rules! check {
+            ($eng:expr) => {{
+                let eng = &mut $eng;
+                let mut cols = crate::dist::MaskCols::new(1, 2);
+                cols.set(0, 1, &[1, 2]);
+                macro_rules! soil {
+                    () => {{
+                        eng.mask_recv.resolve(cols.clone());
+                        crate::dist::note_stale_ack(
+                            Some(&eng.mid_late),
+                            crate::dist::MASK_ACK,
+                            &[1],
+                        );
+                        eng.mid_late.note_below_masks();
+                        eng.mask_send.record_for_tests(&[3, 4]);
+                        eng.mask_evidence = true;
+                        eng.stage_masks.latch.set();
+                        eng.owed_late
+                            .owe_until(Instant::now() + Duration::from_secs(60));
+                        eng.owed_late.note(crate::dist::MASK_ACK, &[1]);
+                    }};
+                }
+                soil!();
+                eng.reattach_streams(cascadia_engine::StreamLinks::pipeline(
+                    Some(Box::new(duplex().0)),
+                    None,
+                ))
+                .expect("a relay may keep its live downstream");
+                assert!(
+                    eng.mask_recv.resolve(cols.to_repeat()).is_repeat(),
+                    "no mask decoded on the fresh upstream"
+                );
+                assert!(
+                    !eng.mid_late.take_owed(),
+                    "nothing owed to the fresh upstream"
+                );
+                assert!(
+                    eng.mid_late.below_masks(),
+                    "the kept downstream keeps its evidence"
+                );
+                assert!(
+                    !eng.mask_send.is_empty(),
+                    "the kept downstream's peer keeps its mask"
+                );
+                assert!(eng.mask_evidence);
+                assert!(eng.stage_masks.latch.refuses());
+                assert!(eng.owed_late.is_owed());
+                assert!(
+                    eng.owed_late.has_acked(),
+                    "the kept link's late answer stays"
+                );
+
+                soil!();
+                eng.reattach_streams(cascadia_engine::StreamLinks::pipeline(
+                    Some(Box::new(duplex().0)),
+                    Some(Box::new(duplex().0)),
+                ))
+                .expect("a relay replacing both links re-attaches");
+                assert!(
+                    !eng.mid_late.below_masks(),
+                    "the fresh chain below proved nothing"
+                );
+                assert!(
+                    eng.mask_send.is_empty(),
+                    "the fresh peer has no mask to repeat"
+                );
+                assert!(!eng.mask_evidence);
+                assert!(
+                    !eng.stage_masks.latch.refuses(),
+                    "the old peer's latch is gone"
+                );
+                assert!(
+                    !eng.owed_late.is_owed(),
+                    "the fresh link owes no late answer"
+                );
+                assert!(
+                    !eng.owed_late.has_acked(),
+                    "the old peer's late answer proves nothing about the fresh one"
+                );
+
+                // A latch a stage set by closing the link at the probe is about
+                // its build, not the connection: like a re-dial, a re-attach
+                // keeps it for its time (`MaskLatch::forget_link`).
+                eng.stage_masks.latch.set_probe_closed();
+                eng.reattach_streams(cascadia_engine::StreamLinks::pipeline(
+                    Some(Box::new(duplex().0)),
+                    Some(Box::new(duplex().0)),
+                ))
+                .expect("a relay replacing both links re-attaches");
+                assert!(
+                    eng.stage_masks.latch.refuses(),
+                    "a probe-closed latch outlives the re-attach"
+                );
+            }};
+        }
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (t, _far_up, _far_down) = injected_transport(1, 3);
+        check!(sparse_engine(&rt, t, 1, 3));
+        let (t, _far_up, _far_down) = injected_transport(1, 3);
+        check!(ov_engine(&rt, t, 1, 3));
+        let (t, _far_up, _far_down) = injected_transport(1, 3);
+        check!(pipeline_engine(&rt, t, 1, 3));
     }
 
     /// A slice the plane parked for the dead session must not survive a
@@ -12578,3 +14745,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod grammar_tests;
