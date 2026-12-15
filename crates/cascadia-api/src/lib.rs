@@ -183,6 +183,12 @@ pub struct AppState {
     /// before its answer. Only then are tool calls drafted inside that block
     /// kept from counting, streamed or not (see [`AppState::thinking_applies`]).
     pub thinks: bool,
+    /// The model's chat template (or marker dialect) says it reasons, as
+    /// [`AppState::thinks`] without the engine's separate reasoning channel:
+    /// an engine asked for `reasoning_as_text` folds that reasoning back into
+    /// the text. Arms the reasoning split (see
+    /// [`AppState::reasoning_split_armed`]).
+    pub template_thinks: bool,
     /// The chat template switches reasoning with `enable_thinking`, so a
     /// request that turns it off gets a reply with no reasoning block.
     pub thinking_switch: bool,
@@ -332,6 +338,22 @@ impl AppState {
     /// reasoning, so a call counts only after its `</think>`.
     fn thinking_applies(&self, requested: bool) -> bool {
         tool_stream::thinking_applies(self.thinks, self.thinking_switch, requested)
+    }
+
+    /// Whether a reply to a request with `requested` thinking is split into
+    /// reasoning and answer: the same rule as [`Self::thinking_applies`]
+    /// (the model reasons, and the request did not turn off a switch its
+    /// template honours), on [`AppState::template_thinks`].
+    ///
+    /// A task with `reasoning_as_text` is split too: its engine writes a
+    /// `<think>` block only around reasoning the model actually sent.
+    fn reasoning_split_armed(&self, task: &GenerationTask) -> bool {
+        task.reasoning_as_text
+            || tool_stream::thinking_applies(
+                self.template_thinks,
+                self.thinking_switch,
+                task.enable_thinking,
+            )
     }
 }
 
@@ -902,6 +924,10 @@ fn make_router_with_live(
         // tool-call guard, so there is nothing to wait for.
         thinks: !cfg.engine_separates_reasoning
             && tool_stream::model_thinks(thinking_template(&cfg), cfg.marker_dialect.is_some()),
+        template_thinks: tool_stream::model_thinks(
+            thinking_template(&cfg),
+            cfg.marker_dialect.is_some(),
+        ),
         thinking_switch: tool_stream::template_reads_thinking_flag(thinking_template(&cfg)),
         reasoning_format: cfg.reasoning_format,
         template_opens_think: false,
@@ -3986,7 +4012,7 @@ async fn chat_completions(
     let _inflight = inflight;
     // Counts the tokens spent on reasoning; the returned text is split again
     // below, after stop-string trimming.
-    let mut counter = ReasoningCounter::new(enable_thinking, opened);
+    let mut counter = ReasoningCounter::new(state.reasoning_split_armed(&task), opened);
     let mut chunk_stream = match generate_in_window(&state, task.clone()).await {
         Ok(s) => s,
         Err(err) => return engine_error_response(err),
@@ -4098,7 +4124,7 @@ async fn chat_completions(
                 answer,
                 &req.tool_choice,
                 tools_present,
-                !split.consumed_close(),
+                state.thinking_applies(enable_thinking) && !split.consumed_close(),
             );
             message.reasoning_content = (!reasoning.is_empty()).then_some(reasoning);
             (message, finish)
@@ -4444,12 +4470,14 @@ async fn stream_completion(
     // scan the same way the non-streaming path does (see `tool_call_scan_text`).
     let enable_thinking = state.thinking_applies(task.enable_thinking);
     let stop = StopMatcher::new(&task.sampling.stop);
-    // Reasoning split, as on the non-streaming path: counted whenever thinking
-    // is on, sent as `reasoning_content` unless `--reasoning-format none`.
+    // Reasoning split, as on the non-streaming path: counted whenever the
+    // reply may reason, sent as `reasoning_content` unless
+    // `--reasoning-format none`.
+    let armed = state.reasoning_split_armed(&task);
     let split = StreamSplit::new(
-        task.enable_thinking,
+        armed,
         opened,
-        task.enable_thinking && state.reasoning_format == ReasoningFormat::ReasoningContent,
+        armed && state.reasoning_format == ReasoningFormat::ReasoningContent,
     );
 
     let chunk_stream = match generate_in_window(&state, task).await {
