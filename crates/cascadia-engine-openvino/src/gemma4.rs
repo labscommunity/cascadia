@@ -1603,7 +1603,8 @@ async fn send_step_cached(
     frames: &mut StepFrames,
     cache: &mut MaskSendCache,
 ) -> Result<(), cascadia_transport::TransportError> {
-    // The links of this engine never re-dial, so one connection generation.
+    // The links of this engine never re-dial, so one connection generation;
+    // a re-attach clears the cache instead (`reattach_streams`).
     const GENERATION: u64 = 0;
     if let Some(words) = &frames.mask {
         if cache.repeats(GENERATION, words) {
@@ -2097,7 +2098,8 @@ fn upstream_plain_frames(owed: &mut OwedLateAck, reply: WireTensor) -> Vec<WireT
 /// "This pipeline can't mask": set by an unacknowledged masked step, it makes
 /// structured-output tasks fail at once (no frames sent) until a late
 /// acknowledged reply clears it or [`MASK_LATCH_REPROBE`] has passed. Lives on
-/// the engine, so it outlives any re-dial of the link.
+/// the engine; a re-attach that replaces the downstream (possibly a different
+/// peer) resets it.
 #[derive(Debug, Default)]
 struct MaskLatch {
     since: Option<std::time::Instant>,
@@ -2560,12 +2562,12 @@ pub struct Gemma4Engine {
     /// marker. Cleared on every failed step, an ABORT and a latch.
     mask_send: MaskSendCache,
     /// Relay stages: the last token mask decoded from the upstream, which a
-    /// repeat marker stands for. The upstream link never re-dials.
+    /// repeat marker stands for. Cleared when a re-attach replaces the upstream.
     mask_recv: MaskRecvCache,
     /// Middles: see [`OwedLateAck`].
     owed_late_ack: OwedLateAck,
     /// Middles: the chain below has acknowledged a mask (see
-    /// [`middle_reply`]). The downstream link never re-dials.
+    /// [`middle_reply`]). Cleared when a re-attach replaces the downstream.
     below_masks: bool,
     /// Pipeline stages after this one (0 on the tail); sizes masked waits.
     stages_below: u32,
@@ -3974,9 +3976,23 @@ impl Engine for Gemma4Engine {
         };
         if let Some((server, s)) = up {
             self.block_on(cascadia_transport::attach_server(&server, s));
+            // A new connection: the fresh upstream's next repeat marker can't
+            // stand for a mask the old one sent, and a late ack owed to the
+            // old upstream means nothing to the fresh one.
+            self.mask_recv.clear();
+            self.owed_late_ack = OwedLateAck::Nothing;
         }
         if let Some((client, s)) = down {
             self.block_on(cascadia_transport::attach_client(&client, s));
+            // What the link learned about masks (evidence, latch, owed reply,
+            // a middle's evidence from below, last mask sent) is the old
+            // peer's: the fresh one may be an older or an upgraded build, and
+            // owes no reply or control ack of the old stream.
+            self.mask_latch = MaskLatch::default();
+            self.below_masks = false;
+            self.mask_send.clear();
+            self.control_acks_owed
+                .store(0, std::sync::atomic::Ordering::SeqCst);
         }
         // Clean between-requests state. A failure here is post-swap, so it is
         // Backend (never PeerRejected): the runner fences until a later re-attach.
@@ -6510,6 +6526,92 @@ mod tests {
         let mut buf = [0u8; 4];
         far.read_exact(&mut buf).await.unwrap();
         assert_eq!(&buf, b"ping");
+    }
+
+    /// What the structured-output link state learned belongs to one stream:
+    /// replacing the upstream forgets the last mask decoded from it and the
+    /// late ack owed to it; replacing the downstream forgets the evidence, the
+    /// latch, the owed reply and the last mask sent. A kept side keeps its own.
+    #[cfg(not(feature = "openvino"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reattach_forgets_the_mask_state_of_a_replaced_link() {
+        let mut e = stub_gemma4(false, false); // relay: both links
+        let dirty = |e: &mut Gemma4Engine| {
+            e.mask_recv.commit(&[1, 2]);
+            e.owed_late_ack = OwedLateAck::Proven;
+            e.mask_latch.trip(std::time::Instant::now());
+            e.mask_latch.reply_owed = true;
+            e.mask_send.record(0, &[3, 4]);
+            e.below_masks = true;
+            e.control_acks_owed
+                .store(2, std::sync::atomic::Ordering::SeqCst);
+        };
+        dirty(&mut e);
+
+        let (_up_far, near) = tokio::io::duplex(1 << 16);
+        let _ = e.reattach_streams(cascadia_engine::StreamLinks::pipeline(
+            Some(Box::new(near)),
+            None,
+        ));
+        assert!(
+            e.mask_recv.last().is_none(),
+            "no mask decoded on the fresh upstream"
+        );
+        assert_eq!(
+            e.owed_late_ack,
+            OwedLateAck::Nothing,
+            "nothing owed upstream"
+        );
+        assert!(
+            e.mask_latch.since.is_some(),
+            "the kept downstream keeps its latch"
+        );
+        assert!(
+            e.mask_latch.reply_owed,
+            "the kept downstream still owes its reply"
+        );
+        assert!(
+            !e.mask_send.is_empty(),
+            "the kept downstream's peer keeps its mask"
+        );
+        assert!(e.below_masks, "the kept chain below keeps its evidence");
+        assert_eq!(
+            e.control_acks_owed
+                .load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "the kept downstream still owes its acks"
+        );
+
+        dirty(&mut e);
+        let (_up_far, up) = tokio::io::duplex(1 << 16);
+        let (_down_far, down) = tokio::io::duplex(1 << 16);
+        let _ = e.reattach_streams(cascadia_engine::StreamLinks::pipeline(
+            Some(Box::new(up)),
+            Some(Box::new(down)),
+        ));
+        assert!(e.mask_latch.since.is_none(), "the old peer's latch is gone");
+        assert!(
+            !e.mask_latch.reply_owed,
+            "the fresh downstream owes no reply"
+        );
+        assert!(
+            !e.mask_latch.evidence,
+            "the fresh downstream has proved nothing"
+        );
+        assert!(
+            e.mask_send.is_empty(),
+            "the fresh peer has no mask to repeat"
+        );
+        assert!(
+            !e.below_masks,
+            "the fresh chain below has acknowledged nothing"
+        );
+        assert_eq!(
+            e.control_acks_owed
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the fresh downstream owes no control ack"
+        );
     }
 
     /// M2: keeping a downstream that can no longer carry frames is refused
