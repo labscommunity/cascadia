@@ -17,6 +17,9 @@ pub const DECISION_NON_FINITE_ID: u32 = 999_998;
 pub const DECISION_EVICTED_ID: u32 = 999_997;
 /// Decision sentinel: in a `needs_snapshot` pass, fails as a prefix the cache can never hold.
 pub const DECISION_UNCACHEABLE_ID: u32 = 999_996;
+/// openvino-genai's stateful NPU pipeline's failure for a prompt over its
+/// `MAX_PROMPT_LEN`, as captured live: 1024-token cap, 6543-token prompt.
+pub const NPU_PROMPT_OVER_WINDOW: &str = "openvino-genai error: Check 'data->input_ids.get_size() <= m_max_prompt_len' failed at src\\cpp\\src\\llm\\pipeline_stateful.cpp:364:\nStateful LLM pipeline on NPU may only process prompts or hold chat history up to 1024 tokens. 6543 is passed.\n Set the \"MAX_PROMPT_LEN\" config option to increase the limit.\n";
 
 #[derive(Default)]
 pub struct MockEngine {
@@ -83,6 +86,30 @@ impl Engine for MockEngine {
         // Test sentinel: a prompt containing `__engine_error__` fails the
         // task loud (emits an error chunk) so consumers' failure paths —
         // e.g. the API's 5xx mapping — can be exercised deterministically.
+        // `__engine_error_over_window__` fails it with the text openvino-genai's
+        // NPU pipeline sends for a prompt over its window, as an engine
+        // wraps it, so the API's over-window classification can be tested.
+        if task.prompt.contains("__engine_error_over_window__") {
+            return Ok(vec![(
+                task.task_id.clone(),
+                Chunk::error(
+                    task.task_id,
+                    format!("backend error: {NPU_PROMPT_OVER_WINDOW}"),
+                ),
+            )]);
+        }
+        // `__engine_error_llama_over_window__` fails it as the llama.cpp
+        // engine does when llama-server refuses a prompt over its window
+        // (`exceed_context_size_error`, 6543 tokens into 1024).
+        if task.prompt.contains("__engine_error_llama_over_window__") {
+            let err = EngineError::PromptTooLong(
+                "prompt is 6543 tokens; the model's window is 1024".into(),
+            );
+            return Ok(vec![(
+                task.task_id.clone(),
+                Chunk::error(task.task_id, err.to_string()),
+            )]);
+        }
         if task.prompt.contains("__engine_error__") {
             return Ok(vec![(
                 task.task_id.clone(),
