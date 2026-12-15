@@ -1921,10 +1921,34 @@ async fn relink_worker(
             // Half a chain serves nothing: drop the new upstream so it re-dials
             // later, telling it the link below is down (it may be probing).
             crate::dist::drop_upstream_link_down(&mut srv).await;
+            refuse_queued_upstreams(&mut srv).await;
             return Err(e);
         }
     }
     Ok(true)
+}
+
+/// How long [`refuse_queued_upstreams`] waits for each connection already
+/// queued on the listener.
+const QUEUED_ACCEPT_WAIT: Duration = Duration::from_millis(50);
+
+/// At most this many queued connections are refused per re-link step.
+const MAX_QUEUED_REFUSALS: usize = 32;
+
+/// A worker whose re-dial below failed: tell every connection already queued
+/// on its listener that the link below is down, and drop it. One re-link
+/// step accepts one connection, and each step spends the whole re-dial
+/// budget, so rank 0's re-dial queued behind others (a port prober's, a
+/// stale one) would wait several steps; a mask-support probe it sent
+/// meanwhile would then read silence, which says "upgrade every stage",
+/// instead of the failed link it is.
+async fn refuse_queued_upstreams(srv: &mut ActivationServer) {
+    for _ in 0..MAX_QUEUED_REFUSALS {
+        match tokio::time::timeout(QUEUED_ACCEPT_WAIT, srv.accept()).await {
+            Ok(Ok(())) => crate::dist::drop_upstream_link_down(srv).await,
+            _ => return,
+        }
+    }
 }
 
 /// Whether a frame that failed on a worker leaves the previous rank waiting for a
@@ -12012,6 +12036,34 @@ mod tests {
             rank0.lock().await.recv_raw(4).await,
             Err(cascadia_transport::TransportError::SocketClosed)
         ));
+    }
+
+    /// The next rank is gone and rank 0's re-dial is queued behind another
+    /// connection on the listener (one the worker accepts first, as a port
+    /// prober's): rank 0 is still told the link below is down in the same
+    /// re-link step, so the mask-support probe it sends reads a failed link,
+    /// not silence ("upgrade every stage") once a few re-link steps outlast
+    /// its probe wait (hardware run 2026-12-15, sparse-moe 3-stage drop row).
+    #[tokio::test]
+    async fn moe_worker_relink_tells_every_queued_upstream_the_link_below_is_down() {
+        let (worker_srv, worker_port) = listening().await;
+        let next_port = listening().await.1; // bound, then dropped
+        let up = TokioMutex::new(worker_srv);
+        let down = TokioMutex::new(ActivationClient::new("127.0.0.1", next_port));
+        let mut other = ActivationClient::new("127.0.0.1", worker_port);
+        other.try_connect().await.unwrap();
+        let rank0 = TokioMutex::new(ActivationClient::new("127.0.0.1", worker_port));
+        rank0.lock().await.try_connect().await.unwrap();
+        assert!(relink_worker(&up, Some(&down), Duration::from_secs(1))
+            .await
+            .is_err());
+        let latch = crate::dist::MaskLatch::default();
+        let got =
+            crate::dist::probe_mask_support(&rank0, 4, Duration::from_millis(500), 3, &latch).await;
+        assert!(
+            matches!(got, Err(crate::dist::ProbeFailure::Link(_))),
+            "{got:?}"
+        );
     }
 
     /// Rank 0 before a task: an idle live link is kept; one whose peer
