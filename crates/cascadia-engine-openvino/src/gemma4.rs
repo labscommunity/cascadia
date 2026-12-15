@@ -1731,9 +1731,12 @@ async fn wait_plain_reply(
 /// record bytes already on the socket, then a reply is read only while the
 /// link shows a frame starting (a peek, which consumes nothing). A
 /// zero-time read instead would cost a timer tick (about a millisecond) on
-/// every masked step, and miss bytes the driver hasn't recorded yet. A late
-/// control ack it discards pays one of `owed` (see [`wait_plain_reply`]);
-/// any other reply settles `reply_owed` (see [`MaskLatch::reply_owed`]).
+/// every masked step, and miss bytes the driver hasn't recorded yet. An
+/// injected link (an embedder's stream) can't be peeked, so there it takes
+/// that zero-time read: it reads a frame already buffered, and consumes
+/// nothing when none has started. A late control ack it discards pays one of
+/// `owed` (see [`wait_plain_reply`]); any other reply settles `reply_owed`
+/// (see [`MaskLatch::reply_owed`]).
 async fn drain_late_replies(
     g: &mut ActivationClient,
     owed: &std::sync::atomic::AtomicU32,
@@ -1743,13 +1746,23 @@ async fn drain_late_replies(
     let mut late_ack = false;
     tokio::task::yield_now().await;
     loop {
-        match futures::FutureExt::now_or_never(g.wait_readable()) {
-            None => return Ok(late_ack),
-            Some(Err(e)) => return Err(EngineError::Backend(e.to_string())),
-            Some(Ok(())) => {}
-        }
-        // A frame has started: its bytes are there or on their way.
-        match g.recv_token(LATE_REPLY_FRAME_START).await {
+        let res = if g.is_injected() {
+            match g.recv_token(Duration::ZERO).await {
+                Err(cascadia_transport::TransportError::FrameStartTimeout(_)) => {
+                    return Ok(late_ack)
+                }
+                res => res,
+            }
+        } else {
+            match futures::FutureExt::now_or_never(g.wait_readable()) {
+                None => return Ok(late_ack),
+                Some(Err(e)) => return Err(EngineError::Backend(e.to_string())),
+                Some(Ok(())) => {}
+            }
+            // A frame has started: its bytes are there or on their way.
+            g.recv_token(LATE_REPLY_FRAME_START).await
+        };
+        match res {
             Err(e) => return Err(EngineError::Backend(e.to_string())),
             Ok((tensor, _)) => {
                 if owed.load(Relaxed) > 0 && is_control_ack(&tensor) {
@@ -9330,6 +9343,56 @@ mod tests {
         // Drained: the link is empty again.
         let empty = tokio::time::timeout(Duration::from_millis(200), client.wait_readable()).await;
         assert!(empty.is_err());
+    }
+
+    /// An embedder's injected link (a re-attach) can't be peeked: the drain
+    /// before a masked step still finds nothing on an empty one, and drains a
+    /// late reply already written, settling an owed reply as on TCP.
+    #[tokio::test]
+    async fn the_drain_works_on_an_injected_link() {
+        let (near, far) = tokio::io::duplex(1 << 16);
+        let mut client = ActivationClient::from_stream(Box::new(near));
+        let mut server = ActivationServer::from_stream(Box::new(far));
+        let mut reply_owed = true;
+        assert!(
+            !drain_late_replies(&mut client, &Default::default(), &mut reply_owed)
+                .await
+                .unwrap()
+        );
+        assert!(reply_owed, "nothing came, so the reply is still owed");
+        server
+            .send(&encode_masked_reply(StageReply::Token(34)))
+            .await
+            .unwrap();
+        assert!(
+            drain_late_replies(&mut client, &Default::default(), &mut reply_owed)
+                .await
+                .unwrap()
+        );
+        assert!(!reply_owed);
+        assert!(client.is_connected());
+        server.send(&encode_token_reply(19)).await.unwrap();
+        assert_eq!(
+            wait_plain_reply(&mut client, false, &Default::default())
+                .await
+                .unwrap(),
+            (19, false)
+        );
+    }
+
+    /// A late control ack on an injected link is drained and pays its debt.
+    #[cfg(feature = "kv_coord")]
+    #[tokio::test]
+    async fn the_drain_pays_a_late_control_ack_on_an_injected_link() {
+        let (near, far) = tokio::io::duplex(1 << 16);
+        let mut client = ActivationClient::from_stream(Box::new(near));
+        let mut server = ActivationServer::from_stream(Box::new(far));
+        let owed = std::sync::atomic::AtomicU32::new(1);
+        let ack = WireTensor::new(WireDType::I8, [1, 1, 2], vec![G_OPCODE_CAPTURE_ACK, 1]);
+        server.send(&ack).await.unwrap();
+        assert!(!drain_unowed(&mut client, &owed).await.unwrap());
+        assert_eq!(owed.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert!(client.is_connected());
     }
 
     // ---- the mask-support probe ----
