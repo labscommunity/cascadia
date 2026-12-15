@@ -1263,8 +1263,14 @@ released when the run ends; in any other run they stay refused.
 
 `/v1/chat/completions` accepts OpenAI's `tools`, `tool_choice` and
 `parallel_tool_calls`. Tools reach the model through its chat template; the
-answer is read back into `message.tool_calls` (streamed: one `tool_calls`
-delta before the final chunk).
+answer is read back into `message.tool_calls`. Streamed, each call is a
+header delta and then its argument fragments, one `index` per call; a custom
+tool's call is one whole `{index, id, type: "custom", custom: {name, input}}`
+entry. Under plain `auto` (every declared tool, parallel calls allowed, no
+custom tool, no tool grammar or JSON `response_format` sent, not a Gemma 4
+model) each call goes out as it is generated;
+otherwise the calls are decided when the answer ends, as for a non-streamed
+reply, and sent then.
 
 `tool_choice`:
 

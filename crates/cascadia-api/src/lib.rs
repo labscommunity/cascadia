@@ -18834,6 +18834,7 @@ level={{ effort_map[eff] }}";
             kind,
             logprobs: stream_shape::LogprobQueue::new(None),
             marker: None,
+            strip: None,
             stop: StopMatcher::new(&["STOP".to_owned()]),
             stats: Arc::new(ApiStats::default()),
             completion: std::sync::atomic::AtomicU32::new(0),
@@ -18855,8 +18856,9 @@ level={{ effort_map[eff] }}";
             chunks: Some(chunks),
             keepalive: KeepAlive::new(SSE_KEEPALIVE_INTERVAL),
             marker: None,
+            strip: None,
             stop: StopMatcher::new(&["STOP".to_owned()]),
-            splitter: ToolStreamSplitter::new(false),
+            splitter: ToolStreamSplitter::new(false, false, false),
             calls: tool_stream::ToolCallEmitter::new(false),
             logprobs: stream_shape::LogprobQueue::new(None),
             stats: Arc::new(ApiStats::default()),
@@ -23034,14 +23036,26 @@ level={{ effort_map[eff] }}";
         sse_events(&post_stream(app, "/v1/chat/completions", body).await)
     }
 
-    /// Every streamed `tool_calls` entry, in order.
+    /// Every streamed call, in order, assembled by `index` as a client
+    /// does: its header (`id`, `type`, name) with its argument fragments
+    /// joined; a custom call comes whole in one entry.
     fn streamed_calls(events: &[Value]) -> Vec<Value> {
-        events
+        let mut calls: Vec<Value> = Vec::new();
+        let deltas = events
             .iter()
             .filter_map(|e| e["choices"][0]["delta"]["tool_calls"].as_array())
-            .flatten()
-            .cloned()
-            .collect()
+            .flatten();
+        for d in deltas {
+            let index = d["index"].as_u64().expect("an indexed call delta") as usize;
+            if index == calls.len() {
+                calls.push(d.clone());
+                continue;
+            }
+            let fragment = d["function"]["arguments"].as_str().unwrap_or("");
+            let call = &mut calls[index]["function"]["arguments"];
+            *call = Value::from(format!("{}{fragment}", call.as_str().unwrap_or("")));
+        }
+        calls
     }
 
     fn streamed_finishes(events: &[Value]) -> Vec<String> {

@@ -779,7 +779,7 @@ mod tests {
     }
 
     fn run(pieces: &[&str], thinking: bool, legacy: bool) -> Run {
-        let mut splitter = ToolStreamSplitter::new(thinking);
+        let mut splitter = ToolStreamSplitter::new(thinking, false, false);
         let mut emitter = ToolCallEmitter::new(legacy);
         let mut content = String::new();
         let mut events = Vec::new();
@@ -1134,7 +1134,7 @@ mod tests {
         let text = r#"<tool_call>{"name":"f","arguments":{"a":1</tool_call><tool_call>{"name":"g","arguments":{}}</tool_call>"#;
         for n in [1, 2, 3, 5, 7, text.len()] {
             let parts = pieces(text, n);
-            let mut splitter = ToolStreamSplitter::new(false);
+            let mut splitter = ToolStreamSplitter::new(false, false, false);
             let mut emitter = ToolCallEmitter::new(false);
             let mut events = Vec::new();
             for (i, piece) in parts.iter().enumerate() {
@@ -1201,7 +1201,7 @@ mod tests {
     #[test]
     fn a_reply_cut_inside_the_arguments_keeps_what_was_streamed() {
         let text = r#"<tool_call>{"name":"f","arguments":{"city":"Pa"#;
-        let mut splitter = ToolStreamSplitter::new(false);
+        let mut splitter = ToolStreamSplitter::new(false, false, false);
         let mut emitter = ToolCallEmitter::new(false);
         splitter.feed(text);
         let mut events = emitter.advance(splitter.text(), splitter.scan_from());
@@ -1302,7 +1302,7 @@ mod tests {
         ];
         for (text, thinking, want_calls) in &texts {
             let started = std::time::Instant::now();
-            let mut splitter = ToolStreamSplitter::new(*thinking);
+            let mut splitter = ToolStreamSplitter::new(*thinking, false, false);
             let mut emitter = ToolCallEmitter::new(false);
             let mut events = Vec::new();
             for (i, c) in text.char_indices() {
@@ -1347,7 +1347,7 @@ mod tests {
             format!("{call}{}", "<tool_call>{}".repeat(8000)),
         ] {
             let started = std::time::Instant::now();
-            let mut splitter = ToolStreamSplitter::new(false);
+            let mut splitter = ToolStreamSplitter::new(false, false, false);
             splitter.feed(&text);
             let mut emitter = ToolCallEmitter::new(false);
             let events: Vec<(usize, CallEvent)> = emitter
