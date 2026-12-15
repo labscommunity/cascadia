@@ -174,7 +174,11 @@ fn llm_prompt_starting_with_the_bos_text_gets_one_bos() {
     eprintln!("bos text: {bos:?}");
     for prompt in BOS_PROMPTS {
         let with_bos = format!("{bos}{prompt}");
-        let count = (llm.count_tokens(&with_bos), llm.count_tokens(prompt));
+        // true: count as the tokenizer encodes plain text, the path a generate takes.
+        let count = (
+            llm.count_tokens(&with_bos, true),
+            llm.count_tokens(prompt, true),
+        );
         let a = llm.generate(&with_bos, &cfg(true)).expect("llm generate");
         let b = llm.generate(prompt, &cfg(true)).expect("llm generate");
         eprintln!("llm count (with bos, plain): {count:?}");
@@ -218,7 +222,11 @@ fn cb_prompt_starting_with_the_bos_text_gets_one_bos() {
     eprintln!("bos text: {bos:?}");
     for (i, prompt) in BOS_PROMPTS.into_iter().enumerate() {
         let with_bos = format!("{bos}{prompt}");
-        let count = (cb.count_tokens(&with_bos), cb.count_tokens(prompt));
+        // true: count as the tokenizer encodes plain text, the path a generate takes.
+        let count = (
+            cb.count_tokens(&with_bos, true),
+            cb.count_tokens(prompt, true),
+        );
         let a = cb_generate(&cb, 2 * i as u64, &with_bos, /*skip=*/ true);
         let b = cb_generate(&cb, 2 * i as u64 + 1, prompt, /*skip=*/ true);
         eprintln!("cb count (with bos, plain): {count:?}");
