@@ -20405,6 +20405,8 @@ level={{ effort_map[eff] }}";
             let obj = e.as_object_mut().unwrap();
             obj.remove("id");
             obj.remove("created");
+            // Fixed for one build, but it changes with the release.
+            obj.remove("system_fingerprint");
             if let Some(calls) = e
                 .pointer_mut("/choices/0/delta/tool_calls")
                 .and_then(Value::as_array_mut)
@@ -20460,13 +20462,13 @@ level={{ effort_map[eff] }}";
         .await;
         let expected = expected_frames(
             r##"
-            {"choices":[{"delta":{"content":"<thi","role":"assistant"},"finish_reason":null,"index":0}],"completion_tokens":null,"model":"mock-model","n_tokens":1,"object":"chat.completion.chunk"}
-            {"choices":[{"delta":{"content":"nk>pl","role":"assistant"},"finish_reason":null,"index":0}],"completion_tokens":null,"model":"mock-model","n_tokens":1,"object":"chat.completion.chunk"}
-            {"choices":[{"delta":{"content":"an</th","role":"assistant"},"finish_reason":null,"index":0}],"completion_tokens":null,"model":"mock-model","n_tokens":1,"object":"chat.completion.chunk"}
-            {"choices":[{"delta":{"content":"ink>\n\nans","role":"assistant"},"finish_reason":null,"index":0}],"completion_tokens":null,"model":"mock-model","n_tokens":1,"object":"chat.completion.chunk"}
-            {"choices":[{"delta":{"content":"wer","role":"assistant"},"finish_reason":null,"index":0}],"completion_tokens":null,"model":"mock-model","n_tokens":1,"object":"chat.completion.chunk"}
-            {"choices":[{"delta":{"content":"","role":"assistant"},"finish_reason":"stop","index":0}],"completion_tokens":5,"model":"mock-model","n_tokens":0,"object":"chat.completion.chunk"}
-            {"choices":[],"model":"mock-model","object":"chat.completion.chunk","usage":{"completion_tokens":5,"prompt_tokens":5,"total_tokens":10}}
+            {"choices":[{"delta":{"content":"<thi","role":"assistant"},"finish_reason":null,"index":0,"logprobs":null}],"model":"mock-model","object":"chat.completion.chunk","usage":null}
+            {"choices":[{"delta":{"content":"nk>pl"},"finish_reason":null,"index":0,"logprobs":null}],"model":"mock-model","object":"chat.completion.chunk","usage":null}
+            {"choices":[{"delta":{"content":"an</th"},"finish_reason":null,"index":0,"logprobs":null}],"model":"mock-model","object":"chat.completion.chunk","usage":null}
+            {"choices":[{"delta":{"content":"ink>\n\nans"},"finish_reason":null,"index":0,"logprobs":null}],"model":"mock-model","object":"chat.completion.chunk","usage":null}
+            {"choices":[{"delta":{"content":"wer"},"finish_reason":null,"index":0,"logprobs":null}],"model":"mock-model","object":"chat.completion.chunk","usage":null}
+            {"choices":[{"delta":{"content":""},"finish_reason":"stop","index":0,"logprobs":null}],"model":"mock-model","object":"chat.completion.chunk","usage":null}
+            {"choices":[],"model":"mock-model","object":"chat.completion.chunk","usage":{"completion_tokens":5,"completion_tokens_details":{},"prompt_tokens":5,"prompt_tokens_details":{},"total_tokens":10}}
             "##,
         );
         assert_eq!(pinned_events(&body), expected, "{body}");
@@ -20483,12 +20485,12 @@ level={{ effort_map[eff] }}";
         .await;
         let expected = expected_frames(
             r##"
-            {"choices":[{"delta":{"content":"<thi","role":"assistant"},"finish_reason":null,"index":0}],"completion_tokens":null,"model":"mock-model","n_tokens":1,"object":"chat.completion.chunk"}
-            {"choices":[{"delta":{"content":"nk>pl","role":"assistant"},"finish_reason":null,"index":0}],"completion_tokens":null,"model":"mock-model","n_tokens":1,"object":"chat.completion.chunk"}
-            {"choices":[{"delta":{"content":"an</th","role":"assistant"},"finish_reason":null,"index":0}],"completion_tokens":null,"model":"mock-model","n_tokens":1,"object":"chat.completion.chunk"}
-            {"choices":[{"delta":{"content":"ink>\n\nans","role":"assistant"},"finish_reason":null,"index":0}],"completion_tokens":null,"model":"mock-model","n_tokens":1,"object":"chat.completion.chunk"}
-            {"choices":[{"delta":{"content":"wer","role":"assistant"},"finish_reason":null,"index":0}],"completion_tokens":null,"model":"mock-model","n_tokens":1,"object":"chat.completion.chunk"}
-            {"choices":[{"delta":{"content":"","role":"assistant"},"finish_reason":"stop","index":0}],"completion_tokens":5,"model":"mock-model","n_tokens":0,"object":"chat.completion.chunk"}
+            {"choices":[{"delta":{"content":"<thi","role":"assistant"},"finish_reason":null,"index":0,"logprobs":null}],"model":"mock-model","object":"chat.completion.chunk"}
+            {"choices":[{"delta":{"content":"nk>pl"},"finish_reason":null,"index":0,"logprobs":null}],"model":"mock-model","object":"chat.completion.chunk"}
+            {"choices":[{"delta":{"content":"an</th"},"finish_reason":null,"index":0,"logprobs":null}],"model":"mock-model","object":"chat.completion.chunk"}
+            {"choices":[{"delta":{"content":"ink>\n\nans"},"finish_reason":null,"index":0,"logprobs":null}],"model":"mock-model","object":"chat.completion.chunk"}
+            {"choices":[{"delta":{"content":"wer"},"finish_reason":null,"index":0,"logprobs":null}],"model":"mock-model","object":"chat.completion.chunk"}
+            {"choices":[{"delta":{"content":""},"finish_reason":"stop","index":0,"logprobs":null}],"model":"mock-model","object":"chat.completion.chunk"}
             "##,
         );
         assert_eq!(pinned_events(&body), expected, "{body}");
@@ -20505,10 +20507,13 @@ level={{ effort_map[eff] }}";
         .await;
         let expected = expected_frames(
             r##"
-            {"choices":[{"delta":{"content":"<think>plan ","role":"assistant"},"finish_reason":null,"index":0}],"completion_tokens":null,"model":"mock-model","n_tokens":1,"object":"chat.completion.chunk"}
-            {"choices":[{"delta":{"role":"assistant","tool_calls":[{"function":{"arguments":"{}","name":"draft"},"index":0,"type":"function"},{"function":{"arguments":"{\"city\":\"Paris\"}","name":"get_weather"},"index":1,"type":"function"}]},"finish_reason":null,"index":0}],"completion_tokens":4,"model":"mock-model","n_tokens":3,"object":"chat.completion.chunk"}
-            {"choices":[{"delta":{},"finish_reason":"tool_calls","index":0}],"model":"mock-model","object":"chat.completion.chunk"}
-            {"choices":[],"model":"mock-model","object":"chat.completion.chunk","usage":{"completion_tokens":4,"prompt_tokens":5,"total_tokens":9}}
+            {"choices":[{"delta":{"content":"<think>plan ","role":"assistant"},"finish_reason":null,"index":0,"logprobs":null}],"model":"mock-model","object":"chat.completion.chunk","usage":null}
+            {"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"","name":"draft"},"index":0,"type":"function"}]},"finish_reason":null,"index":0,"logprobs":null}],"model":"mock-model","object":"chat.completion.chunk","usage":null}
+            {"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"{}"},"index":0}]},"finish_reason":null,"index":0,"logprobs":null}],"model":"mock-model","object":"chat.completion.chunk","usage":null}
+            {"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"","name":"get_weather"},"index":1,"type":"function"}]},"finish_reason":null,"index":0,"logprobs":null}],"model":"mock-model","object":"chat.completion.chunk","usage":null}
+            {"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"{\"city\":\"Paris\"}"},"index":1}]},"finish_reason":null,"index":0,"logprobs":null}],"model":"mock-model","object":"chat.completion.chunk","usage":null}
+            {"choices":[{"delta":{},"finish_reason":"tool_calls","index":0,"logprobs":null}],"model":"mock-model","object":"chat.completion.chunk","usage":null}
+            {"choices":[],"model":"mock-model","object":"chat.completion.chunk","usage":{"completion_tokens":4,"completion_tokens_details":{},"prompt_tokens":5,"prompt_tokens_details":{},"total_tokens":9}}
             "##,
         );
         assert_eq!(pinned_events(&body), expected, "{body}");
@@ -20552,12 +20557,28 @@ level={{ effort_map[eff] }}";
             .collect()
     }
 
-    /// The `tool_calls` deltas of a stream.
+    /// The calls a stream sent, assembled by `index` from main's call
+    /// deltas (a header with the name, then argument fragments), each as
+    /// `{"function": {"name", "arguments"}}` with the arguments parsed.
     fn streamed_tool_calls(events: &[Value]) -> Vec<Value> {
-        events
+        let mut calls: std::collections::BTreeMap<u64, (String, String)> = Default::default();
+        for delta in events
             .iter()
-            .filter_map(|e| e.pointer("/choices/0/delta/tool_calls"))
-            .cloned()
+            .filter_map(|e| e.pointer("/choices/0/delta/tool_calls")?.as_array())
+            .flatten()
+        {
+            let call = calls.entry(delta["index"].as_u64().unwrap()).or_default();
+            if let Some(name) = delta["function"]["name"].as_str() {
+                call.0 = name.to_owned();
+            }
+            call.1 += delta["function"]["arguments"].as_str().unwrap_or_default();
+        }
+        calls
+            .into_values()
+            .map(|(name, arguments)| {
+                let arguments: Value = serde_json::from_str(&arguments).unwrap();
+                serde_json::json!({"function": {"name": name, "arguments": arguments}})
+            })
             .collect()
     }
 
@@ -20763,8 +20784,6 @@ level={{ effort_map[eff] }}";
         assert_eq!(streamed_content(&events), "", "{body}");
         let calls = streamed_tool_calls(&events);
         assert_eq!(calls.len(), 1, "{body}");
-        let calls = calls[0].as_array().unwrap();
-        assert_eq!(calls.len(), 1, "{body}");
         assert_eq!(calls[0]["function"]["name"], "get_weather", "{body}");
         assert_eq!(finish_reasons(&events), ["tool_calls"], "{body}");
         let usage = &events.last().unwrap()["usage"];
@@ -20785,7 +20804,10 @@ level={{ effort_map[eff] }}";
             .as_array()
             .unwrap();
         assert_eq!(replied.len(), 1, "{reply}");
-        assert_eq!(replied[0]["function"], calls[0]["function"], "{reply}");
+        assert_eq!(replied[0]["function"]["name"], calls[0]["function"]["name"]);
+        let replied_args: Value =
+            serde_json::from_str(replied[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(replied_args, calls[0]["function"]["arguments"], "{reply}");
         assert_eq!(
             reply["choices"][0]["message"]["reasoning_content"],
             streamed_reasoning(&events)
@@ -20804,8 +20826,6 @@ level={{ effort_map[eff] }}";
         .await;
         let events = sse_events(&body);
         let calls = streamed_tool_calls(&events);
-        assert_eq!(calls.len(), 1, "{body}");
-        let calls = calls[0].as_array().unwrap();
         assert_eq!(calls.len(), 1, "{body}");
         assert_eq!(calls[0]["function"]["name"], "get_weather", "{body}");
         assert_eq!(finish_reasons(&events), ["tool_calls"], "{body}");
@@ -20973,7 +20993,7 @@ level={{ effort_map[eff] }}";
         );
         let calls = streamed_tool_calls(&events);
         assert_eq!(calls.len(), 1, "{body}");
-        assert_eq!(calls[0][0]["function"]["name"], "get_weather", "{body}");
+        assert_eq!(calls[0]["function"]["name"], "get_weather", "{body}");
         assert_eq!(finish_reasons(&events), ["tool_calls"], "{body}");
     }
 
