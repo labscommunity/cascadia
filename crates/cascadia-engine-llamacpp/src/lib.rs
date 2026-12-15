@@ -2775,7 +2775,17 @@ mod tests {
                 .collect();
             lines.push("data: [DONE]".into());
             let (texts, _) = sse_texts(&lines, false);
-            assert_eq!(texts, [want], "{pieces:?}");
+            assert_eq!(texts.len(), 1, "{pieces:?}: {texts:?}");
+            // Compare the JSON, not its text: object key order is not part
+            // of the contract.
+            let block = |t: &str| {
+                let inner = t
+                    .strip_prefix("<tool_call>")
+                    .and_then(|s| s.strip_suffix("</tool_call>"))
+                    .expect("one Hermes block");
+                serde_json::from_str::<serde_json::Value>(inner).unwrap()
+            };
+            assert_eq!(block(&texts[0]), block(want), "{pieces:?}");
         }
     }
 
