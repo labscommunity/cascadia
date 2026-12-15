@@ -18,7 +18,8 @@ Runs against a running Cascadia server (any engine) and checks what the README's
   stream_matches_nonstream   (--mock only, where output is deterministic) the
                              streamed reasoning and answer equal the non-streamed ones
   switch_thinking_disabled   `thinking: {type: disabled}` turns thinking off: no
-                             `reasoning_content`, no `completion_tokens_details`
+                             `reasoning_content`, no `reasoning_tokens` (the
+                             `completion_tokens_details` object can be there, empty)
   switch_kwargs_off          the same with `chat_template_kwargs.enable_thinking: false`
   switch_effort_none         the same with `reasoning: {effort: "none"}`
   replayed_reasoning_accepted  a tool loop whose assistant turn carries its earlier
@@ -204,8 +205,8 @@ def thinking_off(cl, extra):
     m = message(resp)
     if m.get("reasoning_content"):
         raise Fail(f"reasoning_content with thinking off: {m['reasoning_content'][:120]!r}")
-    if "completion_tokens_details" in (resp.get("usage") or {}):
-        raise Fail(f"completion_tokens_details with thinking off: {resp['usage']}")
+    if "reasoning_tokens" in ((resp.get("usage") or {}).get("completion_tokens_details") or {}):
+        raise Fail(f"reasoning_tokens with thinking off: {resp['usage']}")
     content = m.get("content") or ""
     if cl.mock:
         if "<think>" not in content:
