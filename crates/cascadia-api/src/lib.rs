@@ -4103,6 +4103,9 @@ async fn chat_completions(
     }
 
     let tools_present = req.tools.as_ref().is_some_and(|t| !t.is_empty());
+    // Bytes of `buf` before the answer (the reasoning and its tags): their
+    // logprob items never go out.
+    let mut reasoning_bytes = 0;
     let (mut message, choice_finish) =
         if counter.armed() && state.reasoning_format == ReasoningFormat::ReasoningContent {
             // Split the trimmed text (a stop cut inside reasoning is honoured)
@@ -4116,6 +4119,8 @@ async fn chat_completions(
                     Seg::Answer(t) => answer.push_str(&t),
                 }
             }
+            // The answer is a suffix of `buf`.
+            reasoning_bytes = buf.len() - answer.len();
             // Reasoning that never closes leaves the answer empty: as when the
             // reply is not split, calls are then decided on the whole reply.
             let unclosed = split
@@ -4170,6 +4175,7 @@ async fn chat_completions(
             };
         }
     }
+    let _ = logprobs.release(reasoning_bytes);
     let logprobs = logprobs.finish(message.content.as_deref().map_or(0, str::len));
     Json(ChatCompletionResponse {
         id: task_id,
@@ -16492,6 +16498,14 @@ level={{ effort_map[eff] }}";
     }
 
     async fn chunk_list_app(script: fn(&cascadia_types::TaskId) -> Vec<Chunk>) -> Router {
+        chunk_list_app_with(script, "{% for m in messages %}{{ m.content }}{% endfor %}").await
+    }
+
+    /// [`chunk_list_app`] with chat template `template`.
+    async fn chunk_list_app_with(
+        script: fn(&cascadia_types::TaskId) -> Vec<Chunk>,
+        template: &str,
+    ) -> Router {
         let runner = Runner::new(Box::new(ChunkListBuilder(Some(ChunkListEngine {
             script,
             pending: None,
@@ -16505,7 +16519,7 @@ level={{ effort_map[eff] }}";
             .unwrap();
         let cfg = Config {
             chat_template: ChatTemplateConfig {
-                template: Some("{% for m in messages %}{{ m.content }}{% endfor %}".into()),
+                template: Some(template.into()),
                 bos_token: None,
                 eos_token: None,
             },
@@ -16757,6 +16771,37 @@ level={{ effort_map[eff] }}";
             .flatten()
             .map(|i| i["token"].as_str().unwrap().to_owned())
             .collect()
+    }
+
+    /// A reasoning block, then the answer, one token per chunk.
+    fn lp_think_script(id: &cascadia_types::TaskId) -> Vec<Chunk> {
+        ["<think>", "plan", "</think>", "\n\n", "answer"]
+            .iter()
+            .zip(0..)
+            .map(|(t, i)| lp_chunk(id, i, t, -1.0))
+            .chain([Chunk::final_marker(id, "")])
+            .collect()
+    }
+
+    /// With the reasoning split out, a non-streamed reply carries the
+    /// answer's items only: those of the reasoning and its tags never go
+    /// out.
+    #[tokio::test]
+    async fn non_stream_logprobs_skip_the_reasoning() {
+        let chat = serde_json::json!({"model": "mock-model",
+            "messages": [{"role": "user", "content": "hi"}], "logprobs": true});
+        let (status, body) = post_text(
+            chunk_list_app_with(lp_think_script, THINK_TEMPLATE).await,
+            "/v1/chat/completions",
+            &chat,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        let choice = &v["choices"][0];
+        assert_eq!(choice["message"]["content"], "answer", "{body}");
+        assert_eq!(choice["message"]["reasoning_content"], "plan", "{body}");
+        assert_eq!(lp_tokens(&choice["logprobs"]), ["answer"], "{body}");
     }
 
     #[tokio::test]
