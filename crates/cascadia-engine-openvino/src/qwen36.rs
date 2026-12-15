@@ -3730,7 +3730,8 @@ impl Qwen36Engine {
             [1, n as u32, self.hidden as u32],
             le_bytes_f32(hidden),
         );
-        // The links of this engine never re-dial, so one connection generation.
+        // The links of this engine never re-dial, so one connection generation;
+        // a re-attach clears the cache instead (`reattach_streams`).
         const GENERATION: u64 = 0;
         let lanes = mask.map(mask_lanes);
         let mask = mask.cloned();
@@ -5975,10 +5976,16 @@ impl Engine for Qwen36Engine {
         };
         if let Some((server, s)) = up {
             run_async(&h, cascadia_transport::attach_server(&server, s));
+            // A new connection: the fresh upstream's next repeat marker can't
+            // stand for a mask the old one sent.
+            self.mask_recv.clear();
         }
         let down_replaced = down.is_some();
         if let Some((client, s)) = down {
             run_async(&h, cascadia_transport::attach_client(&client, s));
+            // The fresh peer has no mask to repeat. Whether it masks at all is
+            // asked again by the HELLO below (`handshake_done = false`).
+            self.mask_send.clear();
         }
         // Clean between-requests state. `attach` and these writes cannot fail and
         // `reset_all` swallows its own errors into `stages_dirty`, except one that
@@ -11468,6 +11475,105 @@ mod tests {
         }
     }
 
+    /// The mask caches belong to one connection: replacing the upstream
+    /// forgets the last mask decoded from it, replacing the downstream the
+    /// last mask sent on it. A kept downstream keeps its cache. (The chain's
+    /// mask support is asked again by the HELLO a re-attach re-arms.)
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reattach_forgets_the_mask_caches_of_a_replaced_link() {
+        let mut e = bare_engine(3, "{}");
+        e.rank = 1; // relay: both links
+        e.runtime_handle = Some(tokio::runtime::Handle::current());
+        let (_uf, up) = tokio::io::duplex(64);
+        e.upstream = Some(std::sync::Arc::new(tokio::sync::Mutex::new(
+            ActivationServer::from_stream(Box::new(up)),
+        )));
+        let (_df, down) = tokio::io::duplex(64);
+        e.downstream = Some(std::sync::Arc::new(tokio::sync::Mutex::new(
+            ActivationClient::from_stream(Box::new(down)),
+        )));
+        let dirty = |e: &mut Qwen36Engine| {
+            e.mask_recv.commit(&[1, 2]);
+            e.mask_send.record(0, &[3, 4]);
+        };
+        dirty(&mut e);
+
+        let (_nf, near) = tokio::io::duplex(64);
+        let _ = e.reattach_streams(cascadia_engine::StreamLinks::pipeline(
+            Some(Box::new(near)),
+            None,
+        ));
+        assert!(
+            e.mask_recv.last().is_none(),
+            "no mask decoded on the fresh upstream"
+        );
+        assert!(
+            !e.mask_send.is_empty(),
+            "the kept downstream's peer keeps its mask"
+        );
+
+        dirty(&mut e);
+        let (_nf, up) = tokio::io::duplex(64);
+        let (_nd, down) = tokio::io::duplex(64);
+        let _ = e.reattach_streams(cascadia_engine::StreamLinks::pipeline(
+            Some(Box::new(up)),
+            Some(Box::new(down)),
+        ));
+        assert!(e.mask_recv.last().is_none());
+        assert!(
+            e.mask_send.is_empty(),
+            "the fresh peer has no mask to repeat"
+        );
+        assert!(
+            !e.handshake_done,
+            "the HELLO asks the fresh chain about masks again"
+        );
+    }
+
+    /// Rank 0: a re-attach clears the send cache and re-arms the HELLO, so
+    /// the next admission asks the fresh chain whether it masks. Here the
+    /// first chain masks and the fresh one is a stage from before masked
+    /// frames: the json task is refused with the upgrade message, before any
+    /// masked frame, instead of trusting the old chain's answer.
+    #[test]
+    fn a_head_reattach_asks_the_fresh_chain_about_masks_again() {
+        let rt = pipe_rt();
+        let tail = pipe_rank(1, 2, &rt);
+        let mut head = wire_chain(&rt, pipe_head(2, &rt), vec![tail]);
+        head.handshake_a().unwrap();
+        assert!(head.chain_grammar_mask, "the first chain masks");
+        head.mask_send.record(0, &[3, 4]);
+
+        let (near, far) = tokio::io::duplex(1 << 20);
+        let frames = serve_fake_tail(
+            &rt,
+            ActivationServer::from_stream(Box::new(far)),
+            CAPTURE_V2_CAP,
+            false,
+        );
+        head.reattach_streams(cascadia_engine::StreamLinks::pipeline(
+            None,
+            Some(Box::new(near)),
+        ))
+        .expect("head downstream re-attach");
+        assert!(
+            head.mask_send.is_empty(),
+            "the fresh peer has no mask to repeat"
+        );
+
+        let (ids, fin) = run_pipe_task(&mut head, pipe_task("j", 4, Some(OK_ENUM)));
+        assert!(ids.is_empty(), "{ids:?}");
+        assert_eq!(fin.error.as_deref(), Some(UPGRADE_EVERY_STAGE));
+        assert!(
+            !head.chain_grammar_mask,
+            "the fresh chain's HELLO_ACK set it"
+        );
+        drop(head);
+        let kinds = kinds(&rt.block_on(frames).unwrap());
+        assert_eq!(kinds.first(), Some(&FRAME_HELLO), "{kinds:?}");
+        assert!(!kinds.contains(&FRAME_FORWARD_MASKED), "{kinds:?}");
+    }
+
     /// M2: a relay may keep its downstream only while it is live.
     #[tokio::test(flavor = "multi_thread")]
     async fn reattach_refuses_keeping_a_dead_downstream() {
@@ -12684,8 +12790,18 @@ mod tests {
         ack_caps: u32,
         plain_reply_to_masked: bool,
     ) -> (ActivationClient, tokio::task::JoinHandle<Vec<Vec<u8>>>) {
-        let (c, mut s) = loopback_links(rt, 1).pop().unwrap();
-        let h = rt.spawn(async move {
+        let (c, s) = loopback_links(rt, 1).pop().unwrap();
+        (c, serve_fake_tail(rt, s, ack_caps, plain_reply_to_masked))
+    }
+
+    /// [`fake_tail`]'s stage, on the server end `s` of any link.
+    fn serve_fake_tail(
+        rt: &tokio::runtime::Runtime,
+        mut s: ActivationServer,
+        ack_caps: u32,
+        plain_reply_to_masked: bool,
+    ) -> tokio::task::JoinHandle<Vec<Vec<u8>>> {
+        rt.spawn(async move {
             let mut frames = Vec::new();
             loop {
                 let Ok(hb) = s.recv_raw(12).await else {
@@ -12743,8 +12859,7 @@ mod tests {
                 }
                 frames.push(raw);
             }
-        });
-        (c, h)
+        })
     }
 
     fn pipe_task(id: &str, max_tokens: u32, grammar: Option<&str>) -> GenerationTask {
