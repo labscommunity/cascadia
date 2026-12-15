@@ -5092,6 +5092,11 @@ fn error_frame(task_id: &str, reason: &str, prompt_param: &str) -> Bytes {
 /// whenever thinking is on, and with `out` routes the reasoning to
 /// `reasoning_content` and only the answer to `content`.
 struct StreamSplit {
+    /// Splits the text the stop matcher released.
+    routing: ReasoningSplit,
+    /// Counts the reasoning tokens on the engine's text, before the stop
+    /// matcher, as the non-streaming path does: text a `stop` prefix holds
+    /// back changes no count.
     counter: ReasoningCounter,
     /// Reasoning goes out as `reasoning_content` (thinking on, format not
     /// `none`); otherwise the counter only counts.
@@ -5101,28 +5106,41 @@ struct StreamSplit {
 impl StreamSplit {
     fn new(thinking: bool, opened: bool, out: bool) -> Self {
         Self {
+            routing: ReasoningSplit::new(thinking, opened),
             counter: ReasoningCounter::new(thinking, opened),
             out,
+        }
+    }
+
+    /// Count one engine chunk's text and tokens; `last` on its final chunk.
+    fn count(&mut self, text: &str, tokens: u32, last: bool) {
+        self.counter.feed(text, tokens);
+        if last {
+            self.counter.finish();
         }
     }
 
     /// Route text the stop matcher released: `(reasoning, answer, consumed)`,
     /// where `consumed` is the bytes of the stream's text the split used up
     /// (tags and held text included), for the logprob queue. With no split
-    /// out: no reasoning and the whole text (still counted). `last` settles
-    /// the split.
-    fn route(&mut self, text: &str, tokens: u32, last: bool) -> (String, String, usize) {
-        let held = self.counter.held_len();
-        let (mut reasoning, mut answer) = self.counter.feed(text, tokens);
-        if last {
-            let (r, a) = self.counter.finish();
-            reasoning.push_str(&r);
-            answer.push_str(&a);
-        }
+    /// out: no reasoning and the whole text. `last` settles the split.
+    fn route(&mut self, text: &str, last: bool) -> (String, String, usize) {
         if !self.out {
             return (String::new(), text.to_owned(), text.len());
         }
-        let consumed = held + text.len() - self.counter.held_len();
+        let held = self.routing.held_len();
+        let (mut reasoning, mut answer) = (String::new(), String::new());
+        let mut segs = self.routing.feed(text);
+        if last {
+            segs.extend(self.routing.finish());
+        }
+        for seg in segs {
+            match seg {
+                Seg::Reasoning(t) => reasoning.push_str(&t),
+                Seg::Answer(t) => answer.push_str(&t),
+            }
+        }
+        let consumed = held + text.len() - self.routing.held_len();
         (reasoning, answer, consumed)
     }
 
@@ -5246,7 +5264,7 @@ impl TextStream {
                 StreamNext::Chunk(None) => {
                     self.phase = ToolStreamPhase::Done;
                     let rest = self.stop.finish();
-                    let (reasoning, rest, consumed) = self.route(&rest, 0, true);
+                    let (reasoning, rest, consumed) = self.route(&rest, true);
                     let _ = self.logprobs.release(consumed.saturating_sub(rest.len()));
                     let logprobs = self.logprobs.finish(rest.len());
                     let mut out = String::new();
@@ -5310,6 +5328,9 @@ impl TextStream {
                 None => chunk.text.clone(),
             };
             self.logprobs.push(text.len(), chunk.logprobs.as_ref());
+            if let Some(split) = self.split.as_mut() {
+                split.count(&text, chunk.token_count(), chunk.is_final);
+            }
             let mut released = self.stop.push(&text);
             let finish = if self.stop.stopped() {
                 // Cut at the match: end the choice here and finish the
@@ -5333,8 +5354,7 @@ impl TextStream {
                 None
             };
             let held_by_stop = self.stop.is_active() && released.is_empty();
-            let (reasoning, released, consumed) =
-                self.route(&released, chunk.token_count(), finish.is_some());
+            let (reasoning, released, consumed) = self.route(&released, finish.is_some());
             if finish.is_none() && held_by_stop {
                 // All of it may begin a stop sequence: hold it for the next
                 // frame.
@@ -5369,9 +5389,9 @@ impl TextStream {
 
     /// Route released text through the chat split, if any (see
     /// [`StreamSplit::route`]).
-    fn route(&mut self, text: &str, tokens: u32, last: bool) -> (String, String, usize) {
+    fn route(&mut self, text: &str, last: bool) -> (String, String, usize) {
         match self.split.as_mut() {
-            Some(split) => split.route(text, tokens, last),
+            Some(split) => split.route(text, last),
             None => (String::new(), text.to_owned(), text.len()),
         }
     }
@@ -5541,11 +5561,11 @@ impl ToolStream {
                     if self.live.cancelled() {
                         // The choice closes, so the usage so far is due.
                         self.finished = true;
-                        return Some(self.close_choice(&rest, 0, "stop"));
+                        return Some(self.close_choice(&rest, "stop"));
                     }
                     warn!(task = %self.meta.id, "engine stream ended without a final chunk; emitting SSE error");
                     let counts = self.counts();
-                    let (reasoning, rest, consumed) = self.split.route(&rest, 0, true);
+                    let (reasoning, rest, consumed) = self.split.route(&rest, true);
                     let _ = self.logprobs.release(consumed.saturating_sub(rest.len()));
                     let content = if self.calls.started() {
                         self.splitter().feed(&rest).to_owned()
@@ -5610,8 +5630,9 @@ impl ToolStream {
                 .then_some(chunk.logprobs.as_ref())
                 .flatten();
             self.logprobs.push(produced.len(), item);
+            self.split
+                .count(produced, chunk.token_count(), chunk.is_final);
             let mut text = self.stop.push(produced);
-            let tokens = chunk.token_count();
             let frame = if self.stop.stopped() {
                 // Cut at the match: close the choice on what came before it
                 // and finish the engine stream with `stop`, which cancels
@@ -5621,7 +5642,7 @@ impl ToolStream {
                     chunks.finish_early(cascadia_types::FinishReason::Stop);
                 }
                 self.phase = ToolStreamPhase::Tail;
-                Some(self.close_choice(&text, tokens, "stop"))
+                Some(self.close_choice(&text, "stop"))
             } else if chunk.is_final {
                 text.push_str(&self.stop.finish());
                 self.finished = true;
@@ -5630,10 +5651,10 @@ impl ToolStream {
                     .finish_reason
                     .map(|f| f.as_openai_str())
                     .unwrap_or("stop");
-                Some(self.close_choice(&text, tokens, reason))
+                Some(self.close_choice(&text, reason))
             } else {
                 let counts = self.counts();
-                let (reasoning, answer, consumed) = self.split.route(&text, tokens, false);
+                let (reasoning, answer, consumed) = self.split.route(&text, false);
                 self.keep_unclosed(&text);
                 // Items of the reasoning (and of the tags) never go out.
                 let _ = self.logprobs.release(consumed.saturating_sub(answer.len()));
@@ -5686,13 +5707,12 @@ impl ToolStream {
     /// closing tag before they closed) keeps its own reason (`stop`), never
     /// a call finish.
     ///
-    /// The split's last reasoning (`tokens` is the last chunk's count) goes
-    /// out first, on a frame of its own.
-    fn close_choice(&mut self, text: &str, tokens: u32, finish_reason: &str) -> Bytes {
+    /// The split's last reasoning goes out first, on a frame of its own.
+    fn close_choice(&mut self, text: &str, finish_reason: &str) -> Bytes {
         let counts = self.counts();
         let mut out = String::new();
         let last = text;
-        let (reasoning, text, consumed) = self.split.route(last, tokens, true);
+        let (reasoning, text, consumed) = self.split.route(last, true);
         self.keep_unclosed(last);
         let _ = self.logprobs.release(consumed.saturating_sub(text.len()));
         if !reasoning.is_empty() {
@@ -5791,14 +5811,14 @@ impl ToolStream {
     /// `</think>` from a template that opened the block unseen), the
     /// scan-past-the-first-`</think>` rule stays.
     fn splitter_thinking(&self) -> bool {
-        self.thinking && !(self.split.out && self.split.counter.consumed_close())
+        self.thinking && !(self.split.out && self.split.routing.consumed_close())
     }
 
     /// Add routed `text` to [`Self::unclosed`] while the split may still be
     /// inside reasoning; drop it once the split has left reasoning.
     fn keep_unclosed(&mut self, text: &str) {
-        let counter = &self.split.counter;
-        if self.split.out && (counter.in_reasoning() || counter.held_len() > 0) {
+        let routing = &self.split.routing;
+        if self.split.out && (routing.in_reasoning() || routing.held_len() > 0) {
             self.unclosed.push_str(text);
         } else if !self.unclosed.is_empty() {
             self.unclosed = String::new();
@@ -5808,7 +5828,7 @@ impl ToolStream {
     /// The calls of a reply whose reasoning never closed, decided on the
     /// whole reply.
     fn unclosed_calls(&self) -> Option<Vec<ToolCall>> {
-        if !(self.split.out && self.split.counter.in_reasoning()) {
+        if !(self.split.out && self.split.routing.in_reasoning()) {
             return None;
         }
         parse_tool_calls(tool_call_scan_text(&self.unclosed, self.thinking))
@@ -21424,10 +21444,26 @@ level={{ effort_map[eff] }}";
     /// with tools), with the usage details each carried. Streamed frames must
     /// carry every part's token.
     async fn reasoning_three_ways(parts: &[&str]) -> Vec<(Option<String>, String, Value)> {
+        reasoning_three_ways_with(parts, serde_json::json!({})).await
+    }
+
+    /// [`reasoning_three_ways`] with the request fields of `extra` added.
+    async fn reasoning_three_ways_with(
+        parts: &[&str],
+        extra: Value,
+    ) -> Vec<(Option<String>, String, Value)> {
+        let with_extra = |mut payload: Value| {
+            for (k, v) in extra.as_object().unwrap() {
+                payload[k] = v.clone();
+            }
+            payload
+        };
         let mut out = Vec::new();
         let (status, body) = post_chat(
             gated_app_released(parts).await,
-            serde_json::json!({"model":"mock-model","messages":[{"role":"user","content":"hi"}]}),
+            with_extra(
+                serde_json::json!({"model":"mock-model","messages":[{"role":"user","content":"hi"}]}),
+            ),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -21438,7 +21474,7 @@ level={{ effort_map[eff] }}";
             body["usage"]["completion_tokens_details"].clone(),
         ));
         for payload in [plain_stream_body(None, true), tool_stream_body(None, true)] {
-            let body = post_stream(gated_app_released(parts).await, payload).await;
+            let body = post_stream(gated_app_released(parts).await, with_extra(payload)).await;
             let events = sse_events(&body);
             assert_eq!(usage_tokens(&events), parts.len() as u64, "{body}");
             let has_reasoning = events
@@ -21469,8 +21505,9 @@ level={{ effort_map[eff] }}";
             assert_eq!(reasoning, None);
             assert_eq!(content, "Hi");
             // Main always sends the details object; the count is in it
-            // because a reasoning block was seen.
-            assert!(details["reasoning_tokens"].is_u64(), "{details}");
+            // because a reasoning block was seen. The trimmed whitespace
+            // after `</think>` counts with the reasoning.
+            assert_eq!(details["reasoning_tokens"], 4, "{details}");
         }
     }
 
@@ -21481,7 +21518,33 @@ level={{ effort_map[eff] }}";
         for (reasoning, content, details) in reasoning_three_ways(&parts).await {
             assert_eq!(reasoning.as_deref(), Some("\nplan\n"));
             assert_eq!(content, "answer");
-            assert!(details["reasoning_tokens"].is_u64(), "{details}");
+            assert_eq!(details["reasoning_tokens"], 3, "{details}");
+        }
+    }
+
+    /// `reasoning_tokens` counts the tokens of the text the engine
+    /// generated, so a `stop` string that holds text back across `</think>`
+    /// (and then never matches) changes no count: the non-streamed reply
+    /// and both streams give the same value.
+    #[tokio::test]
+    async fn reasoning_tokens_agree_when_stop_holds_text_across_the_close() {
+        let long = format!("</think>{}", "a".repeat(100));
+        for (parts, stop, want) in [
+            (vec!["<think>", "Z", long.as_str()], "ZZ", 2),
+            (
+                vec!["<think>", "plan", "</think>", "answer"],
+                "</think>X",
+                3,
+            ),
+        ] {
+            let ctx = format!("stop={stop:?}");
+            let got: Vec<Value> =
+                reasoning_three_ways_with(&parts, serde_json::json!({"stop": [stop]}))
+                    .await
+                    .into_iter()
+                    .map(|(_, _, details)| details["reasoning_tokens"].clone())
+                    .collect();
+            assert_eq!(got, [want, want, want], "{ctx}");
         }
     }
 
