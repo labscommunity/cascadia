@@ -225,7 +225,8 @@ fn a_templated_prompt_carries_one_bos_on_the_vlm_pipeline() {
         return;
     };
     let device = std::env::var("CASCADIA_BOS_PARITY_DEVICE").unwrap_or_else(|_| "CPU".into());
-    let vlm = LlmPipeline::vlm(&model, &device, false, &PluginConfig::new()).expect("vlm pipeline");
+    let vlm = LlmPipeline::vlm(&model, &device, false, false, &PluginConfig::new())
+        .expect("vlm pipeline");
     let (rendered, templated_tokens, with_special, _) = rendered_prompt(&vlm, &model);
     let reference = vlm.generate(USER, &cfg(false)).expect("reference generate");
     let ours = vlm
