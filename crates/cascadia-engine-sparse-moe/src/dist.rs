@@ -3620,7 +3620,7 @@ impl OwedLateReply {
 
     /// A late reply was read: `status` and its tokens. An acknowledged one
     /// that isn't a mask miss is evidence that the stages mask.
-    fn note(&self, status: u32, tokens: &[i64]) {
+    pub(crate) fn note(&self, status: u32, tokens: &[i64]) {
         if status == MASK_ACK && !tokens.contains(&i64::from(MASK_MISS_TOKEN)) {
             self.acked.store(true, std::sync::atomic::Ordering::SeqCst);
         }
@@ -3786,8 +3786,8 @@ impl MaskSendLink {
 }
 
 /// The receiving end of one link's repeat state: the last single-row mask
-/// decoded on it. A worker's upstream link is accepted once, so it lives as
-/// long as the worker.
+/// decoded on it. A worker's upstream link is accepted once; a re-attach
+/// that replaces it clears this (see `forget_replaced_mask_links`).
 #[derive(Debug, Default)]
 pub struct MaskRecvLink {
     cache: std::sync::Mutex<MaskRecvCache>,

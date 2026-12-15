@@ -2485,6 +2485,34 @@ impl SparseMoEEngine {
     }
 }
 
+/// Issue #76 x structured output: a re-attach replaces whole connections,
+/// possibly to a different peer (an older or an upgraded build), so the mask
+/// state learned on a replaced side goes with it; a kept side keeps its own.
+/// Above: the last mask decoded and a middle's late ack owed up. Below: what
+/// `PipelineEngine::forget_old_connection` forgets on a re-dial (evidence,
+/// a late probe answer owed, the latch unless a probe-closed one still
+/// holds), an acknowledged late answer the old peer sent, a middle's
+/// evidence from below, and the last mask sent. A macro
+/// because the three stage engines hold the same fields.
+macro_rules! forget_replaced_mask_links {
+    ($eng:expr, $up:expr, $down:expr) => {{
+        if $up {
+            $eng.mask_recv.clear();
+            let _ = $eng.mid_late.take_owed();
+        }
+        if $down {
+            $eng.mask_evidence = false;
+            $eng.owed_late.settle();
+            // A late acknowledged answer read from the old peer proves
+            // nothing about the fresh one.
+            let _ = $eng.owed_late.take_acked();
+            $eng.stage_masks.latch.forget_link();
+            $eng.mid_late.forget_below();
+            $eng.mask_send.clear();
+        }
+    }};
+}
+
 impl Engine for SparseMoEEngine {
     fn warmup(&mut self) {
         // Only rank 0 has a tokenizer and the driver loop; the workers
@@ -2613,7 +2641,9 @@ impl Engine for SparseMoEEngine {
         // Validate the pipeline shape + swap each supplied side in place.
         // Every error from here (`PeerRejected`, or `Backend` if a validated
         // handle were missing) is raised before any swap; nothing below fails.
+        let (up, down) = (links.upstream.is_some(), links.downstream.is_some());
         self.transport.reattach(&self.runtime_handle, links)?;
+        forget_replaced_mask_links!(self, up, down);
         // Clean between-requests state — unconditionally, never via cancel().
         self.peer_disconnected = false;
         // An attached upstream arrives connected (see `new`), and a kept one was
@@ -6638,7 +6668,9 @@ impl Engine for OvMoeEngine {
     /// Issue #76: see `SparseMoEEngine::reattach_streams`. OvMoe resets KV via
     /// `OvMoeRunner::reset` (the same call its Reset-frame handler uses).
     fn reattach_streams(&mut self, links: cascadia_engine::StreamLinks) -> EngineResult<()> {
+        let (up, down) = (links.upstream.is_some(), links.downstream.is_some());
         self.transport.reattach(&self.runtime_handle, links)?;
+        forget_replaced_mask_links!(self, up, down);
         self.peer_disconnected = false;
         // See `SparseMoEEngine::reattach_streams`.
         self.upstream_injected = self.transport.injected_sides().0;
@@ -11301,6 +11333,7 @@ impl<R: StagedRunner> Engine for PipelineEngine<R> {
         // or exactly `self.ep_links.len()` long; a `None` entry keeps that
         // worker's stream.
         let ep = self.ep_links.iter().zip(links.ep_workers);
+        let (up_replaced, down_replaced) = (up.is_some(), down.is_some());
         // Swap in place through the shared transport helpers.
         cascadia_runner::run_async(&self.runtime_handle, async move {
             if let Some((srv, s)) = up {
@@ -11315,6 +11348,7 @@ impl<R: StagedRunner> Engine for PipelineEngine<R> {
                 }
             }
         });
+        forget_replaced_mask_links!(self, up_replaced, down_replaced);
         // Clean between-requests state — unconditionally, never via cancel().
         self.peer_disconnected = false;
         // The attached upstream arrived connected (see `new`); see
@@ -13576,6 +13610,118 @@ mod tests {
             "pipeline latches the dropped socket"
         );
         waits(pipe.step(), "pipeline re-accept");
+    }
+
+    /// The mask state belongs to one connection: a re-attach that replaces
+    /// the upstream forgets the last mask decoded from it and the late ack
+    /// owed to it; one that replaces the downstream forgets the evidence, the
+    /// latch, the late probe answer owed, a middle's evidence from below and
+    /// the last mask sent. A kept downstream keeps all of it. Every stage
+    /// engine of the crate, as a relay.
+    #[test]
+    fn reattach_forgets_the_mask_state_of_a_replaced_link() {
+        macro_rules! check {
+            ($eng:expr) => {{
+                let eng = &mut $eng;
+                let mut cols = crate::dist::MaskCols::new(1, 2);
+                cols.set(0, 1, &[1, 2]);
+                macro_rules! soil {
+                    () => {{
+                        eng.mask_recv.resolve(cols.clone());
+                        crate::dist::note_stale_ack(
+                            Some(&eng.mid_late),
+                            crate::dist::MASK_ACK,
+                            &[1],
+                        );
+                        eng.mid_late.note_below_masks();
+                        eng.mask_send.record_for_tests(&[3, 4]);
+                        eng.mask_evidence = true;
+                        eng.stage_masks.latch.set();
+                        eng.owed_late
+                            .owe_until(Instant::now() + Duration::from_secs(60));
+                        eng.owed_late.note(crate::dist::MASK_ACK, &[1]);
+                    }};
+                }
+                soil!();
+                eng.reattach_streams(cascadia_engine::StreamLinks::pipeline(
+                    Some(Box::new(duplex().0)),
+                    None,
+                ))
+                .expect("a relay may keep its live downstream");
+                assert!(
+                    eng.mask_recv.resolve(cols.to_repeat()).is_repeat(),
+                    "no mask decoded on the fresh upstream"
+                );
+                assert!(
+                    !eng.mid_late.take_owed(),
+                    "nothing owed to the fresh upstream"
+                );
+                assert!(
+                    eng.mid_late.below_masks(),
+                    "the kept downstream keeps its evidence"
+                );
+                assert!(
+                    !eng.mask_send.is_empty(),
+                    "the kept downstream's peer keeps its mask"
+                );
+                assert!(eng.mask_evidence);
+                assert!(eng.stage_masks.latch.refuses());
+                assert!(eng.owed_late.is_owed());
+                assert!(
+                    eng.owed_late.has_acked(),
+                    "the kept link's late answer stays"
+                );
+
+                soil!();
+                eng.reattach_streams(cascadia_engine::StreamLinks::pipeline(
+                    Some(Box::new(duplex().0)),
+                    Some(Box::new(duplex().0)),
+                ))
+                .expect("a relay replacing both links re-attaches");
+                assert!(
+                    !eng.mid_late.below_masks(),
+                    "the fresh chain below proved nothing"
+                );
+                assert!(
+                    eng.mask_send.is_empty(),
+                    "the fresh peer has no mask to repeat"
+                );
+                assert!(!eng.mask_evidence);
+                assert!(
+                    !eng.stage_masks.latch.refuses(),
+                    "the old peer's latch is gone"
+                );
+                assert!(
+                    !eng.owed_late.is_owed(),
+                    "the fresh link owes no late answer"
+                );
+                assert!(
+                    !eng.owed_late.has_acked(),
+                    "the old peer's late answer proves nothing about the fresh one"
+                );
+
+                // A latch a stage set by closing the link at the probe is about
+                // its build, not the connection: like a re-dial, a re-attach
+                // keeps it for its time (`MaskLatch::forget_link`).
+                eng.stage_masks.latch.set_probe_closed();
+                eng.reattach_streams(cascadia_engine::StreamLinks::pipeline(
+                    Some(Box::new(duplex().0)),
+                    Some(Box::new(duplex().0)),
+                ))
+                .expect("a relay replacing both links re-attaches");
+                assert!(
+                    eng.stage_masks.latch.refuses(),
+                    "a probe-closed latch outlives the re-attach"
+                );
+            }};
+        }
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (t, _far_up, _far_down) = injected_transport(1, 3);
+        check!(sparse_engine(&rt, t, 1, 3));
+        let (t, _far_up, _far_down) = injected_transport(1, 3);
+        check!(ov_engine(&rt, t, 1, 3));
+        let (t, _far_up, _far_down) = injected_transport(1, 3);
+        check!(pipeline_engine(&rt, t, 1, 3));
     }
 
     /// A slice the plane parked for the dead session must not survive a
