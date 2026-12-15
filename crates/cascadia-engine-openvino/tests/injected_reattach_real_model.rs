@@ -40,6 +40,10 @@
 //!   --test injected_reattach_real_model -- --nocapture
 //! ```
 //!
+//! A second test, `ov_runtime_two_stage_reattach_keeps_structured_output`,
+//! runs `json_schema` requests across a stalled-then-dead link and a re-attach
+//! (see its doc).
+//!
 //! Unset `CASCADIA_TEST_OV_RUNTIME_2STAGE` => skip-pass (stub CI stays green).
 #![cfg(feature = "openvino")]
 
@@ -448,4 +452,246 @@ async fn ov_runtime_two_stage_reattach_keeps_greedy_output() {
         .expect("relay thread");
     assert_eq!(exit, RelayExit::SlotEmpty);
     eprintln!("PASS: ov-runtime 2-stage injected re-attach (dead link + idle) kept greedy output");
+}
+
+// ---- structured output across a re-attach ----
+
+/// Three enum fields: every value is a closed set, so the output always ends
+/// within `JSON_MAX_TOKENS` and is long enough to stall mid-answer.
+const JSON_SCHEMA: &str = r#"{"type":"object","properties":{"city":{"type":"string","enum":["Paris","Rome","Berlin"]},"country":{"type":"string","enum":["France","Italy","Germany"]},"continent":{"type":"string","enum":["Europe","Asia"]}},"required":["city","country","continent"],"additionalProperties":false}"#;
+const JSON_PROMPT: &str = "Answer in JSON with the city, country and continent. \
+    The capital of France is";
+const JSON_MAX_TOKENS: u32 = 64;
+/// Upper bound on one re-attach: it waits only for the engine lock, which
+/// the dead link's failed step releases at once.
+const REATTACH_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// A hop whose pump can be paused: while paused it reads nothing more from
+/// either side and holds what it already read, so the link is open but
+/// silent (a stalled stage, not a dead one). Aborting it drops the
+/// embedder's ends, as with [`hop`].
+fn gated_hop() -> (
+    ByteStream,
+    ByteStream,
+    JoinHandle<()>,
+    tokio::sync::watch::Sender<bool>,
+) {
+    let (head_end, head_side) = tokio::io::duplex(1 << 20);
+    let (tail_end, tail_side) = tokio::io::duplex(1 << 20);
+    let (open_tx, open) = tokio::sync::watch::channel(true);
+    let pump = tokio::spawn(async move {
+        let (head_r, head_w) = tokio::io::split(head_side);
+        let (tail_r, tail_w) = tokio::io::split(tail_side);
+        tokio::join!(
+            gated_copy(head_r, tail_w, open.clone()),
+            gated_copy(tail_r, head_w, open)
+        );
+    });
+    (Box::new(head_end), Box::new(tail_end), pump, open_tx)
+}
+
+async fn gated_copy<R, W>(mut r: R, mut w: W, mut open: tokio::sync::watch::Receiver<bool>)
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut buf = vec![0u8; 64 << 10];
+    loop {
+        while !*open.borrow_and_update() {
+            if open.changed().await.is_err() {
+                return;
+            }
+        }
+        let n = match r.read(&mut buf).await {
+            Ok(0) | Err(_) => return,
+            Ok(n) => n,
+        };
+        while !*open.borrow_and_update() {
+            if open.changed().await.is_err() {
+                return;
+            }
+        }
+        if w.write_all(&buf[..n]).await.is_err() {
+            return;
+        }
+    }
+}
+
+fn json_task(id: &str) -> GenerationTask {
+    GenerationTask::new(id, JSON_PROMPT)
+        .with_max_tokens(JSON_MAX_TOKENS)
+        .with_grammar(cascadia_types::GrammarSpec {
+            kind: cascadia_types::GrammarKind::JsonSchema,
+            body: JSON_SCHEMA.to_string(),
+        })
+}
+
+/// Run one structured-output request to completion; `on_first_token` runs
+/// once, when its first token arrives. A timeout panics.
+async fn generate_json(
+    head: &Arc<Runner>,
+    id: &str,
+    on_first_token: impl FnOnce(),
+) -> Result<String, String> {
+    let run = async {
+        let mut stream = head
+            .generate_async(json_task(id))
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut text = String::new();
+        let mut first = Some(on_first_token);
+        while let Some(chunk) = stream.next().await {
+            if let Some(err) = chunk.error {
+                return Err(err);
+            }
+            text.push_str(&chunk.text);
+            if let Some(f) = first.take() {
+                f();
+            }
+            if chunk.is_final {
+                return Ok(text);
+            }
+        }
+        Err("stream ended without a final chunk".to_string())
+    };
+    tokio::time::timeout(REQUEST_TIMEOUT, run)
+        .await
+        .unwrap_or_else(|_| panic!("request {id} did not finish within {REQUEST_TIMEOUT:?}"))
+}
+
+/// The reply is one JSON object that satisfies `JSON_SCHEMA`.
+fn assert_matches_schema(what: &str, text: &str) {
+    let v: serde_json::Value = serde_json::from_str(text.trim())
+        .unwrap_or_else(|e| panic!("{what}: not JSON ({e}): {text:?}"));
+    let obj = v
+        .as_object()
+        .unwrap_or_else(|| panic!("{what}: not an object: {text:?}"));
+    let allowed: [(&str, &[&str]); 3] = [
+        ("city", &["Paris", "Rome", "Berlin"]),
+        ("country", &["France", "Italy", "Germany"]),
+        ("continent", &["Europe", "Asia"]),
+    ];
+    assert_eq!(obj.len(), allowed.len(), "{what}: wrong fields: {text:?}");
+    for (key, values) in allowed {
+        let got = obj.get(key).and_then(|v| v.as_str());
+        assert!(
+            got.is_some_and(|g| values.contains(&g)),
+            "{what}: {key} = {got:?} is not one of {values:?}: {text:?}"
+        );
+    }
+}
+
+/// Structured output survives a re-attach on the same live engines.
+///
+/// 1. A `json_schema` request on the first link: the head probes the tail's
+///    mask support (no evidence yet), the tail acknowledges, the masked steps
+///    are acknowledged, and the reply satisfies the schema.
+/// 2. The link stalls mid-answer of a second `json_schema` request (the pump
+///    is paused, the link stays open): the masked step times out on a link
+///    that acknowledged masks, so the head fails the request without latching
+///    and owes the stalled step's reply.
+/// 3. The link dies (the pump is aborted) and both stages are re-attached onto
+///    a fresh hop. The owed reply belonged to the old stream and never comes
+///    on the fresh one, and the fresh peer has proved nothing yet.
+/// 4. A third `json_schema` request must succeed with a reply that satisfies
+///    the schema: not refused because of the old link's state ("still
+///    answering" for a reply the old stream owed), and not hung.
+///
+/// No accessor exposes the head's mask-link state, so end-to-end success is
+/// the proof; the unit tests `reattach_forgets_the_mask_state_of_a_replaced_link`
+/// show the evidence is reset (so the fresh link is probed again).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ov_runtime_two_stage_reattach_keeps_structured_output() {
+    let Ok(shards) = std::env::var(SHARDS_ENV) else {
+        eprintln!("SKIP: {SHARDS_ENV} not set (point it at a 2-stage ov-runtime export)");
+        return;
+    };
+
+    let (head, _) = stage(&shards, 0);
+    let (tail, _) = stage(&shards, 1);
+    let mut teardown = TeardownOnPanic::new(&head, &tail);
+
+    let (head_end, tail_end, pump, open) = gated_hop();
+    teardown.watch(&pump);
+    tail.start_with_streams(
+        StreamLinks::pipeline(Some(tail_end), None),
+        shard(&shards, false, true),
+    )
+    .await
+    .expect("start tail (stage 1)");
+    head.start_with_streams(
+        StreamLinks::pipeline(None, Some(head_end)),
+        shard(&shards, true, false),
+    )
+    .await
+    .expect("start head (stage 0)");
+    let relay = {
+        let tail = tail.clone();
+        tokio::task::spawn_blocking(move || tail.run_relay_loop())
+    };
+
+    // 1. Probe + acknowledged masked steps on the first link.
+    let first = generate_json(&head, "reattach-json-1", || {})
+        .await
+        .expect("json request 1 (first link)");
+    assert_matches_schema("json request 1", &first);
+    eprintln!("json request 1: {first:?}");
+
+    // 2. Stall the link mid-answer: the masked step times out.
+    let stalled = generate_json(&head, "reattach-json-stall", || {
+        let _ = open.send(false);
+    })
+    .await;
+    let stall_err = stalled.expect_err(
+        "the stall missed: the json request finished before the paused link held a step",
+    );
+    eprintln!("json request on the stalled link failed as expected: {stall_err}");
+    assert_not_failed("head", &head);
+    assert_not_failed("tail", &tail);
+
+    // 3. The link dies; re-attach both stages onto a fresh hop.
+    kill(pump).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !relay.is_finished(),
+        "the tail's relay loop exited on a dead injected link; stream mode must park it"
+    );
+    let (head_end, tail_end, pump) = hop();
+    teardown.watch(&pump);
+    // Bounded: a re-attach stuck on the engine lock fails the test.
+    tokio::time::timeout(
+        REATTACH_TIMEOUT,
+        tail.reattach(StreamLinks::pipeline(Some(tail_end), None)),
+    )
+    .await
+    .expect("re-attach tail did not finish in time")
+    .expect("re-attach tail");
+    tokio::time::timeout(
+        REATTACH_TIMEOUT,
+        head.reattach(StreamLinks::pipeline(None, Some(head_end))),
+    )
+    .await
+    .expect("re-attach head did not finish in time")
+    .expect("re-attach head");
+    eprintln!("re-attach (after the stalled, then dead, link): ok");
+
+    // 4. Structured output works on the fresh link.
+    let after = generate_json(&head, "reattach-json-2", || {})
+        .await
+        .expect("json request 2 (after the re-attach)");
+    assert_matches_schema("json request 2", &after);
+    eprintln!("json request 2: {after:?}");
+    assert_not_failed("head", &head);
+    assert_not_failed("tail", &tail);
+
+    kill(pump).await;
+    tail.close();
+    head.close();
+    let exit = tokio::time::timeout(Duration::from_secs(60), relay)
+        .await
+        .expect("relay loop did not exit after close")
+        .expect("relay thread");
+    assert_eq!(exit, RelayExit::SlotEmpty);
+    eprintln!("PASS: ov-runtime 2-stage structured output survives a re-attach");
 }
