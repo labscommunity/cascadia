@@ -1365,6 +1365,10 @@ struct WireChatMessage {
     tool_call_id: Option<String>,
     #[serde(default)]
     function_call: Option<FunctionCall>,
+    #[serde(default)]
+    reasoning_content: Option<serde_json::Value>,
+    #[serde(default)]
+    reasoning: Option<serde_json::Value>,
 }
 
 /// Prefix of the ids synthesised for legacy calls: no client sends it, so a
@@ -1395,13 +1399,15 @@ where
     let mut awaiting: Option<String> = None;
     let mut messages = Vec::with_capacity(wire.len());
     for w in wire {
-        let mut message = ChatMessage {
+        let mut message = ChatMessage::from(RawChatMessage {
             role: w.role,
             content: w.content,
             name: w.name,
             tool_calls: w.tool_calls.filter(|c| !c.is_empty()),
             tool_call_id: w.tool_call_id,
-        };
+            reasoning_content: w.reasoning_content,
+            reasoning: w.reasoning,
+        });
         let call_id = awaiting.take();
         if message.role == "function" {
             message.role = "tool".into();
@@ -14228,6 +14234,7 @@ level={{ effort_map[eff] }}";
             name: None,
             tool_calls: None,
             tool_call_id: None,
+            reasoning_content: None,
         }];
         let rendered_off = render_or_fallback(
             Some(&env),
