@@ -19598,11 +19598,11 @@ level={{ effort_map[eff] }}";
 
             let (app, release) = gated_app_with_config(parts, false, cfg()).await;
             release.store(true, Ordering::SeqCst);
-            let body = post_stream(app, plain_stream_body(None, false)).await;
+            let body = post_stream(app, plain_stream_body(None, true)).await;
             let events = sse_events(&body);
             assert_eq!(streamed_reasoning(&events), "\nplan", "{body}");
             assert_eq!(streamed_content(&events), "answer", "{body}");
-            assert_eq!(frame_tokens(&events), parts.len() as u64, "{body}");
+            assert_eq!(usage_tokens(&events), parts.len() as u64, "{body}");
         }
     }
 
@@ -19931,6 +19931,17 @@ level={{ effort_map[eff] }}";
             "##,
         );
         assert_eq!(pinned_events(&body), expected, "{body}");
+    }
+
+    /// The reply's completion tokens, from the stream's usage chunk. Main's
+    /// stream frames carry no per-frame token count, so a check that every
+    /// part's token reached the client reads the total there; the stream must
+    /// ask for usage.
+    fn usage_tokens(events: &[Value]) -> u64 {
+        events
+            .last()
+            .and_then(|e| e["usage"]["completion_tokens"].as_u64())
+            .unwrap_or_else(|| panic!("no usage chunk: {events:?}"))
     }
 
     fn streamed_reasoning(events: &[Value]) -> String {
@@ -20444,13 +20455,16 @@ level={{ effort_map[eff] }}";
         for payload in [plain_stream_body(None, true), tool_stream_body(None, true)] {
             let body = post_stream(gated_app_released(parts).await, payload).await;
             let events = sse_events(&body);
-            assert_eq!(frame_tokens(&events), parts.len() as u64, "{body}");
+            assert_eq!(usage_tokens(&events), parts.len() as u64, "{body}");
             let has_reasoning = events
                 .iter()
                 .any(|e| e["choices"][0]["delta"].get("reasoning_content").is_some());
+            // Every frame carries `usage` (null) when the stream asks for it;
+            // the usage frame is the last one with a value.
             let usage = events
                 .iter()
-                .find_map(|e| e.get("usage"))
+                .rev()
+                .find_map(|e| e.get("usage").filter(|u| !u.is_null()))
                 .unwrap_or_else(|| panic!("no usage frame: {body}"));
             out.push((
                 has_reasoning.then(|| streamed_reasoning(&events)),
@@ -20469,7 +20483,9 @@ level={{ effort_map[eff] }}";
         for (reasoning, content, details) in reasoning_three_ways(&NO_THINK_PARTS).await {
             assert_eq!(reasoning, None);
             assert_eq!(content, "Hi");
-            assert!(details.is_object(), "{details}");
+            // Main always sends the details object; the count is in it
+            // because a reasoning block was seen.
+            assert!(details["reasoning_tokens"].is_u64(), "{details}");
         }
     }
 
@@ -20480,7 +20496,7 @@ level={{ effort_map[eff] }}";
         for (reasoning, content, details) in reasoning_three_ways(&parts).await {
             assert_eq!(reasoning.as_deref(), Some("\nplan\n"));
             assert_eq!(content, "answer");
-            assert!(details.is_object(), "{details}");
+            assert!(details["reasoning_tokens"].is_u64(), "{details}");
         }
     }
 
@@ -20490,7 +20506,7 @@ level={{ effort_map[eff] }}";
     async fn leading_reasoning_whitespace_goes_out_with_the_first_text() {
         let body = post_stream(
             gated_app_released(&["<think>", "\n", "\n", "plan", "</think>", "a"]).await,
-            plain_stream_body(None, false),
+            plain_stream_body(None, true),
         )
         .await;
         let events = sse_events(&body);
@@ -20499,6 +20515,6 @@ level={{ effort_map[eff] }}";
             .find_map(|e| e["choices"][0]["delta"]["reasoning_content"].as_str())
             .unwrap_or_else(|| panic!("no reasoning: {body}"));
         assert_eq!(first, "\n\nplan", "{body}");
-        assert_eq!(frame_tokens(&events), 6, "{body}");
+        assert_eq!(usage_tokens(&events), 6, "{body}");
     }
 }
