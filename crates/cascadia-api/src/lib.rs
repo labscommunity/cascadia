@@ -4149,11 +4149,13 @@ async fn chat_completions(
             message.reasoning_content = (!reasoning.is_empty()).then_some(reasoning);
             (message, finish)
         } else {
+            // Reasoning an engine folds into the text stays there under
+            // `--reasoning-format none`: a call drafted in it is not a call.
             build_choice(
                 buf,
                 &req.tool_choice,
                 tools_present,
-                state.thinking_applies(enable_thinking),
+                state.thinking_applies(enable_thinking) || task.reasoning_as_text,
             )
         };
     let mut usage = Usage::new(prompt_tokens, completion_tokens);
@@ -4490,6 +4492,7 @@ async fn stream_completion(
     // Captured before `task` moves into `generate` below — arms the tool-call
     // scan the same way the non-streaming path does (see `tool_call_scan_text`).
     let enable_thinking = state.thinking_applies(task.enable_thinking);
+    let reasoning_as_text = task.reasoning_as_text;
     let stop = StopMatcher::new(&task.sampling.stop);
     // Reasoning split, as on the non-streaming path: counted whenever the
     // reply may reason, sent as `reasoning_content` unless
@@ -4534,7 +4537,10 @@ async fn stream_completion(
             stop,
             // With the split out, built at the first answer text (see
             // `ToolStream::splitter`).
-            splitter: (!split.out).then(|| ToolStreamSplitter::new(enable_thinking)),
+            // Reasoning an engine folds into the text stays in the text the
+            // splitter reads under `--reasoning-format none`.
+            splitter: (!split.out)
+                .then(|| ToolStreamSplitter::new(enable_thinking || reasoning_as_text)),
             thinking: enable_thinking,
             split,
             unclosed: String::new(),
@@ -14436,6 +14442,60 @@ level={{ effort_map[eff] }}";
             assert_eq!(names, ["get_weather"], "{thinking:?}: {text}");
             assert_eq!(args, [serde_json::json!({"city": "Paris"})]);
             assert!(deltas > 1, "{thinking:?}: arguments in pieces: {text}");
+        }
+    }
+
+    /// llama-server keeps the reasoning out of the text, and cascadia runs
+    /// with `--reasoning-format none`: the engine folds the reasoning back
+    /// into the text as `<think>…</think>`. A call drafted there is never
+    /// returned, streamed or not.
+    #[tokio::test]
+    async fn sycl_reasoning_as_text_keeps_drafted_calls_out() {
+        let parts = [
+            "<think>",
+            r#"<tool_call>{"name":"get_weather","arguments":{}}</tool_call>"#,
+            "</think>",
+            "It is sunny.",
+        ];
+        for stream in [false, true] {
+            let cfg = Config {
+                engine_applies_template: true,
+                engine_template: Some(QWEN3_LIKE_TEMPLATE.into()),
+                engine_separates_reasoning: true,
+                reasoning_format: ReasoningFormat::None,
+                ..Config::default()
+            };
+            let (app, release, seen) = gated_app_cfg(&parts, false, cfg).await;
+            release.store(true, Ordering::SeqCst);
+            let mut payload = weather_stream_payload(Some(true));
+            payload["stream"] = stream.into();
+            let (status, body) = post_text(app, "/v1/chat/completions", &payload).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(seen.lock().unwrap()[0].reasoning_as_text);
+            let (calls, finish, content) = if stream {
+                let events = sse_events(&body);
+                (
+                    stream_calls(&events).len(),
+                    finish_reasons(&events).concat(),
+                    streamed_content(&events),
+                )
+            } else {
+                let v: Value = serde_json::from_str(&body).unwrap();
+                let choice = &v["choices"][0];
+                (
+                    choice["message"]["tool_calls"]
+                        .as_array()
+                        .map_or(0, Vec::len),
+                    choice["finish_reason"].as_str().unwrap().to_owned(),
+                    choice["message"]["content"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                )
+            };
+            assert_eq!(calls, 0, "stream={stream}: {body}");
+            assert_eq!(finish, "stop", "stream={stream}: {body}");
+            assert_eq!(content, parts.concat(), "stream={stream}: {body}");
         }
     }
 
