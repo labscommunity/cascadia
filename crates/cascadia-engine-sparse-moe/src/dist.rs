@@ -3641,9 +3641,16 @@ impl OwedLateReply {
 
 /// One reply frame off an idle link, under the caller's lock: its status
 /// (0 for a plain `Token`) and tokens. `Err` for anything that isn't a
-/// reply, EOF included.
-async fn read_idle_reply(c: &mut ActivationClient) -> Result<(u32, Vec<i64>), String> {
-    let kind = c.recv_raw(4).await.map_err(|e| e.to_string())?;
+/// reply, EOF included. `kind`: the frame's kind bytes when already read
+/// (see [`injected_frame_start`]).
+async fn read_idle_reply(
+    c: &mut ActivationClient,
+    kind: Option<Vec<u8>>,
+) -> Result<(u32, Vec<i64>), String> {
+    let kind = match kind {
+        Some(kind) => kind,
+        None => c.recv_raw(4).await.map_err(|e| e.to_string())?,
+    };
     let kind = parse_kind(&kind).map_err(|e| e.to_string())?;
     let body = |n: usize, raw: &[u8]| {
         if raw.len() == n {
@@ -3694,17 +3701,27 @@ async fn read_idle_reply(c: &mut ActivationClient) -> Result<(u32, Vec<i64>), St
 /// link is dead or out of step.
 pub async fn drain_idle_link(c: &mut ActivationClient, owed: &OwedLateReply) -> bool {
     loop {
-        // Timing out means nothing to read: idle and alive.
-        let readable = tokio::time::timeout(std::time::Duration::from_millis(1), c.wait_readable())
-            .await
-            .is_ok();
-        if !readable {
-            return true;
-        }
+        let kind = if c.is_injected() {
+            match injected_frame_start(c).await {
+                Ok(None) => return true,
+                Ok(Some(kind)) => Some(kind),
+                Err(_) => return false,
+            }
+        } else {
+            // Timing out means nothing to read: idle and alive.
+            let readable =
+                tokio::time::timeout(std::time::Duration::from_millis(1), c.wait_readable())
+                    .await
+                    .is_ok();
+            if !readable {
+                return true;
+            }
+            None
+        };
         if !owed.is_owed() {
             return false;
         }
-        match read_idle_reply(c).await {
+        match read_idle_reply(c, kind).await {
             Ok((MASK_LINK_DOWN, _)) => {
                 tracing::warn!("the stage below dropped the idle link");
                 return false;
@@ -3828,11 +3845,49 @@ impl MaskRecvLink {
     }
 }
 
+/// The kind bytes of a frame already on an injected link, read without
+/// waiting: an injected stream can't be peeked, and a zero frame-start
+/// budget consumes nothing when no frame has started. `Ok(None)`: nothing
+/// there. `Err`: EOF or a failed link.
+async fn injected_frame_start(c: &mut ActivationClient) -> Result<Option<Vec<u8>>, String> {
+    match c.recv_raw_token(4, std::time::Duration::ZERO).await {
+        Ok(kind) => Ok(Some(kind)),
+        Err(TransportError::FrameStartTimeout(_)) => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// [`link_idle`] on an injected link: nothing there is idle; EOF or a
+/// failed link is not. A frame there is not idle either; it is read whole,
+/// so the link stays aligned, and dropped as the next wait would drop a
+/// stale reply (an acknowledged one noted on `latch`).
+async fn injected_link_idle(c: &mut ActivationClient, latch: Option<&MaskLatch>) -> bool {
+    let kind = match injected_frame_start(c).await {
+        Ok(None) => return true,
+        Ok(Some(kind)) => kind,
+        Err(_) => return false,
+    };
+    match read_idle_reply(c, Some(kind)).await {
+        Ok((status, tokens)) => {
+            tracing::debug!(status, ?tokens, "stale reply read on a link before a probe");
+            note_stale_ack(latch, status, &tokens);
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "a link before a probe carried something other than a reply")
+        }
+    }
+    false
+}
+
 /// Whether a link has nothing to read (no bytes, no EOF): a close read after
 /// a frame sent on it then answers that frame. Waits up to 1 ms for the
-/// runtime to see what is already on the socket.
-async fn link_idle(down: &Mutex<ActivationClient>) -> bool {
+/// runtime to see what is already on the socket. An injected link is looked
+/// at without waiting (see [`injected_link_idle`]).
+async fn link_idle(down: &Mutex<ActivationClient>, latch: Option<&MaskLatch>) -> bool {
     let mut c = down.lock().await;
+    if c.is_injected() {
+        return injected_link_idle(&mut c, latch).await;
+    }
     tokio::time::timeout(std::time::Duration::from_millis(1), c.wait_readable())
         .await
         .is_err()
@@ -3840,8 +3895,11 @@ async fn link_idle(down: &Mutex<ActivationClient>) -> bool {
 
 /// [`link_idle`] without the wait: only what the runtime has already seen
 /// on the socket (a middle's check, inside rank 0's probe wait).
-async fn link_idle_now(down: &Mutex<ActivationClient>) -> bool {
+async fn link_idle_now(down: &Mutex<ActivationClient>, latch: Option<&MaskLatch>) -> bool {
     let mut c = down.lock().await;
+    if c.is_injected() {
+        return injected_link_idle(&mut c, latch).await;
+    }
     let mut readable = std::pin::pin!(c.wait_readable());
     std::future::poll_fn(|cx| {
         std::task::Poll::Ready(std::future::Future::poll(readable.as_mut(), cx).is_pending())
@@ -3882,7 +3940,7 @@ pub async fn probe_mask_support(
     // A link with bytes or an EOF on it before the probe goes is dead or out
     // of step already: a close the wait then reads says nothing about how
     // the stages answer the probe.
-    let idle = link_idle(down).await;
+    let idle = link_idle(down, Some(latch)).await;
     send_forward_step(
         down,
         FrameKind::Forward,
@@ -3945,7 +4003,7 @@ pub async fn answer_mask_probe(
             .await
             .map_err(|e| format!("send_token_ack (probe): {e}"));
     };
-    let idle = link_idle_now(down).await;
+    let idle = link_idle_now(down, Some(mid_late)).await;
     if let Err(e) = send_forward_step(
         down,
         FrameKind::Forward,
@@ -5896,6 +5954,151 @@ mod mask_probe_tests {
             };
             assert_eq!((tag, status), (7, want), "dead first: {dead_first}");
         }
+    }
+
+    /// A link as an embedder attaches it (#76): an injected stream, which
+    /// can't be peeked for readiness.
+    fn injected_pair() -> (Arc<Mutex<ActivationServer>>, Arc<Mutex<ActivationClient>>) {
+        let (near, far) = tokio::io::duplex(1 << 16);
+        (
+            Arc::new(Mutex::new(ActivationServer::from_stream(Box::new(far)))),
+            Arc::new(Mutex::new(ActivationClient::from_stream(Box::new(near)))),
+        )
+    }
+
+    /// [`drain_idle_link`] on an injected link, as on TCP: an empty link is
+    /// alive at once, even with a late reply owed; a late reply already
+    /// written is read; bytes with nothing owed, or EOF, are a dead link.
+    #[tokio::test]
+    async fn an_injected_idle_link_is_drained_without_waiting() {
+        let (srv, cli) = injected_pair();
+        let owed = OwedLateReply::default();
+        assert!(drain_within_2s(&cli, &owed).await, "nothing to read");
+        owed.owe_until(std::time::Instant::now() + Duration::from_secs(60));
+        assert!(
+            drain_within_2s(&cli, &owed).await,
+            "a late reply owed but not yet here"
+        );
+
+        send_token_ack_upstream(&srv, -1, 4, MASK_ACK)
+            .await
+            .unwrap();
+        send_token_upstream(&srv, 9).await.unwrap();
+        assert!(drain_within_2s(&cli, &owed).await);
+        assert!(owed.take_acked(), "the late probe answer");
+        assert!(drain_within_2s(&cli, &owed).await, "both replies were read");
+
+        let unowed = OwedLateReply::default();
+        send_token_upstream(&srv, 9).await.unwrap();
+        assert!(
+            !drain_within_2s(&cli, &unowed).await,
+            "bytes with nothing owed"
+        );
+
+        let (srv, cli) = injected_pair();
+        let owed = OwedLateReply::default();
+        owed.owe_until(std::time::Instant::now() + Duration::from_secs(60));
+        srv.lock().await.disconnect().await;
+        assert!(!drain_within_2s(&cli, &owed).await, "EOF");
+    }
+
+    /// [`drain_idle_link`], failing the test if it waits 2 s.
+    async fn drain_within_2s(cli: &Mutex<ActivationClient>, owed: &OwedLateReply) -> bool {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            drain_idle_link(&mut *cli.lock().await, owed).await
+        })
+        .await
+        .expect("the drain doesn't wait")
+    }
+
+    /// [`link_idle`] and [`link_idle_now`] on an injected link: an open,
+    /// empty one is idle; one carrying a frame is not (the frame is read
+    /// whole, so the next one stays aligned); one the far side closed is not.
+    #[tokio::test]
+    async fn injected_link_idleness_is_seen_without_a_peek() {
+        let (srv, cli) = injected_pair();
+        assert!(link_idle(&cli, None).await);
+        assert!(link_idle_now(&cli, None).await);
+        send_token_ack_upstream(&srv, -1, 4, MASK_ACK)
+            .await
+            .unwrap();
+        send_token_ack_upstream(&srv, -1, 5, MASK_ACK)
+            .await
+            .unwrap();
+        assert!(!link_idle(&cli, None).await);
+        assert!(!link_idle_now(&cli, None).await);
+        assert!(
+            link_idle(&cli, None).await,
+            "both stale replies were read whole"
+        );
+
+        let (srv, cli) = injected_pair();
+        send_token_ack_upstream(&srv, -1, 4, MASK_ACK)
+            .await
+            .unwrap();
+        assert!(!link_idle_now(&cli, None).await);
+        send_token_upstream(&srv, 9).await.unwrap();
+        assert_eq!(
+            recv_kind_client_raw(&cli).await.unwrap(),
+            Some(FrameKind::Token),
+            "the next frame is intact"
+        );
+
+        let (srv, cli) = injected_pair();
+        srv.lock().await.disconnect().await;
+        assert!(!link_idle(&cli, None).await);
+        let (srv, cli) = injected_pair();
+        srv.lock().await.disconnect().await;
+        assert!(!link_idle_now(&cli, None).await);
+    }
+
+    /// A close at the probe on an injected link reads as an older stage, at
+    /// rank 0 and at a middle, as on TCP.
+    #[tokio::test]
+    async fn a_close_at_the_probe_on_an_injected_link_reads_as_an_older_stage() {
+        let latch = MaskLatch::default();
+        let (srv, cli) = injected_pair();
+        let tail = tokio::spawn(async move {
+            recv_kind_server(&srv).await.unwrap();
+            assert!(recv_forward_body_server(&srv).await.is_err());
+            srv.lock().await.disconnect().await;
+        });
+        let got = probe_mask_support(&cli, 4, MASK_PROBE_TIMEOUT, 3, &latch).await;
+        tail.await.unwrap();
+        assert!(
+            matches!(got, Err(ProbeFailure::ClosedAtProbe(_))),
+            "{got:?}"
+        );
+
+        let (up_srv, up_cli) = injected_pair();
+        let (down_srv, down_cli) = injected_pair();
+        let below = tokio::spawn(async move {
+            recv_kind_server(&down_srv).await.unwrap();
+            assert!(recv_forward_body_server(&down_srv).await.is_err());
+            down_srv.lock().await.disconnect().await;
+        });
+        let mut cols = MaskCols::new(1, 0);
+        cols.set(0, 7, &[]);
+        let r = answer_mask_probe(
+            &up_srv,
+            Some(&down_cli),
+            &cols,
+            0,
+            &SamplingConfig::default(),
+            &[0.0; 4],
+            false,
+            MASK_PROBE_TIMEOUT,
+            &MaskLatch::default(),
+        )
+        .await;
+        assert!(r.is_ok(), "{r:?}");
+        below.await.unwrap();
+        assert_eq!(
+            recv_kind_client_raw(&up_cli).await.unwrap(),
+            Some(FrameKind::TokenAck)
+        );
+        let (_, tag, status) = recv_token_ack_body_client(&up_cli).await.unwrap();
+        assert_eq!((tag, status), (7, MASK_UNCONFIRMED));
     }
 
     /// The latch a close at the probe set outlives a new connection while it
