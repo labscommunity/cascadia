@@ -2022,8 +2022,9 @@ fn pick_plan_rows(
 ///
 /// Latched after a masked step that came back without an acknowledgement (or
 /// not at all): structured-output tasks then fail at once with
-/// [`MASK_UPGRADE_ERROR`] instead of each stalling a full token deadline. The
-/// latch is the engine's, so it survives a re-dial; an acknowledged reply —
+/// [`MASK_UPGRADE_ERROR`] instead of each stalling a full token deadline. A
+/// re-attach that replaces the downstream forgets it with the rest of what
+/// the old peer taught ([`MaskLink::forget_peer_below`]); an acknowledged reply —
 /// even a late one discarded as stale, i.e. a slow but capable tail — clears
 /// it, and after [`MASK_REPROBE_AFTER`] (or [`MASK_PROBE_REPROBE_AFTER`] for
 /// a latch set by an unanswered mask-support probe) the next
@@ -2126,6 +2127,15 @@ impl MaskLink {
              {})",
             cascadia_grammar::STAGE_LOADING_NOTE
         ))
+    }
+
+    /// The downstream stream was replaced (a re-attach): forget everything
+    /// learned from the old peer below. Only the late ack owed upstream stays.
+    fn forget_peer_below(&mut self) {
+        *self = MaskLink {
+            owed_late_ack: self.owed_late_ack.take(),
+            ..MaskLink::default()
+        };
     }
 
     fn latch(&mut self, now: std::time::Instant, reprobe_after: Duration) {
@@ -2244,7 +2254,8 @@ async fn send_hidden_frames_cached(
     cache: &mut MaskSendCache,
     hid: WireTensor,
 ) -> Result<(), cascadia_transport::TransportError> {
-    // The links of this engine never re-dial, so one connection generation.
+    // The links of this engine never re-dial, so one connection generation;
+    // a re-attach clears the cache instead (`MaskLink::forget_peer_below`).
     const GENERATION: u64 = 0;
     let mut guard = downstream.lock().await;
     // A masked step's mask rides inside the lead; every other step's lead is
@@ -4040,8 +4051,8 @@ pub struct OvRuntimeEngine {
     /// doesn't. See [`MaskLink`].
     mask_link: MaskLink,
     /// Relay ranks: the last token mask decoded from the upstream, which a
-    /// repeat marker stands for. The upstream link never re-dials, so it
-    /// lives as long as the engine.
+    /// repeat marker stands for. Cleared when a re-attach replaces the
+    /// upstream (a new connection).
     mask_recv: MaskRecvCache,
     /// How long the head waits for the answer to a mask-support probe;
     /// middles wait their share of it ([`probe_wait_budget`]).
@@ -7249,11 +7260,20 @@ impl Engine for OvRuntimeEngine {
         };
         if let Some((handle, s)) = up {
             self.block_on(cascadia_transport::attach_server(&handle, s));
+            // A new connection: the fresh upstream's next repeat marker can't
+            // stand for a mask the old one sent, and a late ack owed to the
+            // old upstream means nothing to the fresh one.
+            self.mask_recv.clear();
+            self.mask_link.owed_late_ack = None;
         }
         if let Some((handle, s)) = down {
             self.block_on(cascadia_transport::attach_client(&handle, s));
             // Acks the old stream owed never arrive on the fresh one.
             clear_owed_acks(&self.control_acks_owed);
+            // Neither does a masked reply, and what the link learned about
+            // masks (evidence, latch, last mask sent) is the old peer's: the
+            // fresh one may be an older or an upgraded build.
+            self.mask_link.forget_peer_below();
             // The measured rate is the old link's. Kept, a slow or timed-out
             // reading would hold warm turns cold on a fast fresh link.
             #[cfg(feature = "kv_coord")]
@@ -12296,6 +12316,90 @@ mod tests {
             "nothing is measured on the fresh downstream yet"
         );
         assert_eq!(e.cold_prefill_cost, cost);
+    }
+
+    /// What the structured-output link state learned belongs to one stream:
+    /// a re-attach may bring a different peer (an older build, or an upgraded
+    /// one). Replacing the upstream forgets the last mask decoded from it and
+    /// the late ack owed to it; replacing the downstream forgets the mask
+    /// evidence, the latch, the owed masked reply and the last mask sent. A
+    /// kept downstream keeps all of it.
+    #[cfg(not(feature = "openvino"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reattach_forgets_the_mask_state_of_a_replaced_link() {
+        let (mut e, _up_far, _down_far) = middle_with_far_ends();
+        let dirty = |e: &mut OvRuntimeEngine| {
+            e.mask_recv.commit(&[1, 2]);
+            e.mask_link.owe_late_ack(5);
+            e.mask_link.on_acked();
+            e.mask_link.reply_owed = true;
+            e.mask_link.send.record(0, &[3, 4]);
+        };
+        dirty(&mut e);
+
+        let (up_near, _up_far) = tokio::io::duplex(64);
+        e.reattach_streams(cascadia_engine::StreamLinks::pipeline(
+            Some(Box::new(up_near)),
+            None,
+        ))
+        .expect("a static relay may keep its live downstream");
+        assert!(
+            e.mask_recv.last().is_none(),
+            "no mask decoded on the fresh upstream"
+        );
+        assert_eq!(
+            e.mask_link.owed_late_ack, None,
+            "nothing owed to the fresh upstream"
+        );
+        assert!(e.mask_link.acked, "the kept downstream keeps its evidence");
+        assert!(
+            e.mask_link.reply_owed,
+            "the kept downstream still owes its reply"
+        );
+        assert!(
+            !e.mask_link.send.is_empty(),
+            "the kept downstream's peer keeps its mask"
+        );
+
+        dirty(&mut e);
+        let (up_near, _up_far) = tokio::io::duplex(64);
+        let (down_near, _down_far) = tokio::io::duplex(64);
+        e.reattach_streams(cascadia_engine::StreamLinks::pipeline(
+            Some(Box::new(up_near)),
+            Some(Box::new(down_near)),
+        ))
+        .expect("a static relay replacing both links re-attaches");
+        assert!(
+            !e.mask_link.acked,
+            "the fresh downstream has proved nothing"
+        );
+        assert!(
+            !e.mask_link.reply_owed,
+            "the fresh downstream owes no reply"
+        );
+        assert!(
+            e.mask_link.send.is_empty(),
+            "the fresh peer has no mask to repeat"
+        );
+        assert!(!e.mask_link.acked_since_owed);
+
+        // A latch set against the old peer refuses nothing on the fresh one.
+        let now = std::time::Instant::now();
+        let _ = e
+            .mask_link
+            .on_unacked(now, &EngineError::Backend("old build".into()));
+        assert!(e.mask_link.refusal(now).is_some());
+        let (up_near, _up_far) = tokio::io::duplex(64);
+        let (down_near, _down_far) = tokio::io::duplex(64);
+        e.reattach_streams(cascadia_engine::StreamLinks::pipeline(
+            Some(Box::new(up_near)),
+            Some(Box::new(down_near)),
+        ))
+        .expect("a static relay replacing both links re-attaches");
+        assert!(
+            e.mask_link.refusal(now).is_none(),
+            "the old peer's latch is gone"
+        );
     }
 
     /// A stateful stage's reset is fatal on failure (it is the only thing that
