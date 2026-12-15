@@ -19888,10 +19888,38 @@ level={{ effort_map[eff] }}";
         );
     }
 
+    /// A router over the mock engine whose template reasons in
+    /// `<think>…</think>` and honours `enable_thinking`, but adds no text to
+    /// the prompt the mock echoes.
+    async fn make_app_think_switch() -> Router {
+        let runner = Runner::new(Box::new(MockBuilder::new()));
+        runner
+            .start(
+                PeerLayout::single_stage(),
+                ShardSpec::single_stage("mock-model", "CPU"),
+            )
+            .await
+            .unwrap();
+        let cfg = Config {
+            chat_template: ChatTemplateConfig {
+                template: Some(
+                    "{% for m in messages %}{{ m.content }}{% endfor %}\
+                     {% if enable_thinking is defined and not enable_thinking %}\
+                     {# the model skips its reasoning, which ends at </think> #}{% endif %}"
+                        .into(),
+                ),
+                bos_token: None,
+                eos_token: None,
+            },
+            ..Config::default()
+        };
+        make_router_with_config(Arc::new(runner), "mock-model", cfg)
+    }
+
     #[tokio::test]
     async fn thinking_off_reply_is_unchanged_and_has_no_details() {
         let (status, body) = post_chat(
-            make_app().await,
+            make_app_think_switch().await,
             serde_json::json!({"model":"mock-model","messages":[{"role":"user","content":"<think> plan </think> answer"}],
                    "enable_thinking": false}),
         )
@@ -19928,8 +19956,12 @@ level={{ effort_map[eff] }}";
     #[tokio::test]
     async fn tool_call_after_reasoning_is_parsed_and_draft_inside_reasoning_is_not() {
         let draft = r#"<tool_call>{"name":"draft","arguments":{}}</tool_call>"#;
-        let (app, release) =
-            gated_app(&["<think>plan ", draft, "</think>", WEATHER_CALL], false).await;
+        let (app, release) = gated_app_with(
+            &["<think>plan ", draft, "</think>", WEATHER_CALL],
+            false,
+            THINK_TEMPLATE,
+        )
+        .await;
         release.store(true, Ordering::SeqCst);
         let (status, body) = post_chat(
             app,
@@ -19961,7 +19993,12 @@ level={{ effort_map[eff] }}";
     #[tokio::test]
     async fn bare_close_tag_keeps_a_drafted_call_out_of_tool_calls() {
         let draft = r#"<tool_call>{"name":"draft","arguments":{}}</tool_call>"#;
-        let (app, release) = gated_app(&["plan ", draft, "</think>", WEATHER_CALL], false).await;
+        let (app, release) = gated_app_with(
+            &["plan ", draft, "</think>", WEATHER_CALL],
+            false,
+            THINK_TEMPLATE,
+        )
+        .await;
         release.store(true, Ordering::SeqCst);
         let (status, body) = post_chat(
             app,
@@ -20019,7 +20056,7 @@ level={{ effort_map[eff] }}";
             chat_template: ChatTemplateConfig {
                 template: Some(
                     "{% for m in messages %}{{ m.content }}{% endfor %}\
-                     {% if add_generation_prompt %}<think>\n{% endif %}"
+                     {% if add_generation_prompt %}<think>\n{% endif %}{# the reply's reasoning ends at </think> #}"
                         .into(),
                 ),
                 bos_token: None,
@@ -20048,7 +20085,7 @@ level={{ effort_map[eff] }}";
     /// message containing `BOOM` makes it fail at request time.
     const OPENS_THINK_TEMPLATE: &str = "{% for m in messages %}\
         {% if 'BOOM' in m.content %}{{ nope.missing.deeper }}{% endif %}\
-        {{ m.content }}{% endfor %}{% if add_generation_prompt %}<think>\n{% endif %}";
+        {{ m.content }}{% endfor %}{% if add_generation_prompt %}<think>\n{% endif %}{# the reply's reasoning ends at </think> #}";
 
     /// On ov-genai with thinking on, a template that opens `<think>` starts
     /// the reply inside reasoning: the split arms and the reasoning reaches
@@ -20103,7 +20140,7 @@ level={{ effort_map[eff] }}";
     const SWITCHED_THINK_TEMPLATE: &str = "{% for m in messages %}\
         {% if 'BOOM' in m.content %}{{ nope.missing.deeper }}{% endif %}\
         {{ m.content }}{% endfor %}\
-        {% if add_generation_prompt and enable_thinking %}<think>\n{% endif %}";
+        {% if add_generation_prompt and enable_thinking %}<think>\n{% endif %}{# the reply's reasoning ends at </think> #}";
 
     /// ov-genai applies its own template with `enable_thinking` undefined, so
     /// after a render-error fallback a template that opens `<think>` only on
@@ -20197,17 +20234,19 @@ level={{ effort_map[eff] }}";
     /// the repeated tag is not reasoning text, streamed or not.
     #[tokio::test]
     async fn repeated_start_tag_after_a_template_opened_think_is_skipped() {
-        let cfg = || Config {
+        let cfg = || {
+            Config {
             chat_template: ChatTemplateConfig {
                 template: Some(
                     "{% for m in messages %}{{ m.content }}{% endfor %}\
-                     {% if add_generation_prompt %}<think>\n{% endif %}"
+                     {% if add_generation_prompt %}<think>\n{% endif %}{# the reply's reasoning ends at </think> #}"
                         .into(),
                 ),
                 bos_token: None,
                 eos_token: None,
             },
             ..Config::default()
+        }
         };
         for parts in [
             &["<think>\n", "plan", "</think>", "answer"][..],
@@ -20381,14 +20420,15 @@ level={{ effort_map[eff] }}";
     /// Engine chunks that split `<think>` and `</think>` across chunks.
     const SPLIT_TAG_PARTS: [&str; 5] = ["<thi", "nk>pl", "an</th", "ink>\n\nans", "wer"];
 
-    /// A gated router (released) with `--reasoning-format none`.
+    /// A gated router (released) with `--reasoning-format none`, over a
+    /// template whose model reasons ([`THINK_TEMPLATE`]).
     async fn gated_app_reasoning_none(parts: &[&str]) -> Router {
         let (app, release) = gated_app_with_config(
             parts,
             false,
             Config {
                 chat_template: ChatTemplateConfig {
-                    template: Some("{% for m in messages %}{{ m.content }}{% endfor %}".into()),
+                    template: Some(THINK_TEMPLATE.into()),
                     bos_token: None,
                     eos_token: None,
                 },
@@ -20401,9 +20441,10 @@ level={{ effort_map[eff] }}";
         app
     }
 
-    /// A released gated router with the default reasoning format.
+    /// A released gated router with the default reasoning format, over a
+    /// template whose model reasons ([`THINK_TEMPLATE`]).
     async fn gated_app_released(parts: &[&str]) -> Router {
-        let (app, release) = gated_app(parts, false).await;
+        let (app, release) = gated_app_with(parts, false, THINK_TEMPLATE).await;
         release.store(true, Ordering::SeqCst);
         app
     }
@@ -20558,10 +20599,11 @@ level={{ effort_map[eff] }}";
         .await;
         let expected = expected_frames(
             r##"
-            {"choices":[{"delta":{"content":"<think>plan ","role":"assistant"},"finish_reason":null,"index":0}],"completion_tokens":null,"model":"mock-model","n_tokens":1,"object":"chat.completion.chunk"}
-            {"choices":[{"delta":{"content":"<tool_call>{\"name\":\"draft\",\"arguments\":{}}</tool_call></think>","role":"assistant"},"finish_reason":null,"index":0}],"completion_tokens":null,"model":"mock-model","n_tokens":2,"object":"chat.completion.chunk"}
-            {"choices":[{"delta":{"role":"assistant","tool_calls":[{"function":{"arguments":"{\"city\":\"Paris\"}","name":"get_weather"},"index":0,"type":"function"}]},"finish_reason":null,"index":0}],"completion_tokens":4,"model":"mock-model","n_tokens":1,"object":"chat.completion.chunk"}
-            {"choices":[{"delta":{},"finish_reason":"tool_calls","index":0}],"model":"mock-model","object":"chat.completion.chunk"}
+            {"choices":[{"delta":{"content":"<think>plan ","role":"assistant"},"finish_reason":null,"index":0,"logprobs":null}],"model":"mock-model","object":"chat.completion.chunk"}
+            {"choices":[{"delta":{"content":"<tool_call>{\"name\":\"draft\",\"arguments\":{}}</tool_call></think>"},"finish_reason":null,"index":0,"logprobs":null}],"model":"mock-model","object":"chat.completion.chunk"}
+            {"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"","name":"get_weather"},"index":0,"type":"function"}]},"finish_reason":null,"index":0,"logprobs":null}],"model":"mock-model","object":"chat.completion.chunk"}
+            {"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"{\"city\":\"Paris\"}"},"index":0}]},"finish_reason":null,"index":0,"logprobs":null}],"model":"mock-model","object":"chat.completion.chunk"}
+            {"choices":[{"delta":{},"finish_reason":"tool_calls","index":0,"logprobs":null}],"model":"mock-model","object":"chat.completion.chunk"}
             "##,
         );
         assert_eq!(pinned_events(&body), expected, "{body}");
@@ -20692,7 +20734,7 @@ level={{ effort_map[eff] }}";
                 true,
                 Config {
                     chat_template: ChatTemplateConfig {
-                        template: Some("{% for m in messages %}{{ m.content }}{% endfor %}".into()),
+                        template: Some(THINK_TEMPLATE.into()),
                         bos_token: None,
                         eos_token: None,
                     },
@@ -20901,7 +20943,7 @@ level={{ effort_map[eff] }}";
             last_on_final,
             Config {
                 chat_template: ChatTemplateConfig {
-                    template: Some("{% for m in messages %}{{ m.content }}{% endfor %}".into()),
+                    template: Some(THINK_TEMPLATE.into()),
                     bos_token: None,
                     eos_token: None,
                 },
@@ -21035,7 +21077,7 @@ level={{ effort_map[eff] }}";
             false,
             Config {
                 chat_template: ChatTemplateConfig {
-                    template: Some("{% for m in messages %}{{ m.content }}{% endfor %}".into()),
+                    template: Some(THINK_TEMPLATE.into()),
                     bos_token: None,
                     eos_token: None,
                 },
