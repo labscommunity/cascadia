@@ -5,6 +5,90 @@
 
 use crate::dsv4::math::{dot_bf16w, to_bf16};
 
+/// True when this CPU has AVX2 and FMA (checked once, then cached).
+///
+/// The plain element-wise loops of HC mix and inject and [`gemma_rmsnorm`]
+/// are compiled twice from one `#[inline(always)]` body: as-is (baseline x86-64)
+/// and inside an `#[target_feature(enable = "avx2,fma")]` wrapper, picked at
+/// runtime with this check. Rust never contracts `a * b + c` into an FMA
+/// without `mul_add` and never reorders a float reduction, so the AVX2 copy
+/// only widens loops whose elements are independent: every element keeps its
+/// bits, and serial sums stay serial.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(crate) fn avx2_fma() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma"))
+}
+
+/// Test gate for the AVX2-copy bit-equality tests: prints which path runs
+/// and returns whether the AVX2 copy can run on this machine.
+#[cfg(test)]
+pub(crate) fn simd_test_gate(name: &str) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    let on = avx2_fma();
+    #[cfg(not(target_arch = "x86_64"))]
+    let on = false;
+    if on {
+        println!("SIMD_TEST loop={name} path=avx2 vs base");
+    } else {
+        println!("SIMD_TEST loop={name} skipped: no AVX2+FMA on this machine (base only)");
+    }
+    on
+}
+
+/// `n` pseudo-random values in `[-2, 2)` for the AVX2-copy tests and benches
+/// (a 64-bit LCG; `seed` advances).
+#[cfg(test)]
+pub(crate) fn simd_test_vec(seed: &mut u64, n: usize) -> Vec<f32> {
+    (0..n)
+        .map(|_| {
+            *seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((*seed >> 40) as f32 / (1u64 << 24) as f32) * 4.0 - 2.0
+        })
+        .collect()
+}
+
+/// Times `base` (and `avx2`, when given) single-threaded: median of 5 passes
+/// of `calls` calls each, printed as
+/// `SIMD_BENCH loop=<name> path=<base|avx2> us_per_call=<x>`.
+#[cfg(test)]
+pub(crate) fn simd_bench(
+    name: &str,
+    calls: usize,
+    base: &mut dyn FnMut(),
+    avx2: Option<&mut dyn FnMut()>,
+) {
+    let time = |f: &mut dyn FnMut()| {
+        for _ in 0..calls / 10 + 1 {
+            f();
+        }
+        let mut t: Vec<f64> = (0..5)
+            .map(|_| {
+                let s = std::time::Instant::now();
+                for _ in 0..calls {
+                    f();
+                }
+                s.elapsed().as_secs_f64() * 1e6 / calls as f64
+            })
+            .collect();
+        t.sort_by(f64::total_cmp);
+        t[2]
+    };
+    let b = time(base);
+    println!("SIMD_BENCH loop={name} path=base us_per_call={b:.3}");
+    match avx2 {
+        Some(f) => {
+            let a = time(f);
+            println!("SIMD_BENCH loop={name} path=avx2 us_per_call={a:.3}");
+            println!("SIMD_BENCH loop={name} speedup={:.2}", b / a);
+        }
+        None => println!("SIMD_BENCH loop={name} path=avx2 skipped: no AVX2+FMA"),
+    }
+}
+
 #[inline]
 pub fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
@@ -13,6 +97,47 @@ pub fn sigmoid(x: f32) -> f32 {
 #[inline]
 pub fn silu(x: f32) -> f32 {
     x * sigmoid(x)
+}
+
+/// Exact f32 results of a scalar function for all 65,536 bf16 bit patterns,
+/// indexed by the pattern (`x.to_bits() >> 16`).
+///
+/// Built once by calling the function itself on every pattern, so a lookup
+/// returns the same bits as the call (NaN payloads included). Only valid for
+/// inputs that are already bf16-representable (low 16 bits zero): every call
+/// site passes a `to_bf16` result or a projection output rounded to bf16.
+pub(crate) struct Bf16Lut(Box<[f32; 1 << 16]>);
+
+impl Bf16Lut {
+    pub(crate) fn build(f: fn(f32) -> f32) -> Self {
+        let v: Vec<f32> = (0..1u32 << 16)
+            .map(|p| f(f32::from_bits(p << 16)))
+            .collect();
+        Self(v.into_boxed_slice().try_into().expect("65,536 entries"))
+    }
+
+    /// `f(x)` for a bf16-representable `x`.
+    #[inline(always)]
+    pub(crate) fn get(&self, x: f32) -> f32 {
+        debug_assert!(
+            x.to_bits() & 0xFFFF == 0,
+            "Bf16Lut: input {x} ({:#010x}) is not bf16-representable",
+            x.to_bits()
+        );
+        self.0[(x.to_bits() >> 16) as usize]
+    }
+}
+
+/// [`sigmoid`] as an exact table over bf16 inputs (built on first use).
+pub(crate) fn sigmoid_lut() -> &'static Bf16Lut {
+    static T: std::sync::OnceLock<Bf16Lut> = std::sync::OnceLock::new();
+    T.get_or_init(|| Bf16Lut::build(sigmoid))
+}
+
+/// [`silu`] as an exact table over bf16 inputs (built on first use).
+pub(crate) fn silu_lut() -> &'static Bf16Lut {
+    static T: std::sync::OnceLock<Bf16Lut> = std::sync::OnceLock::new();
+    T.get_or_init(|| Bf16Lut::build(silu))
 }
 
 #[inline]
@@ -32,6 +157,34 @@ pub fn softplus(x: f32) -> f32 {
 /// `8192`-wide stream) while applying `w` element-wise (either full-length
 /// `w.len() == x.len()` or per-group `w.len() == g`).
 pub fn gemma_rmsnorm(x: &[f32], w: &[f32], eps: f32, group_size: Option<usize>) -> Vec<f32> {
+    #[cfg(target_arch = "x86_64")]
+    if avx2_fma() {
+        // SAFETY: AVX2 and FMA checked just above.
+        return unsafe { gemma_rmsnorm_avx2(x, w, eps, group_size) };
+    }
+    gemma_rmsnorm_body(x, w, eps, group_size)
+}
+
+/// [`gemma_rmsnorm`] compiled for AVX2+FMA: the same source, so the same bits
+/// (see [`avx2_fma`]).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+pub(crate) unsafe fn gemma_rmsnorm_avx2(
+    x: &[f32],
+    w: &[f32],
+    eps: f32,
+    group_size: Option<usize>,
+) -> Vec<f32> {
+    gemma_rmsnorm_body(x, w, eps, group_size)
+}
+
+#[inline(always)]
+pub(crate) fn gemma_rmsnorm_body(
+    x: &[f32],
+    w: &[f32],
+    eps: f32,
+    group_size: Option<usize>,
+) -> Vec<f32> {
     let n = x.len();
     let g = group_size.unwrap_or(n);
     assert!(
@@ -57,6 +210,8 @@ pub fn gemma_rmsnorm(x: &[f32], w: &[f32], eps: f32, group_size: Option<usize>) 
 }
 
 /// Sigmoid-gated RMSNorm writing directly into `out` (zero heap allocation).
+/// `gate` must be bf16-representable (GDN's `in_proj_z` output, rounded to
+/// bf16): its sigmoid comes from [`sigmoid_lut`].
 pub fn rmsnorm_gated_sigmoid_into(x: &[f32], w: &[f32], gate: &[f32], eps: f32, out: &mut [f32]) {
     let dim = w.len();
     debug_assert_eq!(x.len(), dim);
@@ -64,17 +219,18 @@ pub fn rmsnorm_gated_sigmoid_into(x: &[f32], w: &[f32], gate: &[f32], eps: f32, 
     debug_assert_eq!(out.len(), dim);
     let ms: f32 = x.iter().map(|&v| v * v).sum::<f32>() / dim as f32;
     let r = 1.0 / (ms + eps).sqrt();
+    let sig = sigmoid_lut();
     for i in 0..dim {
         let xn = to_bf16(x[i] * r);
         let scaled = to_bf16(w[i] * xn);
-        out[i] = to_bf16(scaled * sigmoid(gate[i]));
+        out[i] = to_bf16(scaled * sig.get(gate[i]));
     }
 }
 
 /// Sigmoid-gated RMSNorm used at the output of Gated DeltaNet (`linear_attn.norm`).
 /// Matches HF `Qwen4MoeRMSNormGated`: uses `w` directly (NOT `1.0 + w`),
 /// rounds the normalized value to bf16 before multiplying by `w`, then gates
-/// by `sigmoid(gate)` and rounds to bf16.
+/// by `sigmoid(gate)` and rounds to bf16. `gate` must be bf16-representable.
 pub fn rmsnorm_gated_sigmoid(x: &[f32], w: &[f32], gate: &[f32], eps: f32) -> Vec<f32> {
     let mut out = vec![0.0f32; w.len()];
     rmsnorm_gated_sigmoid_into(x, w, gate, eps, &mut out);
@@ -230,6 +386,123 @@ pub fn linear_bf16_w_f32_out(x: &[f32], w: &[u16], out_dim: usize, in_dim: usize
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_arch = "x86_64")]
+    fn bits(v: &[f32]) -> Vec<u32> {
+        v.iter().map(|x| x.to_bits()).collect()
+    }
+
+    /// The AVX2+FMA copy of `gemma_rmsnorm` returns the baseline's bits: the
+    /// HC stream shape (`4 x 2048`, per-group weight), a QSA head (`256`),
+    /// and odd lengths.
+    #[test]
+    fn gemma_rmsnorm_avx2_copy_matches_base_bits() {
+        if simd_test_gate("gemma_rmsnorm") {
+            #[cfg(target_arch = "x86_64")]
+            {
+                let mut seed = 0x5eed_0001u64;
+                for (n, g, w_len) in [
+                    (8192usize, Some(2048usize), 2048usize),
+                    (8192, Some(2048), 8192),
+                    (256, None, 256),
+                    (111, Some(37), 37),
+                    (7, None, 7),
+                ] {
+                    let x = simd_test_vec(&mut seed, n);
+                    let w = simd_test_vec(&mut seed, w_len);
+                    let base = gemma_rmsnorm_body(&x, &w, 1e-6, g);
+                    // SAFETY: AVX2 and FMA checked by the gate.
+                    let avx2 = unsafe { gemma_rmsnorm_avx2(&x, &w, 1e-6, g) };
+                    assert_eq!(bits(&base), bits(&avx2), "n={n} group={g:?} w={w_len}");
+                }
+            }
+        }
+    }
+
+    /// Per-call cost of `gemma_rmsnorm` at the HC stream shape, baseline vs
+    /// AVX2 copy. Run with
+    /// `cargo test --release -p cascadia-engine-sparse-moe --lib bench_simd -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_simd_gemma_rmsnorm() {
+        let mut seed = 0x5eed_0002u64;
+        let x = simd_test_vec(&mut seed, 8192);
+        let w = simd_test_vec(&mut seed, 2048);
+        let mut base = || {
+            std::hint::black_box(gemma_rmsnorm_body(
+                std::hint::black_box(&x),
+                &w,
+                1e-6,
+                Some(2048),
+            ));
+        };
+        #[cfg(target_arch = "x86_64")]
+        let mut avx2 = || {
+            // SAFETY: only passed to the bench when AVX2 and FMA are present.
+            std::hint::black_box(unsafe {
+                gemma_rmsnorm_avx2(std::hint::black_box(&x), &w, 1e-6, Some(2048))
+            });
+        };
+        #[cfg(target_arch = "x86_64")]
+        let avx2: Option<&mut dyn FnMut()> = if avx2_fma() { Some(&mut avx2) } else { None };
+        #[cfg(not(target_arch = "x86_64"))]
+        let avx2: Option<&mut dyn FnMut()> = None;
+        simd_bench("gemma_rmsnorm_8192", 2_000, &mut base, avx2);
+    }
+
+    /// Every bf16 pattern (NaNs and infinities included) looks up the exact
+    /// bits the function returns.
+    #[test]
+    fn bf16_luts_match_their_functions_on_every_pattern() {
+        for (name, lut, f) in [
+            ("sigmoid", sigmoid_lut(), sigmoid as fn(f32) -> f32),
+            ("silu", silu_lut(), silu),
+        ] {
+            for p in 0..1u32 << 16 {
+                let x = f32::from_bits(p << 16);
+                assert_eq!(
+                    lut.get(x).to_bits(),
+                    f(x).to_bits(),
+                    "{name}: pattern {p:#06x} (x={x})"
+                );
+            }
+        }
+    }
+
+    /// `rmsnorm_gated_sigmoid_into` with the table equals the libm `sigmoid`
+    /// expression it replaced, on random bf16 gates.
+    #[test]
+    fn gated_rmsnorm_lut_matches_libm_sigmoid_bitwise() {
+        let mut s = 0x9a7e_d5ee_d000_0001u64;
+        let mut f = || {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+        };
+        for dim in [1usize, 7, 128] {
+            for mag in [0.5f32, 8.0, 100.0] {
+                let x: Vec<f32> = (0..dim).map(|_| to_bf16(f() * 3.0)).collect();
+                let w: Vec<f32> = (0..dim).map(|_| to_bf16(f())).collect();
+                let gate: Vec<f32> = (0..dim).map(|_| to_bf16(f() * mag)).collect();
+                // The pre-table body, verbatim.
+                let ms: f32 = x.iter().map(|&v| v * v).sum::<f32>() / dim as f32;
+                let r = 1.0 / (ms + 1e-6).sqrt();
+                let want: Vec<u32> = (0..dim)
+                    .map(|i| {
+                        let xn = to_bf16(x[i] * r);
+                        let scaled = to_bf16(w[i] * xn);
+                        to_bf16(scaled * sigmoid(gate[i])).to_bits()
+                    })
+                    .collect();
+                let got: Vec<u32> = rmsnorm_gated_sigmoid(&x, &w, &gate, 1e-6)
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect();
+                assert_eq!(got, want, "dim={dim} mag={mag}");
+            }
+        }
+    }
 
     #[test]
     fn fwht_128_is_self_inverse() {

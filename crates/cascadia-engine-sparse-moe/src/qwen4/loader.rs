@@ -26,7 +26,7 @@ use super::hc::HcBlock;
 use super::math::RopeCache;
 use super::moe::{PrefetchGate, Qwen4Expert, Qwen4Moe};
 use super::ple::{NgramTable, PleLayer, PleState};
-use super::qlinear::{QLinear, ShellQuant};
+use super::qlinear::{DecodePrepack, QLinear, ShellQuant};
 use super::qsa::{QsaLayer, QsaWeights};
 
 #[derive(Debug, Clone, Deserialize)]
@@ -539,6 +539,13 @@ pub fn load_stage_model_with_quant(
         None
     };
 
+    // Shell projections at `shell_quant`, each INT4 one also prepacked for
+    // decode (`CASCADIA_QWEN4_PREPACK`). `lm_head` and the BF16-kept router
+    // and GDN a/b projections are not shells here.
+    let mut prepack = DecodePrepack::resolve();
+    let mut shell = |w: Vec<u16>, out_dim: usize, in_dim: usize| {
+        prepack.apply(QLinear::from_bf16_vec(w, out_dim, in_dim, shell_quant))
+    };
     let mut layers = Vec::with_capacity(hi - lo);
     for li in lo..hi {
         let st = StFile::open(
@@ -569,18 +576,13 @@ pub fn load_stage_model_with_quant(
             let (_, idx_q_norm) = st.f32("self_attn.indexer.q_layernorm.weight")?;
             let (_, idx_k_norm) = st.f32("self_attn.indexer.k_layernorm.weight")?;
             AttnKind::Qsa(QsaLayer::new(QsaWeights {
-                q_proj: QLinear::from_bf16_vec(q_proj, q_out, m.hidden_size, shell_quant),
-                k_proj: QLinear::from_bf16_vec(k_proj, kv_out, m.hidden_size, shell_quant),
-                v_proj: QLinear::from_bf16_vec(v_proj, kv_out, m.hidden_size, shell_quant),
-                o_proj: QLinear::from_bf16_vec(o_proj, m.hidden_size, o_in, shell_quant),
+                q_proj: shell(q_proj, q_out, m.hidden_size),
+                k_proj: shell(k_proj, kv_out, m.hidden_size),
+                v_proj: shell(v_proj, kv_out, m.hidden_size),
+                o_proj: shell(o_proj, m.hidden_size, o_in),
                 q_norm,
                 k_norm,
-                idx_qk_proj: QLinear::from_bf16_vec(
-                    idx_qk_proj,
-                    idx_out,
-                    m.hidden_size,
-                    shell_quant,
-                ),
+                idx_qk_proj: shell(idx_qk_proj, idx_out, m.hidden_size),
                 idx_q_norm,
                 idx_k_norm,
                 hidden_size: m.hidden_size,
@@ -613,13 +615,8 @@ pub fn load_stage_model_with_quant(
             let (_, norm) = st.f32("linear_attn.norm.weight")?;
             let out_proj = bf16_2d(&st, "linear_attn.out_proj.weight", m.hidden_size, v_dim)?;
             AttnKind::Gdn(GdnLayer::new(GdnWeights {
-                in_proj_qkv: QLinear::from_bf16_vec(
-                    in_proj_qkv,
-                    qkv_dim,
-                    m.hidden_size,
-                    shell_quant,
-                ),
-                in_proj_z: QLinear::from_bf16_vec(in_proj_z, v_dim, m.hidden_size, shell_quant),
+                in_proj_qkv: shell(in_proj_qkv, qkv_dim, m.hidden_size),
+                in_proj_z: shell(in_proj_z, v_dim, m.hidden_size),
                 // Keep tiny decay/beta projections BF16 to preserve exact recurrence gates.
                 in_proj_a: QLinear::from_bf16_vec(
                     in_proj_a,
@@ -637,7 +634,7 @@ pub fn load_stage_model_with_quant(
                 a_log,
                 dt_bias,
                 norm,
-                out_proj: QLinear::from_bf16_vec(out_proj, m.hidden_size, v_dim, shell_quant),
+                out_proj: shell(out_proj, m.hidden_size, v_dim),
                 hidden_size: m.hidden_size,
                 hk: m.linear_num_key_heads,
                 dk: m.linear_key_head_dim,
@@ -673,24 +670,9 @@ pub fn load_stage_model_with_quant(
                     ShellQuant::Bf16,
                 ),
                 shared_expert_gate,
-                shared_wg: QLinear::from_bf16_vec(
-                    shared_wg,
-                    m.shared_expert_intermediate_size,
-                    m.hidden_size,
-                    shell_quant,
-                ),
-                shared_wu: QLinear::from_bf16_vec(
-                    shared_wu,
-                    m.shared_expert_intermediate_size,
-                    m.hidden_size,
-                    shell_quant,
-                ),
-                shared_wd: QLinear::from_bf16_vec(
-                    shared_wd,
-                    m.hidden_size,
-                    m.shared_expert_intermediate_size,
-                    shell_quant,
-                ),
+                shared_wg: shell(shared_wg, m.shared_expert_intermediate_size, m.hidden_size),
+                shared_wu: shell(shared_wu, m.shared_expert_intermediate_size, m.hidden_size),
+                shared_wd: shell(shared_wd, m.hidden_size, m.shared_expert_intermediate_size),
                 experts,
                 hidden_size: m.hidden_size,
                 moe_inter: m.moe_intermediate_size,
@@ -700,6 +682,8 @@ pub fn load_stage_model_with_quant(
             },
         });
     }
+
+    prepack.log(lo, hi);
 
     let head = if is_last {
         let head_path = model_dir.join("head.safetensors");

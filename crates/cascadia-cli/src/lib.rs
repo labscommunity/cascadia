@@ -753,6 +753,10 @@ pub struct WorkerArgs {
     /// (would require a transport frame to exchange snapshots across
     /// stages). One snapshot at K2.6 dimensions for a 512-token prompt
     /// is ~150 MiB, so practical caps are 1..8.
+    ///
+    /// Not read by `glm5`, `qwen4_moe`, `dsv4` or `inkling` models: GLM-5
+    /// and Qwen4 keep their own chat cache, set with
+    /// `CASCADIA_GLM5_PREFIX_CACHE` / `CASCADIA_QWEN4_PREFIX_CACHE`.
     #[arg(long, default_value_t = 0)]
     pub kv_prefix_cache_size: u32,
 

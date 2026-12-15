@@ -10,8 +10,6 @@
 //! - everything accumulates in f32 and rounds to bf16 at the same points the
 //!   bf16 reference does.
 
-use half::bf16;
-
 /// Per-section decode profiler, gated by the `DSV4_PROFILE` env var. When the
 /// var is unset `add`/`dump` are no-ops (only a cheap cached-bool check and an
 /// unused `Instant`), so it is safe to leave wired into the hot path in
@@ -93,9 +91,25 @@ pub mod prof {
 }
 
 /// Round an f32 to the nearest bf16 value, returned as f32 (RNE).
+///
+/// Bit-identical to `half::bf16::from_f32(v).to_f32()` for every f32 input,
+/// NaN payloads included (a NaN keeps its top 16 bits and gets the quiet bit
+/// 0x0040 set, as half does); `to_bf16_matches_half_for_every_f32` checks all
+/// 2^32 bit patterns. half decides "round up?" with a data-dependent branch on
+/// bit 15, which mispredicts about half the time on real activations; here
+/// round-to-nearest-even is plain integer arithmetic (add 0x7FFF plus the
+/// lowest kept bit, then truncate) and the NaN case is a select, so the
+/// compiler emits no branch and the batched GEMM store loop stays cheap.
 #[inline]
 pub fn to_bf16(v: f32) -> f32 {
-    bf16::from_f32(v).to_f32()
+    let x = v.to_bits();
+    let rounded = x.wrapping_add(0x7FFF + ((x >> 16) & 1)) & 0xFFFF_0000;
+    let nan = ((x >> 16) | 0x40) << 16;
+    f32::from_bits(if x & 0x7FFF_FFFF > 0x7F80_0000 {
+        nan
+    } else {
+        rounded
+    })
 }
 
 /// In-place bf16 rounding of a whole buffer.
@@ -414,6 +428,32 @@ unsafe fn dot_bf16w_avx2(w: &[u16], x: &[f32]) -> f32 {
     total
 }
 
+/// The `CASCADIA_BF16_GEMV_ROWS` tile height (1, 2 or 4; default 1), read once.
+#[cfg(target_arch = "x86_64")]
+fn bf16_gemv_rows() -> usize {
+    use std::sync::OnceLock;
+    static ROWS: OnceLock<usize> = OnceLock::new();
+    *ROWS.get_or_init(|| {
+        std::env::var("CASCADIA_BF16_GEMV_ROWS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|r| matches!(r, 1 | 2 | 4))
+            .unwrap_or(1)
+    })
+}
+
+/// True when [`linear_bf16_w`] takes its default untiled path: every output
+/// is `to_bf16(dot_bf16w(row_o, x))`. Callers that run that expression
+/// serially themselves (to batch many tiny GEMVs into one parallel region)
+/// must check this and fall back to [`linear_bf16_w`] when it is false.
+pub(crate) fn bf16_gemv_rows_default() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+        return bf16_gemv_rows() == 1;
+    }
+    true
+}
+
 /// [`linear_bf16`] with bf16-bit-stored weights (half the weight bandwidth).
 /// Used for the attention projections, whose f32 weights dominated decode.
 pub fn linear_bf16_w(x: &[f32], w: &[u16], out_dim: usize, in_dim: usize, y: &mut [f32]) {
@@ -429,16 +469,7 @@ pub fn linear_bf16_w(x: &[f32], w: &[u16], out_dim: usize, in_dim: usize, y: &mu
     // here if a `dot_bf16w_avx512` is ever added.
     #[cfg(target_arch = "x86_64")]
     if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
-        use std::sync::OnceLock;
-        static ROWS: OnceLock<usize> = OnceLock::new();
-        let rows = *ROWS.get_or_init(|| {
-            std::env::var("CASCADIA_BF16_GEMV_ROWS")
-                .ok()
-                .and_then(|s| s.parse::<usize>().ok())
-                .filter(|r| matches!(r, 1 | 2 | 4))
-                .unwrap_or(1)
-        });
-        match rows {
+        match bf16_gemv_rows() {
             2 => {
                 linear_bf16_w_tiled::<2>(x, w, in_dim, y);
                 return;
@@ -509,9 +540,17 @@ fn linear_bf16_w_tiled<const ROWS: usize>(x: &[f32], w: &[u16], in_dim: usize, y
         });
 }
 
+/// `y[r] = to_bf16(dot_bf16w_avx2(row r of w, x))` for `ROWS` rows of `w`
+/// (each `x.len()` long) at once, sharing each activation load across the
+/// rows. Each row keeps `dot_bf16w_avx2`'s two FMA chains, 8-wide tail,
+/// horizontal sum and scalar tail, so the bits are the same.
+///
+/// # Safety
+/// AVX2 and FMA must be available; `w.len() >= ROWS * x.len()` and
+/// `y.len() >= ROWS`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn bf16_rows_avx2<const ROWS: usize>(w: &[u16], x: &[f32], y: &mut [f32]) {
+pub(crate) unsafe fn bf16_rows_avx2<const ROWS: usize>(w: &[u16], x: &[f32], y: &mut [f32]) {
     use core::arch::x86_64::*;
     let n = x.len();
     let widen = |p: *const u16| -> __m256 {
@@ -557,6 +596,7 @@ unsafe fn bf16_rows_avx2<const ROWS: usize>(w: &[u16], x: &[f32], y: &mut [f32])
 #[cfg(all(test, target_arch = "x86_64"))]
 mod bf16_tiled_tests {
     use super::*;
+    use half::bf16;
 
     #[test]
     fn tiled_rows_preserve_production_dot_bits_including_tails() {
@@ -582,8 +622,10 @@ mod bf16_tiled_tests {
                     .collect();
                 let mut got2 = vec![f32::NAN; rows];
                 let mut got4 = vec![f32::NAN; rows];
+                let mut got8 = vec![f32::NAN; rows];
                 linear_bf16_w_tiled::<2>(x, w, n, &mut got2);
                 linear_bf16_w_tiled::<4>(x, w, n, &mut got4);
+                linear_bf16_w_tiled::<8>(x, w, n, &mut got8);
                 for r in 0..rows {
                     assert_eq!(
                         got2[r].to_bits(),
@@ -595,8 +637,99 @@ mod bf16_tiled_tests {
                         want[r].to_bits(),
                         "4-row n={n} rows={rows} r={r}"
                     );
+                    assert_eq!(
+                        got8[r].to_bits(),
+                        want[r].to_bits(),
+                        "8-row n={n} rows={rows} r={r}"
+                    );
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        ignore = "walks all 2^32 f32 bit patterns; run with --release"
+    )]
+    fn to_bf16_matches_half_for_every_f32() {
+        use rayon::prelude::*;
+        const CHUNK: u64 = 1 << 20;
+        let first_mismatch = (0..(1u64 << 32) / CHUNK)
+            .into_par_iter()
+            .filter_map(|c| {
+                (c * CHUNK..(c + 1) * CHUNK).map(|x| x as u32).find(|&x| {
+                    let v = f32::from_bits(x);
+                    to_bf16(v).to_bits() != half::bf16::from_f32(v).to_f32().to_bits()
+                })
+            })
+            .min();
+        if let Some(x) = first_mismatch {
+            panic!("to_bf16 differs from half for f32 bits {x:#010x} (first mismatch)");
+        }
+    }
+
+    /// Debug CI skips the exhaustive test above. This test runs in debug.
+    /// It checks fixed edge cases and a strided sample of all 2^32 patterns.
+    #[test]
+    fn to_bf16_matches_half_on_edge_cases_and_sample() {
+        let fixed: &[u32] = &[
+            // Ties: kept bit 0 rounds down, kept bit 1 rounds up.
+            0x3F80_8000,
+            0x3F81_8000,
+            0xBF80_8000,
+            0xBF81_8000,
+            // Just below and just above a tie.
+            0x3F80_7FFF,
+            0x3F80_8001,
+            0x3F81_7FFF,
+            0x3F81_8001,
+            // Largest finite f32, and values that round up to inf.
+            0x7F7F_7FFF,
+            0x7F7F_8000,
+            0x7F7F_FFFF,
+            0xFF7F_FFFF,
+            // Infinities and zeros.
+            0x7F80_0000,
+            0xFF80_0000,
+            0x0000_0000,
+            0x8000_0000,
+            // Smallest and largest subnormals.
+            0x0000_0001,
+            0x8000_0001,
+            0x007F_FFFF,
+            0x807F_FFFF,
+            0x0000_8000,
+            0x0001_8000,
+            // Quiet NaNs.
+            0x7FC0_0000,
+            0xFFC0_0000,
+            0x7FC0_0001,
+            0x7FFF_FFFF,
+            0xFFFF_FFFF,
+            0x7FD2_3456,
+            // Signalling NaNs: payload in high bits, in low bits only.
+            0x7F80_0001,
+            0xFF80_0001,
+            0x7F80_FFFF,
+            0x7FA0_0000,
+            0xFFBF_FFFF,
+            0x7F81_0000,
+        ];
+        // An odd prime stride walks about 65,550 patterns.
+        let sample = (0..1u64 << 32).step_by(65_521).map(|x| x as u32);
+        for x in fixed.iter().copied().chain(sample) {
+            let v = f32::from_bits(x);
+            assert_eq!(
+                to_bf16(v).to_bits(),
+                half::bf16::from_f32(v).to_f32().to_bits(),
+                "to_bf16 differs from half for f32 bits {x:#010x}"
+            );
         }
     }
 }

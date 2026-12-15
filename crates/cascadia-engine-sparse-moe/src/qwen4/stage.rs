@@ -21,7 +21,7 @@
 use std::path::Path;
 
 use half::bf16;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::dsv4::loader::{ExpertsMode, LoadError};
 use crate::staged::StagedRunner;
@@ -185,6 +185,51 @@ pub(crate) fn known_max_seq(
     (!ram_sized).then_some(max_seq)
 }
 
+/// Prefix-cache depth on one machine (`total == 1`) when neither the engine's
+/// `prefix_cache_depth` nor `CASCADIA_QWEN4_PREFIX_CACHE` is set: two chats'
+/// follow-ups stay fast (each request saves up to 2 states). A pipeline split
+/// across machines (`total > 1`) defaults to 0 (off): every rank would have to
+/// run a build with this default, and schedulers that budget a pipeline's
+/// memory may assume the cache is off when unset.
+pub const QWEN4_DEFAULT_PREFIX_CACHE_DEPTH: usize = 4;
+
+/// Longest prefix-cache key (in tokens) rank 0 saves. A saved state costs about
+/// 63 MB plus 21,120 B per token (~1.35 GiB at 64k tokens), and the cache caps
+/// by count only, so longer chats are not saved.
+pub const QWEN4_MAX_PREFIX_TOKENS: usize = 65_536;
+
+/// The prefix-cache depth: `configured` (the engine's `prefix_cache_depth`),
+/// then `env` (`CASCADIA_QWEN4_PREFIX_CACHE`), then the default:
+/// [`QWEN4_DEFAULT_PREFIX_CACHE_DEPTH`] when `total` (the pipeline's rank
+/// count) is 1, else 0. `0` turns the cache off. An empty
+/// `env` counts as unset; one that is not a whole number (`off`, `false`)
+/// turns the cache off, with a warning: failing open would share saved states
+/// on a node whose operator meant to keep callers apart. Rank 0's index and
+/// every rank's slice cache must resolve the same value.
+pub fn resolve_prefix_cache_depth(
+    configured: Option<u32>,
+    env: Option<String>,
+    total: u32,
+) -> usize {
+    if let Some(d) = configured {
+        return d as usize;
+    }
+    let Some(raw) = env.filter(|s| !s.trim().is_empty()) else {
+        return if total <= 1 {
+            QWEN4_DEFAULT_PREFIX_CACHE_DEPTH
+        } else {
+            0
+        };
+    };
+    raw.trim().parse::<usize>().unwrap_or_else(|_| {
+        warn!(
+            value = %raw,
+            "CASCADIA_QWEN4_PREFIX_CACHE is not a whole number; the prefix cache is off"
+        );
+        0
+    })
+}
+
 /// Compute a generous, max-fitting context window up to the model's native
 /// `max_position_embeddings` (`1,048,576`) without artificially capping at 128K.
 ///
@@ -331,14 +376,11 @@ impl Qwen4Runner {
             _ => ExpertsMode::Eager,
         };
 
-        let cache_depth = prefix_cache_depth
-            .map(|d| d as usize)
-            .or_else(|| {
-                std::env::var("CASCADIA_QWEN4_PREFIX_CACHE")
-                    .ok()
-                    .and_then(|s| s.trim().parse::<usize>().ok())
-            })
-            .unwrap_or(0);
+        let cache_depth = resolve_prefix_cache_depth(
+            prefix_cache_depth,
+            std::env::var("CASCADIA_QWEN4_PREFIX_CACHE").ok(),
+            total,
+        );
 
         let model = load_stage_model_with_quant(
             model_dir,
@@ -563,44 +605,63 @@ impl Qwen4Runner {
         let mut t_wall = prof::start_if(prof_on);
         let mut t = prof::start_if(prof_on);
         let ple_layer_id = self.model.manifest.ple_layer_id;
-        for layer in &mut self.model.layers {
-            if layer.layer_idx == ple_layer_id {
-                if let Some(ple) = self.model.ple.as_mut() {
-                    let tok = token
-                        .expect("qwen4 rank owning PLE layer requires token id during forward");
-                    ple.forward_token_inplace(&mut h, tok)
-                        .expect("PLE ngram table read failed");
-                    prof::lap(prof::PLE, &mut t);
+        let model = &mut self.model;
+        let mut layer_loop = || {
+            // Decode phase on this thread (it may be a pool worker that was
+            // running a prefill loop and picked this one up while waiting).
+            let _phase = prof::phase_if(prof_on, false);
+            for layer in &mut model.layers {
+                if layer.layer_idx == ple_layer_id {
+                    if let Some(ple) = model.ple.as_mut() {
+                        let tok = token
+                            .expect("qwen4 rank owning PLE layer requires token id during forward");
+                        ple.forward_token_inplace(&mut h, tok)
+                            .expect("PLE ngram table read failed");
+                        prof::lap(prof::PLE, &mut t);
+                    }
                 }
-            }
-            let (mixed_a, inj_a) = layer.attn_hc.mix(&h);
-            prof::lap(prof::ATTN_MIX, &mut t);
-            let attn_out = match &mut layer.attn {
-                AttnKind::Gdn(g) => {
-                    let o = g.forward_token(&mixed_a);
-                    prof::lap(prof::GDN, &mut t);
-                    o
-                }
-                AttnKind::Qsa(q) => {
-                    let o = q.forward_token(&mixed_a, pos, &self.model.rope);
-                    prof::lap(prof::QSA, &mut t);
-                    o
-                }
-            };
-            layer
-                .attn_hc
-                .inject_residual(&mut h, &attn_out, inj_a.as_deref().unwrap());
-            prof::lap(prof::INJECT, &mut t);
+                let (mixed_a, inj_a) = layer.attn_hc.mix(&h);
+                // HC mix: its own parallel regions (`hc.rs`), none via `forward_vec`.
+                prof::note_par(super::hc::HcBlock::mix_regions());
+                prof::lap(prof::ATTN_MIX, &mut t);
+                let attn_out = match &mut layer.attn {
+                    AttnKind::Gdn(g) => {
+                        let o = g.forward_token(&mixed_a);
+                        prof::lap(prof::GDN, &mut t);
+                        o
+                    }
+                    AttnKind::Qsa(q) => {
+                        let o = q.forward_token(&mixed_a, pos, &model.rope);
+                        // The SDPA region; the indexer scoring region (long context
+                        // only) is not counted.
+                        prof::note_par(1);
+                        prof::lap(prof::QSA, &mut t);
+                        o
+                    }
+                };
+                layer
+                    .attn_hc
+                    .inject_residual(&mut h, &attn_out, inj_a.as_deref().unwrap());
+                prof::lap(prof::INJECT, &mut t);
 
-            let (mixed_m, inj_m) = layer.mlp_hc.mix(&h);
-            prof::lap(prof::MLP_MIX, &mut t);
-            let mlp_out = layer.moe.forward_token(&mixed_m);
-            prof::lap(prof::MOE, &mut t);
-            layer
-                .mlp_hc
-                .inject_residual(&mut h, &mlp_out, inj_m.as_deref().unwrap());
-            prof::lap(prof::INJECT, &mut t);
-        }
+                let (mixed_m, inj_m) = layer.mlp_hc.mix(&h);
+                prof::note_par(super::hc::HcBlock::mix_regions());
+                prof::lap(prof::MLP_MIX, &mut t);
+                let mlp_out = layer.moe.forward_token(&mixed_m);
+                prof::lap(prof::MOE, &mut t);
+                layer
+                    .mlp_hc
+                    .inject_residual(&mut h, &mlp_out, inj_m.as_deref().unwrap());
+                prof::lap(prof::INJECT, &mut t);
+            }
+        };
+        // Run the layer loop on a rayon pool worker: its serial code runs on a
+        // (pinned, see `crate::init_thread_pool`) fast core, and each of the
+        // ~700 parallel regions starts from inside the pool (no inject + caller
+        // park per region, and this thread takes part in each one). Scheduling
+        // only: every parallel region writes whole output rows, so the output
+        // is unchanged.
+        rayon::scope(|_| layer_loop());
         prof::lap(prof::WALL, &mut t_wall);
         self.pos += 1;
         h
@@ -639,63 +700,92 @@ impl Qwen4Runner {
         let h_dim = self.model.manifest.hidden_size;
         let hc = self.model.manifest.hc_count;
 
-        for layer in &mut self.model.layers {
-            // 1. Optional Layer-1 PLE (sequential across rows for causal conv1d + ngram history)
-            if layer.layer_idx == ple_layer_id {
-                if let Some(ple) = self.model.ple.as_mut() {
-                    let toks = tokens.expect(
-                        "qwen4 rank owning PLE layer requires prompt tokens for batched prefill",
-                    );
-                    assert_eq!(toks.len(), rows);
-                    for r in 0..rows {
-                        ple.forward_token_inplace(&mut hidden[r * hs..(r + 1) * hs], toks[r])
-                            .expect("PLE ngram table read failed");
+        let prof_on = prof::enabled();
+        // `HcBlock::mix_batch` runs `MIX_BATCH_REGIONS` parallel regions (its
+        // phases over all rows), or three GEMV regions per row when a tiled
+        // `CASCADIA_BF16_GEMV_ROWS` forces its per-row fallback.
+        let mix_batch_regions = if crate::dsv4::math::bf16_gemv_rows_default() {
+            super::hc::HcBlock::MIX_BATCH_REGIONS
+        } else {
+            3 * rows as u64
+        };
+        let model = &mut self.model;
+        let mut layer_loop = || {
+            // Route every lap and count on this thread to the prefill
+            // instance while the loop runs; the decode window is untouched.
+            let _phase = prof::phase_if(prof_on, true);
+            let mut t_wall = prof::start_if(prof_on);
+            let mut t = prof::start_if(prof_on);
+            for layer in &mut model.layers {
+                // 1. Optional Layer-1 PLE (sequential across rows for causal conv1d + ngram history)
+                if layer.layer_idx == ple_layer_id {
+                    if let Some(ple) = model.ple.as_mut() {
+                        let toks = tokens.expect(
+                            "qwen4 rank owning PLE layer requires prompt tokens for batched prefill",
+                        );
+                        assert_eq!(toks.len(), rows);
+                        for r in 0..rows {
+                            ple.forward_token_inplace(&mut hidden[r * hs..(r + 1) * hs], toks[r])
+                                .expect("PLE ngram table read failed");
+                        }
+                        prof::lap(prof::PLE, &mut t);
                     }
                 }
-            }
 
-            // 2. Attention HC + batched GDN/QSA (tiled multi-token GEMM for projections,
-            //    L2-resident head-parallel recurrence in GDN, bit-exact with per-token!)
-            let mut attn_inputs = vec![0.0f32; rows * h_dim];
-            let mut attn_injs = vec![0.0f32; rows * hc];
-            for r in 0..rows {
-                let row = &hidden[r * hs..(r + 1) * hs];
-                let (mixed_a, inj_a) = layer.attn_hc.mix(row);
-                attn_inputs[r * h_dim..(r + 1) * h_dim].copy_from_slice(&mixed_a);
-                attn_injs[r * hc..(r + 1) * hc].copy_from_slice(inj_a.as_deref().unwrap());
-            }
-            let attn_outs = match &mut layer.attn {
-                AttnKind::Gdn(g) => g.forward_batch(&attn_inputs, rows),
-                AttnKind::Qsa(q) => q.forward_batch(&attn_inputs, base, rows, &self.model.rope),
-            };
-            for r in 0..rows {
-                let row = &mut hidden[r * hs..(r + 1) * hs];
-                layer.attn_hc.inject_residual(
-                    row,
-                    &attn_outs[r * h_dim..(r + 1) * h_dim],
-                    &attn_injs[r * hc..(r + 1) * hc],
-                );
-            }
+                // 2. Attention HC + batched GDN/QSA (tiled multi-token GEMM for projections,
+                //    L2-resident head-parallel recurrence in GDN, bit-exact with per-token!)
+                let (attn_inputs, attn_injs) = layer.attn_hc.mix_batch(&hidden[..rows * hs], rows);
+                let attn_injs = attn_injs.expect("attention HC block has inject weights");
+                prof::note_par(mix_batch_regions);
+                prof::lap(prof::ATTN_MIX, &mut t);
+                let attn_outs = match &mut layer.attn {
+                    AttnKind::Gdn(g) => {
+                        let o = g.forward_batch(&attn_inputs, rows);
+                        prof::lap(prof::GDN, &mut t);
+                        o
+                    }
+                    AttnKind::Qsa(q) => {
+                        let o = q.forward_batch(&attn_inputs, base, rows, &model.rope);
+                        prof::lap(prof::QSA, &mut t);
+                        o
+                    }
+                };
+                for r in 0..rows {
+                    let row = &mut hidden[r * hs..(r + 1) * hs];
+                    layer.attn_hc.inject_residual(
+                        row,
+                        &attn_outs[r * h_dim..(r + 1) * h_dim],
+                        &attn_injs[r * hc..(r + 1) * hc],
+                    );
+                }
+                prof::lap(prof::INJECT, &mut t);
 
-            // 3. MLP HC + batched MoE (groups tokens by expert id -> 1 mmap read per active expert!)
-            let mut mlp_inputs = vec![0.0f32; rows * h_dim];
-            let mut mlp_injs = vec![0.0f32; rows * hc];
-            for r in 0..rows {
-                let row = &hidden[r * hs..(r + 1) * hs];
-                let (mixed_m, inj_m) = layer.mlp_hc.mix(row);
-                mlp_inputs[r * h_dim..(r + 1) * h_dim].copy_from_slice(&mixed_m);
-                mlp_injs[r * hc..(r + 1) * hc].copy_from_slice(inj_m.as_deref().unwrap());
+                // 3. MLP HC + batched MoE (groups tokens by expert id -> 1 mmap read per active expert!)
+                let (mlp_inputs, mlp_injs) = layer.mlp_hc.mix_batch(&hidden[..rows * hs], rows);
+                let mlp_injs = mlp_injs.expect("MLP HC block has inject weights");
+                prof::note_par(mix_batch_regions);
+                prof::lap(prof::MLP_MIX, &mut t);
+                let mlp_outs = layer.moe.forward_batch(&mlp_inputs, rows);
+                prof::lap(prof::MOE, &mut t);
+                for r in 0..rows {
+                    let row = &mut hidden[r * hs..(r + 1) * hs];
+                    layer.mlp_hc.inject_residual(
+                        row,
+                        &mlp_outs[r * h_dim..(r + 1) * h_dim],
+                        &mlp_injs[r * hc..(r + 1) * hc],
+                    );
+                }
+                prof::lap(prof::INJECT, &mut t);
             }
-            let mlp_outs = layer.moe.forward_batch(&mlp_inputs, rows);
-            for r in 0..rows {
-                let row = &mut hidden[r * hs..(r + 1) * hs];
-                layer.mlp_hc.inject_residual(
-                    row,
-                    &mlp_outs[r * h_dim..(r + 1) * h_dim],
-                    &mlp_injs[r * hc..(r + 1) * hc],
-                );
-            }
-        }
+            prof::lap(prof::WALL, &mut t_wall);
+        };
+        // Same as the decode path: run the layer loop on a rayon pool worker so
+        // its serial code runs on a (pinned, see `crate::init_thread_pool`) fast
+        // core and each parallel region starts from inside the pool. Scheduling
+        // only: every parallel region writes whole output rows, so the output is
+        // unchanged.
+        rayon::scope(|_| layer_loop());
+        prof::dump_prefill(rows);
         self.pos += rows;
         hidden
     }
@@ -810,15 +900,42 @@ impl StagedRunner for Qwen4Runner {
         self.prefix_cache.enabled()
     }
 
+    fn save_prompt_end_prefix(&self) -> bool {
+        // The thinking template writes this turn into the next request's
+        // history differently from what was generated, so only the prompt-end
+        // state is ever a prefix of a follow-up.
+        true
+    }
+
+    fn max_prefix_tokens(&self) -> Option<usize> {
+        Some(QWEN4_MAX_PREFIX_TOKENS)
+    }
+
     fn restore_prefix(&mut self, key: u64) -> Option<usize> {
-        let snap = self.prefix_cache.take(key)?;
-        let restored_pos = snap.pos;
-        if self.restore_state(&snap).is_ok() {
-            self.prefix_cache.insert(key, snap);
-            Some(restored_pos)
-        } else {
-            None
+        // Read the snapshot in place: a hit must NOT move it to MRU. Rank 0's
+        // token index and every rank's slice cache evict in lockstep only as a
+        // pure insertion-order LRU (the glm stage does the same). Taking and
+        // re-inserting here moved the key on the ranks but not in the index, so
+        // the two sides evicted different keys once a chat follow-up restored
+        // the earlier prompt and then saved new snapshots. The cache is moved
+        // out for the call because `restore_state` borrows `self` mutably.
+        let cache = std::mem::replace(&mut self.prefix_cache, SliceHybridCache::new(0));
+        let snap = cache.get(key);
+        let restored = snap.and_then(|s| self.restore_state(s).ok().map(|()| s.pos));
+        let unusable = snap.is_some() && restored.is_none();
+        self.prefix_cache = cache;
+        if unusable {
+            // A snapshot this stage rejects is dropped, as before.
+            self.prefix_cache.take(key);
         }
+        if restored.is_some() {
+            // A single-stage hit does not call `reset`, so start the new
+            // request for the read-ahead hints here. Hints only: no output change.
+            for layer in &self.model.layers {
+                layer.moe.prefetch_gate.forget();
+            }
+        }
+        restored
     }
 
     fn cache_prefix(&mut self, key: u64) {
@@ -832,6 +949,29 @@ impl StagedRunner for Qwen4Runner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Unset or empty: on with depth 4 on one machine, off in a pipeline split
+    /// across machines. The variable still sets it (`0` turns it off) and
+    /// anything that is not a whole number turns it off (fail closed); the
+    /// engine's `prefix_cache_depth` wins over it.
+    #[test]
+    fn prefix_cache_depth_defaults_to_4_and_env_or_config_override() {
+        let s = |v: &str| Some(v.to_string());
+        assert_eq!(resolve_prefix_cache_depth(None, None, 1), 4);
+        assert_eq!(resolve_prefix_cache_depth(None, None, 2), 0, "split: off");
+        assert_eq!(resolve_prefix_cache_depth(None, s(""), 2), 0, "split: off");
+        assert_eq!(resolve_prefix_cache_depth(None, s("3"), 2), 3);
+        assert_eq!(resolve_prefix_cache_depth(Some(5), None, 2), 5);
+        assert_eq!(resolve_prefix_cache_depth(None, s("0"), 1), 0);
+        assert_eq!(resolve_prefix_cache_depth(None, s(" 2 "), 1), 2);
+        assert_eq!(resolve_prefix_cache_depth(None, s("on"), 1), 0);
+        assert_eq!(resolve_prefix_cache_depth(None, s("off"), 1), 0);
+        assert_eq!(resolve_prefix_cache_depth(None, s("4x"), 1), 0);
+        assert_eq!(resolve_prefix_cache_depth(None, s(""), 1), 4);
+        assert_eq!(resolve_prefix_cache_depth(None, s("  "), 1), 4);
+        assert_eq!(resolve_prefix_cache_depth(Some(6), s("2"), 1), 6);
+        assert_eq!(resolve_prefix_cache_depth(Some(0), None, 1), 0);
+    }
 
     fn qwen4_35b_manifest() -> Qwen4Manifest {
         let mut layer_types = Vec::with_capacity(40);
@@ -954,5 +1094,134 @@ mod tests {
         let ctx_16g = recommended_max_seq(&m, 0, 20, Some(10 * 1024 * 1024 * 1024));
         assert!(ctx_16g >= 450_000, "expected >= 450K, got {ctx_16g}");
         assert!(ctx_16g <= 1_048_576);
+    }
+
+    /// A one-stage runner with one tiny GDN layer and a slice cache of `cap`
+    /// entries. It has no expert weights: the tests below only restore state
+    /// and read the prefetch gate, and do not run a forward pass.
+    fn tiny_runner(cap: usize) -> Qwen4Runner {
+        use super::super::gdn::{GdnLayer, GdnWeights};
+        use super::super::hc::HcBlock;
+        use super::super::loader::Qwen4Layer;
+        use super::super::math::RopeCache;
+        use super::super::moe::{PrefetchGate, Qwen4Moe};
+        use super::super::qlinear::QLinear;
+
+        let (hidden, n_exp) = (4, 8);
+        let lin =
+            |o: usize, i: usize| QLinear::from_bf16_vec(vec![0; o * i], o, i, ShellQuant::Bf16);
+        let hc = || HcBlock {
+            hc_norm: vec![1.0; hidden],
+            down: vec![0; hidden],
+            up: vec![0; hidden],
+            inject: None,
+            hc_count: 1,
+            hidden_size: hidden,
+            lowrank: 1,
+            eps: 1e-6,
+        };
+        let gdn = GdnWeights {
+            in_proj_qkv: lin(3 * 2, hidden),
+            in_proj_z: lin(2, hidden),
+            in_proj_a: lin(1, hidden),
+            in_proj_b: lin(1, hidden),
+            conv1d_w: vec![0.0; 3 * 2 * 2],
+            a_log: vec![0.0],
+            dt_bias: vec![0.0],
+            norm: vec![1.0; 2],
+            out_proj: lin(hidden, 2),
+            hidden_size: hidden,
+            hk: 1,
+            dk: 2,
+            hv: 1,
+            dv: 2,
+            conv_k: 2,
+            eps: 1e-6,
+        };
+        let moe = Qwen4Moe {
+            router: lin(n_exp, hidden),
+            shared_expert_gate: vec![0; hidden],
+            shared_wg: lin(1, hidden),
+            shared_wu: lin(1, hidden),
+            shared_wd: lin(hidden, 1),
+            experts: Vec::new(),
+            hidden_size: hidden,
+            moe_inter: 1,
+            shared_inter: 1,
+            top_k: 1,
+            prefetch_gate: PrefetchGate::new(n_exp),
+        };
+        let layer = Qwen4Layer {
+            layer_idx: 0,
+            attn_hc: hc(),
+            attn: AttnKind::Gdn(GdnLayer::new(gdn)),
+            mlp_hc: hc(),
+            moe,
+        };
+        Qwen4Runner {
+            model: Qwen4StageModel {
+                manifest: qwen4_35b_manifest(),
+                lo: 0,
+                hi: 1,
+                shell_quant: ShellQuant::Bf16,
+                embed: None,
+                ple: None,
+                layers: vec![layer],
+                head: None,
+                rope: RopeCache::new(16, 2, 10_000.0),
+            },
+            eos: Vec::new(),
+            hidden_wire: hidden,
+            max_seq: 16,
+            pos: 0,
+            prefix_cache: SliceHybridCache::new(cap),
+            rank: 0,
+            total: 1,
+        }
+    }
+
+    /// A single-stage prefix-cache hit restores the snapshot and does not call
+    /// `reset`. The restore must still start a new request for the prefetch
+    /// gate, so decode hints an expert that the earlier request hinted.
+    #[test]
+    fn restore_prefix_hit_forgets_prefetch_hints() {
+        let mut r = tiny_runner(2);
+        r.cache_prefix(0xA);
+        let hint = |r: &Qwen4Runner| r.model.layers[0].moe.prefetch_gate.should_hint(3);
+        // The earlier request hinted expert 3.
+        assert!(hint(&r));
+        assert!(!hint(&r));
+        assert_eq!(r.restore_prefix(0xA), Some(0));
+        assert!(hint(&r), "a restored request must hint expert 3 again");
+    }
+
+    /// A hit must not move the key to most-recently-used: every rank and the
+    /// rank-0 token index evict in insertion order, so they drop the same key.
+    #[test]
+    fn restore_prefix_does_not_refresh_the_lru_order() {
+        let mut r = tiny_runner(2);
+        r.cache_prefix(0xA);
+        r.cache_prefix(0xB);
+        assert_eq!(r.restore_prefix(0xA), Some(0));
+        r.cache_prefix(0xC);
+        assert!(r.prefix_cache.get(0xA).is_none(), "A is the oldest entry");
+        assert!(r.prefix_cache.get(0xB).is_some());
+        assert!(r.prefix_cache.get(0xC).is_some());
+    }
+
+    /// A snapshot that `restore_state` rejects is removed from the cache.
+    #[test]
+    fn restore_prefix_drops_a_rejected_snapshot() {
+        let mut r = tiny_runner(2);
+        let bad = StageStateSnapshot {
+            pos: 0,
+            ple: None,
+            layers: Vec::new(),
+        };
+        r.prefix_cache.insert(0xA, bad);
+        r.cache_prefix(0xB);
+        assert_eq!(r.restore_prefix(0xA), None);
+        assert!(r.prefix_cache.get(0xA).is_none(), "rejected entry removed");
+        assert_eq!(r.restore_prefix(0xB), Some(0), "other entries stay");
     }
 }

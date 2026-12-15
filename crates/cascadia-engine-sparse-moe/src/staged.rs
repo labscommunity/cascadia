@@ -215,12 +215,28 @@ pub trait StagedRunner: Send + 'static {
     }
 
     /// Distributed KV-prefix cache hooks (pipeline prefix reuse). Default:
-    /// unsupported — only the glm5 runner implements them, so dsv4 / OV runners
-    /// are unaffected. `restore_prefix` restores this rank's cached KV slice for
-    /// `key` and returns the restored length (== new pos), or `None` on a miss.
-    /// `cache_prefix` snapshots the current KV slice under `key`.
+    /// unsupported — the glm5 and qwen4 runners implement them, so dsv4 / OV
+    /// runners are unaffected. `restore_prefix` restores this rank's cached KV
+    /// slice for `key` and returns the restored length (== new pos), or `None`
+    /// on a miss. `cache_prefix` snapshots the current KV slice under `key`.
     fn prefix_cache_enabled(&self) -> bool {
         false
+    }
+    /// Whether rank 0 also saves a snapshot at the end of the prompt, besides
+    /// the one at the end of the answer. Only a runner whose chat template
+    /// rewrites the previous answer in the next request's history needs it
+    /// (qwen4's thinking template: the prompt+answer snapshot never matches a
+    /// follow-up). Where prompt+answer already matches (glm5) it would only
+    /// spend a cache slot per request and a snapshot before the first token.
+    fn save_prompt_end_prefix(&self) -> bool {
+        false
+    }
+    /// Longest prefix-cache key (in tokens) rank 0 saves; a longer one is
+    /// skipped on every rank (rank 0 decides, so the index and the slice
+    /// caches stay in lockstep). `None`: no limit. qwen4 caps it because
+    /// a saved state grows with its length and the cache caps by count only.
+    fn max_prefix_tokens(&self) -> Option<usize> {
+        None
     }
     fn restore_prefix(&mut self, _key: u64) -> Option<usize> {
         None
@@ -259,8 +275,33 @@ pub trait StagedRunner: Send + 'static {
         max_new: usize,
         cfg: &SamplingConfig,
     ) -> (Vec<u32>, bool, GenTiming) {
+        self.generate_reason_timed_from(prompt, 0, max_new, cfg, &mut |_| {})
+    }
+
+    /// [`Self::generate_reason_timed`] resuming from a restored prefix: with
+    /// `base > 0` the runner already holds the state of `prompt[..base]`
+    /// (a [`Self::restore_prefix`] hit), so it is not reset and only rows
+    /// `[base, rows)` are prefilled; `base == 0` resets and prefills the whole
+    /// prompt, exactly as before. `base` must be below the prefilled length
+    /// (`prompt.len().min(max_seq)`), so the last prompt row always runs and
+    /// yields the first sample's logits. `after_prefill` runs once with the
+    /// runner at the end of the prompt (positions `[0, rows)`), before the
+    /// first decode step — the point the prompt-end prefix snapshot is taken.
+    /// The returned [`GenTiming::decode_steps`] is the number of generated
+    /// tokens whose state the runner now holds (the last sampled token is
+    /// never forwarded).
+    fn generate_reason_timed_from(
+        &mut self,
+        prompt: &[u32],
+        base: usize,
+        max_new: usize,
+        cfg: &SamplingConfig,
+        after_prefill: &mut dyn FnMut(&mut Self),
+    ) -> (Vec<u32>, bool, GenTiming) {
         let started = std::time::Instant::now();
-        self.reset();
+        if base == 0 {
+            self.reset();
+        }
         if prompt.is_empty() {
             return (Vec::new(), false, GenTiming::default());
         }
@@ -268,28 +309,35 @@ pub trait StagedRunner: Send + 'static {
         let mut rng = init_rng(cfg.seed);
         let mut history: Vec<i64> = Vec::new();
         let rows = prompt.len().min(max_seq);
+        assert!(
+            base < rows,
+            "restored prefix ({base}) must be shorter than the prompt ({rows})"
+        );
         let last_logits: Vec<f32> = if self.supports_batched_prefill() {
             // Batch-union prefill: embed all rows, run the layers once as a batch,
             // and take the head only at the final position. Bit-identical to the
             // per-token loop; the batched MoE just loads overlapping experts once.
             let hs = self.hidden_size();
-            let mut batch = vec![0.0f32; rows * hs];
-            for (r, &t) in prompt[..rows].iter().enumerate() {
+            let n = rows - base;
+            let mut batch = vec![0.0f32; n * hs];
+            for (r, &t) in prompt[base..rows].iter().enumerate() {
                 batch[r * hs..(r + 1) * hs].copy_from_slice(&self.embed_token(t));
             }
-            let h = self.forward_layers_batch_with_tokens(batch, 0, rows, Some(&prompt[..rows]));
-            self.head_logits(&h[(rows - 1) * hs..rows * hs])
+            let h =
+                self.forward_layers_batch_with_tokens(batch, base, n, Some(&prompt[base..rows]));
+            self.head_logits(&h[(n - 1) * hs..n * hs])
         } else {
             // Per-token prefill (backends whose layers need the position's token
             // id, e.g. dsv4 hash gates).
             let mut ll = Vec::new();
-            for (pos, &t) in prompt.iter().take(rows).enumerate() {
+            for (pos, &t) in prompt.iter().enumerate().take(rows).skip(base) {
                 let h = self.embed_token(t);
                 let h = self.forward_layers(h, pos, Some(t));
                 ll = self.head_logits(&h);
             }
             ll
         };
+        after_prefill(self);
         let mut next = sample(&last_logits, &history, cfg, &mut rng);
         let prefill_s = started.elapsed().as_secs_f64();
         let decode_started = std::time::Instant::now();

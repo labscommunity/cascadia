@@ -17,7 +17,8 @@ use rayon::prelude::*;
 
 use crate::dsv4::math::{dot_bf16w, to_bf16};
 
-use super::math::{gemma_rmsnorm, sigmoid, RopeCache};
+use super::math::{gemma_rmsnorm, sigmoid_lut, RopeCache};
+use super::prof;
 use super::qlinear::QLinear;
 
 pub struct QsaWeights {
@@ -176,6 +177,206 @@ pub struct QsaLayer {
     pub state: QsaState,
 }
 
+/// Keep the `max_groups` best indexer groups and return them in ascending
+/// group order (cache-friendly KV scans). "Best" is descending score with ties
+/// broken by the lower group index (matches torch.sort stable=True). Group
+/// indices are distinct, so the comparator is a strict total order and a
+/// partial selection picks exactly the set a full stable sort would, without
+/// sorting every group.
+fn top_groups(mut scored: Vec<(usize, f32)>, max_groups: usize) -> Vec<(usize, f32)> {
+    if scored.len() > max_groups {
+        if max_groups == 0 {
+            scored.clear();
+        } else {
+            scored.select_nth_unstable_by(max_groups - 1, |a, b| {
+                b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+            });
+            scored.truncate(max_groups);
+        }
+    }
+    scored.sort_unstable_by_key(|&(g, _)| g);
+    scored
+}
+
+/// Query heads per attention task: the divisor `k` of the query heads sharing
+/// one KV head (`hq / hkv`) that minimises the busiest thread's work,
+/// `k * ceil((hq / k) / threads)` heads, taking the larger `k` on a tie since
+/// grouping lets a task load each K/V row once for all its heads. Shapes that
+/// are not evenly grouped keep one head per task.
+fn heads_per_task(hq: usize, hkv: usize, threads: usize) -> usize {
+    if hkv == 0 || hq == 0 || !hq.is_multiple_of(hkv) {
+        return 1;
+    }
+    let groups_per_kv = hq / hkv;
+    let threads = threads.max(1);
+    (1..=groups_per_kv)
+        .filter(|&k| groups_per_kv.is_multiple_of(k))
+        .min_by_key(|&k| (k * (hq / k).div_ceil(threads), std::cmp::Reverse(k)))
+        .unwrap_or(1)
+}
+
+/// Causal attention of `hq` query heads over the bf16 K/V cache rows at
+/// `positions` (all of `0..q_count` when `None`), with the output sigmoid gate,
+/// on the current rayon pool. Heads that share a KV head are grouped per task
+/// by [`heads_per_task`]; see [`attend_head_groups`].
+/// `out` is `[hq * d]`; cache rows are laid out `[pos, kv_head, d]`.
+#[allow(clippy::too_many_arguments)]
+fn attend_heads(
+    q: &[f32],
+    gate: &[f32],
+    k_cache: &[u16],
+    v_cache: &[u16],
+    positions: Option<&[usize]>,
+    q_count: usize,
+    hq: usize,
+    hkv: usize,
+    d: usize,
+    out: &mut [f32],
+) {
+    let n = heads_per_task(hq, hkv, rayon::current_num_threads());
+    attend_head_groups(
+        q, gate, k_cache, v_cache, positions, q_count, hq, hkv, d, n, out,
+    );
+}
+
+/// Most heads per task, and the largest head dim, kept in stack storage.
+const STACK_HEADS: usize = 8;
+const STACK_HEAD_DIM: usize = 256;
+
+/// [`attend_heads`] with `heads_per_task` consecutive query heads (all on one
+/// KV head) per parallel task: the task walks the positions once in order,
+/// loads each K/V row once and updates each of its heads in turn with the
+/// online softmax, so every head sees the same arithmetic in the same order
+/// whatever `heads_per_task` is. `heads_per_task` must divide `hq / hkv`.
+#[allow(clippy::too_many_arguments)]
+fn attend_head_groups(
+    q: &[f32],
+    gate: &[f32],
+    k_cache: &[u16],
+    v_cache: &[u16],
+    positions: Option<&[usize]>,
+    q_count: usize,
+    hq: usize,
+    hkv: usize,
+    d: usize,
+    heads_per_task: usize,
+    out: &mut [f32],
+) {
+    let scale = (d as f32).sqrt().recip();
+    let groups_per_kv = hq / hkv;
+    let n = heads_per_task;
+    assert_eq!(
+        groups_per_kv % n,
+        0,
+        "heads_per_task {n} must divide {groups_per_kv} query heads per KV head"
+    );
+    let kv_stride = hkv * d;
+
+    out.par_chunks_exact_mut(n * d)
+        .enumerate()
+        .for_each(|(task, out_t)| {
+            let h0 = task * n;
+            let kvh = h0 / groups_per_kv;
+            attend_task(
+                q, gate, k_cache, v_cache, positions, q_count, d, n, h0, kvh, kv_stride, scale,
+                out_t,
+            );
+        });
+}
+
+/// One task of [`attend_head_groups`]: query heads `h0..h0 + n` on KV head
+/// `kvh`, written to `out_t` (`[n * d]`).
+#[allow(clippy::too_many_arguments)]
+fn attend_task(
+    q: &[f32],
+    gate: &[f32],
+    k_cache: &[u16],
+    v_cache: &[u16],
+    positions: Option<&[usize]>,
+    q_count: usize,
+    d: usize,
+    n: usize,
+    h0: usize,
+    kvh: usize,
+    kv_stride: usize,
+    scale: f32,
+    out_t: &mut [f32],
+) {
+    let mut m_stack = [f32::NEG_INFINITY; STACK_HEADS];
+    let mut l_stack = [0.0f32; STACK_HEADS];
+    let mut acc_stack = [0.0f32; STACK_HEADS * STACK_HEAD_DIM];
+    let (mut m_heap, mut l_heap, mut acc_heap);
+    let (m, l, acc) = if n <= STACK_HEADS && d <= STACK_HEAD_DIM {
+        (
+            &mut m_stack[..n],
+            &mut l_stack[..n],
+            &mut acc_stack[..n * d],
+        )
+    } else {
+        m_heap = vec![f32::NEG_INFINITY; n];
+        l_heap = vec![0.0f32; n];
+        acc_heap = vec![0.0f32; n * d];
+        (
+            m_heap.as_mut_slice(),
+            l_heap.as_mut_slice(),
+            acc_heap.as_mut_slice(),
+        )
+    };
+
+    let mut step_token = |t: usize| {
+        let kv_base = t * kv_stride + kvh * d;
+        let kt = &k_cache[kv_base..kv_base + d];
+        let vt = &v_cache[kv_base..kv_base + d];
+        for j in 0..n {
+            let h = h0 + j;
+            let qh = &q[h * d..(h + 1) * d];
+            let acc = &mut acc[j * d..(j + 1) * d];
+            let score = dot_bf16w(kt, qh) * scale;
+            if score > m[j] {
+                let corr = (m[j] - score).exp();
+                l[j] = l[j] * corr + 1.0;
+                for i in 0..d {
+                    let vf = f32::from_bits((vt[i] as u32) << 16);
+                    acc[i] = acc[i] * corr + vf;
+                }
+                m[j] = score;
+            } else {
+                let p = (score - m[j]).exp();
+                l[j] += p;
+                for i in 0..d {
+                    let vf = f32::from_bits((vt[i] as u32) << 16);
+                    acc[i] += p * vf;
+                }
+            }
+        }
+    };
+
+    if let Some(positions) = positions {
+        for &t in positions {
+            step_token(t);
+        }
+    } else {
+        for t in 0..q_count {
+            step_token(t);
+        }
+    }
+
+    // `gate` is `q_proj`'s bf16-rounded output: sigmoid from its
+    // exact bf16 table.
+    let sigmoid = sigmoid_lut();
+    for j in 0..n {
+        let h = h0 + j;
+        let gh = &gate[h * d..(h + 1) * d];
+        let acc = &acc[j * d..(j + 1) * d];
+        let out_h = &mut out_t[j * d..(j + 1) * d];
+        let inv_l = if l[j] > 0.0 { 1.0 / l[j] } else { 0.0 };
+        for i in 0..d {
+            let a = to_bf16(acc[i] * inv_l);
+            out_h[i] = to_bf16(a * sigmoid.get(gh[i]));
+        }
+    }
+}
+
 impl QsaLayer {
     pub fn new(w: QsaWeights) -> Self {
         let state = QsaState::new(&w);
@@ -207,6 +408,9 @@ impl QsaLayer {
             "qsa position desync: cache has {}, got pos {pos}",
             self.state.len
         );
+        // Laps its own timer so decode and batched prefill split the step the
+        // same way; callers do not lap QSA_SDPA around it.
+        let mut timer = prof::start();
 
         let hq = w.hq;
         let hkv = w.hkv;
@@ -233,6 +437,7 @@ impl QsaLayer {
 
         self.state.append_kv(&k, v);
         self.state.push_idx_k(ik, pos, &w.idx_k_norm, w.eps, rope);
+        prof::lap(prof::QSA_SDPA, &mut timer);
 
         let q_count = pos + 1;
         let comp_g = q_count / w.idx_compress;
@@ -255,7 +460,7 @@ impl QsaLayer {
             }
 
             let inv_sqrt_id = (idx_d as f32).sqrt().recip();
-            let mut scored: Vec<(usize, f32)> = (0..comp_g)
+            let scored: Vec<(usize, f32)> = (0..comp_g)
                 .into_par_iter()
                 .map(|g| {
                     let kg = &self.state.idx_k_pool[g * idx_d..(g + 1) * idx_d];
@@ -270,11 +475,8 @@ impl QsaLayer {
                     (g, s * inv_sqrt_id)
                 })
                 .collect();
-            // Descending score, stable tie-break by lower group index (matches torch.sort stable=True).
-            scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            scored.truncate(max_groups);
-            // Sort chosen group indices ascending for cache-friendly KV scans.
-            scored.sort_unstable_by_key(|&(g, _)| g);
+            prof::lap(prof::QSA_SCORE, &mut timer);
+            let scored = top_groups(scored, max_groups);
 
             let tail_start = comp_g * w.idx_compress;
             let mut pos_list =
@@ -288,20 +490,283 @@ impl QsaLayer {
             for t in tail_start..q_count {
                 pos_list.push(t);
             }
+            prof::lap(prof::QSA_SELECT, &mut timer);
             Some(pos_list)
         } else {
             None
         };
 
+        attend_heads(
+            &q,
+            &gate,
+            &self.state.k_cache,
+            &self.state.v_cache,
+            selected_positions.as_deref(),
+            q_count,
+            hq,
+            hkv,
+            d,
+            attn_gated,
+        );
+        prof::lap(prof::QSA_SDPA, &mut timer);
+    }
+
+    pub fn forward_token(&mut self, x: &[f32], pos: usize, rope: &RopeCache) -> Vec<f32> {
+        let hq = self.w.hq;
+        let hkv = self.w.hkv;
+        let d = self.w.head_dim;
+        let q_stride = hq * d;
+        let kv_stride = hkv * d;
+        let mut t = prof::start();
+
+        let mut qg = vec![0.0f32; hq * 2 * d];
+        self.w.q_proj.forward_vec(x, &mut qg, true);
+
+        let mut k_raw = vec![0.0f32; kv_stride];
+        self.w.k_proj.forward_vec(x, &mut k_raw, true);
+
+        let mut v = vec![0.0f32; kv_stride];
+        self.w.v_proj.forward_vec(x, &mut v, true);
+
+        let q_count = pos + 1;
+        let comp_g = q_count / self.w.idx_compress;
+        let max_groups = self.w.idx_budget / self.w.idx_compress;
+        let idx_q_rows = self.w.idx_hq * self.w.idx_d;
+
+        let mut attn_gated = vec![0.0f32; q_stride];
+        if comp_g > max_groups {
+            let mut iqk = vec![0.0f32; (self.w.idx_hq + 1) * self.w.idx_d];
+            self.w.idx_qk_proj.forward_vec(x, &mut iqk, true);
+            prof::lap(prof::QSA_PROJ, &mut t);
+            self.sdpa_step(
+                &qg,
+                &k_raw,
+                &v,
+                Some(&iqk[..idx_q_rows]),
+                &iqk[idx_q_rows..],
+                pos,
+                rope,
+                &mut attn_gated,
+            );
+        } else {
+            let mut ik = vec![0.0f32; self.w.idx_d];
+            self.w
+                .idx_qk_proj
+                .forward_row_slice_vec(idx_q_rows, self.w.idx_d, x, &mut ik, true);
+            prof::lap(prof::QSA_PROJ, &mut t);
+            self.sdpa_step(&qg, &k_raw, &v, None, &ik, pos, rope, &mut attn_gated);
+        }
+        // `sdpa_step` timed itself; restart so QSA_OUT is only o_proj.
+        t = prof::start();
+
+        let mut out = vec![0.0f32; self.w.hidden_size];
+        self.w.o_proj.forward_vec(&attn_gated, &mut out, true);
+        prof::lap(prof::QSA_OUT, &mut t);
+        out
+    }
+
+    /// Batched QSA prefill: tiled multi-token GEMM for Q/K/V/indexer/O
+    /// projections, exact sequential KV append + SDPA per token. Bit-exact
+    /// with calling `forward_token` for each row sequentially.
+    pub fn forward_batch(
+        &mut self,
+        xs: &[f32],
+        base_pos: usize,
+        rows: usize,
+        rope: &RopeCache,
+    ) -> Vec<f32> {
+        if rows == 0 {
+            return Vec::new();
+        }
+        if rows == 1 {
+            return self.forward_token(xs, base_pos, rope);
+        }
+        let h_dim = self.w.hidden_size;
+        let hq = self.w.hq;
+        let hkv = self.w.hkv;
+        let d = self.w.head_dim;
+        let qg_dim = hq * 2 * d;
+        let q_stride = hq * d;
+        let kv_stride = hkv * d;
+        let mut t = prof::start();
+
+        let mut qg_all = vec![0.0f32; rows * qg_dim];
+        self.w.q_proj.forward_batch(xs, rows, &mut qg_all, true);
+
+        let mut k_raw_all = vec![0.0f32; rows * kv_stride];
+        self.w.k_proj.forward_batch(xs, rows, &mut k_raw_all, true);
+
+        let mut v_all = vec![0.0f32; rows * kv_stride];
+        self.w.v_proj.forward_batch(xs, rows, &mut v_all, true);
+
+        // Split batch at the exact dense -> sparse threshold so dense tokens
+        // only compute the 128 `ik` rows (exact match to `forward_token`).
+        let max_groups = self.w.idx_budget / self.w.idx_compress;
+        let sparse_start_pos = max_groups
+            .saturating_add(1)
+            .saturating_mul(self.w.idx_compress)
+            .saturating_sub(1);
+        let split_r = sparse_start_pos.saturating_sub(base_pos).min(rows);
+        let idx_q_rows = self.w.idx_hq * self.w.idx_d;
+        let idx_d = self.w.idx_d;
+        let iqk_dim = (self.w.idx_hq + 1) * idx_d;
+
+        let mut dense_ik = vec![0.0f32; split_r * idx_d];
+        if split_r > 0 {
+            self.w.idx_qk_proj.forward_row_slice_batch(
+                idx_q_rows,
+                idx_d,
+                &xs[..split_r * h_dim],
+                split_r,
+                &mut dense_ik,
+                true,
+            );
+        }
+        let sparse_rows = rows - split_r;
+        let mut sparse_iqk = vec![0.0f32; sparse_rows * iqk_dim];
+        if sparse_rows > 0 {
+            self.w.idx_qk_proj.forward_batch(
+                &xs[split_r * h_dim..],
+                sparse_rows,
+                &mut sparse_iqk,
+                true,
+            );
+        }
+        prof::lap(prof::QSA_PROJ, &mut t);
+
+        let mut attn_gated_all = vec![0.0f32; rows * q_stride];
+        for r in 0..rows {
+            let pos = base_pos + r;
+            let qg = &qg_all[r * qg_dim..(r + 1) * qg_dim];
+            let k_raw = &k_raw_all[r * kv_stride..(r + 1) * kv_stride];
+            let v = &v_all[r * kv_stride..(r + 1) * kv_stride];
+            let out_r = &mut attn_gated_all[r * q_stride..(r + 1) * q_stride];
+            if r < split_r {
+                let ik = &dense_ik[r * idx_d..(r + 1) * idx_d];
+                self.sdpa_step(qg, k_raw, v, None, ik, pos, rope, out_r);
+            } else {
+                let sr = r - split_r;
+                let iqk = &sparse_iqk[sr * iqk_dim..(sr + 1) * iqk_dim];
+                self.sdpa_step(
+                    qg,
+                    k_raw,
+                    v,
+                    Some(&iqk[..idx_q_rows]),
+                    &iqk[idx_q_rows..],
+                    pos,
+                    rope,
+                    out_r,
+                );
+            }
+        }
+        // `sdpa_step` timed each row itself; restart so QSA_OUT is only o_proj.
+        t = prof::start();
+
+        let mut out_all = vec![0.0f32; rows * h_dim];
+        self.w
+            .o_proj
+            .forward_batch(&attn_gated_all, rows, &mut out_all, true);
+        prof::lap(prof::QSA_OUT, &mut t);
+        out_all
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::qwen4::math::sigmoid;
+
+    #[test]
+    fn qsa_bytes_per_token_matches_spec() {
+        // 10 QSA layers * (2 * 2 * 256 * 2 + 128 * 2 / 4) = 10 * 2,112 = 21,120 B (20.625 KiB)
+        let per_layer = QsaState::bytes_per_token(2, 256, 128, 4);
+        assert_eq!(per_layer, 2048 + 64);
+        assert_eq!(per_layer * 10, 21_120);
+    }
+
+    /// The selection `top_groups` replaced: full stable sort, truncate, ascending sort.
+    fn top_groups_full_sort(mut scored: Vec<(usize, f32)>, max_groups: usize) -> Vec<(usize, f32)> {
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        scored.truncate(max_groups);
+        scored.sort_unstable_by_key(|&(g, _)| g);
+        scored
+    }
+
+    #[test]
+    fn top_groups_picks_exactly_what_the_full_sort_picked() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as u32
+        };
+        let special = [0.0f32, -0.0, f32::NAN, -f32::NAN, 1.0, -1.0, f32::INFINITY];
+        // Score generators: random, heavy exact ties, signed zeros, NaN mixes.
+        let mut cases: Vec<(&str, Vec<f32>)> = Vec::new();
+        for n in [1usize, 7, 64, 65, 66, 200, 4096] {
+            cases.push(("random", (0..n).map(|_| next() as f32 / 1e6).collect()));
+            cases.push(("ties", (0..n).map(|_| (next() % 3) as f32).collect()));
+            cases.push((
+                "zeros",
+                (0..n)
+                    .map(|_| if next() % 2 == 0 { 0.0 } else { -0.0 })
+                    .collect(),
+            ));
+            cases.push((
+                "special",
+                (0..n)
+                    .map(|_| special[next() as usize % special.len()])
+                    .collect(),
+            ));
+        }
+        for (kind, scores) in &cases {
+            let n = scores.len();
+            let scored: Vec<(usize, f32)> = scores.iter().copied().enumerate().collect();
+            // Also feed the groups in a shuffled order.
+            let mut shuffled = scored.clone();
+            for i in (1..n).rev() {
+                shuffled.swap(i, next() as usize % (i + 1));
+            }
+            let mut budgets = vec![0, 1, n.saturating_sub(1), n, n + 1, n / 2, 64];
+            budgets.dedup();
+            for max_groups in budgets {
+                for input in [&scored, &shuffled] {
+                    let bits = |v: Vec<(usize, f32)>| -> Vec<(usize, u32)> {
+                        v.into_iter().map(|(g, s)| (g, s.to_bits())).collect()
+                    };
+                    let want = bits(top_groups_full_sort(input.clone(), max_groups));
+                    let got = bits(top_groups(input.clone(), max_groups));
+                    assert_eq!(got, want, "{kind}: n={n} max_groups={max_groups}");
+                }
+            }
+        }
+    }
+
+    /// The per-head `attend_heads` as it was before heads were grouped per
+    /// task (one task per query head), kept verbatim as the bitwise reference.
+    /// Its libm `sigmoid` gate also pins the bf16 sigmoid table the grouped
+    /// path uses.
+    #[allow(clippy::too_many_arguments)]
+    fn attend_heads_per_head_reference(
+        q: &[f32],
+        gate: &[f32],
+        k_cache: &[u16],
+        v_cache: &[u16],
+        positions: Option<&[usize]>,
+        q_count: usize,
+        hq: usize,
+        hkv: usize,
+        d: usize,
+        out: &mut [f32],
+    ) {
         let scale = (d as f32).sqrt().recip();
         let groups_per_kv = hq / hkv;
-        let k_cache = &self.state.k_cache;
-        let v_cache = &self.state.v_cache;
-        let pos_ref = selected_positions.as_deref();
+        let kv_stride = hkv * d;
+        let pos_ref = positions;
 
         // Parallel SDPA across the 16 query heads + output sigmoid gate.
-        attn_gated
-            .par_chunks_exact_mut(d)
+        out.par_chunks_exact_mut(d)
             .enumerate()
             .for_each(|(h, out_h)| {
                 let kvh = h / groups_per_kv;
@@ -360,164 +825,282 @@ impl QsaLayer {
             });
     }
 
-    pub fn forward_token(&mut self, x: &[f32], pos: usize, rope: &RopeCache) -> Vec<f32> {
-        let hq = self.w.hq;
-        let hkv = self.w.hkv;
-        let d = self.w.head_dim;
-        let q_stride = hq * d;
-        let kv_stride = hkv * d;
+    /// Deterministic generator for the attention tests.
+    struct AttnRng(u64);
 
-        let mut qg = vec![0.0f32; hq * 2 * d];
-        self.w.q_proj.forward_vec(x, &mut qg, true);
-
-        let mut k_raw = vec![0.0f32; kv_stride];
-        self.w.k_proj.forward_vec(x, &mut k_raw, true);
-
-        let mut v = vec![0.0f32; kv_stride];
-        self.w.v_proj.forward_vec(x, &mut v, true);
-
-        let q_count = pos + 1;
-        let comp_g = q_count / self.w.idx_compress;
-        let max_groups = self.w.idx_budget / self.w.idx_compress;
-        let idx_q_rows = self.w.idx_hq * self.w.idx_d;
-
-        let mut attn_gated = vec![0.0f32; q_stride];
-        if comp_g > max_groups {
-            let mut iqk = vec![0.0f32; (self.w.idx_hq + 1) * self.w.idx_d];
-            self.w.idx_qk_proj.forward_vec(x, &mut iqk, true);
-            self.sdpa_step(
-                &qg,
-                &k_raw,
-                &v,
-                Some(&iqk[..idx_q_rows]),
-                &iqk[idx_q_rows..],
-                pos,
-                rope,
-                &mut attn_gated,
-            );
-        } else {
-            let mut ik = vec![0.0f32; self.w.idx_d];
-            self.w
-                .idx_qk_proj
-                .forward_row_slice_vec(idx_q_rows, self.w.idx_d, x, &mut ik, true);
-            self.sdpa_step(&qg, &k_raw, &v, None, &ik, pos, rope, &mut attn_gated);
+    impl AttnRng {
+        fn next_u32(&mut self) -> u32 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (self.0 >> 32) as u32
         }
 
-        let mut out = vec![0.0f32; self.w.hidden_size];
-        self.w.o_proj.forward_vec(&attn_gated, &mut out, true);
-        out
+        /// Uniform in `[-1, 1)`.
+        fn unit(&mut self) -> f32 {
+            (self.next_u32() >> 8) as f32 / 8_388_608.0 - 1.0
+        }
+
+        fn f32s(&mut self, n: usize, mag: f32) -> Vec<f32> {
+            (0..n).map(|_| self.unit() * mag).collect()
+        }
+
+        fn bf16s(&mut self, n: usize, mag: f32) -> Vec<u16> {
+            (0..n)
+                .map(|_| bf16::from_f32(self.unit() * mag).to_bits())
+                .collect()
+        }
+
+        /// A production-shaped selection over `q_count` positions: `groups`
+        /// distinct random groups of `compress`, ascending, then the tail.
+        fn selection(&mut self, q_count: usize, groups: usize, compress: usize) -> Vec<usize> {
+            let comp_g = q_count / compress;
+            assert!(comp_g > groups);
+            let mut picked = vec![false; comp_g];
+            let mut left = groups;
+            while left > 0 {
+                let g = self.next_u32() as usize % comp_g;
+                if !picked[g] {
+                    picked[g] = true;
+                    left -= 1;
+                }
+            }
+            let mut pos = Vec::with_capacity(groups * compress + compress);
+            for (g, _) in picked.iter().enumerate().filter(|(_, &p)| p) {
+                pos.extend(g * compress..(g + 1) * compress);
+            }
+            pos.extend(comp_g * compress..q_count);
+            pos
+        }
     }
 
-    /// Batched QSA prefill: tiled multi-token GEMM for Q/K/V/indexer/O
-    /// projections, exact sequential KV append + SDPA per token. Bit-exact
-    /// with calling `forward_token` for each row sequentially.
-    pub fn forward_batch(
-        &mut self,
-        xs: &[f32],
-        base_pos: usize,
-        rows: usize,
-        rope: &RopeCache,
-    ) -> Vec<f32> {
-        if rows == 0 {
-            return Vec::new();
+    fn f32_bits(v: &[f32]) -> Vec<u32> {
+        v.iter().map(|x| x.to_bits()).collect()
+    }
+
+    #[test]
+    fn heads_per_task_balances_the_threads() {
+        // Qwen4: 16 query heads on 2 KV heads, so k in {1, 2, 4, 8}; the
+        // busiest thread does k * ceil((16 / k) / threads) heads.
+        let want: [(usize, usize); 19] = [
+            (0, 8), // as 1 thread: 16 heads whatever k, larger k wins
+            (1, 8),
+            (2, 8), // 8 = 8 = 8 = 8
+            (3, 2), // k=1: 6, k=2: 6, k=4: 8, k=8: 8
+            (4, 4), // 4, 4, 4, 8
+            (5, 4), // 4, 4, 4, 8
+            (6, 1), // 3, 4, 4, 8
+            (7, 1), // 3, 4, 4, 8
+            (8, 2), // 2, 2, 4, 8
+            (9, 2), // 2, 2, 4, 8 (likewise up to 15)
+            (10, 2),
+            (11, 2),
+            (12, 2),
+            (13, 2),
+            (14, 2),
+            (15, 2),
+            (16, 1), // 1, 2, 4, 8
+            (17, 1),
+            (32, 1),
+        ];
+        for (threads, k) in want {
+            assert_eq!(heads_per_task(16, 2, threads), k, "threads={threads}");
         }
-        if rows == 1 {
-            return self.forward_token(xs, base_pos, rope);
+        // Brute force: the pick has the least busiest-thread work of every
+        // divisor and is the largest divisor with that work.
+        for (hq, hkv) in [(16usize, 2usize), (12, 1), (32, 2), (8, 8)] {
+            let per_kv = hq / hkv;
+            for threads in 0..=40usize {
+                let t = threads.max(1);
+                let cost = |k: usize| k * (hq / k).div_ceil(t);
+                let got = heads_per_task(hq, hkv, threads);
+                assert!(per_kv % got == 0, "hq={hq} hkv={hkv} threads={threads}");
+                for k in (1..=per_kv).filter(|k| per_kv % k == 0) {
+                    assert!(
+                        cost(got) < cost(k) || (cost(got) == cost(k) && got >= k),
+                        "hq={hq} hkv={hkv} threads={threads}: picked {got}, {k} is better"
+                    );
+                }
+            }
         }
-        let h_dim = self.w.hidden_size;
-        let hq = self.w.hq;
-        let hkv = self.w.hkv;
-        let d = self.w.head_dim;
-        let qg_dim = hq * 2 * d;
-        let q_stride = hq * d;
-        let kv_stride = hkv * d;
+        // Uneven or degenerate shapes keep one head per task.
+        assert_eq!(heads_per_task(15, 2, 4), 1);
+        assert_eq!(heads_per_task(16, 0, 4), 1);
+        assert_eq!(heads_per_task(0, 2, 4), 1);
+    }
 
-        let mut qg_all = vec![0.0f32; rows * qg_dim];
-        self.w.q_proj.forward_batch(xs, rows, &mut qg_all, true);
-
-        let mut k_raw_all = vec![0.0f32; rows * kv_stride];
-        self.w.k_proj.forward_batch(xs, rows, &mut k_raw_all, true);
-
-        let mut v_all = vec![0.0f32; rows * kv_stride];
-        self.w.v_proj.forward_batch(xs, rows, &mut v_all, true);
-
-        // Split batch at the exact dense -> sparse threshold so dense tokens
-        // only compute the 128 `ik` rows (exact match to `forward_token`).
-        let max_groups = self.w.idx_budget / self.w.idx_compress;
-        let sparse_start_pos = max_groups
-            .saturating_add(1)
-            .saturating_mul(self.w.idx_compress)
-            .saturating_sub(1);
-        let split_r = sparse_start_pos.saturating_sub(base_pos).min(rows);
-        let idx_q_rows = self.w.idx_hq * self.w.idx_d;
-        let idx_d = self.w.idx_d;
-        let iqk_dim = (self.w.idx_hq + 1) * idx_d;
-
-        let mut dense_ik = vec![0.0f32; split_r * idx_d];
-        if split_r > 0 {
-            self.w.idx_qk_proj.forward_row_slice_batch(
-                idx_q_rows,
-                idx_d,
-                &xs[..split_r * h_dim],
-                split_r,
-                &mut dense_ik,
-                true,
+    #[test]
+    fn grouped_attention_heads_match_original_per_head_attention_bitwise() {
+        let mut rng = AttnRng(0x51a5_0bad_cafe_f00d);
+        // (query heads, KV heads, head_dim, history, sparse): odd short dense
+        // at both head dims, sparse past the 512-group budget with a 3-token
+        // tail at both, then the heap fallback: head_dim 320 > 256, and 16
+        // query heads per KV head so heads_per_task=16 > 8.
+        for (hq, hkv, d, q_count, sparse) in [
+            (16usize, 2usize, 64usize, 37usize, false),
+            (16, 2, 256, 300, false),
+            (16, 2, 64, 2_603, true),
+            (16, 2, 256, 2_603, true),
+            (16, 2, 320, 37, false),
+            (16, 2, 320, 2_603, true),
+            (32, 2, 64, 37, false),
+            (32, 2, 64, 2_603, true),
+        ] {
+            let kv_len = q_count * hkv * d;
+            let k = rng.bf16s(kv_len, 1.0);
+            let v = rng.bf16s(kv_len, 1.0);
+            let q = rng.f32s(hq * d, 2.0);
+            // bf16 like `q_proj`'s rounded output, which the gate is.
+            let gate: Vec<f32> = rng.f32s(hq * d, 4.0).into_iter().map(to_bf16).collect();
+            let sel = sparse.then(|| rng.selection(q_count, 512, 4));
+            let mut want = vec![0.0f32; hq * d];
+            attend_heads_per_head_reference(
+                &q,
+                &gate,
+                &k,
+                &v,
+                sel.as_deref(),
+                q_count,
+                hq,
+                hkv,
+                d,
+                &mut want,
+            );
+            for n in [1usize, 2, 4, 8, 16]
+                .into_iter()
+                .filter(|n| (hq / hkv) % n == 0)
+            {
+                let mut got = vec![f32::NAN; hq * d];
+                attend_head_groups(
+                    &q,
+                    &gate,
+                    &k,
+                    &v,
+                    sel.as_deref(),
+                    q_count,
+                    hq,
+                    hkv,
+                    d,
+                    n,
+                    &mut got,
+                );
+                assert_eq!(
+                    f32_bits(&got),
+                    f32_bits(&want),
+                    "hq={hq} d={d} q_count={q_count} sparse={sparse} heads_per_task={n}"
+                );
+            }
+            let mut got = vec![f32::NAN; hq * d];
+            attend_heads(
+                &q,
+                &gate,
+                &k,
+                &v,
+                sel.as_deref(),
+                q_count,
+                hq,
+                hkv,
+                d,
+                &mut got,
+            );
+            assert_eq!(
+                f32_bits(&got),
+                f32_bits(&want),
+                "hq={hq} d={d} q_count={q_count} sparse={sparse} auto heads_per_task"
             );
         }
-        let sparse_rows = rows - split_r;
-        let mut sparse_iqk = vec![0.0f32; sparse_rows * iqk_dim];
-        if sparse_rows > 0 {
-            self.w.idx_qk_proj.forward_batch(
-                &xs[split_r * h_dim..],
-                sparse_rows,
-                &mut sparse_iqk,
-                true,
-            );
-        }
+    }
 
-        let mut attn_gated_all = vec![0.0f32; rows * q_stride];
-        for r in 0..rows {
-            let pos = base_pos + r;
-            let qg = &qg_all[r * qg_dim..(r + 1) * qg_dim];
-            let k_raw = &k_raw_all[r * kv_stride..(r + 1) * kv_stride];
-            let v = &v_all[r * kv_stride..(r + 1) * kv_stride];
-            let out_r = &mut attn_gated_all[r * q_stride..(r + 1) * q_stride];
-            if r < split_r {
-                let ik = &dense_ik[r * idx_d..(r + 1) * idx_d];
-                self.sdpa_step(qg, k_raw, v, None, ik, pos, rope, out_r);
-            } else {
-                let sr = r - split_r;
-                let iqk = &sparse_iqk[sr * iqk_dim..(sr + 1) * iqk_dim];
-                self.sdpa_step(
-                    qg,
-                    k_raw,
-                    v,
-                    Some(&iqk[..idx_q_rows]),
-                    &iqk[idx_q_rows..],
-                    pos,
-                    rope,
-                    out_r,
+    /// Per-row cost of QSA's attention step (`attend_heads`, the profiler's
+    /// `qsa_sdpa`) at each heads-per-task grouping and the one `attend_heads`
+    /// picks, against the original one-task-per-head loop, at Qwen4's shape on
+    /// random bf16 K/V, on the production rayon pool. Each of 64 rows runs 10
+    /// layers, each with its own fresh production-shaped selection (512 groups
+    /// of 4 + tail); the time is the median of 3 timed passes after a warm-up
+    /// pass:
+    /// `cargo test --release -p cascadia-engine-sparse-moe --lib qsa_attend_heads_bench -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn qsa_attend_heads_bench() {
+        use std::time::Instant;
+        const ROWS: usize = 64;
+        const LAYERS: usize = 10;
+        let (hq, hkv, d) = (16usize, 2usize, 256usize);
+        crate::init_thread_pool();
+        // `init_thread_pool` pins the global pool to this mask unless
+        // `RAYON_NUM_THREADS` is set, which skips pinning altogether.
+        let (mask, why) = match std::env::var_os("RAYON_NUM_THREADS") {
+            Some(_) => (None, "off_by_RAYON_NUM_THREADS".to_string()),
+            None => crate::qwen4::moe::tests::bench_pin_mask(),
+        };
+        let threads = rayon::current_num_threads();
+        let auto = heads_per_task(hq, hkv, threads);
+        // A predicted mask only counts if the pool really has one worker per
+        // masked core (an earlier default pool makes `init_thread_pool` a no-op).
+        let pinned = mask.is_some_and(|m| m.count_ones() as usize == threads);
+        println!(
+            "QSA_HEADS_BENCH threads={threads} auto_heads_per_task={auto} pin={} mask={} reason={why} RAYON_NUM_THREADS={}",
+            if pinned { "applied" } else { "none" },
+            mask.map_or("none".to_string(), |m| format!("{m:#x}")),
+            std::env::var("RAYON_NUM_THREADS").unwrap_or_else(|_| "unset".into()),
+        );
+        let mut rng = AttnRng(0x0b5e_55ed_d00d_1234);
+        for (hist, sparse) in [(2_048usize, false), (4_096, true), (30_000, true)] {
+            let kv_len = hist * hkv * d;
+            let k = rng.bf16s(kv_len, 1.0);
+            let v = rng.bf16s(kv_len, 1.0);
+            let calls = ROWS * LAYERS;
+            let qs: Vec<Vec<f32>> = (0..calls).map(|_| rng.f32s(hq * d, 2.0)).collect();
+            let gates: Vec<Vec<f32>> = (0..calls)
+                .map(|_| rng.f32s(hq * d, 4.0).into_iter().map(to_bf16).collect())
+                .collect();
+            let sels: Vec<Option<Vec<usize>>> = (0..calls)
+                .map(|_| sparse.then(|| rng.selection(hist, 512, 4)))
+                .collect();
+            let mut want = vec![f32::NAN; calls * hq * d];
+            let mut got = vec![f32::NAN; calls * hq * d];
+            // None: the original per-head reference; Some(0): `attend_heads`
+            // (auto); Some(n): forced n heads per task.
+            for variant in [None, Some(1usize), Some(2), Some(4), Some(8), Some(0)] {
+                let pass = |dst: &mut [f32]| -> f64 {
+                    let t = Instant::now();
+                    for (c, out) in dst.chunks_exact_mut(hq * d).enumerate() {
+                        let sel = sels[c].as_deref();
+                        let (q, g) = (&qs[c], &gates[c]);
+                        match variant {
+                            None => attend_heads_per_head_reference(
+                                q, g, &k, &v, sel, hist, hq, hkv, d, out,
+                            ),
+                            Some(0) => attend_heads(q, g, &k, &v, sel, hist, hq, hkv, d, out),
+                            Some(n) => {
+                                attend_head_groups(q, g, &k, &v, sel, hist, hq, hkv, d, n, out)
+                            }
+                        }
+                    }
+                    t.elapsed().as_secs_f64() * 1e3 / ROWS as f64
+                };
+                let dst = if variant.is_none() {
+                    &mut want
+                } else {
+                    &mut got
+                };
+                dst.fill(f32::NAN);
+                pass(dst);
+                let mut ms: Vec<f64> = (0..3).map(|_| pass(dst)).collect();
+                ms.sort_by(f64::total_cmp);
+                let name = match variant {
+                    None => "original_per_head".to_string(),
+                    Some(0) => format!("auto({auto})"),
+                    Some(n) => n.to_string(),
+                };
+                let equal = variant.is_none() || f32_bits(&got) == f32_bits(&want);
+                println!(
+                    "QSA_HEADS_BENCH hist={hist} sparse={sparse} heads_per_task={name} ms_per_row={:.3} (10 layers; min {:.3} max {:.3}) bitwise_equal={equal}",
+                    ms[1], ms[0], ms[2]
                 );
             }
         }
-
-        let mut out_all = vec![0.0f32; rows * h_dim];
-        self.w
-            .o_proj
-            .forward_batch(&attn_gated_all, rows, &mut out_all, true);
-        out_all
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn qsa_bytes_per_token_matches_spec() {
-        // 10 QSA layers * (2 * 2 * 256 * 2 + 128 * 2 / 4) = 10 * 2,112 = 21,120 B (20.625 KiB)
-        let per_layer = QsaState::bytes_per_token(2, 256, 128, 4);
-        assert_eq!(per_layer, 2048 + 64);
-        assert_eq!(per_layer * 10, 21_120);
+        println!("QSA_HEADS_BENCH_DONE");
     }
 }
