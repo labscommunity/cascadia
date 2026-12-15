@@ -420,8 +420,11 @@ ending with `data: [DONE]`) or not:
 - `usage` (the non-streamed response, the `include_usage` chunk, and
   continuous usage below) always has `prompt_tokens_details` and
   `completion_tokens_details` objects. A count goes inside only when the server
-  measures it; it measures neither cached nor reasoning tokens yet, so both
-  objects are `{}` rather than a made-up `0`.
+  measures it, so an object with no count is `{}` rather than a made-up `0`.
+  Cached tokens are not measured yet, so `prompt_tokens_details` is `{}`.
+  `completion_tokens_details` has `reasoning_tokens` when a chat reply had a
+  reasoning block: in the non-streamed response and in the closing usage
+  chunk, not in the running usage of continuous usage. Otherwise it is `{}`.
 - A chat stream sends `delta.role: "assistant"` on its first chunk only (with
   `content: ""` when that chunk has nothing else to say). The last chunk with a
   choice carries `finish_reason`; earlier chunks carry `finish_reason: null`.
@@ -476,8 +479,12 @@ ending with `data: [DONE]`) or not:
   count from the start. On sycl-llama, llama-server renders the prompt and
   parses the calls; the engine passes each call's arguments on as llama-server
   streams them. By default (`--reasoning-format` `auto` or `deepseek`)
-  llama-server keeps reasoning out of the text, so nothing waits for
-  `</think>`. With `--llama-args "--reasoning-format none"` (or
+  llama-server parses the calls from the answer alone and sends the reasoning
+  apart. With thinking on, the engine puts that reasoning back into the text as
+  `<think>…</think>` ahead of the answer and its calls. The API then returns it
+  as `reasoning_content`, or in `content` under cascadia's own
+  `--reasoning-format none`. A call drafted inside the reasoning is never
+  returned. With `--llama-args "--reasoning-format none"` (or
   `deepseek-legacy`, or the same in `LLAMA_ARG_THINK`) the reasoning stays in
   the text and the rule above applies, decided from the GGUF's
   `tokenizer.chat_template`, which the API reads at load for this alone (it

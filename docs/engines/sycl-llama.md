@@ -397,10 +397,12 @@ runs within 2.5% of the median). Chart: [fig17](../perf/sycl-elastic/fig17_mtp.p
   Whether a call can be drafted inside reasoning depends on the child's
   `--reasoning-format` (from `--llama-args`, `--reasoning_format` too, else
   `LLAMA_ARG_THINK`, else `auto`): `auto` and `deepseek` put reasoning in
-  `reasoning_content`, which never reaches the text, so no call waits for
-  `</think>`; `none` and `deepseek-legacy` leave `<think>…</think>` in the
+  `reasoning_content` and parse calls from the answer alone, so a call drafted
+  inside the reasoning is never returned. With thinking on, the engine still
+  puts that reasoning into the text as `<think>…</think>`, ahead of the answer
+  and its calls (see **Reasoning** below); `none` and `deepseek-legacy` leave `<think>…</think>` in the
   text (llama-server refuses to start with any other value; the engine counts
-  one as inline, to keep the guard on). With reasoning in the text the API
+  one as inline, to keep the guard on). With those two the API
   guards calls by the GGUF's `tokenizer.chat_template` (read at load from the
   file `--model` names, a split GGUF's first shard, only for this; the prompt
   is still rendered by the child alone). When the child renders another
