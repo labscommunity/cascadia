@@ -1,8 +1,9 @@
 //! External llama.cpp engine — subprocess-backed.
 //!
 //! Cascadia's other engines load weights in-process. This one spawns a
-//! `llama-server` child (GGUF, SYCL backend) and proxies its OpenAI API
-//! through the [`Engine`] contract:
+//! `llama-server` child (GGUF; CUDA, HIP, SYCL, Metal, Vulkan or CPU build,
+//! see [`Accelerator`]) and proxies its OpenAI API through the [`Engine`]
+//! contract:
 //!
 //! - `Builder::load`   -> spawn child, poll `/health` until ready
 //! - `Engine::submit`  -> queue the task
@@ -41,6 +42,12 @@ use cascadia_types::{
     TaskId,
 };
 use futures::stream;
+
+mod accel;
+pub use accel::{
+    parse_list_devices, parse_nvidia_smi, resolve_accelerator, Accelerator, LlamaDevice, NvidiaGpu,
+    NVIDIA_SMI_ARGS,
+};
 
 /// VRAM budget for `--elastic` partial weight streaming, mapped to the
 /// child's `GGML_STREAM_VRAM_MB` env: `auto` = keep whatever fits resident,
@@ -87,11 +94,15 @@ pub struct LlamaCppConfig {
     pub llama_bin: PathBuf,
     /// GGUF model file.
     pub model: PathBuf,
-    /// SYCL device name passed to `--device` (e.g. "SYCL0", "SYCL1").
+    /// Cascadia device: `GPU`, `GPU.N`, `CUDA.N`, `CPU`, or a raw
+    /// llama.cpp device name (`SYCL1`, `Vulkan0`); see [`llama_device_args`].
     pub device: String,
+    /// The GPU API the child drives, already resolved (never `Auto`): it
+    /// decides what `GPU`/`GPU.N` map to.
+    pub accelerator: Accelerator,
     /// Context size (-c).
     pub ctx: u32,
-    /// GPU layers (-ngl). Default 99 = full offload.
+    /// GPU layers (-ngl). Default 999 = full offload.
     pub ngl: u32,
     /// Elastic posture: GGML_STREAM_WEIGHTS=1 on the child.
     pub elastic: bool,
@@ -483,24 +494,65 @@ pub fn llama_spec_args(mtp: bool) -> Vec<String> {
 }
 
 /// Map a cascadia `--device` value to llama.cpp `--device` args + the ngl
-/// actually in force. `GPU` -> `SYCL0`, `GPU.N` -> `SYCLN`, `CPU` (any case)
-/// -> `--device none` with ngl forced to 0; anything else (SYCL1, Vulkan0,
-/// `SYCL0,SYCL1`, ...) passes verbatim.
-pub fn llama_device_args(device: &str, ngl: u32) -> (Vec<String>, u32) {
+/// actually in force, for the resolved `accel`. `GPU` -> `<API>0`, `GPU.N`
+/// and `<API>.N` (`CUDA.1`, `SYCL.0`) -> `<API>N` where `<API>` is the
+/// accelerator's llama.cpp prefix (`CUDA`, `SYCL`, `Vulkan`, `MTL`,
+/// `ROCm`). `CPU` (any case) or a CPU accelerator -> `--device none` with
+/// ngl forced to 0; anything else (`SYCL1`, `Vulkan0`, `CUDA0,CUDA1`, ...)
+/// passes verbatim.
+pub fn llama_device_args(device: &str, accel: Accelerator, ngl: u32) -> (Vec<String>, u32) {
+    let Some(prefix) = accel.llama_prefix() else {
+        return (vec!["--device".into(), "none".into()], 0);
+    };
     if device.eq_ignore_ascii_case("cpu") {
         return (vec!["--device".into(), "none".into()], 0);
     }
-    let mapped = if device == "GPU" {
-        Some("SYCL0".to_string())
-    } else if let Some(idx) = device.strip_prefix("GPU.") {
-        idx.parse::<u32>().ok().map(|n| format!("SYCL{n}"))
-    } else {
-        None
+    // `<label>` -> 0, `<label>.N` -> N, case-insensitive
+    let index = |label: &str| -> Option<u32> {
+        let head = device.get(..label.len())?;
+        if !head.eq_ignore_ascii_case(label) {
+            return None;
+        }
+        match &device[label.len()..] {
+            "" => Some(0),
+            rest => rest.strip_prefix('.')?.parse().ok(),
+        }
     };
+    let mapped = index("GPU")
+        .or_else(|| index(prefix))
+        .or_else(|| match accel {
+            Accelerator::Hip => index("HIP"),
+            Accelerator::Metal => index("Metal"),
+            _ => None,
+        })
+        .map(|n| format!("{prefix}{n}"));
     (
         vec!["--device".into(), mapped.unwrap_or_else(|| device.into())],
         ngl,
     )
+}
+
+/// Resolve the actual child spelling before using the device for placement.
+pub fn listed_device(
+    device: &str,
+    accel: Accelerator,
+    listed: &[LlamaDevice],
+) -> Result<String, String> {
+    let mut names = Vec::new();
+    for name in device.split(',') {
+        let found = listed
+            .iter()
+            .find(|d| d.name.eq_ignore_ascii_case(name))
+            .or_else(|| {
+                let index = name.strip_prefix("ROCm")?;
+                listed.iter().find(|d| {
+                    accel == Accelerator::Hip && d.name.strip_prefix("HIP") == Some(index)
+                })
+            })
+            .ok_or_else(|| format!("llama-server does not list device {name}"))?;
+        names.push(found.name.as_str());
+    }
+    Ok(names.join(","))
 }
 
 /// Result of probing a llama-server build for weight-streaming support.
@@ -820,7 +872,7 @@ impl SpawnedChild {
         slines: &StreamLines,
     ) -> Result<Self, String> {
         let port = pick_port().map_err(|e| e.to_string())?;
-        let (dev_args, ngl) = llama_device_args(&cfg.device, cfg.ngl);
+        let (dev_args, ngl) = llama_device_args(&cfg.device, cfg.accelerator, cfg.ngl);
         let mut cmd = Command::new(&cfg.llama_bin);
         cmd.arg("-m")
             .arg(&cfg.model)
@@ -1095,7 +1147,7 @@ impl Builder for LlamaCppBuilder {
     }
 
     async fn load(&mut self, _shard: ShardSpec) -> EngineResult<LoadStream> {
-        if self.cfg.elastic && self.cfg.device.eq_ignore_ascii_case("cpu") {
+        if self.cfg.elastic && self.cfg.accelerator == Accelerator::Cpu {
             tracing::warn!(
                 "sycl-llama --elastic on a CPU device: GGML_STREAM_WEIGHTS \
                  streams weights only on the device path — it does nothing \
@@ -3202,22 +3254,75 @@ mod tests {
 
     #[test]
     fn llama_device_args_maps_cascadia_devices() {
-        let (a, ngl) = llama_device_args("GPU", 99);
+        let sycl = Accelerator::Sycl;
+        let (a, ngl) = llama_device_args("GPU", sycl, 99);
         assert_eq!(a, ["--device", "SYCL0"]);
         assert_eq!(ngl, 99);
-        let (a, ngl) = llama_device_args("GPU.1", 99);
+        let (a, ngl) = llama_device_args("GPU.1", sycl, 99);
         assert_eq!(a, ["--device", "SYCL1"]);
         assert_eq!(ngl, 99);
         for cpu in ["CPU", "cpu", "Cpu"] {
-            let (a, ngl) = llama_device_args(cpu, 99);
+            let (a, ngl) = llama_device_args(cpu, sycl, 99);
             assert_eq!(a, ["--device", "none"], "{cpu}");
             assert_eq!(ngl, 0, "{cpu}");
         }
         for verbatim in ["SYCL1", "Vulkan0", "SYCL0,SYCL1", "GPU.x"] {
-            let (a, ngl) = llama_device_args(verbatim, 12);
+            let (a, ngl) = llama_device_args(verbatim, sycl, 12);
             assert_eq!(a, ["--device", verbatim], "{verbatim}");
             assert_eq!(ngl, 12, "{verbatim}");
         }
+    }
+
+    #[test]
+    fn listed_device_checks_each_index_and_uses_the_builds_hip_prefix() {
+        let devices = parse_list_devices("HIP0: AMD (8192 MiB, 7000 MiB free)");
+        let (args, _) = llama_device_args("HIP.0", Accelerator::Hip, 999);
+        assert_eq!(
+            listed_device(&args[1], Accelerator::Hip, &devices).unwrap(),
+            "HIP0"
+        );
+        assert!(listed_device("HIP0,HIP1", Accelerator::Hip, &devices).is_err());
+        assert_eq!(
+            llama_device_args("Metal.1", Accelerator::Metal, 999).0[1],
+            "MTL1"
+        );
+    }
+
+    #[test]
+    fn llama_device_args_follow_the_accelerator() {
+        let cuda = Accelerator::Cuda;
+        for (dev, want) in [
+            ("GPU", "CUDA0"),
+            ("GPU.1", "CUDA1"),
+            ("CUDA", "CUDA0"),
+            ("CUDA.0", "CUDA0"),
+            ("cuda.2", "CUDA2"),
+            ("CUDA0", "CUDA0"),
+            ("CUDA0,CUDA1", "CUDA0,CUDA1"),
+        ] {
+            assert_eq!(
+                llama_device_args(dev, cuda, 999).0,
+                ["--device", want],
+                "{dev}"
+            );
+        }
+        assert_eq!(
+            llama_device_args("GPU", Accelerator::Vulkan, 999).0[1],
+            "Vulkan0"
+        );
+        assert_eq!(
+            llama_device_args("GPU.1", Accelerator::Metal, 999).0[1],
+            "MTL1"
+        );
+        assert_eq!(
+            llama_device_args("GPU", Accelerator::Hip, 999).0[1],
+            "ROCm0"
+        );
+        // a CPU accelerator keeps every layer on the host whatever --device says
+        assert_eq!(
+            llama_device_args("GPU", Accelerator::Cpu, 999),
+            (vec!["--device".to_string(), "none".to_string()], 0)
+        );
     }
 
     #[test]
@@ -4076,6 +4181,7 @@ mod unix_tests {
             llama_bin: bin,
             model: PathBuf::from("/nonexistent.gguf"),
             device: "GPU".into(),
+            accelerator: Accelerator::Sycl,
             ctx: 128,
             ngl: 0,
             elastic: false,
