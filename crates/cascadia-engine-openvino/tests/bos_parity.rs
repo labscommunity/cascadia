@@ -191,6 +191,19 @@ fn a_templated_prompt_carries_one_bos_on_both_pipelines() {
         Some(templated_tokens),
         "CB tokenizer disagrees"
     );
+    // The prompt limit counts what add_request hands the scheduler. A prompt
+    // flagged templated is encoded without special tokens, and that flag wins
+    // over apply_chat_template: the count must be the templated count both ways.
+    assert_eq!(
+        cb.count_request_tokens(&rendered, false, true),
+        Some(templated_tokens),
+        "CB request count of a templated prompt"
+    );
+    assert_eq!(
+        cb.count_request_tokens(&rendered, true, true),
+        Some(templated_tokens),
+        "CB request count: prompt_templated must win over apply_chat_template"
+    );
     let cb_ours = cb_generate(&cb, 1, &rendered, &cfg(true));
     let cb_reference = cb_generate(&cb, 2, USER, &cfg(false));
     eprintln!("cb  templated: {cb_ours:?}");
