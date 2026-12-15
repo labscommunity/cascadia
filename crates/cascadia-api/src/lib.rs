@@ -419,7 +419,8 @@ pub struct Config {
     pub decision_dump_max_bytes: Option<u64>,
     /// See [`AppState::structured_output`].
     pub structured_output: bool,
-    /// See [`AppState::engine_name`].
+    /// The engine's CLI name (e.g. `ov-genai`): see [`AppState::engine_name`],
+    /// and one input of [`AppState::system_fingerprint`]. Empty by default.
     pub engine_name: String,
     /// See [`AppState::xgrammar_keyword_log`]. Set by the CLI for ov-genai.
     pub xgrammar_keyword_log: bool,
@@ -434,9 +435,6 @@ pub struct Config {
     pub generation_defaults: GenerationDefaults,
     /// See [`AppState::sse_keepalive`]; [`SSE_KEEPALIVE_INTERVAL`] by default.
     pub sse_keepalive: Duration,
-    /// The engine's CLI name (e.g. `ov-genai`); one input of
-    /// [`AppState::system_fingerprint`]. Empty by default.
-    pub engine_name: String,
 }
 
 /// Output-token limit for a request that sets none, when the model's context
@@ -4937,7 +4935,12 @@ impl TextStream {
                     TextStreamKind::Chat => "messages",
                     TextStreamKind::Completion { .. } => "prompt",
                 };
-                return Some(error_frame(&self.meta.id, reason, param, chunk.invalid_request));
+                return Some(error_frame(
+                    &self.meta.id,
+                    reason,
+                    param,
+                    chunk.invalid_request,
+                ));
             }
             record_stream_tokens(&chunk, &self.stats, &self.completion);
             // Latest count from any chunk, before the stop check.
@@ -9016,7 +9019,7 @@ mod tests {
                     .unwrap_or_else(|| panic!("{uri} {payload}: no error event: {body}"));
                 let e = event["error"]["message"].as_str().unwrap_or_default();
                 assert_eq!(e, words, "{uri} {payload}: {body}");
-                assert_eq!(event["error"]["type"], "engine_error", "{body}");
+                assert_eq!(event["error"]["type"], "server_error", "{body}");
             }
         }
     }
@@ -15924,14 +15927,14 @@ level={{ effort_map[eff] }}";
         let (status, body) = post_text(make_app().await, "/v1/chat/completions", &chat).await;
         assert_eq!(status, StatusCode::OK);
         sse_events(&body);
-        assert_eq!(norm(&body), "data: {\"choices\":[{\"delta\":{\"content\":\"alpha \",\"role\":\"assistant\"},\"finish_reason\":null,\"index\":0,\"logprobs\":null}],\"created\":0,\"id\":\"ID\",\"model\":\"mock-model\",\"object\":\"chat.completion.chunk\",\"system_fingerprint\":\"FP\",\"usage\":null}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"bravo \"},\"finish_reason\":null,\"index\":0,\"logprobs\":null}],\"created\":0,\"id\":\"ID\",\"model\":\"mock-model\",\"object\":\"chat.completion.chunk\",\"system_fingerprint\":\"FP\",\"usage\":null}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"\"},\"finish_reason\":\"stop\",\"index\":0,\"logprobs\":null}],\"created\":0,\"id\":\"ID\",\"model\":\"mock-model\",\"object\":\"chat.completion.chunk\",\"system_fingerprint\":\"FP\",\"usage\":null}\n\ndata: {\"choices\":[],\"created\":0,\"id\":\"ID\",\"model\":\"mock-model\",\"object\":\"chat.completion.chunk\",\"system_fingerprint\":\"FP\",\"usage\":{\"completion_tokens\":2,\"completion_tokens_details\":{},\"prompt_tokens\":2,\"prompt_tokens_details\":{},\"total_tokens\":4}}\n\ndata: [DONE]\n\n", "chat");
+        assert_eq!(norm(&body), "data: {\"id\":\"ID\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"mock-model\",\"system_fingerprint\":\"FP\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"alpha \",\"role\":\"assistant\"},\"logprobs\":null,\"finish_reason\":null}],\"usage\":null}\n\ndata: {\"id\":\"ID\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"mock-model\",\"system_fingerprint\":\"FP\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"bravo \"},\"logprobs\":null,\"finish_reason\":null}],\"usage\":null}\n\ndata: {\"id\":\"ID\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"mock-model\",\"system_fingerprint\":\"FP\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\"},\"logprobs\":null,\"finish_reason\":\"stop\"}],\"usage\":null}\n\ndata: {\"id\":\"ID\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"mock-model\",\"system_fingerprint\":\"FP\",\"choices\":[],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":2,\"total_tokens\":4,\"prompt_tokens_details\":{},\"completion_tokens_details\":{}}}\n\ndata: [DONE]\n\n", "chat");
         let text = serde_json::json!({"model": "mock-model", "prompt": "alpha bravo",
             "max_tokens": 8, "stream": true, "echo": true,
             "stream_options": {"include_usage": true}});
         let (status, body) = post_text(make_app().await, "/v1/completions", &text).await;
         assert_eq!(status, StatusCode::OK);
         sse_events(&body);
-        assert_eq!(norm(&body), "data: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"logprobs\":null,\"text\":\"alpha bravoalpha \"}],\"created\":0,\"id\":\"ID\",\"model\":\"mock-model\",\"object\":\"text_completion\",\"system_fingerprint\":\"FP\",\"usage\":null}\n\ndata: {\"choices\":[{\"finish_reason\":null,\"index\":0,\"logprobs\":null,\"text\":\"bravo \"}],\"created\":0,\"id\":\"ID\",\"model\":\"mock-model\",\"object\":\"text_completion\",\"system_fingerprint\":\"FP\",\"usage\":null}\n\ndata: {\"choices\":[{\"finish_reason\":\"stop\",\"index\":0,\"logprobs\":null,\"text\":\"\"}],\"created\":0,\"id\":\"ID\",\"model\":\"mock-model\",\"object\":\"text_completion\",\"system_fingerprint\":\"FP\",\"usage\":null}\n\ndata: {\"choices\":[],\"created\":0,\"id\":\"ID\",\"model\":\"mock-model\",\"object\":\"text_completion\",\"system_fingerprint\":\"FP\",\"usage\":{\"completion_tokens\":2,\"completion_tokens_details\":{},\"prompt_tokens\":2,\"prompt_tokens_details\":{},\"total_tokens\":4}}\n\ndata: [DONE]\n\n", "completions");
+        assert_eq!(norm(&body), "data: {\"id\":\"ID\",\"object\":\"text_completion\",\"created\":0,\"model\":\"mock-model\",\"system_fingerprint\":\"FP\",\"choices\":[{\"index\":0,\"text\":\"alpha bravoalpha \",\"logprobs\":null,\"finish_reason\":null}],\"usage\":null}\n\ndata: {\"id\":\"ID\",\"object\":\"text_completion\",\"created\":0,\"model\":\"mock-model\",\"system_fingerprint\":\"FP\",\"choices\":[{\"index\":0,\"text\":\"bravo \",\"logprobs\":null,\"finish_reason\":null}],\"usage\":null}\n\ndata: {\"id\":\"ID\",\"object\":\"text_completion\",\"created\":0,\"model\":\"mock-model\",\"system_fingerprint\":\"FP\",\"choices\":[{\"index\":0,\"text\":\"\",\"logprobs\":null,\"finish_reason\":\"stop\"}],\"usage\":null}\n\ndata: {\"id\":\"ID\",\"object\":\"text_completion\",\"created\":0,\"model\":\"mock-model\",\"system_fingerprint\":\"FP\",\"choices\":[],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":2,\"total_tokens\":4,\"prompt_tokens_details\":{},\"completion_tokens_details\":{}}}\n\ndata: [DONE]\n\n", "completions");
     }
 
     /// Emits the chunks `script` builds for the task, one per step.
