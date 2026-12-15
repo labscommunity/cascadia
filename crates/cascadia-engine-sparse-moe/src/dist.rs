@@ -3642,7 +3642,8 @@ impl OwedLateReply {
 /// One reply frame off an idle link, under the caller's lock: its status
 /// (0 for a plain `Token`) and tokens. `Err` for anything that isn't a
 /// reply, EOF included. `kind`: the frame's kind bytes when already read
-/// (see [`injected_frame_start`]).
+/// (see [`injected_frame_start`]). On an injected link the body is read
+/// with a bound (see [`read_reply_body`]).
 async fn read_idle_reply(
     c: &mut ActivationClient,
     kind: Option<Vec<u8>>,
@@ -3661,27 +3662,24 @@ async fn read_idle_reply(
     };
     match kind {
         FrameKind::Token => {
-            let raw = c.recv_raw(8).await.map_err(|e| e.to_string())?;
+            let raw = read_reply_body(c, 8).await?;
             body(8, &raw)?;
             Ok((0, vec![i64::from_be_bytes(raw[..8].try_into().unwrap())]))
         }
         FrameKind::TokenAck => {
-            let raw = c.recv_raw(16).await.map_err(|e| e.to_string())?;
+            let raw = read_reply_body(c, 16).await?;
             body(16, &raw)?;
             let token = i64::from_be_bytes(raw[0..8].try_into().unwrap());
             Ok((be_u32(&raw[12..16]), vec![token]))
         }
         FrameKind::StreamTokensAck => {
-            let raw = c.recv_raw(12).await.map_err(|e| e.to_string())?;
+            let raw = read_reply_body(c, 12).await?;
             body(12, &raw)?;
             let (status, n) = (be_u32(&raw[4..8]), be_u32(&raw[8..12]));
             if n == 0 || n > MAX_STREAM_ROWS {
                 return Err(format!("stream tokens: rows {n} out of range"));
             }
-            let rows = c
-                .recv_raw(n as usize * 12)
-                .await
-                .map_err(|e| e.to_string())?;
+            let rows = read_reply_body(c, n as usize * 12).await?;
             body(n as usize * 12, &rows)?;
             let tokens = rows
                 .chunks_exact(12)
@@ -3693,6 +3691,22 @@ async fn read_idle_reply(
     }
 }
 
+/// `n` bytes of a reply body whose kind was read. On an injected link the
+/// read is bounded by the transport's
+/// [`FRAME_PHASE_GRACE`](cascadia_transport::FRAME_PHASE_GRACE) to start
+/// (and as much again to finish), so a stalled body doesn't hold the link's
+/// lock up to the frame-start idle ceiling; the caller then closes the link,
+/// which is out of step. A TCP link keeps the unbounded read.
+async fn read_reply_body(c: &mut ActivationClient, n: usize) -> Result<Vec<u8>, String> {
+    let res = if c.is_injected() {
+        c.recv_raw_token(n, cascadia_transport::FRAME_PHASE_GRACE)
+            .await
+    } else {
+        c.recv_raw(n).await
+    };
+    res.map_err(|e| e.to_string())
+}
+
 /// Rank 0, on an idle link (no frame in flight), under the caller's lock:
 /// whether the link is alive. Nothing to read: alive. Bytes while a late
 /// reply is owed ([`OwedLateReply`]): each waiting reply is read and noted,
@@ -3700,6 +3714,16 @@ async fn read_idle_reply(
 /// with nothing owed: the downstream never sends unsolicited bytes, so the
 /// link is dead or out of step.
 pub async fn drain_idle_link(c: &mut ActivationClient, owed: &OwedLateReply) -> bool {
+    let alive = drain_idle_link_inner(c, owed).await;
+    // An injected link is never re-dialed: one found dead, or out of step
+    // after a frame start was read, is closed for the embedder to re-attach.
+    if !alive && c.is_injected() {
+        c.close().await;
+    }
+    alive
+}
+
+async fn drain_idle_link_inner(c: &mut ActivationClient, owed: &OwedLateReply) -> bool {
     loop {
         let kind = if c.is_injected() {
             match injected_frame_start(c).await {
@@ -3858,9 +3882,12 @@ async fn injected_frame_start(c: &mut ActivationClient) -> Result<Option<Vec<u8>
 }
 
 /// [`link_idle`] on an injected link: nothing there is idle; EOF or a
-/// failed link is not. A frame there is not idle either; it is read whole,
-/// so the link stays aligned, and dropped as the next wait would drop a
-/// stale reply (an acknowledged one noted on `latch`).
+/// failed link is not. A frame there is not idle either; a reply is read
+/// whole, so the link stays aligned, and dropped as the next wait would drop
+/// a stale reply (an acknowledged one noted on `latch`). A link-down notice
+/// (see [`drop_upstream_link_down`]), or anything that isn't a whole reply,
+/// closes the link: it is dead or out of step, and the probe then fails as a
+/// link error.
 async fn injected_link_idle(c: &mut ActivationClient, latch: Option<&MaskLatch>) -> bool {
     let kind = match injected_frame_start(c).await {
         Ok(None) => return true,
@@ -3868,12 +3895,17 @@ async fn injected_link_idle(c: &mut ActivationClient, latch: Option<&MaskLatch>)
         Err(_) => return false,
     };
     match read_idle_reply(c, Some(kind)).await {
+        Ok((MASK_LINK_DOWN, _)) => {
+            tracing::warn!("the stage below dropped the link before a probe");
+            c.close().await;
+        }
         Ok((status, tokens)) => {
             tracing::debug!(status, ?tokens, "stale reply read on a link before a probe");
             note_stale_ack(latch, status, &tokens);
         }
         Err(e) => {
-            tracing::warn!(error = %e, "a link before a probe carried something other than a reply")
+            tracing::warn!(error = %e, "a link before a probe carried something other than a reply");
+            c.close().await;
         }
     }
     false
@@ -5994,6 +6026,10 @@ mod mask_probe_tests {
             !drain_within_2s(&cli, &unowed).await,
             "bytes with nothing owed"
         );
+        assert!(
+            !cli.lock().await.is_connected(),
+            "the frame start was read: out of step, so closed"
+        );
 
         let (srv, cli) = injected_pair();
         let owed = OwedLateReply::default();
@@ -6050,6 +6086,66 @@ mod mask_probe_tests {
         let (srv, cli) = injected_pair();
         srv.lock().await.disconnect().await;
         assert!(!link_idle_now(&cli, None).await);
+    }
+
+    /// A frame on an injected link before a probe that isn't a reply leaves
+    /// the link out of step: it is closed, as the wait closes one on TCP.
+    #[tokio::test]
+    async fn an_out_of_step_injected_link_is_closed_before_a_probe() {
+        let (srv, cli) = injected_pair();
+        srv.lock()
+            .await
+            .send_raw(&[0xde, 0xad, 0xbe, 0xef])
+            .await
+            .unwrap();
+        assert!(!link_idle(&cli, None).await);
+        assert!(!cli.lock().await.is_connected(), "closed");
+    }
+
+    /// A link-down notice on an injected link before a probe is a failed
+    /// link, as [`drain_idle_link`] reads it: the probe fails as a link
+    /// error, not as an unanswered (older) stage.
+    #[tokio::test]
+    async fn a_link_down_notice_on_an_injected_link_fails_the_probe() {
+        let latch = MaskLatch::default();
+        let (srv, cli) = injected_pair();
+        send_token_ack_upstream(&srv, -1, LATE_ACK_TAG, MASK_LINK_DOWN)
+            .await
+            .unwrap();
+        let got = probe_mask_support(&cli, 4, Duration::from_millis(300), 3, &latch).await;
+        assert!(matches!(got, Err(ProbeFailure::Link(_))), "{got:?}");
+        drop(srv);
+    }
+
+    /// A reply whose body stalls after its kind bytes doesn't hold the link's
+    /// lock: the read is bounded, and the link, out of step, is closed.
+    #[tokio::test]
+    async fn a_stalled_reply_body_on_an_injected_link_is_bounded() {
+        let (srv, cli) = injected_pair();
+        srv.lock()
+            .await
+            .send_raw(&(FrameKind::TokenAck as u32).to_be_bytes())
+            .await
+            .unwrap();
+        let idle = tokio::time::timeout(Duration::from_secs(5), link_idle(&cli, None))
+            .await
+            .expect("the body read is bounded");
+        assert!(!idle);
+        assert!(!cli.lock().await.is_connected(), "closed");
+        drop(srv);
+    }
+
+    /// An acknowledged stale reply read on an injected link before a probe is
+    /// evidence that the stages below mask: it clears the latch.
+    #[tokio::test]
+    async fn an_acknowledged_stale_reply_on_an_injected_link_clears_the_latch() {
+        let latch = MaskLatch::default();
+        latch.set();
+        let (srv, cli) = injected_pair();
+        send_token_ack_upstream(&srv, 5, 4, MASK_ACK).await.unwrap();
+        assert!(!link_idle(&cli, Some(&latch)).await);
+        assert!(!latch.is_set());
+        assert!(cli.lock().await.is_connected(), "a reply keeps the link");
     }
 
     /// A close at the probe on an injected link reads as an older stage, at

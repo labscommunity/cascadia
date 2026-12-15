@@ -1041,7 +1041,7 @@ async fn decode_header_and_recv_body<R: AsyncRead + Unpin>(
 /// least this long. On a live link a 20-byte header plus an 8-byte token body
 /// completes in microseconds, so this only ever absorbs scheduler jitter — the
 /// honest overall bound is `deadline + FRAME_PHASE_GRACE`, not `deadline`.
-const FRAME_PHASE_GRACE: Duration = Duration::from_secs(3);
+pub const FRAME_PHASE_GRACE: Duration = Duration::from_secs(3);
 
 /// Budget left until `deadline_at`, floored at [`FRAME_PHASE_GRACE`].
 fn remaining_with_grace(deadline_at: Instant) -> Duration {
