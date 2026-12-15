@@ -16833,14 +16833,96 @@ level={{ effort_map[eff] }}";
             .collect()
     }
 
-    /// A reasoning block, then the answer, one token per chunk.
-    fn lp_think_script(id: &cascadia_types::TaskId) -> Vec<Chunk> {
-        ["<think>", "plan", "</think>", "\n\n", "answer"]
+    /// One `lp_chunk` per part, then an empty final chunk.
+    fn lp_parts(id: &cascadia_types::TaskId, parts: &[&str]) -> Vec<Chunk> {
+        parts
             .iter()
             .zip(0..)
             .map(|(t, i)| lp_chunk(id, i, t, -1.0))
             .chain([Chunk::final_marker(id, "")])
             .collect()
+    }
+
+    /// A reasoning block, then the answer, one token per chunk.
+    fn lp_think_script(id: &cascadia_types::TaskId) -> Vec<Chunk> {
+        lp_parts(id, &["<think>", "plan", "</think>", "\n\n", "answer"])
+    }
+
+    /// The tags split across tokens: the answer starts inside a token that
+    /// starts in `</think>`.
+    fn lp_split_think_script(id: &cascadia_types::TaskId) -> Vec<Chunk> {
+        lp_parts(id, &["<thi", "nk>pl", "an</th", "ink>\n\nans", "wer"])
+    }
+
+    /// The last token is the final chunk and ends `</think>`, held as a
+    /// partial tag until then, before the answer.
+    fn lp_final_think_script(id: &cascadia_types::TaskId) -> Vec<Chunk> {
+        let mut chunks = lp_parts(id, &["<think>", "plan", "</th", "ink>\n\nanswer"]);
+        chunks.pop();
+        if let Some(last) = chunks.last_mut() {
+            last.is_final = true;
+        }
+        chunks
+    }
+
+    /// With the reasoning split out, a streamed reply (plain, and with
+    /// tools and no call) sends logprob items on content frames only, and
+    /// only the items of tokens that start in the answer: those of the
+    /// reasoning and its tags never go out. The non-streamed reply carries
+    /// the same items.
+    #[tokio::test]
+    async fn streamed_logprobs_skip_the_reasoning() {
+        type Script = fn(&cascadia_types::TaskId) -> Vec<Chunk>;
+        let cases: [(&str, Script, &[&str]); 3] = [
+            ("one token per tag", lp_think_script, &["answer"]),
+            ("split tags", lp_split_think_script, &["wer"]),
+            ("final chunk ends the tag", lp_final_think_script, &[]),
+        ];
+        for (name, script, want) in cases {
+            for tools in [false, true] {
+                let ctx = format!("{name} tools={tools}");
+                let mut payload = serde_json::json!({"model": "mock-model",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "logprobs": true, "stream": true});
+                if tools {
+                    payload["tools"] =
+                        serde_json::json!([{"type":"function","function":{"name":"get_weather"}}]);
+                }
+                let (status, body) = post_text(
+                    chunk_list_app_with(script, THINK_TEMPLATE).await,
+                    "/v1/chat/completions",
+                    &payload,
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{ctx}: {body}");
+                let events = sse_events(&body);
+                let mut items = Vec::new();
+                for e in &events {
+                    let choice = &e["choices"][0];
+                    if choice["delta"].get("reasoning_content").is_some() {
+                        assert!(choice["logprobs"].is_null(), "{ctx}: {e}");
+                    }
+                    items.extend(lp_tokens(&choice["logprobs"]));
+                }
+                assert_eq!(items, want, "{ctx}: {body}");
+                assert_eq!(streamed_content(&events), "answer", "{ctx}: {body}");
+
+                payload["stream"] = false.into();
+                let (status, body) = post_text(
+                    chunk_list_app_with(script, THINK_TEMPLATE).await,
+                    "/v1/chat/completions",
+                    &payload,
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{ctx}: {body}");
+                let v: Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(
+                    lp_tokens(&v["choices"][0]["logprobs"]),
+                    want,
+                    "{ctx}: {body}"
+                );
+            }
+        }
     }
 
     /// With the reasoning split out, a non-streamed reply carries the
@@ -18795,6 +18877,65 @@ level={{ effort_map[eff] }}";
             assert!(body.ends_with("data: [DONE]\n\n"), "{body}");
         }
         assert_eq!(live.len(), 0);
+    }
+
+    /// An engine stream that ends with no final chunk while a `stop` prefix
+    /// holds the end of the reasoning and the answer: the held text goes out
+    /// at the end with the answer's items only, on the plain and the tools
+    /// path.
+    #[tokio::test]
+    async fn unexplained_end_logprobs_skip_the_reasoning() {
+        let id = "task-eof-lp";
+        let tid: cascadia_types::TaskId = id.into();
+        let parts = ["<think>", "plan", "S", "</think>", "answer"];
+        let channel = || {
+            let (tx, rx) = tokio::sync::mpsc::channel(parts.len());
+            for (i, part) in parts.iter().enumerate() {
+                tx.try_send(lp_chunk(&tid, i as i64, part, -0.5)).unwrap();
+            }
+            drop(tx);
+            EngineChunks {
+                rx,
+                early: Arc::new(std::sync::OnceLock::new()),
+            }
+        };
+        // Holds "S</think>answer" until the end.
+        let stop = || StopMatcher::new(&["S</think>answerX".to_owned()]);
+        let live = stream_shape::LiveStreams::default();
+        let mut bodies = Vec::new();
+        let mut text = unit_text_stream(TextStreamKind::Chat, channel(), &live, id);
+        text.split = Some(StreamSplit::new(true, false, true));
+        text.stop = stop();
+        text.logprobs = stream_shape::LogprobQueue::new(Some(2));
+        let mut body = String::new();
+        while let Some(frame) = text.next_frame().await {
+            push_frame(&mut body, &frame);
+        }
+        drop(text);
+        bodies.push(body);
+        let mut tools = unit_tool_stream(channel(), &live, id);
+        tools.split = StreamSplit::new(true, false, true);
+        tools.splitter = None;
+        tools.thinking = true;
+        tools.stop = stop();
+        tools.logprobs = stream_shape::LogprobQueue::new(Some(2));
+        let mut body = String::new();
+        while let Some(frame) = tools.next_frame().await {
+            push_frame(&mut body, &frame);
+        }
+        drop(tools);
+        bodies.push(body);
+        for body in bodies {
+            let events = sse_events(&body);
+            assert_eq!(streamed_reasoning(&events), "planS", "{body}");
+            assert_eq!(streamed_content(&events), "answer", "{body}");
+            let items: Vec<String> = events
+                .iter()
+                .flat_map(|e| lp_tokens(&e["choices"][0]["logprobs"]))
+                .collect();
+            assert_eq!(items, ["answer"], "{body}");
+            assert_eq!(events.last().unwrap()["object"], "error", "{body}");
+        }
     }
 
     /// A tools stream whose engine goes away (not cancelled) sends no call
