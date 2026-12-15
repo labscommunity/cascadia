@@ -15244,6 +15244,7 @@ level={{ effort_map[eff] }}";
                 explicit_thinking: true,
                 template_words: true,
                 preserve_thinking: None,
+                template_default_thinking: false,
             },
             None,
         )
@@ -15263,6 +15264,7 @@ level={{ effort_map[eff] }}";
                 explicit_thinking: false,
                 template_words: true,
                 preserve_thinking: None,
+                template_default_thinking: false,
             },
             None,
         )
@@ -15282,6 +15284,7 @@ level={{ effort_map[eff] }}";
                 explicit_thinking: false,
                 template_words: true,
                 preserve_thinking: None,
+                template_default_thinking: false,
             },
             None,
         )
