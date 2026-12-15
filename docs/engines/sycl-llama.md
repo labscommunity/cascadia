@@ -398,7 +398,10 @@ runs within 2.5% of the median). Chart: [fig17](../perf/sycl-elastic/fig17_mtp.p
   `--reasoning-format` (from `--llama-args`, `--reasoning_format` too, else
   `LLAMA_ARG_THINK`, else `auto`): `auto` and `deepseek` put reasoning in
   `reasoning_content` and parse calls from the answer alone, so a call drafted
-  inside the reasoning is never returned. With thinking on, the engine still
+  inside reasoning that closes is never returned; a reply whose reasoning
+  never closes (for example, a `max_tokens` cut) has its calls decided on the
+  whole reply.
+  With thinking on, the engine still
   puts that reasoning into the text as `<think>…</think>`, ahead of the answer
   and its calls (see **Reasoning** below); `none` and `deepseek-legacy` leave `<think>…</think>` in the
   text (llama-server refuses to start with any other value; the engine counts

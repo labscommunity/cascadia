@@ -483,8 +483,10 @@ ending with `data: [DONE]`) or not:
   apart. With thinking on, the engine puts that reasoning back into the text as
   `<think>…</think>` ahead of the answer and its calls. The API then returns it
   as `reasoning_content`, or in `content` under cascadia's own
-  `--reasoning-format none`. A call drafted inside the reasoning is never
-  returned. With `--llama-args "--reasoning-format none"` (or
+  `--reasoning-format none`. A call drafted inside reasoning that closes is
+  never returned; a reply whose reasoning never closes (for example, a
+  `max_tokens` cut) has its calls decided on the whole reply, as above. With
+  `--llama-args "--reasoning-format none"` (or
   `deepseek-legacy`, or the same in `LLAMA_ARG_THINK`) the reasoning stays in
   the text and the rule above applies, decided from the GGUF's
   `tokenizer.chat_template`, which the API reads at load for this alone (it
