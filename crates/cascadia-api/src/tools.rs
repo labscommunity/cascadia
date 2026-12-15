@@ -326,6 +326,48 @@ impl ToolPolicy {
         self.callable() && matches!(self.mode, ToolMode::Required | ToolMode::Named(_))
     }
 
+    /// Whether an answer keeps a call to `name` when `kept` calls before it
+    /// were kept: the one rule [`resolve_calls`] filters a whole answer by
+    /// and the stream emitter applies to each call as its name is read.
+    ///
+    /// Only the effective tools are kept when `allowed_tools` narrowed them
+    /// or a tool grammar was sent (`grammar_sent`); otherwise any name
+    /// stays. A named `tool_choice` keeps only calls to that tool.
+    /// `parallel_tool_calls: false` keeps the first call kept.
+    pub fn keeps_call(&self, name: &str, kept: usize, grammar_sent: bool) -> bool {
+        if self.single_call && kept > 0 {
+            return false;
+        }
+        if (self.narrowed || grammar_sent)
+            && !self
+                .tools
+                .iter()
+                .any(|t| t.function.get("name").and_then(Value::as_str) == Some(name))
+        {
+            return false;
+        }
+        match &self.mode {
+            ToolMode::Named(named) => named == name,
+            _ => true,
+        }
+    }
+
+    /// The `finish_reason` of an answer with calls: `"stop"` for the call
+    /// a named `tool_choice` forced (as OpenAI reports it), else
+    /// `"tool_calls"`.
+    pub fn call_finish(&self) -> &'static str {
+        match self.mode {
+            ToolMode::Named(_) => "stop",
+            _ => "tool_calls",
+        }
+    }
+
+    /// Whether `name` is one of the effective custom tools, whose calls
+    /// answer as `{"type":"custom","custom":{"name","input"}}`.
+    pub fn is_custom(&self, name: &str) -> bool {
+        self.custom_names.contains(name)
+    }
+
     /// `tool_choice` as the engine gets it: `None` when the request had
     /// none, else `"none"`, `"auto"`, `"required"` or a named function (a
     /// custom tool is named as its function shim).
@@ -1059,11 +1101,11 @@ pub fn calls_from_forced_output(text: &str, policy: &ToolPolicy) -> Option<Vec<T
 /// ([`crate::parse_tool_calls_marked`]): a bare JSON object with `name` and
 /// `parameters` keys is the client's data there, not a call.
 ///
-/// Calls are kept only for the effective tools when `allowed_tools`
-/// narrowed them or a grammar was sent (`grammar_sent`); otherwise any name
-/// stays, as before. A named `tool_choice` keeps only calls to that tool
-/// (another is possible when the engine dropped the grammar).
-/// `parallel_tool_calls: false` keeps the first call.
+/// Calls are kept by [`ToolPolicy::keeps_call`]: only for the effective
+/// tools when `allowed_tools` narrowed them or a grammar was sent
+/// (`grammar_sent`), otherwise any name, as before; a named `tool_choice`
+/// keeps only calls to that tool (another is possible when the engine
+/// dropped the grammar); `parallel_tool_calls: false` keeps the first.
 /// `gemma`: the model writes Gemma 4 calls, which are read only then (see
 /// [`crate::parse_tool_calls_for`]).
 /// `None` when no call is left.
@@ -1084,20 +1126,12 @@ pub fn resolve_calls(
             crate::parse_tool_calls_for(text, gemma)
         }
     })?;
-    if policy.narrowed || grammar_sent {
-        let names: HashSet<&str> = policy
-            .tools
-            .iter()
-            .filter_map(|t| t.function.get("name").and_then(Value::as_str))
-            .collect();
-        calls.retain(|c| names.contains(c.function.name.as_str()));
-    }
-    if let ToolMode::Named(name) = &policy.mode {
-        calls.retain(|c| &c.function.name == name);
-    }
-    if policy.single_call {
-        calls.truncate(1);
-    }
+    let mut kept = 0;
+    calls.retain(|c| {
+        let keep = policy.keeps_call(&c.function.name, kept, grammar_sent);
+        kept += usize::from(keep);
+        keep
+    });
     (!calls.is_empty()).then_some(calls)
 }
 
@@ -1143,11 +1177,10 @@ pub fn output_calls(calls: Vec<ToolCall>, policy: &ToolPolicy) -> Vec<OutputTool
     calls
         .into_iter()
         .map(|call| {
-            if !policy.custom_names.contains(&call.function.name) {
+            if !policy.is_custom(&call.function.name) {
                 return OutputToolCall::Function(call);
             }
-            let input = custom_input(&call.function.arguments)
-                .unwrap_or_else(|| call.function.arguments.clone());
+            let input = custom_call_input(&call.function.arguments);
             OutputToolCall::Custom {
                 id: call.id,
                 r#type: "custom",
@@ -1158,6 +1191,14 @@ pub fn output_calls(calls: Vec<ToolCall>, policy: &ToolPolicy) -> Vec<OutputTool
             }
         })
         .collect()
+}
+
+/// A custom call's `input` from its arguments text: the `input` string,
+/// else the only string field, else the text as written (see
+/// [`output_calls`]). The stream emitter sends a custom call by the same
+/// rule.
+pub(crate) fn custom_call_input(arguments: &str) -> String {
+    custom_input(arguments).unwrap_or_else(|| arguments.to_owned())
 }
 
 /// The `input` a custom call's arguments carry, when one can be found.

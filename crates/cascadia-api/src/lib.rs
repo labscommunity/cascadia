@@ -2817,11 +2817,7 @@ fn answer_calls(
     gemma: bool,
 ) -> Option<(Vec<OutputToolCall>, &'static str)> {
     let calls = resolve_calls(scan_text, policy, grammar_sent, union_sent, gemma)?;
-    let finish_reason = match policy.mode {
-        ToolMode::Named(_) => "stop",
-        _ => "tool_calls",
-    };
-    Some((output_calls(calls, policy), finish_reason))
+    Some((output_calls(calls, policy), policy.call_finish()))
 }
 
 /// Closing delimiter every hybrid-reasoning template this stack serves uses
@@ -2939,11 +2935,12 @@ impl GemmaMarkerStrip {
 /// Incremental content/tool-call split for a streamed chat reply with tools
 /// active. Fed the same translated text the non-streaming path accumulates,
 /// it releases every byte that can no longer become part of a tool call and
-/// withholds the rest, so content streams live. When the end decision could
-/// not drop or reshape a call (`ToolReading::incremental`), calls stream out
-/// of the withheld text through `tool_stream::ToolCallEmitter` as they are
-/// generated; otherwise, and when none was streamed, the reply is decided at
-/// its end by exactly the non-streamed reading, `answer_calls(…, gemma)` over
+/// withholds the rest, so content streams live. When no tool grammar was
+/// sent and the model does not write Gemma 4 calls
+/// (`ToolReading::incremental`), the calls the request's tool choice keeps
+/// stream out of the withheld text through `tool_stream::ToolCallEmitter` as
+/// they are generated; otherwise, and when none was kept, the reply is
+/// decided at its end by exactly the non-streamed reading, `answer_calls(…, gemma)` over
 /// `tool_call_scan_text(full_text, …)`.
 ///
 /// Withheld from the hold point on, where scanning starts at 0 or (thinking
@@ -4722,27 +4719,24 @@ struct ToolReading {
 }
 
 impl ToolReading {
-    /// Whether a streamed reply's calls can go out as they are generated
-    /// ([`tool_stream::ToolCallEmitter`]): the end decision
-    /// ([`answer_calls`]) could not drop or reshape any of them. That is
-    /// plain `auto` over every declared tool (no `allowed_tools`), parallel
-    /// calls allowed, no custom tool, and no tool grammar sent; there
-    /// [`resolve_calls`] keeps every call the model wrote, a call to an
-    /// undeclared name too, so the emitter needs no filter of its own. A
-    /// Gemma 4 model's calls are read by their first marker, which the
-    /// emitter (`<tool_call>` only) does not follow, so they are decided at
-    /// the end too.
-    /// Otherwise a header sent early could not be taken back, and the calls
-    /// are decided at the end of the reply.
+    /// Whether a streamed reply's calls go out as they are generated
+    /// ([`tool_stream::ToolCallEmitter`]): no tool grammar (forced call
+    /// array or union) was sent, and the model does not write Gemma 4 calls.
+    /// The emitter reads `<tool_call>` markup and filters each call when its
+    /// name is read, by the rule the end decision uses
+    /// ([`ToolPolicy::keeps_call`]), so a named, narrowed, single-call or
+    /// custom-tool choice streams too. A tool grammar's output is the call
+    /// array `[{"name","parameters"}]` (under a union, that or the client's
+    /// JSON), which only the whole text can decide, and Gemma 4 calls start
+    /// with a marker the emitter does not follow: those replies are decided
+    /// at their end ([`answer_calls`]).
     fn incremental(&self) -> bool {
-        let p = &self.policy;
-        matches!(p.mode, ToolMode::Auto)
-            && !p.narrowed
-            && !p.single_call
-            && p.custom_names.is_empty()
-            && !self.grammar_sent
-            && !self.union_sent
-            && !self.gemma
+        !self.grammar_sent && !self.gemma
+    }
+
+    /// The stream's call emitter, filtered by the request's tool policy.
+    fn emitter(&self, legacy_functions: bool) -> tool_stream::ToolCallEmitter {
+        tool_stream::ToolCallEmitter::new(legacy_functions).filtered(self.policy.clone())
     }
 }
 
@@ -4785,12 +4779,13 @@ async fn stream_completion(
             _inflight: inflight,
         },
     ));
-    // Callable tools: content streams as the splitter releases it. When the
-    // end decision could not drop or reshape a call (see
-    // `ToolReading::incremental`), each tool call streams as it is generated
-    // (header, then its arguments); otherwise, and for a reply with no call
-    // streamed by its end, the calls are decided at the final chunk, on the
-    // same text and reading as the non-streaming path.
+    // Callable tools: content streams as the splitter releases it. When no
+    // tool grammar was sent and the model does not write Gemma 4 calls (see
+    // `ToolReading::incremental`), each call the tool choice keeps streams
+    // as it is generated (header, then its arguments; a custom call whole
+    // when its object closes); otherwise, and for a reply with no call kept
+    // by its end, the calls are decided at the final chunk, on the same text
+    // and reading as the non-streaming path.
     if tools.policy.callable() {
         let tool_stream = ToolStream {
             chunks,
@@ -4802,7 +4797,7 @@ async fn stream_completion(
                 tools.grammar_sent,
                 state.gemma_tool_markers,
             ),
-            calls: tool_stream::ToolCallEmitter::new(legacy_functions),
+            calls: tools.emitter(legacy_functions),
             logprobs,
             strip: state.gemma_tool_markers.then(GemmaMarkerStrip::default),
             stats: state.stats.clone(),
@@ -5851,8 +5846,9 @@ impl ToolStream {
     /// {name, input}}` delta; numbered from 0 after filtering) and their
     /// finish (`tool_calls`, or `stop` for a named choice; `function_call`
     /// and the first call only for a `functions` request).
-    /// Calls already streamed: the rest of the reply's calls, never its
-    /// markup as content. A `length` finish stays `length`; a reply with a
+    /// Calls already streamed: the rest of the reply's calls the tool
+    /// choice keeps, never its markup as content, and the same call finish.
+    /// A `length` finish stays `length`; a reply with a
     /// streamed call cut short (its arguments still open, or ended by a
     /// closing tag before they closed) keeps its own reason (`stop`), never
     /// a call finish.
@@ -5887,7 +5883,7 @@ impl ToolStream {
                 self.calls
                     .finish(self.splitter.text(), self.splitter.scan_from()),
             );
-            (early, "tool_calls")
+            (early, self.tools.policy.call_finish())
         } else {
             let tools = &self.tools;
             let read = |scan: &str| {
@@ -23277,6 +23273,258 @@ level={{ effort_map[eff] }}";
             assert_eq!(streamed_content(&events), text);
             assert_eq!(streamed_finishes(&events), [want]);
         }
+    }
+
+    /// The policy of a request offering `tools` with these extra fields.
+    fn reading(tools: Value, extra: Value) -> ToolReading {
+        ToolReading {
+            policy: policy_of(&tool_body(tools, extra)),
+            grammar_sent: false,
+            union_sent: false,
+            gemma: false,
+        }
+    }
+
+    /// Each frame's events of a tools stream read by `tools`, for `parts`
+    /// sent one engine chunk each, then a final chunk with `finish`.
+    async fn tool_stream_frames(
+        tools: ToolReading,
+        parts: &[&str],
+        finish: cascadia_types::FinishReason,
+    ) -> Vec<Vec<Value>> {
+        let id = "task-filtered";
+        let tid: cascadia_types::TaskId = id.into();
+        let mut chunks: Vec<Chunk> = parts
+            .iter()
+            .enumerate()
+            .map(|(i, p)| Chunk::token(&tid, i as i64, *p))
+            .collect();
+        chunks.push(Chunk::final_marker(&tid, "").with_finish_reason(finish));
+        let live = stream_shape::LiveStreams::default();
+        let mut s = unit_tool_stream(chunk_channel(chunks), &live, id);
+        s.incremental = tools.incremental();
+        s.calls = tools.emitter(false);
+        s.tools = tools;
+        let mut frames = Vec::new();
+        let mut body = String::new();
+        while let Some(frame) = s.next_frame().await {
+            push_frame(&mut body, &frame);
+            frames.push(sse_events_partial(std::str::from_utf8(&frame).unwrap()));
+        }
+        sse_events(&body);
+        frames
+    }
+
+    /// The frame that carries the first tool-call delta, and the frame
+    /// that carries the finish.
+    fn call_and_finish_frames(frames: &[Vec<Value>]) -> (usize, usize) {
+        let find = |f: &dyn Fn(&Value) -> bool| {
+            frames
+                .iter()
+                .position(|events| events.iter().any(f))
+                .unwrap_or_else(|| panic!("{frames:?}"))
+        };
+        (
+            find(&|e| e["choices"][0]["delta"].get("tool_calls").is_some()),
+            find(&|e| e["choices"][0]["finish_reason"].is_string()),
+        )
+    }
+
+    /// The calls of a choice that narrows, names or limits its tools, or
+    /// declares a custom tool, stream as generated when no tool grammar was
+    /// sent; a tool grammar (forced call array or union) or Gemma 4 markers
+    /// keep the reply buffered.
+    #[test]
+    fn calls_stream_as_generated_unless_a_tool_grammar_or_gemma_needs_the_end() {
+        let tools = serde_json::json!([
+            city_tool("get_weather"),
+            city_tool("get_time"),
+            custom_tool("apply_patch")
+        ]);
+        for extra in [
+            serde_json::json!({}),
+            serde_json::json!({"tool_choice": named("get_time")}),
+            serde_json::json!({"tool_choice": allowed("auto", &["get_time"])}),
+            serde_json::json!({"tool_choice": "required"}),
+            serde_json::json!({"parallel_tool_calls": false}),
+        ] {
+            let r = reading(tools.clone(), extra.clone());
+            assert!(r.incremental(), "{extra}");
+            let mut sent = reading(tools.clone(), extra.clone());
+            sent.grammar_sent = true;
+            assert!(!sent.incremental(), "{extra}");
+            let mut gemma = reading(tools.clone(), extra.clone());
+            gemma.gemma = true;
+            assert!(!gemma.incremental(), "{extra}");
+        }
+    }
+
+    /// `allowed_tools`: a call to a tool left out, between two kept ones,
+    /// is dropped and its markup never content; the kept calls stream as
+    /// generated, indices 0 and 1.
+    #[tokio::test]
+    async fn streamed_narrowed_calls_skip_a_left_out_tool_as_generated() {
+        let tools = serde_json::json!([
+            city_tool("get_weather"),
+            city_tool("get_time"),
+            city_tool("get_news")
+        ]);
+        let r = reading(
+            tools,
+            serde_json::json!({"tool_choice": allowed("auto", &["get_weather", "get_news"])}),
+        );
+        let parts = [
+            r#"<tool_call>{"name":"get_weather","arguments":{"#,
+            r#""city":"Paris"}}</tool_call>"#,
+            r#"<tool_call>{"name":"get_time","arguments":{"city":"Rome"}}</tool_call>"#,
+            r#"<tool_call>{"name":"get_news","arguments":{"#,
+            r#""city":"Oslo"}}</tool_call>"#,
+        ];
+        let frames = tool_stream_frames(r, &parts, cascadia_types::FinishReason::Stop).await;
+        let (first_call, finish) = call_and_finish_frames(&frames);
+        assert!(first_call < finish, "streamed, not at the end: {frames:?}");
+        let events: Vec<Value> = frames.concat();
+        let calls = streamed_calls(&events);
+        let got: Vec<_> = calls
+            .iter()
+            .map(|c| {
+                (
+                    c["index"].as_u64().unwrap(),
+                    c["function"]["name"].as_str().unwrap().to_owned(),
+                    json_of(c["function"]["arguments"].as_str().unwrap()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (
+                    0,
+                    "get_weather".to_owned(),
+                    serde_json::json!({"city": "Paris"})
+                ),
+                (
+                    1,
+                    "get_news".to_owned(),
+                    serde_json::json!({"city": "Oslo"})
+                )
+            ],
+            "{events:?}"
+        );
+        assert_eq!(streamed_content(&events), "", "{events:?}");
+        assert_eq!(streamed_finishes(&events), ["tool_calls"]);
+    }
+
+    /// A named choice whose model calls another tool first: only the named
+    /// call goes out, as generated, and the turn finishes `stop`.
+    #[tokio::test]
+    async fn streamed_named_choice_skips_another_tool_and_finishes_stop() {
+        let r = reading(
+            serde_json::json!([city_tool("get_weather"), city_tool("get_time")]),
+            serde_json::json!({"tool_choice": named("get_time")}),
+        );
+        let parts = [
+            r#"<tool_call>{"name":"get_weather","arguments":{"city":"Paris"}}</tool_call>"#,
+            r#"<tool_call>{"name":"get_time","arguments":{"#,
+            r#""city":"Rome"}}</tool_call>"#,
+        ];
+        let frames = tool_stream_frames(r, &parts, cascadia_types::FinishReason::Stop).await;
+        let (first_call, finish) = call_and_finish_frames(&frames);
+        assert!(first_call < finish, "streamed, not at the end: {frames:?}");
+        let events: Vec<Value> = frames.concat();
+        let calls = streamed_calls(&events);
+        assert_eq!(calls.len(), 1, "{events:?}");
+        assert_eq!(calls[0]["index"], 0);
+        assert_eq!(calls[0]["function"]["name"], "get_time");
+        assert_eq!(streamed_content(&events), "", "{events:?}");
+        assert_eq!(streamed_finishes(&events), ["stop"]);
+    }
+
+    /// `parallel_tool_calls: false` with three calls: the first streams as
+    /// generated, the others are read and not sent.
+    #[tokio::test]
+    async fn streamed_parallel_false_streams_the_first_of_three_calls() {
+        let r = reading(
+            serde_json::json!([city_tool("get_weather"), city_tool("get_time")]),
+            serde_json::json!({"parallel_tool_calls": false}),
+        );
+        let parts = [
+            r#"<tool_call>{"name":"get_weather","arguments":{"#,
+            r#""city":"Paris"}}</tool_call>"#,
+            r#"<tool_call>{"name":"get_time","arguments":{"city":"Rome"}}</tool_call>"#,
+            r#"<tool_call>{"name":"get_weather","arguments":{"city":"Oslo"}}</tool_call>"#,
+        ];
+        let frames = tool_stream_frames(r, &parts, cascadia_types::FinishReason::Stop).await;
+        let (first_call, finish) = call_and_finish_frames(&frames);
+        assert!(first_call < finish, "streamed, not at the end: {frames:?}");
+        let events: Vec<Value> = frames.concat();
+        let calls = streamed_calls(&events);
+        assert_eq!(calls.len(), 1, "{events:?}");
+        assert_eq!(
+            json_of(calls[0]["function"]["arguments"].as_str().unwrap()),
+            serde_json::json!({"city": "Paris"})
+        );
+        assert_eq!(streamed_content(&events), "", "{events:?}");
+        assert_eq!(streamed_finishes(&events), ["tool_calls"]);
+    }
+
+    /// A custom tool's call streams as one whole custom entry when its
+    /// object closes, its input recovered from a renamed (only string)
+    /// field as the non-streamed answer does.
+    #[tokio::test]
+    async fn streamed_custom_call_is_one_whole_entry_with_its_input_recovered() {
+        let r = reading(
+            serde_json::json!([city_tool("get_weather"), custom_tool("apply_patch")]),
+            serde_json::json!({}),
+        );
+        let parts = [
+            r#"<tool_call>{"name":"apply_patch","arguments":{"#,
+            r#""patch":"*** Begin Patch"}}"#,
+            "</tool_call>",
+        ];
+        let frames = tool_stream_frames(r, &parts, cascadia_types::FinishReason::Stop).await;
+        let (call, finish) = call_and_finish_frames(&frames);
+        assert!(call < finish, "sent when its object closed: {frames:?}");
+        let events: Vec<Value> = frames.concat();
+        let calls = streamed_calls(&events);
+        assert_eq!(calls.len(), 1, "{events:?}");
+        let id = calls[0]["id"].as_str().expect("an id");
+        assert!(id.starts_with("call_"), "{events:?}");
+        assert_eq!(
+            calls[0],
+            serde_json::json!({"index": 0, "id": id, "type": "custom",
+                "custom": {"name": "apply_patch", "input": "*** Begin Patch"}})
+        );
+        assert_eq!(streamed_content(&events), "", "{events:?}");
+        assert_eq!(streamed_finishes(&events), ["tool_calls"]);
+    }
+
+    /// Every call filtered out of a streamed reply: the held text goes out
+    /// as content with the engine's finish, as the buffered path does.
+    #[tokio::test]
+    async fn streamed_every_filtered_call_releases_the_text_with_the_engine_finish() {
+        let parts = [
+            "Let me see. ",
+            r#"<tool_call>{"name":"get_time","arguments":{"#,
+            r#""city":"Rome"}}</tool_call>"#,
+        ];
+        for (finish, want) in [
+            (cascadia_types::FinishReason::Stop, "stop"),
+            (cascadia_types::FinishReason::Length, "length"),
+        ] {
+            let r = reading(
+                serde_json::json!([city_tool("get_weather"), city_tool("get_time")]),
+                serde_json::json!({"tool_choice": named("get_weather")}),
+            );
+            let events: Vec<Value> = tool_stream_frames(r, &parts, finish).await.concat();
+            assert!(streamed_calls(&events).is_empty(), "{events:?}");
+            assert_eq!(streamed_content(&events), parts.concat(), "{events:?}");
+            assert_eq!(streamed_finishes(&events), [want]);
+        }
+    }
+
+    fn json_of(s: &str) -> Value {
+        serde_json::from_str(s).unwrap_or_else(|e| panic!("not JSON ({e}): {s}"))
     }
 
     #[tokio::test]

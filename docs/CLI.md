@@ -1266,11 +1266,16 @@ released when the run ends; in any other run they stay refused.
 answer is read back into `message.tool_calls`. Streamed, each call is a
 header delta and then its argument fragments, one `index` per call; a custom
 tool's call is one whole `{index, id, type: "custom", custom: {name, input}}`
-entry. Under plain `auto` (every declared tool, parallel calls allowed, no
-custom tool, no tool grammar or JSON `response_format` sent, not a Gemma 4
-model) each call goes out as it is generated;
-otherwise the calls are decided when the answer ends, as for a non-streamed
-reply, and sent then.
+entry, sent when its arguments object closes. When no tool constraint was
+sent (no forced call grammar and no "a call or the JSON" union) and the model
+is not a Gemma 4 model, each call goes out as it is generated, whatever the
+`tool_choice`: a call the choice drops (an unlisted or unnamed tool, or a
+second call under `parallel_tool_calls: false`) is read and never sent, and
+the calls sent keep indices 0, 1, 2…; when every call is dropped, the text
+goes out as content at the end with the engine's `finish_reason`. Under a
+sent constraint the answer is a call array (or the client's JSON) that only
+the whole text decides, so the calls are decided when the answer ends, as
+for a non-streamed reply, and sent then.
 
 `tool_choice`:
 

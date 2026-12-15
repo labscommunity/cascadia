@@ -7,13 +7,19 @@
 //! is generated; any other block is parsed whole when its closing tag
 //! arrives. A call is committed once its header is out: later text never
 //! takes it back.
+//!
+//! Each call is filtered when its name is read, by the rule the end
+//! decision uses ([`ToolPolicy::keeps_call`]): a call the request's tool
+//! choice drops is read to its end and never sent, and takes no index. A
+//! custom tool's call is held until its object closes and sent whole.
 
 use crate::{
-    parse_tool_call_block, CloseTags, OutputToolCall, ToolCall, TOOL_CALL_CLOSE, TOOL_CALL_OPEN,
+    parse_tool_call_block, CloseTags, OutputToolCall, ToolCall, ToolPolicy, TOOL_CALL_CLOSE,
+    TOOL_CALL_OPEN,
 };
 
 /// One tool-call delta: a call's header, or the next piece of its
-/// arguments; or a custom tool's whole call, decided at the end of a reply.
+/// arguments; or a custom tool's whole call.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum CallEvent {
     Header {
@@ -153,7 +159,11 @@ pub(crate) fn thinking_applies(model_thinks: bool, reads_flag: bool, requested: 
 pub(crate) struct ToolCallEmitter {
     /// Only the first call goes out (`functions` request).
     legacy: bool,
-    /// Calls sent so far; the next call's index.
+    /// The request's tool policy: which calls are sent
+    /// ([`ToolPolicy::keeps_call`]) and which go out as custom calls. With
+    /// none, every call is sent as a function call.
+    policy: Option<ToolPolicy>,
+    /// Calls kept so far; the next call's index.
     sent: usize,
     state: State,
     /// Closing-tag searches of the blocks parsed whole, shared between them.
@@ -174,9 +184,9 @@ enum State {
     /// Inside a block whose form is not known yet, or that is parsed whole
     /// at its closing tag.
     Block(Block),
-    /// Streaming a Hermes call's arguments object.
+    /// Reading a Hermes call's arguments object.
     Arguments {
-        index: usize,
+        target: Target,
         scan: JsonScan,
         /// Bytes before this one are sent.
         sent_to: usize,
@@ -187,6 +197,31 @@ enum State {
     Close(Finder),
     /// Nothing more is sent.
     Done,
+}
+
+/// What becomes of a Hermes call whose name has been read.
+enum Target {
+    /// A function call: its arguments stream as they are generated.
+    Stream(usize),
+    /// A custom tool's call: held until its arguments object closes, then
+    /// sent whole (the chat chunk schema has no streamed custom call).
+    Hold {
+        index: usize,
+        id: String,
+        name: String,
+        /// The arguments object's `{`.
+        from: usize,
+    },
+    /// A call the request's tool choice drops: read to its end, never
+    /// sent, and given no index.
+    Skip,
+}
+
+/// What [`ToolCallEmitter`] does with a call to a name.
+enum Keep {
+    Function,
+    Custom,
+    No,
 }
 
 /// A `<tool_call>` block being read, from the byte after its opening tag.
@@ -213,6 +248,7 @@ impl ToolCallEmitter {
     pub(crate) fn new(legacy: bool) -> Self {
         Self {
             legacy,
+            policy: None,
             sent: 0,
             state: State::Waiting,
             tags: CloseTags::default(),
@@ -222,14 +258,28 @@ impl ToolCallEmitter {
         }
     }
 
-    /// Whether any call has been sent: from then on the reply is a call.
+    /// Sends only the calls `policy` keeps, a custom tool's call in its
+    /// custom shape.
+    pub(crate) fn filtered(mut self, policy: ToolPolicy) -> Self {
+        self.policy = Some(policy);
+        self
+    }
+
+    /// Whether any call has been kept (sent, or a custom call held to be
+    /// sent whole): from then on the reply is a call.
     pub(crate) fn started(&self) -> bool {
         self.sent > 0
     }
 
     /// A streamed call's arguments object is still open.
     pub(crate) fn inside_arguments(&self) -> bool {
-        matches!(self.state, State::Arguments { .. })
+        matches!(
+            self.state,
+            State::Arguments {
+                target: Target::Stream(_),
+                ..
+            }
+        )
     }
 
     /// A streamed call is incomplete: its arguments object is still open, or
@@ -260,6 +310,28 @@ impl ToolCallEmitter {
         }
         while self.step(buf, end, &mut out) {}
         out
+    }
+
+    /// Whether the call to `name` is sent, and in which shape, by the one
+    /// rule the end decision uses ([`ToolPolicy::keeps_call`]). Calls stream
+    /// only when no tool grammar was sent (see `ToolReading::incremental`).
+    fn keep(&self, name: &str) -> Keep {
+        match &self.policy {
+            None => Keep::Function,
+            Some(p) if !p.keeps_call(name, self.sent, false) => Keep::No,
+            Some(p) if p.is_custom(name) => Keep::Custom,
+            Some(_) => Keep::Function,
+        }
+    }
+
+    /// A held custom call, sent whole with the arguments text `args`.
+    fn custom(index: usize, id: String, name: String, args: &str) -> CallEvent {
+        CallEvent::Custom {
+            index,
+            id,
+            name,
+            input: crate::tools::custom_call_input(args),
+        }
     }
 
     fn next_index(&mut self) -> usize {
@@ -306,7 +378,7 @@ impl ToolCallEmitter {
             }
             State::Block(block) => self.step_block(block, buf, end, out),
             State::Arguments {
-                index,
+                target,
                 mut scan,
                 sent_to,
             } => {
@@ -317,27 +389,56 @@ impl ToolCallEmitter {
                     Scanned::Closed(at) | Scanned::Tag(at) => at,
                     Scanned::Wait => scan.pos,
                 };
-                if upto > sent_to {
-                    if let Some(fragment) = buf.get(sent_to..upto) {
-                        out.push(CallEvent::Arguments {
-                            index,
-                            fragment: fragment.to_owned(),
-                        });
+                let target = match target {
+                    Target::Stream(index) => {
+                        if upto > sent_to {
+                            if let Some(fragment) = buf.get(sent_to..upto) {
+                                out.push(CallEvent::Arguments {
+                                    index,
+                                    fragment: fragment.to_owned(),
+                                });
+                            }
+                        }
+                        Target::Stream(index)
                     }
-                }
+                    // Sent whole once its object ends: closed, cut by a
+                    // closing tag, or cut by the end of the reply.
+                    Target::Hold {
+                        index,
+                        id,
+                        name,
+                        from,
+                    } if end || !matches!(scanned, Scanned::Wait) => {
+                        let args = buf.get(from..upto).unwrap_or_default();
+                        out.push(Self::custom(index, id, name, args));
+                        if !matches!(scanned, Scanned::Closed(_)) {
+                            self.cut = true;
+                        }
+                        Target::Skip
+                    }
+                    other => other,
+                };
                 match scanned {
                     // The rest of the call object (`}` and any other keys)
                     // is read, not sent.
                     Scanned::Closed(at) => self.state = State::Rest(JsonScan::object(at, 1)),
                     // A closing tag outside any string: the model gave up on
-                    // the object; the call stays as sent, incomplete.
+                    // the object; a call sent stays as sent, incomplete.
                     Scanned::Tag(at) => {
-                        self.cut = true;
+                        if matches!(target, Target::Stream(_)) {
+                            self.cut = true;
+                        }
                         self.state = State::Search(Finder::new(at + TOOL_CALL_CLOSE.len()))
+                    }
+                    // The reply ended inside a held call's object (sent
+                    // above, cut short) or a skipped one's: nothing follows.
+                    Scanned::Wait if end && matches!(target, Target::Skip) => {
+                        self.state = State::Done;
+                        return false;
                     }
                     Scanned::Wait => {
                         self.state = State::Arguments {
-                            index,
+                            target,
                             scan,
                             sent_to: upto,
                         };
@@ -420,14 +521,26 @@ impl ToolCallEmitter {
             self.charge(prefix.pos - from);
             match matched {
                 Prefix::Match { name, args_at } => {
-                    let index = self.next_index();
-                    out.push(CallEvent::Header {
-                        index,
-                        id: format!("call_{}", uuid::Uuid::new_v4().simple()),
-                        name,
-                    });
+                    let target = match self.keep(&name) {
+                        Keep::No => Target::Skip,
+                        Keep::Custom => Target::Hold {
+                            index: self.next_index(),
+                            id: new_call_id(),
+                            name,
+                            from: args_at,
+                        },
+                        Keep::Function => {
+                            let index = self.next_index();
+                            out.push(CallEvent::Header {
+                                index,
+                                id: new_call_id(),
+                                name,
+                            });
+                            Target::Stream(index)
+                        }
+                    };
                     self.state = State::Arguments {
-                        index,
+                        target,
                         scan: JsonScan::arguments(args_at),
                         sent_to: args_at,
                     };
@@ -465,8 +578,22 @@ impl ToolCallEmitter {
         match parsed {
             Some(parsed) => {
                 if let Some(call) = parsed.call {
-                    let index = self.next_index();
-                    out.extend(call_events(index, call));
+                    match self.keep(&call.function.name) {
+                        Keep::No => {}
+                        Keep::Custom => {
+                            let index = self.next_index();
+                            out.push(Self::custom(
+                                index,
+                                call.id,
+                                call.function.name,
+                                &call.function.arguments,
+                            ));
+                        }
+                        Keep::Function => {
+                            let index = self.next_index();
+                            out.extend(call_events(index, call));
+                        }
+                    }
                 }
                 self.state = State::Search(Finder::new(after + parsed.consumed));
                 true
@@ -513,6 +640,11 @@ impl ToolCallEmitter {
         self.charge(work);
         closed
     }
+}
+
+/// A fresh tool-call id, as the parsers give a call.
+fn new_call_id() -> String {
+    format!("call_{}", uuid::Uuid::new_v4().simple())
 }
 
 /// A resumable search for an ASCII marker: bytes before `seen` hold no
@@ -779,8 +911,11 @@ mod tests {
     }
 
     fn run(pieces: &[&str], thinking: bool, legacy: bool) -> Run {
+        run_with(pieces, thinking, ToolCallEmitter::new(legacy))
+    }
+
+    fn run_with(pieces: &[&str], thinking: bool, mut emitter: ToolCallEmitter) -> Run {
         let mut splitter = ToolStreamSplitter::new(thinking, false, false);
-        let mut emitter = ToolCallEmitter::new(legacy);
         let mut content = String::new();
         let mut events = Vec::new();
         for (i, piece) in pieces.iter().enumerate() {
@@ -808,7 +943,15 @@ mod tests {
                     assert!(!fragment.is_empty(), "empty fragment: {events:?}");
                     calls[*index].2.push_str(fragment);
                 }
-                CallEvent::Custom { .. } => panic!("the emitter sends no custom call: {events:?}"),
+                CallEvent::Custom {
+                    index,
+                    id,
+                    name,
+                    input,
+                } => {
+                    assert_eq!(*index, calls.len(), "indices in order: {events:?}");
+                    calls.push((id.clone(), name.clone(), input.clone()));
+                }
             }
         }
         calls
@@ -1408,6 +1551,270 @@ mod tests {
                 ),
                 parsed,
                 "{text}"
+            );
+        }
+    }
+
+    /// The policy a request with these `tools`, `tool_choice` and
+    /// `parallel_tool_calls` gets.
+    fn policy(tools: Value, choice: Option<Value>, parallel: Option<bool>) -> ToolPolicy {
+        let tools: Vec<crate::RequestTool> = serde_json::from_value(tools).unwrap();
+        ToolPolicy::from_request(Some(&tools), choice.as_ref(), parallel).unwrap()
+    }
+
+    fn functions(names: &[&str]) -> Value {
+        names
+            .iter()
+            .map(|n| serde_json::json!({"type": "function", "function": {"name": n}}))
+            .collect()
+    }
+
+    fn hermes(name: &str, args: &str) -> String {
+        format!(r#"<tool_call>{{"name":"{name}","arguments":{args}}}</tool_call>"#)
+    }
+
+    /// A stream of `text` one char at a time through an emitter filtered by
+    /// `policy`.
+    fn run_filtered(text: &str, policy: ToolPolicy) -> Run {
+        let parts = pieces(text, 1);
+        let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+        run_with(&refs, false, ToolCallEmitter::new(false).filtered(policy))
+    }
+
+    /// The piece (one char each) where `needle` ends in `text`.
+    fn piece_at_end_of(text: &str, needle: &str) -> usize {
+        let end = text.find(needle).unwrap() + needle.len();
+        text[..end].chars().count() - 1
+    }
+
+    /// `allowed_tools` narrowed the list: a call to a tool left out is read
+    /// and dropped, its markup never content, and the two kept calls
+    /// stream as generated with indices 0 and 1.
+    #[test]
+    fn a_call_outside_allowed_tools_is_skipped_and_the_rest_stream() {
+        let first = hermes("a", r#"{"x":"aaaa"}"#);
+        let skipped = hermes("b", r#"{"y":"bbbb"}"#);
+        let last = hermes("c", r#"{"z":"cccc"}"#);
+        let text = format!("{first}\n{skipped}\n{last}");
+        let p = policy(
+            functions(&["a", "b", "c"]),
+            Some(serde_json::json!({"type": "allowed_tools",
+                "allowed_tools": {"mode": "auto", "tools": [
+                    {"type": "function", "function": {"name": "a"}},
+                    {"type": "function", "function": {"name": "c"}}]}})),
+            None,
+        );
+        let r = run_filtered(&text, p);
+        assert_eq!(r.content, "");
+        let calls = assemble(&r.events);
+        let got: Vec<(&str, Value)> = calls.iter().map(|c| (c.1.as_str(), json(&c.2))).collect();
+        assert_eq!(
+            got,
+            [
+                ("a", serde_json::json!({"x": "aaaa"})),
+                ("c", serde_json::json!({"z": "cccc"}))
+            ],
+            "{:?}",
+            r.events
+        );
+        // Streamed: each header before its call's arguments close, then
+        // several fragments.
+        let headers: Vec<usize> = r
+            .events
+            .iter()
+            .filter(|(_, e)| matches!(e, CallEvent::Header { .. }))
+            .map(|(at, _)| *at)
+            .collect();
+        assert_eq!(headers.len(), 2);
+        assert!(
+            headers[0] < piece_at_end_of(&text, "aaaa"),
+            "{:?}",
+            r.events
+        );
+        assert!(
+            headers[1] < piece_at_end_of(&text, "cccc"),
+            "{:?}",
+            r.events
+        );
+        assert!(r.events.len() > 6, "{:?}", r.events);
+    }
+
+    /// A named choice: a call to another tool first is skipped, the named
+    /// call streams as index 0.
+    #[test]
+    fn a_named_choice_skips_a_call_to_another_tool() {
+        let text = format!(
+            "{}{}",
+            hermes("get_weather", r#"{"city":"Paris"}"#),
+            hermes("get_time", r#"{"tz":"CET"}"#)
+        );
+        let p = policy(
+            functions(&["get_weather", "get_time"]),
+            Some(serde_json::json!({"type": "function", "function": {"name": "get_time"}})),
+            None,
+        );
+        let r = run_filtered(&text, p);
+        let calls = assemble(&r.events);
+        assert_eq!(calls.len(), 1, "{:?}", r.events);
+        assert_eq!(calls[0].1, "get_time");
+        assert_eq!(json(&calls[0].2), serde_json::json!({"tz": "CET"}));
+        assert!(
+            r.events[0].0 < piece_at_end_of(&text, "CET"),
+            "{:?}",
+            r.events
+        );
+    }
+
+    /// `parallel_tool_calls: false`: the first call streams as generated,
+    /// the later ones are read and not sent.
+    #[test]
+    fn parallel_false_streams_only_the_first_call() {
+        let text = format!(
+            "{}{}{}",
+            hermes("a", r#"{"v":"first"}"#),
+            hermes("b", "{}"),
+            hermes("a", r#"{"v":"third"}"#)
+        );
+        let p = policy(functions(&["a", "b"]), None, Some(false));
+        let r = run_filtered(&text, p);
+        let calls = assemble(&r.events);
+        assert_eq!(calls.len(), 1, "{:?}", r.events);
+        assert_eq!(json(&calls[0].2), serde_json::json!({"v": "first"}));
+        assert!(
+            r.events[0].0 < piece_at_end_of(&text, "first"),
+            "{:?}",
+            r.events
+        );
+        assert!(r.events.len() > 2, "{:?}", r.events);
+    }
+
+    /// A custom tool's call goes out whole, in its custom shape, when its
+    /// object closes; its input is recovered as `output_calls` does (the
+    /// `input` string, or the only string field). The next function call
+    /// streams as index 1.
+    #[test]
+    fn a_custom_call_goes_out_whole_when_its_object_closes() {
+        let tools = serde_json::json!([
+            {"type": "custom", "custom": {"name": "apply_patch"}},
+            {"type": "function", "function": {"name": "f"}}
+        ]);
+        for (call, input) in [
+            (hermes("apply_patch", r#"{"input":"*** a"}"#), "*** a"),
+            (hermes("apply_patch", r#"{"patch":"*** b","n":1}"#), "*** b"),
+            (
+                "<tool_call><function=apply_patch><parameter=diff>*** c</parameter></function></tool_call>"
+                    .to_owned(),
+                "*** c",
+            ),
+        ] {
+            let text = format!("{call}{}", hermes("f", r#"{"k":1}"#));
+            let r = run_filtered(&text, policy(tools.clone(), None, None));
+            assert_eq!(r.content, "");
+            let custom: Vec<_> = r
+                .events
+                .iter()
+                .filter(|(_, e)| matches!(e, CallEvent::Custom { .. }))
+                .collect();
+            assert_eq!(custom.len(), 1, "{call}: {:?}", r.events);
+            let (at, CallEvent::Custom { index, name, .. }) = custom[0] else {
+                unreachable!()
+            };
+            assert_eq!((*index, name.as_str()), (0, "apply_patch"));
+            // Not before its object (or block) closes.
+            let closes = if call.contains("<function=") {
+                piece_at_end_of(&text, "</tool_call>")
+            } else {
+                piece_at_end_of(&text, "}}") - 1
+            };
+            assert!(*at >= closes, "{call}: {:?}", r.events);
+            let calls = assemble(&r.events);
+            assert_eq!(calls.len(), 2, "{call}: {:?}", r.events);
+            assert_eq!(calls[0].2, input, "{call}");
+            assert_eq!(calls[1].1, "f");
+            assert_eq!(
+                Value::Object(custom[0].1.delta(false)),
+                serde_json::json!({"tool_calls": [{"index": 0, "id": calls[0].0,
+                    "type": "custom", "custom": {"name": "apply_patch", "input": input}}]})
+            );
+        }
+    }
+
+    /// Every call filtered out: nothing is sent and no call started, so
+    /// the reply is decided at its end.
+    #[test]
+    fn every_call_filtered_sends_nothing() {
+        let text = format!(
+            "{}<tool_call><function=b><parameter=x>1</parameter></function></tool_call>",
+            hermes("b", r#"{"x":1}"#)
+        );
+        let p = policy(
+            functions(&["a", "b"]),
+            Some(serde_json::json!({"type": "function", "function": {"name": "a"}})),
+            None,
+        );
+        let parts = pieces(&text, 3);
+        let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+        let mut splitter = ToolStreamSplitter::new(false, false, false);
+        let mut emitter = ToolCallEmitter::new(false).filtered(p);
+        for piece in refs {
+            splitter.feed(piece);
+            assert!(emitter
+                .advance(splitter.text(), splitter.scan_from())
+                .is_empty());
+        }
+        assert!(emitter
+            .finish(splitter.text(), splitter.scan_from())
+            .is_empty());
+        assert!(!emitter.started() && !emitter.call_cut_short());
+    }
+
+    /// Skipped blocks are read in linear time too: long arguments of a
+    /// skipped Hermes call, a skipped call parsed whole, and many short
+    /// skipped calls, fed a byte at a time.
+    #[test]
+    fn skipped_blocks_cost_linear_work() {
+        let big = "x".repeat(64 * 1024);
+        let kept = hermes("f", "{}");
+        let texts = [
+            format!("{}{kept}", hermes("g", &format!(r#"{{"v":"{big}"}}"#))),
+            format!(
+                "<tool_call><function=g><parameter=v>{big}</parameter></function></tool_call>{kept}"
+            ),
+            format!("{}{kept}", hermes("g", "{}").repeat(2000)),
+        ];
+        let p = policy(
+            functions(&["f", "g"]),
+            Some(serde_json::json!({"type": "function", "function": {"name": "f"}})),
+            None,
+        );
+        for text in &texts {
+            let mut splitter = ToolStreamSplitter::new(false, false, false);
+            let mut emitter = ToolCallEmitter::new(false).filtered(p.clone());
+            let mut events = Vec::new();
+            for (i, c) in text.char_indices() {
+                splitter.feed(&text[i..i + c.len_utf8()]);
+                events.extend(
+                    emitter
+                        .advance(splitter.text(), splitter.scan_from())
+                        .into_iter()
+                        .map(|e| (i, e)),
+                );
+            }
+            events.extend(
+                emitter
+                    .finish(splitter.text(), splitter.scan_from())
+                    .into_iter()
+                    .map(|e| (text.len(), e)),
+            );
+            let head = &text[..40];
+            let calls = assemble(&events);
+            assert_eq!(calls.len(), 1, "{head}");
+            assert_eq!(calls[0].1, "f", "{head}");
+            let work = emitter.work + splitter.work.get();
+            assert!(
+                work < 8 * text.len(),
+                "work {work} for {} bytes: {head}",
+                text.len()
             );
         }
     }
