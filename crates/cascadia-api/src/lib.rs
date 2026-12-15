@@ -3058,6 +3058,10 @@ fn build_choice(
 /// real hardware, not before.
 const THINK_CLOSE: &str = "</think>";
 
+/// Opening delimiter an engine writes first when it folds separate reasoning
+/// back into the text (`GenerationTask::reasoning_as_text`).
+const THINK_OPEN: &str = "<think>";
+
 /// Restrict tool-call scanning to text after the model's private scratchpad,
 /// so a `<tool_call>` block drafted while reasoning isn't executed as a real
 /// call. Splits on the FIRST `</think>` — the answer itself may go on to
@@ -3124,6 +3128,9 @@ struct ToolStreamSplitter {
     scan_start: usize,
     /// Thinking on, no `</think>` yet: where the next search for it starts.
     think_from: Option<usize>,
+    /// Thinking applies only if the text opens with `<think>`, and the
+    /// text so far is still a prefix of it: no scan yet.
+    think_undecided: bool,
     /// First non-whitespace byte at/after `scan_start` (`buf.len()` while
     /// only whitespace has arrived). Advanced per feed, so a long leading
     /// whitespace run is scanned once, not on every feed.
@@ -3158,10 +3165,21 @@ impl ToolStreamSplitter {
             enable_thinking,
             scan_start: 0,
             think_from: enable_thinking.then_some(0),
+            think_undecided: false,
             lead: 0,
             marker_at: std::cell::Cell::new(None),
             #[cfg(test)]
             work: std::cell::Cell::new(0),
+        }
+    }
+
+    /// A splitter for reasoning an engine folds into the text: thinking
+    /// applies when the text opens with the engine's own `<think>`. A reply
+    /// with no reasoning has no `<think>`, so its calls are read from 0.
+    fn think_if_opened() -> Self {
+        Self {
+            think_undecided: true,
+            ..Self::new(false)
         }
     }
 
@@ -3182,6 +3200,8 @@ impl ToolStreamSplitter {
     /// Append the final `text` and decide: calls, or the rest as content.
     fn finish(&mut self, text: &str) -> ToolStreamEnd<'_> {
         self.push(text);
+        // The text ended before it opened `<think>`.
+        self.think_undecided = false;
         let start = self.emitted;
         let calls = parse_tool_calls(tool_call_scan_text(&self.buf, self.enable_thinking));
         let end = if calls.is_some() {
@@ -3199,6 +3219,15 @@ impl ToolStreamSplitter {
 
     fn push(&mut self, text: &str) {
         self.buf.push_str(text);
+        if self.think_undecided {
+            if self.buf.starts_with(THINK_OPEN) {
+                self.think_undecided = false;
+                self.enable_thinking = true;
+                self.think_from = Some(0);
+            } else if !THINK_OPEN.starts_with(self.buf.as_str()) {
+                self.think_undecided = false;
+            }
+        }
         if let Some(from) = self.think_from {
             let found = self.buf[from..].find(THINK_CLOSE);
             self.charge(found.map_or(self.buf.len() - from, |i| i + THINK_CLOSE.len()));
@@ -3237,9 +3266,9 @@ impl ToolStreamSplitter {
     }
 
     /// Where tool-call scanning starts, once it may: `None` while thinking
-    /// is on and `</think>` has not arrived.
+    /// is on and `</think>` has not arrived, or not yet decided.
     fn scan_from(&self) -> Option<usize> {
-        self.think_from.is_none().then_some(self.scan_start)
+        (self.think_from.is_none() && !self.think_undecided).then_some(self.scan_start)
     }
 
     /// First byte that may still belong to a tool call.
@@ -4151,11 +4180,14 @@ async fn chat_completions(
         } else {
             // Reasoning an engine folds into the text stays there under
             // `--reasoning-format none`: a call drafted in it is not a call.
+            // The engine writes its `<think>` first, and only when reasoning
+            // came, so a reply that does not open one has no scratchpad.
+            let folded = task.reasoning_as_text && buf.starts_with(THINK_OPEN);
             build_choice(
                 buf,
                 &req.tool_choice,
                 tools_present,
-                state.thinking_applies(enable_thinking) || task.reasoning_as_text,
+                state.thinking_applies(enable_thinking) || folded,
             )
         };
     let mut usage = Usage::new(prompt_tokens, completion_tokens);
@@ -4539,8 +4571,13 @@ async fn stream_completion(
             // `ToolStream::splitter`).
             // Reasoning an engine folds into the text stays in the text the
             // splitter reads under `--reasoning-format none`.
-            splitter: (!split.out)
-                .then(|| ToolStreamSplitter::new(enable_thinking || reasoning_as_text)),
+            splitter: (!split.out).then(|| {
+                if reasoning_as_text && !enable_thinking {
+                    ToolStreamSplitter::think_if_opened()
+                } else {
+                    ToolStreamSplitter::new(enable_thinking)
+                }
+            }),
             thinking: enable_thinking,
             split,
             unclosed: String::new(),
@@ -13405,6 +13442,40 @@ level={{ effort_map[eff] }}";
         assert_eq!(calls.expect("python_tag call")[0].function.name, "f");
     }
 
+    /// Reasoning folded into the text: the scan waits while the text may
+    /// still open `<think>` (split across chunks), keeps a draft inside it
+    /// out, and reads a reply that opens none from 0.
+    #[test]
+    fn tool_splitter_thinks_only_when_the_text_opens_think() {
+        let draft = r#"<tool_call>{"name":"draft","arguments":{}}</tool_call>"#;
+        let run = |pieces: &[&str]| {
+            let mut s = ToolStreamSplitter::think_if_opened();
+            let (last, body) = pieces.split_last().unwrap();
+            let mut scans = Vec::new();
+            for p in body {
+                s.feed(p);
+                scans.push(s.scan_from());
+            }
+            let calls = match s.finish(last) {
+                ToolStreamEnd::Content(_) => None,
+                ToolStreamEnd::ToolCalls { calls, .. } => Some(calls),
+            };
+            (scans, calls)
+        };
+        let (scans, calls) = run(&["<thi", "nk>", draft, "</think>", "ok", ""]);
+        let past = Some(format!("<think>{draft}</think>").len());
+        assert_eq!(scans, [None, None, None, past, past]);
+        assert!(calls.is_none());
+        let (scans, calls) = run(&[
+            "<",
+            "tool_call>",
+            "{\"name\":\"real\",",
+            "\"arguments\":{}}</tool_call>",
+        ]);
+        assert_eq!(scans, [None, Some(0), Some(0)]);
+        assert_eq!(calls.expect("real call")[0].function.name, "real");
+    }
+
     #[test]
     fn tool_splitter_releases_a_scratchpad_draft_and_parses_the_real_call() {
         let draft = r#"<tool_call>{"name":"draft","arguments":{}}</tool_call>"#;
@@ -14516,6 +14587,88 @@ level={{ effort_map[eff] }}";
             assert_eq!(calls, 0, "stream={stream}: {body}");
             assert_eq!(finish, "stop", "stream={stream}: {body}");
             assert_eq!(content, parts.concat(), "stream={stream}: {body}");
+        }
+    }
+
+    /// Posts `parts` to a sycl-llama-like router that keeps llama-server's
+    /// reasoning out of the text, under `--reasoning-format none`, with a
+    /// template that does not reason. Returns the body.
+    async fn sycl_format_none_post(parts: &[&str], stream: bool) -> String {
+        let cfg = Config {
+            engine_applies_template: true,
+            engine_template: Some(QWEN25_LIKE_TEMPLATE.into()),
+            engine_separates_reasoning: true,
+            reasoning_format: ReasoningFormat::None,
+            ..Config::default()
+        };
+        let (app, release, seen) = gated_app_cfg(parts, false, cfg).await;
+        release.store(true, Ordering::SeqCst);
+        let mut payload = weather_stream_payload(None);
+        payload["stream"] = stream.into();
+        let (status, body) = post_text(app, "/v1/chat/completions", &payload).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(seen.lock().unwrap()[0].reasoning_as_text);
+        body
+    }
+
+    /// A reply with no reasoning has no `<think>`: under
+    /// `--reasoning-format none` its call still streams in pieces.
+    #[tokio::test]
+    async fn sycl_format_none_reply_without_reasoning_streams_in_pieces() {
+        let body = sycl_format_none_post(&SYCL_CALL, true).await;
+        let events = sse_events(&body);
+        let calls = stream_calls(&events);
+        assert_eq!(calls.len(), 1, "{body}");
+        assert_eq!(calls[0].1, "get_weather", "{body}");
+        assert_eq!(finish_reasons(&events), ["tool_calls"], "{body}");
+        assert!(argument_deltas(&events) > 1, "arguments in pieces: {body}");
+    }
+
+    /// A reply with no reasoning has no scratchpad: under
+    /// `--reasoning-format none` a literal `</think>` in a call's arguments
+    /// does not cut the call off, streamed or not.
+    #[tokio::test]
+    async fn sycl_format_none_call_with_literal_think_close_is_kept() {
+        let parts = [
+            r#"<tool_call>{"name":"get_weather","arguments":{"#,
+            r#""city":"a</think>b"}"#,
+            "}</tool_call>",
+        ];
+        let want = serde_json::json!({"city": "a</think>b"});
+        for stream in [false, true] {
+            let body = sycl_format_none_post(&parts, stream).await;
+            let (calls, finish) = if stream {
+                let events = sse_events(&body);
+                let calls = stream_calls(&events)
+                    .into_iter()
+                    .map(|c| (c.1, serde_json::from_str::<Value>(&c.2).unwrap()))
+                    .collect::<Vec<_>>();
+                (calls, finish_reasons(&events).concat())
+            } else {
+                let v: Value = serde_json::from_str(&body).unwrap();
+                let choice = &v["choices"][0];
+                let calls = choice["message"]["tool_calls"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|c| {
+                        (
+                            c["function"]["name"].as_str().unwrap().to_owned(),
+                            serde_json::from_str::<Value>(
+                                c["function"]["arguments"].as_str().unwrap(),
+                            )
+                            .unwrap(),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                (calls, choice["finish_reason"].as_str().unwrap().to_owned())
+            };
+            assert_eq!(
+                calls,
+                [("get_weather".to_owned(), want.clone())],
+                "stream={stream}: {body}"
+            );
+            assert_eq!(finish, "tool_calls", "stream={stream}: {body}");
         }
     }
 
