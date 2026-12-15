@@ -15,11 +15,12 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasher, RandomState};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use cascadia_engine::{Builder, Engine, EngineError, EngineResult, LoadStream};
+use cascadia_metrics::UnenforcedReason;
 use cascadia_ov_genai_shim::{
     clean_backend_message, CbFinish, CbHandle, CbPipeline, CbRead, CbSchedulerConfig, CbStatus,
     Error as OvError, GenConfig, GenResult, LlmPipeline, PluginConfig,
@@ -29,7 +30,9 @@ use cascadia_types::{
     ShardSpec, TaskId,
 };
 use futures::stream;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
+
+use crate::decode_keep::tool_marker_ids;
 
 /// GenAI 2026.5's `GenerationConfig::validate()` rejects more draft tokens per
 /// round, at generate time; refuse them at load on every SDK instead (older ones
@@ -213,6 +216,9 @@ struct PipelineRecipe {
     /// Draft-model and prompt-lookup pipelines get a `scheduler_config` with
     /// prefix caching off (see [`OvGenaiBuilder::disable_prefix_caching`]).
     disable_prefix_caching: bool,
+    /// Gemma 4's tool-call marker ids, handed to every pipeline built from
+    /// this recipe, a rebuilt one included (see [`install_keep_tokens`]).
+    keep: Vec<(u32, String)>,
 }
 
 impl PipelineRecipe {
@@ -242,6 +248,13 @@ impl PipelineRecipe {
                 "a continuous-batching recipe builds no stateful pipeline".into(),
             )),
         }
+        .map(|pipe| self.with_keep_tokens(pipe))
+    }
+
+    /// `pipe`, just built from this recipe, told which tokens to keep.
+    fn with_keep_tokens<P: KeepTokenSink>(&self, mut pipe: P) -> P {
+        install_keep_tokens(&mut pipe, &self.keep);
+        pipe
     }
 
     /// The continuous-batching pipeline. Only for [`PipelineKind::Cb`].
@@ -254,6 +267,7 @@ impl PipelineRecipe {
                 "a stateful recipe builds no continuous-batching pipeline".into(),
             )),
         }
+        .map(|pipe| self.with_keep_tokens(pipe))
     }
 }
 
@@ -441,6 +455,7 @@ impl Builder for OvGenaiBuilder {
             plugin,
             kind,
             disable_prefix_caching: self.disable_prefix_caching(),
+            keep: tool_marker_keep_list(&model_dir),
         };
         if matches!(recipe.kind, PipelineKind::Cb(_)) {
             self.cb_pipe = Some(recipe.build_cb().map_err(map_ov_err)?);
@@ -654,6 +669,75 @@ fn refuse_over_limit(
     }
 }
 
+/// Gemma 4's tool-call markers in the model's `tokenizer.json`, as
+/// `(id, text)`. Empty when the file is missing or unreadable, or the
+/// vocabulary has no such markers, which leaves decoding exactly as before.
+///
+/// OpenVINO GenAI decodes with special tokens skipped, which erases these
+/// markers and with them the call; the shim keeps the listed ids as text.
+fn tool_marker_keep_list(model_dir: &Path) -> Vec<(u32, String)> {
+    let path = model_dir.join("tokenizer.json");
+    if !path.is_file() {
+        debug!(
+            path = %path.display(),
+            "no tokenizer.json next to the model; a Gemma 4 model's tool-call markers are not kept"
+        );
+        return Vec::new();
+    }
+    match read_keep_list(&path) {
+        Ok(keep) => keep,
+        Err(e) => {
+            warn!(path = %path.display(), error = %e, "tokenizer.json unreadable; tool-call markers are not kept");
+            Vec::new()
+        }
+    }
+}
+
+/// [`tool_marker_keep_list`] from the file at `path`. A vocabulary whose
+/// bytes lack the call-open marker has none to keep, so it is not parsed:
+/// a load builds no tokenizer for a model that isn't Gemma 4.
+fn read_keep_list(path: &Path) -> Result<Vec<(u32, String)>, String> {
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    if !crate::decode_keep::mentions_tool_markers(&bytes) {
+        return Ok(Vec::new());
+    }
+    let tok = tokenizers::Tokenizer::from_bytes(&bytes).map_err(|e| e.to_string())?;
+    Ok(tool_marker_ids(&tok))
+}
+
+/// A pipeline that can be told which token ids to keep as text when decoding.
+trait KeepTokenSink {
+    fn set_keep_tokens(&mut self, keep: &[(u32, String)]) -> Result<(), OvError>;
+}
+
+impl KeepTokenSink for LlmPipeline {
+    fn set_keep_tokens(&mut self, keep: &[(u32, String)]) -> Result<(), OvError> {
+        LlmPipeline::set_keep_tokens(self, keep)
+    }
+}
+
+impl KeepTokenSink for CbPipeline {
+    fn set_keep_tokens(&mut self, keep: &[(u32, String)]) -> Result<(), OvError> {
+        CbPipeline::set_keep_tokens(self, keep)
+    }
+}
+
+/// Hands a non-empty keep list to a freshly created pipeline, once. An empty
+/// list never reaches the shim, so a model without the markers runs the
+/// shim's unchanged decode. A refusal only costs the markers: the load goes on.
+fn install_keep_tokens(pipe: &mut impl KeepTokenSink, keep: &[(u32, String)]) {
+    if keep.is_empty() {
+        return;
+    }
+    match pipe.set_keep_tokens(keep) {
+        Ok(()) => info!(
+            count = keep.len(),
+            "keeping tool-call marker tokens when decoding"
+        ),
+        Err(e) => warn!(error = %e, "could not keep tool-call marker tokens; calls will not parse"),
+    }
+}
+
 fn map_ov_err(err: OvError) -> EngineError {
     match err {
         OvError::Stub => {
@@ -806,24 +890,41 @@ fn ov_message(err: OvError) -> String {
     }
 }
 
+/// What submit does with a task's output constraint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GrammarVerdict {
+    /// The task has no constraint.
+    None,
+    /// The constraint is applied.
+    Apply,
+    /// A best-effort constraint this engine can't apply: the task runs
+    /// without it.
+    Drop(UnenforcedReason),
+}
+
 /// Submit-time check of a task's output constraint: refuse it when this model
 /// cannot do structured output, when xgrammar would take too long to compile
 /// the schema (it compiles inside the request with no time limit, and a
 /// worker stuck in a minutes-long compile answers nothing else), or when the
-/// schema does not compile. Tasks without a grammar pass straight through.
+/// schema does not compile. A best-effort constraint is dropped instead of
+/// refused in each of these cases. Tasks without a grammar pass straight through.
 fn check_grammar(
     task: &GenerationTask,
-    unavailable: Option<&str>,
+    unavailable: Option<&(UnenforcedReason, String)>,
     validate: impl FnOnce(&str) -> Result<(), OvError>,
-) -> EngineResult<()> {
+) -> EngineResult<GrammarVerdict> {
     // The text GenAI will compile: priced and validated as sent.
     let Some(schema) = genai_json_schema(task) else {
-        return Ok(());
+        return Ok(GrammarVerdict::None);
     };
     let schema = schema.as_str();
-    if let Some(reason) = unavailable {
+    let best_effort = task.grammar.as_ref().is_some_and(|g| g.best_effort);
+    if let Some((reason, text)) = unavailable {
+        if best_effort {
+            return Ok(GrammarVerdict::Drop(*reason));
+        }
         return Err(EngineError::InvalidConfig(format!(
-            "structured output is not available for this model: {reason}"
+            "structured output is not available for this model: {text}"
         )));
     }
     // A schema that is not JSON is left to `validate` to report. (One nested
@@ -831,17 +932,51 @@ fn check_grammar(
     // request body with that limit.)
     if let Ok(value) = serde_json::from_str::<serde_json::Value>(schema) {
         if let Some(msg) = cascadia_grammar::xgrammar_cost_error(&value) {
+            if best_effort {
+                // A best-effort grammar (a forced tool call's) runs
+                // unconstrained rather than turn into a 400.
+                info!(task = %task.task_id, reason = %msg, "dropping a best-effort schema");
+                let reason = if msg.starts_with("xgrammar would reject") {
+                    UnenforcedReason::SchemaRejected
+                } else {
+                    UnenforcedReason::TooComplex
+                };
+                return Ok(GrammarVerdict::Drop(reason));
+            }
             return Err(EngineError::InvalidConfig(format!(
                 "response_format json_schema: {msg}"
             )));
         }
     }
-    validate(schema).map_err(|err| {
-        EngineError::InvalidConfig(format!(
+    match validate(schema) {
+        Ok(()) => Ok(GrammarVerdict::Apply),
+        Err(err) if best_effort => {
+            info!(
+                task = %task.task_id,
+                error = %clean_backend_message(&ov_message(err)),
+                "the backend refused a best-effort schema"
+            );
+            Ok(GrammarVerdict::Drop(UnenforcedReason::SchemaRejected))
+        }
+        Err(err) => Err(EngineError::InvalidConfig(format!(
             "response_format json_schema: {}",
             client_message(err, "schema validation failed")
-        ))
-    })
+        ))),
+    }
+}
+
+/// [`check_grammar`] at submit, for both pipelines: a dropped best-effort
+/// constraint is removed from the task (logged and counted) before the task
+/// is stored, so nothing downstream sees it.
+fn admit_grammar(
+    task: &mut GenerationTask,
+    unavailable: Option<&(UnenforcedReason, String)>,
+    validate: impl FnOnce(&str) -> Result<(), OvError>,
+) -> EngineResult<()> {
+    if let GrammarVerdict::Drop(reason) = check_grammar(task, unavailable, validate)? {
+        crate::structured::drop_best_effort_grammar(task, reason);
+    }
+    Ok(())
 }
 
 /// The one line of a shim error a client may see: the backend's raw text,
@@ -971,10 +1106,11 @@ fn structured_gate(
     device: &str,
     draft_model: bool,
     version: Result<cascadia_ov_genai_shim::OvVersion, OvError>,
-) -> Option<String> {
+) -> Option<(UnenforcedReason, String)> {
     version_gate(version)
-        .or_else(|| npu_gate(device))
-        .or_else(|| draft_model_gate(draft_model))
+        .map(|m| (UnenforcedReason::GenaiVersion, m))
+        .or_else(|| npu_gate(device).map(|m| (UnenforcedReason::Npu, m)))
+        .or_else(|| draft_model_gate(draft_model).map(|m| (UnenforcedReason::DraftModel, m)))
 }
 
 /// True when `device` is an NPU or lists one: `NPU`, `NPU.0`, or a
@@ -1067,9 +1203,9 @@ fn generate_failure_chunk(task: &GenerationTask, err: OvError, resource: bool) -
 
 /// Log the probe's outcome and turn it into the engine's
 /// `structured_unavailable` value.
-fn record_probe(verdict: Option<String>) -> Option<String> {
+fn record_probe(verdict: Option<(UnenforcedReason, String)>) -> Option<(UnenforcedReason, String)> {
     match &verdict {
-        Some(reason) => warn!(
+        Some((_, reason)) => warn!(
             reason = %reason,
             "structured output (response_format) unavailable for this model"
         ),
@@ -1239,10 +1375,7 @@ impl SchemaBudget {
     /// running count. The caller answers the refusal with
     /// [`budget_full_error`].
     fn check(&mut self, task: &GenerationTask) -> Result<(), BudgetFull> {
-        let Some(schema) = counted_schema(task) else {
-            return Ok(());
-        };
-        if self.seen.contains(schema) || self.seen.len() < MAX_DISTINCT_SCHEMAS {
+        if self.has_room(task) {
             return Ok(());
         }
         self.refused += 1;
@@ -1263,6 +1396,42 @@ impl SchemaBudget {
             "ov-genai: refused a new response_format schema: the schema budget is full"
         );
         Err(BudgetFull)
+    }
+
+    /// True when `task` can go to GenAI as far as the budget goes: it has no
+    /// counted schema (none, or json_object's), its schema was let through
+    /// already, or there is a slot left.
+    fn has_room(&self, task: &GenerationTask) -> bool {
+        counted_schema(task)
+            .is_none_or(|s| self.seen.contains(s) || self.seen.len() < MAX_DISTINCT_SCHEMAS)
+    }
+
+    /// [`Self::check`] at submit. While no rebuild may start for it
+    /// (`may_rebuild` false: [`REBUILD_FLOOR`] holds, or a CB engine has
+    /// requests in flight and would need a drain), a best-effort grammar
+    /// (a forced tool call's) the budget has no room for is dropped (counted
+    /// as `too_complex`: the closest reason, as the schema is over a limit of
+    /// this worker's, not refused by the backend and not a passing load) and
+    /// the task runs unconstrained; a strict one gets the refusal. A drop is
+    /// not a refusal: it neither counts in `refused` nor logs the budget-full
+    /// warning. When a rebuild may start, a best-effort grammar is refused
+    /// like a strict one, so it triggers the rebuild (see
+    /// [`after_best_effort_rebuild`]). Run before [`Self::record`], which then
+    /// counts nothing for a dropped grammar.
+    fn admit(&mut self, task: &mut GenerationTask, may_rebuild: bool) -> Result<(), BudgetFull> {
+        if !may_rebuild
+            && !self.has_room(task)
+            && crate::structured::drop_best_effort_grammar(task, UnenforcedReason::TooComplex)
+        {
+            return Ok(());
+        }
+        self.check(task)
+    }
+
+    /// How many distinct schemas have been let through.
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.seen.len()
     }
 
     /// Counts `task`'s schema as let through to GenAI.
@@ -1407,6 +1576,30 @@ fn budget_full_error(note: RebuildNote) -> EngineError {
     ))
 }
 
+/// `task` carries a best-effort grammar (a forced tool call's).
+fn is_best_effort(task: &GenerationTask) -> bool {
+    task.grammar.as_ref().is_some_and(|g| g.best_effort)
+}
+
+/// A best-effort grammar whose refusal by a full budget rebuilt the
+/// pipeline: it runs on the new pipeline, constrained, unless the rebuilt
+/// pipeline failed its structured-output check (`unavailable`), or the new
+/// `budget` is full already (the stateful rebuild counts the queued tasks'
+/// schemas against it), when it is dropped for that reason. Never refused,
+/// and never recorded past the budget's limit.
+fn after_best_effort_rebuild(
+    task: &mut GenerationTask,
+    unavailable: Option<&(UnenforcedReason, String)>,
+    budget: &SchemaBudget,
+) {
+    if let Some((why, _)) = unavailable {
+        crate::structured::drop_best_effort_grammar(task, *why);
+    } else if !budget.has_room(task) {
+        crate::structured::drop_best_effort_grammar(task, UnenforcedReason::TooComplex);
+    }
+    debug_assert!(budget.has_room(task));
+}
+
 /// The time source of the rebuild schedule. Injectable so the floor, its
 /// jitter and the CB drain cap are testable without waiting.
 trait RebuildClock: Send {
@@ -1547,8 +1740,9 @@ pub struct OvGenaiEngine {
     /// whole answer, so its limit is cut to what the prompt leaves of it.
     context_window: Option<u32>,
     /// Set by the warmup probe when this model cannot do structured output;
-    /// tasks with a grammar are then refused at submit with this reason.
-    structured_unavailable: Option<String>,
+    /// tasks with a grammar are then refused at submit with this reason (a
+    /// best-effort grammar is dropped instead).
+    structured_unavailable: Option<(UnenforcedReason, String)>,
     /// The runtime version the warmup's [`version_gate`] reads.
     ov_version: OvVersionSource,
     schema_budget: SchemaBudget,
@@ -1599,10 +1793,11 @@ impl Engine for OvGenaiEngine {
                 }
             })
         });
-        self.structured_unavailable = record_probe(probe_verdict(result));
+        self.structured_unavailable =
+            record_probe(probe_verdict(result).map(|m| (UnenforcedReason::ProbeFailed, m)));
     }
 
-    fn submit(&mut self, task: GenerationTask) -> EngineResult<()> {
+    fn submit(&mut self, mut task: GenerationTask) -> EngineResult<()> {
         // No forced-prefix path in the ov-genai pipelines: accepting a resumed task
         // would regenerate from scratch and report success on a corrupt "resume".
         // The enterprise shard backend declines these pre-submit (its
@@ -1634,20 +1829,35 @@ impl Engine for OvGenaiEngine {
             let n = self.pipe.count_tokens(&task.prompt);
             refuse_over_limit(&task.task_id, n, self.prompt_token_limit)?;
         }
-        check_grammar(&task, self.structured_unavailable.as_deref(), |s| {
+        admit_grammar(&mut task, self.structured_unavailable.as_ref(), |s| {
             self.pipe.validate_json_schema(s)
         })?;
-        if self.schema_budget.check(&task).is_err() {
-            if let Some(err) = self.budget_full() {
-                return Err(err);
-            }
-            // Rebuilt: admitted on the new pipeline, whose check and budget
-            // (which counts the schemas still queued) it must pass too.
-            check_grammar(&task, self.structured_unavailable.as_deref(), |s| {
-                self.pipe.validate_json_schema(s)
-            })?;
-            if self.schema_budget.check(&task).is_err() {
-                return Err(budget_full_error(RebuildNote::Rebuilt));
+        let may_rebuild = self.rebuild.wait().is_none();
+        if self.schema_budget.admit(&mut task, may_rebuild).is_err() {
+            if !is_best_effort(&task) {
+                if let Some(err) = self.budget_full() {
+                    return Err(err);
+                }
+                // Rebuilt: admitted on the new pipeline, whose check and
+                // budget (which counts the schemas still queued) it must
+                // pass too.
+                admit_grammar(&mut task, self.structured_unavailable.as_ref(), |s| {
+                    self.pipe.validate_json_schema(s)
+                })?;
+                if self.schema_budget.check(&task).is_err() {
+                    return Err(budget_full_error(RebuildNote::Rebuilt));
+                }
+            } else {
+                // Nothing runs between steps: rebuild now, then go on.
+                self.rebuild_pipeline();
+                if let Some(err) = self.rebuild.refusal() {
+                    return Err(err);
+                }
+                after_best_effort_rebuild(
+                    &mut task,
+                    self.structured_unavailable.as_ref(),
+                    &self.schema_budget,
+                );
             }
         }
         self.schema_budget.record(&task);
@@ -1677,18 +1887,21 @@ impl Engine for OvGenaiEngine {
                 .map(|t| (t.task_id.clone(), Chunk::error(t.task_id, reason.clone())))
                 .collect());
         }
-        let task = self.pending.remove(0);
+        let mut task = self.pending.remove(0);
         // Queued before a rebuild whose structured-output check failed: refused
-        // as a new one would be at submit.
-        if let (Some(_), Some(reason)) = (
-            grammar_json_schema(&task),
-            self.structured_unavailable.as_deref(),
+        // as a new one would be at submit (a best-effort grammar is dropped
+        // and the task runs unconstrained).
+        if let (true, Some((why, reason))) = (
+            grammar_json_schema(&task).is_some(),
+            self.structured_unavailable.as_ref(),
         ) {
-            let msg = format!("structured output is not available for this model: {reason}");
-            return Ok(vec![(
-                task.task_id.clone(),
-                Chunk::rejected(task.task_id, msg),
-            )]);
+            if !crate::structured::drop_best_effort_grammar(&mut task, *why) {
+                let msg = format!("structured output is not available for this model: {reason}");
+                return Ok(vec![(
+                    task.task_id.clone(),
+                    Chunk::rejected(task.task_id, msg),
+                )]);
+            }
         }
         let max_new = if task.max_tokens > 0 {
             task.max_tokens
@@ -1973,7 +2186,7 @@ pub struct OvGenaiCbEngine {
     /// A canary failed during the current run of failures.
     canary_failed_in_run: bool,
     /// Set by the warmup probe when this model cannot do structured output.
-    structured_unavailable: Option<String>,
+    structured_unavailable: Option<(UnenforcedReason, String)>,
     /// The runtime version the warmup's [`version_gate`] reads.
     ov_version: OvVersionSource,
     /// Schemas that recently took a scheduler iteration down with them.
@@ -2062,10 +2275,11 @@ impl Engine for OvGenaiCbEngine {
             request_id -= 1;
             r
         });
-        self.structured_unavailable = record_probe(probe_verdict(result));
+        self.structured_unavailable =
+            record_probe(probe_verdict(result).map(|m| (UnenforcedReason::ProbeFailed, m)));
     }
 
-    fn submit(&mut self, task: GenerationTask) -> EngineResult<()> {
+    fn submit(&mut self, mut task: GenerationTask) -> EngineResult<()> {
         // No forced-prefix path in the ov-genai pipelines: accepting a resumed task
         // would regenerate from scratch and report success on a corrupt "resume".
         // The enterprise shard backend declines these pre-submit (its
@@ -2145,35 +2359,60 @@ impl Engine for OvGenaiCbEngine {
             )));
         }
         refuse_over_limit(&task.task_id, prompt_tokens, self.prompt_token_limit)?;
+        let quarantined = grammar_json_schema(&task)
+            .filter(|s| *s != JSON_OBJECT_PROBE)
+            .map(|s| self.schema_hash(s))
+            .is_some_and(|h| self.quarantined.contains(h, Instant::now()));
+        if quarantined
+            && !crate::structured::drop_best_effort_grammar(
+                &mut task,
+                UnenforcedReason::SchemaRejected,
+            )
+        {
+            return Err(EngineError::InvalidConfig(
+                "response_format json_schema: this schema failed to compile on this \
+                 server; retry later or change the schema"
+                    .to_string(),
+            ));
+        }
+        admit_grammar(&mut task, self.structured_unavailable.as_ref(), |s| {
+            self.pipe.validate_json_schema(s)
+        })?;
+        // A best-effort grammar rebuilds only an idle pipeline: with
+        // requests in flight the rebuild needs a drain, which would refuse
+        // work for the forced tool's sake alone, so it is dropped instead.
+        // A strict schema still starts the drain (see `budget_full`).
+        let may_rebuild = self.rebuild.wait().is_none() && self.active.is_empty();
+        if self.schema_budget.admit(&mut task, may_rebuild).is_err() {
+            if !is_best_effort(&task) {
+                if let Some(err) = self.budget_full() {
+                    return Err(err);
+                }
+                // Rebuilt: admitted on the new pipeline, whose check and
+                // budget (which counts the schemas still queued) it must
+                // pass too.
+                admit_grammar(&mut task, self.structured_unavailable.as_ref(), |s| {
+                    self.pipe.validate_json_schema(s)
+                })?;
+                if self.schema_budget.check(&task).is_err() {
+                    return Err(budget_full_error(RebuildNote::Rebuilt));
+                }
+            } else {
+                self.rebuild_pipeline(RebuildCause::SchemaBudget);
+                if let Some(err) = self.rebuild.refusal() {
+                    return Err(err);
+                }
+                after_best_effort_rebuild(
+                    &mut task,
+                    self.structured_unavailable.as_ref(),
+                    &self.schema_budget,
+                );
+            }
+        }
         let schema = grammar_json_schema(&task);
         let grammar_hash = schema
             .filter(|s| *s != JSON_OBJECT_PROBE)
             .map(|s| self.schema_hash(s));
-        if let Some(h) = grammar_hash {
-            if self.quarantined.contains(h, Instant::now()) {
-                return Err(EngineError::InvalidConfig(
-                    "response_format json_schema: this schema failed to compile on this \
-                     server; retry later or change the schema"
-                        .to_string(),
-                ));
-            }
-        }
-        check_grammar(&task, self.structured_unavailable.as_deref(), |s| {
-            self.pipe.validate_json_schema(s)
-        })?;
-        if self.schema_budget.check(&task).is_err() {
-            if let Some(err) = self.budget_full() {
-                return Err(err);
-            }
-            // Rebuilt: admitted on the new pipeline, whose check and budget
-            // (which counts the schemas still queued) it must pass too.
-            check_grammar(&task, self.structured_unavailable.as_deref(), |s| {
-                self.pipe.validate_json_schema(s)
-            })?;
-            if self.schema_budget.check(&task).is_err() {
-                return Err(budget_full_error(RebuildNote::Rebuilt));
-            }
-        }
         let max_tokens = if task.max_tokens > 0 {
             task.max_tokens
         } else {
@@ -3146,6 +3385,7 @@ mod tests {
             plugin: PluginConfig::new(),
             kind: PipelineKind::Plain,
             disable_prefix_caching: false,
+            keep: Vec::new(),
         }
     }
 
@@ -4288,10 +4528,7 @@ mod tests {
     // ---- structured output (JSON schema) ------------------------------------
 
     fn schema_task(id: &str, body: &str) -> GenerationTask {
-        task(id, 8).with_grammar(cascadia_types::GrammarSpec {
-            kind: cascadia_types::GrammarKind::JsonSchema,
-            body: body.to_string(),
-        })
+        task(id, 8).with_grammar(cascadia_types::GrammarSpec::json_schema(body))
     }
 
     const SCHEMA_A: &str = r#"{"type":"object","properties":{"a":{"type":"integer"}}}"#;
@@ -4503,10 +4740,16 @@ mod tests {
     fn check_grammar_paths() {
         // No grammar: validate must not run.
         let plain = task("p", 8);
-        assert!(check_grammar(&plain, Some("x"), |_| panic!("validate called")).is_ok());
+        assert!(check_grammar(
+            &plain,
+            Some(&(UnenforcedReason::ProbeFailed, "x".into())),
+            |_| panic!("validate called")
+        )
+        .is_ok());
 
         let t = schema_task("s", SCHEMA_A);
-        let err = check_grammar(&t, Some("no xgrammar"), |_| Ok(())).unwrap_err();
+        let gate = (UnenforcedReason::ProbeFailed, "no xgrammar".to_owned());
+        let err = check_grammar(&t, Some(&gate), |_| Ok(())).unwrap_err();
         match err {
             EngineError::InvalidConfig(m) => assert_eq!(
                 m,
@@ -4535,6 +4778,123 @@ mod tests {
             genai_json_schema(&t).as_deref(),
             "validates the schema GenAI is sent"
         );
+    }
+
+    fn soft_schema_task(id: &str, body: &str) -> GenerationTask {
+        task(id, 8).with_grammar(cascadia_types::GrammarSpec::best_effort_json_schema(body))
+    }
+
+    fn unenforced(reason: UnenforcedReason) -> u64 {
+        cascadia_metrics::CONSTRAINT_UNENFORCED_TOTAL
+            .with_label_values(&[reason.as_str()])
+            .get()
+    }
+
+    #[test]
+    fn check_grammar_drops_best_effort_when_gated() {
+        let t = soft_schema_task("s", SCHEMA_A);
+        for reason in [
+            UnenforcedReason::Npu,
+            UnenforcedReason::DraftModel,
+            UnenforcedReason::GenaiVersion,
+            UnenforcedReason::ProbeFailed,
+        ] {
+            let gate = (reason, "gated".to_owned());
+            let verdict = check_grammar(&t, Some(&gate), |_| panic!("validate called")).unwrap();
+            assert_eq!(verdict, GrammarVerdict::Drop(reason));
+        }
+        // Not gated and valid: applied.
+        assert_eq!(
+            check_grammar(&t, None, |_| Ok(())).unwrap(),
+            GrammarVerdict::Apply
+        );
+        assert_eq!(
+            check_grammar(&task("p", 8), None, |_| panic!("validate called")).unwrap(),
+            GrammarVerdict::None
+        );
+    }
+
+    #[test]
+    fn check_grammar_drops_best_effort_when_validation_fails() {
+        let t = soft_schema_task("s", SCHEMA_A);
+        let verdict =
+            check_grammar(&t, None, |_| Err(OvError::Native("bad schema".into()))).unwrap();
+        assert_eq!(
+            verdict,
+            GrammarVerdict::Drop(UnenforcedReason::SchemaRejected)
+        );
+    }
+
+    #[test]
+    fn admit_grammar_clears_a_dropped_best_effort_grammar() {
+        let gate = (UnenforcedReason::Npu, "npu".to_owned());
+        let before = unenforced(UnenforcedReason::Npu);
+        let mut t = soft_schema_task("s", SCHEMA_A);
+        admit_grammar(&mut t, Some(&gate), |_| panic!("validate called")).unwrap();
+        assert_eq!(t.grammar, None);
+        assert!(unenforced(UnenforcedReason::Npu) > before);
+
+        let before = unenforced(UnenforcedReason::SchemaRejected);
+        let mut t = soft_schema_task("s", SCHEMA_A);
+        admit_grammar(&mut t, None, |_| Err(OvError::Native("bad".into()))).unwrap();
+        assert_eq!(t.grammar, None);
+        assert!(unenforced(UnenforcedReason::SchemaRejected) > before);
+    }
+
+    #[test]
+    fn admit_grammar_keeps_an_applicable_one() {
+        let mut t = soft_schema_task("s", SCHEMA_A);
+        admit_grammar(&mut t, None, |_| Ok(())).unwrap();
+        assert_eq!(t.grammar.as_ref().map(|g| g.body.as_str()), Some(SCHEMA_A));
+        let mut t = schema_task("s", SCHEMA_A);
+        admit_grammar(&mut t, None, |_| Ok(())).unwrap();
+        assert!(t.grammar.is_some());
+        let mut plain = task("p", 8);
+        admit_grammar(&mut plain, None, |_| panic!("validate called")).unwrap();
+        assert_eq!(plain.grammar, None);
+    }
+
+    #[test]
+    fn admit_grammar_refuses_non_best_effort_as_today() {
+        let gate = (UnenforcedReason::Npu, "no xgrammar".to_owned());
+        let mut t = schema_task("s", SCHEMA_A);
+        match admit_grammar(&mut t, Some(&gate), |_| Ok(())).unwrap_err() {
+            EngineError::InvalidConfig(m) => assert_eq!(
+                m,
+                "structured output is not available for this model: no xgrammar"
+            ),
+            other => panic!("{other:?}"),
+        }
+        assert!(t.grammar.is_some());
+        let mut t = schema_task("s", SCHEMA_A);
+        match admit_grammar(&mut t, None, |_| Err(OvError::Native("bad schema".into())))
+            .unwrap_err()
+        {
+            EngineError::InvalidConfig(m) => {
+                assert_eq!(m, "response_format json_schema: bad schema")
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn cb_submit_drops_a_best_effort_grammar_the_model_cannot_apply() {
+        let st = Arc::new(Mutex::new(MockState {
+            default_read: Some(idle_read()),
+            ..Default::default()
+        }));
+        let mut e = mock_engine(&st);
+        e.structured_unavailable = Some((UnenforcedReason::ProbeFailed, "probe".into()));
+        let before = unenforced(UnenforcedReason::ProbeFailed);
+        e.submit(soft_schema_task("a", SCHEMA_A)).unwrap();
+        assert!(!st.lock().unwrap().last_added_grammar, "sent unconstrained");
+        assert_eq!(e.active[0].grammar_hash, None);
+        assert!(unenforced(UnenforcedReason::ProbeFailed) > before);
+        // A strict one is still refused.
+        assert!(matches!(
+            e.submit(schema_task("b", SCHEMA_A)),
+            Err(EngineError::InvalidConfig(_))
+        ));
     }
 
     #[test]
@@ -4717,6 +5077,207 @@ mod tests {
         // An ordinary schema still reaches `validate`.
         e.submit(schema_task("t2", SCHEMA_A)).unwrap();
         assert_eq!(st.lock().unwrap().validate_calls, 1);
+    }
+
+    /// A forced tool call's best-effort grammar whose `arguments` object has
+    /// `n` optional string properties.
+    fn forced_tool_schema(n: usize) -> String {
+        let props: Vec<String> = (0..n)
+            .map(|i| format!("\"p{i}\":{{\"type\":\"string\"}}"))
+            .collect();
+        format!(
+            r#"{{"type":"object","properties":{{"name":{{"const":"lookup"}},"arguments":{{"type":"object","properties":{{{}}}}}}},"required":["name","arguments"]}}"#,
+            props.join(",")
+        )
+    }
+
+    #[test]
+    fn a_best_effort_grammar_xgrammar_would_take_minutes_on_is_dropped() {
+        // ~1500 optional properties: well over xgrammar's compile limit.
+        let wide = forced_tool_schema(1500);
+        let t = soft_schema_task("w", &wide);
+        assert_eq!(
+            check_grammar(&t, None, |_| panic!("validate called")).unwrap(),
+            GrammarVerdict::Drop(UnenforcedReason::TooComplex)
+        );
+
+        // Through submit: sent unconstrained, counted, never validated, and
+        // not counted against the schema budget.
+        let st = Arc::new(Mutex::new(MockState::default()));
+        let mut e = mock_engine(&st);
+        let before = unenforced(UnenforcedReason::TooComplex);
+        e.submit(soft_schema_task("t1", &wide)).unwrap();
+        assert!(!st.lock().unwrap().last_added_grammar, "sent unconstrained");
+        assert_eq!(st.lock().unwrap().validate_calls, 0);
+        assert_eq!(e.active[0].grammar_hash, None);
+        assert!(unenforced(UnenforcedReason::TooComplex) > before);
+        assert_eq!(e.schema_budget.len(), 0);
+
+        // The same schema, strict: the 400 as before.
+        let err = e.submit(schema_task("t2", &wide)).unwrap_err();
+        assert!(
+            matches!(&err, EngineError::InvalidConfig(m) if m.contains("xgrammar would take too long")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn a_best_effort_grammar_xgrammar_would_reject_is_dropped_as_rejected() {
+        // An unknown `type`: xgrammar's converter refuses it, so the drop is
+        // counted as schema_rejected, not too_complex.
+        let odd = r#"{"type":"object","properties":{"a":{"type":"frobnicate"}}}"#;
+        let t = soft_schema_task("r", odd);
+        assert_eq!(
+            check_grammar(&t, None, |_| panic!("validate called")).unwrap(),
+            GrammarVerdict::Drop(UnenforcedReason::SchemaRejected)
+        );
+        let err = check_grammar(&schema_task("r2", odd), None, |_| Ok(())).unwrap_err();
+        assert!(
+            matches!(&err, EngineError::InvalidConfig(m) if m.contains("xgrammar would reject")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn a_best_effort_grammar_past_the_schema_budget_is_dropped() {
+        let st = Arc::new(Mutex::new(MockState::default()));
+        let mut e = mock_engine(&st);
+        for i in 0..MAX_DISTINCT_SCHEMAS {
+            e.submit(soft_schema_task(
+                &format!("t{i}"),
+                &forced_tool_schema(i + 1),
+            ))
+            .unwrap();
+        }
+        assert_eq!(e.schema_budget.len(), MAX_DISTINCT_SCHEMAS);
+        // The 65th distinct forced-tool schema: dropped, not a 400, and the
+        // budget is unchanged.
+        let before = unenforced(UnenforcedReason::TooComplex);
+        e.submit(soft_schema_task(
+            "over",
+            &forced_tool_schema(MAX_DISTINCT_SCHEMAS + 1),
+        ))
+        .unwrap();
+        assert!(!st.lock().unwrap().last_added_grammar, "sent unconstrained");
+        assert_eq!(e.active.last().unwrap().grammar_hash, None);
+        assert!(unenforced(UnenforcedReason::TooComplex) > before);
+        assert_eq!(e.schema_budget.len(), MAX_DISTINCT_SCHEMAS);
+        // A drop is not a budget refusal: not counted, no budget-full warning.
+        assert_eq!(
+            (e.schema_budget.refused, e.schema_budget.full_warnings),
+            (0, 0)
+        );
+        // A schema already let through still runs constrained.
+        e.submit(soft_schema_task("again", &forced_tool_schema(1)))
+            .unwrap();
+        assert!(st.lock().unwrap().last_added_grammar);
+        // json_object, strict or best-effort, never meets the budget: applied.
+        for t in [
+            schema_task("obj", JSON_OBJECT_PROBE),
+            soft_schema_task("soft-obj", JSON_OBJECT_PROBE),
+        ] {
+            e.submit(t).unwrap();
+            assert!(st.lock().unwrap().last_added_grammar, "json_object applied");
+        }
+        assert_eq!(
+            (e.schema_budget.refused, e.schema_budget.full_warnings),
+            (0, 0)
+        );
+        // The 65th, strict: the parent's 400, matched by its stable prefix.
+        match e.submit(schema_task(
+            "strict",
+            &forced_tool_schema(MAX_DISTINCT_SCHEMAS + 1),
+        )) {
+            Err(EngineError::InvalidConfig(m)) => assert!(
+                m.starts_with("structured output is not available for this model: "),
+                "{m}"
+            ),
+            other => panic!("expected InvalidConfig, got {other:?}"),
+        }
+        assert_eq!(
+            (e.schema_budget.refused, e.schema_budget.full_warnings),
+            (1, 1)
+        );
+        assert_eq!(e.schema_budget.len(), MAX_DISTINCT_SCHEMAS);
+
+        // The budget as the stateful engine's submit uses it (admit, then record).
+        let mut budget = SchemaBudget::default();
+        for i in 0..MAX_DISTINCT_SCHEMAS {
+            let mut t = soft_schema_task("t", &forced_tool_schema(i + 1));
+            budget.admit(&mut t, false).unwrap();
+            budget.record(&t);
+        }
+        let mut over = soft_schema_task("over", &forced_tool_schema(MAX_DISTINCT_SCHEMAS + 1));
+        budget.admit(&mut over, false).unwrap();
+        assert_eq!(over.grammar, None, "dropped");
+        budget.record(&over);
+        assert_eq!(budget.len(), MAX_DISTINCT_SCHEMAS);
+        assert_eq!((budget.refused, budget.full_warnings), (0, 0));
+        let mut obj = soft_schema_task("obj", JSON_OBJECT_PROBE);
+        budget.admit(&mut obj, false).unwrap();
+        assert!(obj.grammar.is_some(), "json_object kept");
+        assert_eq!((budget.refused, budget.full_warnings), (0, 0));
+    }
+
+    /// A forced tool call whose parameters have an unbounded integer: GenAI
+    /// is sent the schema with it bounded, the xgrammar guard and the
+    /// validate call see that bounded text, and the grammar is applied (not
+    /// dropped); the budget counts the client's text.
+    #[test]
+    fn a_forced_tool_with_an_unbounded_integer_is_sent_bounded_and_enforced() {
+        let body = r##"{"type":"array","minItems":1,"maxItems":1,"items":{"anyOf":[{"type":"object","properties":{"name":{"type":"string","enum":["f"]},"parameters":{"type":"object","properties":{"n":{"type":"integer"},"m":{"$ref":"#/$defs/t0_M"}},"required":["n","m"]}},"required":["name","parameters"],"additionalProperties":false}]},"$defs":{"t0_M":{"type":"integer"}}}"##;
+        let (max, min) = (
+            cascadia_grammar::ADDED_INTEGER_MAXIMUM,
+            cascadia_grammar::ADDED_INTEGER_MINIMUM,
+        );
+        let t = soft_schema_task("f", body);
+        let sent = genai_json_schema(&t).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&sent).unwrap();
+        assert_eq!(
+            v["items"]["anyOf"][0]["properties"]["parameters"]["properties"]["n"],
+            serde_json::json!({"type":"integer","maximum":max,"minimum":min})
+        );
+        assert_eq!(
+            v["$defs"]["t0_M"],
+            serde_json::json!({"type":"integer","maximum":max,"minimum":min})
+        );
+        let mut validated = None;
+        assert_eq!(
+            check_grammar(&t, None, |s| {
+                validated = Some(s.to_owned());
+                Ok(())
+            })
+            .unwrap(),
+            GrammarVerdict::Apply
+        );
+        assert_eq!(validated.as_deref(), Some(sent.as_str()));
+
+        let st = Arc::new(Mutex::new(MockState::default()));
+        let mut e = mock_engine(&st);
+        e.submit(soft_schema_task("f", body)).unwrap();
+        assert_eq!(
+            st.lock().unwrap().last_schema.as_deref(),
+            Some(sent.as_str())
+        );
+        assert!(e.active[0].grammar_hash.is_some(), "enforced, not dropped");
+        assert!(e.schema_budget.seen.contains(body));
+    }
+
+    #[test]
+    fn a_dropped_best_effort_grammar_is_not_counted_against_the_budget() {
+        // Dropped by validation and by the probe gate: neither is recorded.
+        let st = Arc::new(Mutex::new(MockState {
+            validate_err: Some("unsupported keyword".into()),
+            ..Default::default()
+        }));
+        let mut e = mock_engine(&st);
+        e.submit(soft_schema_task("a", SCHEMA_A)).unwrap();
+        assert_eq!(e.schema_budget.len(), 0);
+        let st = Arc::new(Mutex::new(MockState::default()));
+        let mut e = mock_engine(&st);
+        e.structured_unavailable = Some((UnenforcedReason::ProbeFailed, "probe".into()));
+        e.submit(soft_schema_task("b", SCHEMA_A)).unwrap();
+        assert_eq!(e.schema_budget.len(), 0);
     }
 
     #[test]
@@ -5184,14 +5745,18 @@ mod tests {
         };
         let builder = |device: &str| OvGenaiBuilder::new("m", device);
         for device in ["NPU", "npu", "NPU.0", "HETERO:GPU,NPU", "AUTO:NPU.1,CPU"] {
-            assert_eq!(gate(&builder(device)).as_deref(), Some(NPU), "{device}");
+            assert_eq!(
+                gate(&builder(device)),
+                Some((UnenforcedReason::Npu, NPU.to_owned())),
+                "{device}"
+            );
         }
         for device in ["GPU", "GPU.1", "CPU", "HETERO:GPU,CPU", "AUTO"] {
             assert_eq!(gate(&builder(device)), None, "{device}: the probe runs");
         }
         assert_eq!(
-            gate(&builder("GPU").with_draft("d", "GPU", 3)).as_deref(),
-            Some(DRAFT)
+            gate(&builder("GPU").with_draft("d", "GPU", 3)),
+            Some((UnenforcedReason::DraftModel, DRAFT.to_owned()))
         );
         assert_eq!(
             gate(&builder("CPU").with_prompt_lookup(3)),
@@ -5205,8 +5770,11 @@ mod tests {
             runtime_core: "2026.2.0".into(),
         };
         assert_eq!(
-            structured_gate("GPU", false, Ok(old)).as_deref(),
-            Some("needs OpenVINO GenAI 2026.4 or newer; this runtime is 2026.2.0")
+            structured_gate("GPU", false, Ok(old)),
+            Some((
+                UnenforcedReason::GenaiVersion,
+                "needs OpenVINO GenAI 2026.4 or newer; this runtime is 2026.2.0".to_owned()
+            ))
         );
     }
 
@@ -5424,6 +5992,29 @@ mod tests {
         st.lock().unwrap().step_fails = false;
         e.submit(schema_task("a3", SCHEMA_A)).unwrap();
         let err = e.submit(schema_task("c2", SCHEMA_C)).unwrap_err();
+        assert!(err.to_string().contains("failed to compile"), "{err}");
+    }
+
+    #[test]
+    fn cb_quarantined_best_effort_schema_is_dropped() {
+        let st = Arc::new(Mutex::new(MockState {
+            default_read: Some(idle_read()),
+            ..Default::default()
+        }));
+        let mut e = mock_engine(&st);
+        let h = e.schema_hash(SCHEMA_A);
+        e.quarantined.insert(h, Instant::now());
+        let before = unenforced(UnenforcedReason::SchemaRejected);
+        e.submit(soft_schema_task("a", SCHEMA_A)).unwrap();
+        let s = st.lock().unwrap();
+        assert_eq!(s.added.len(), 1, "admitted");
+        assert!(!s.last_added_grammar, "without its grammar");
+        assert_eq!(s.validate_calls, 0, "a dropped schema is not validated");
+        drop(s);
+        assert_eq!(e.active[0].grammar_hash, None, "never a suspect");
+        assert!(unenforced(UnenforcedReason::SchemaRejected) > before);
+        // The strict form of the same schema is still refused.
+        let err = e.submit(schema_task("b", SCHEMA_A)).unwrap_err();
         assert!(err.to_string().contains("failed to compile"), "{err}");
     }
 
@@ -5652,8 +6243,11 @@ mod tests {
 
         let (e, _) = cb_warmup_with(vec![vec![finished("Hello there!")]]);
         assert_eq!(
-            e.structured_unavailable.as_deref(),
-            Some("the output constraint was not applied: Hello there!")
+            e.structured_unavailable,
+            Some((
+                UnenforcedReason::ProbeFailed,
+                "the output constraint was not applied: Hello there!".to_owned()
+            ))
         );
 
         // A probe the scheduler dropped proves nothing either way.
@@ -5684,7 +6278,10 @@ mod tests {
                 "[01:02:03] src/x.cpp:9: second".into(),
             ))],
         ]);
-        assert_eq!(e.structured_unavailable.as_deref(), Some("second"));
+        assert_eq!(
+            e.structured_unavailable,
+            Some((UnenforcedReason::ProbeFailed, "second".to_owned()))
+        );
     }
 
     /// Both engines' warmup reads the runtime version through the injected
@@ -5715,13 +6312,21 @@ mod tests {
             let mut e = mock_engine(&st);
             e.ov_version = version;
             e.warmup();
-            assert_eq!(e.structured_unavailable.as_deref(), want, "cb");
+            assert_eq!(
+                e.structured_unavailable.as_ref().map(|(_, m)| m.as_str()),
+                want,
+                "cb"
+            );
 
             let st = Arc::new(Mutex::new(LlmState::default()));
             let mut e = stateful_engine_at(&st, &FakeClock::new(Duration::ZERO));
             e.ov_version = version;
             e.warmup();
-            assert_eq!(e.structured_unavailable.as_deref(), want, "stateful");
+            assert_eq!(
+                e.structured_unavailable.as_ref().map(|(_, m)| m.as_str()),
+                want,
+                "stateful"
+            );
         }
     }
 
@@ -6464,7 +7069,7 @@ mod tests {
         );
         assert_eq!(e.rebuild.rebuilds, 1);
         assert_eq!(
-            e.structured_unavailable.as_deref(),
+            e.structured_unavailable.as_ref().map(|(_, m)| m.as_str()),
             Some("the output constraint was not applied: Hello there!")
         );
         assert_eq!(
@@ -6653,7 +7258,7 @@ mod tests {
         st.lock().unwrap().probe_answer = Some("Hello".into());
         refusal(e.submit(schema_task("new", &full_budget_body(1000))));
         assert_eq!(
-            e.structured_unavailable.as_deref(),
+            e.structured_unavailable.as_ref().map(|(_, m)| m.as_str()),
             Some("the output constraint was not applied: Hello")
         );
         assert_eq!(
@@ -6732,5 +7337,393 @@ mod tests {
         assert!(cfg_nothink.skip_chat_template);
         let cfg_raw = build_gen_config(0, 0, false, 128, 0.0, true, &sampling, None);
         assert!(!cfg_raw.skip_chat_template);
+    }
+
+    // ---- Gemma 4 tool-call markers -----------------------------------------
+
+    /// Records every keep list handed to it, standing in for the shim.
+    #[derive(Default)]
+    struct KeepSpy {
+        calls: Vec<Vec<(u32, String)>>,
+        fail: bool,
+    }
+
+    impl KeepTokenSink for KeepSpy {
+        fn set_keep_tokens(&mut self, keep: &[(u32, String)]) -> Result<(), OvError> {
+            self.calls.push(keep.to_vec());
+            if self.fail {
+                return Err(OvError::Native("refused".into()));
+            }
+            Ok(())
+        }
+    }
+
+    fn model_dir_with_tokenizer(tok: Option<&tokenizers::Tokenizer>) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        if let Some(tok) = tok {
+            tok.save(dir.path().join("tokenizer.json"), false).unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn keep_list_comes_from_the_models_tokenizer_json() {
+        let dir = model_dir_with_tokenizer(Some(&crate::decode_keep::tests::marker_tokenizer()));
+        assert_eq!(
+            tool_marker_keep_list(dir.path()),
+            vec![
+                (4, "<|tool_call>".to_string()),
+                (5, "<tool_call|>".to_string()),
+                (6, "<|\"|>".to_string()),
+            ]
+        );
+    }
+
+    /// The tokenizer is parsed only when its bytes hold the call-open
+    /// marker: a file without it gives an empty list unparsed (here, not
+    /// even JSON), one with it is parsed (and its errors are reported).
+    #[test]
+    fn keep_list_parses_the_tokenizer_only_when_it_has_the_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tokenizer.json");
+        std::fs::write(&path, "not json, no marker").unwrap();
+        assert_eq!(read_keep_list(&path), Ok(Vec::new()));
+        std::fs::write(&path, "not json, but <|tool_call>").unwrap();
+        assert!(read_keep_list(&path).is_err());
+        crate::decode_keep::tests::marker_tokenizer()
+            .save(&path, false)
+            .unwrap();
+        assert_eq!(read_keep_list(&path).map(|k| k.len()), Ok(3));
+    }
+
+    #[test]
+    fn keep_list_is_empty_without_markers_or_without_a_tokenizer_json() {
+        let none = model_dir_with_tokenizer(None);
+        assert!(tool_marker_keep_list(none.path()).is_empty());
+
+        let unreadable = tempfile::tempdir().unwrap();
+        std::fs::write(unreadable.path().join("tokenizer.json"), "not json").unwrap();
+        assert!(tool_marker_keep_list(unreadable.path()).is_empty());
+
+        let plain: tokenizers::Tokenizer = r#"{"version":"1.0","truncation":null,"padding":null,
+            "added_tokens":[
+              {"id":2,"content":"<turn|>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}],
+            "normalizer":null,"pre_tokenizer":{"type":"Whitespace"},
+            "post_processor":null,"decoder":{"type":"Fuse"},
+            "model":{"type":"WordLevel","vocab":{"a":0,"b":1,"<turn|>":2},"unk_token":"a"}}"#
+            .parse()
+            .unwrap();
+        let dir = model_dir_with_tokenizer(Some(&plain));
+        assert!(tool_marker_keep_list(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn keep_tokens_are_passed_once_at_creation() {
+        let keep = tool_marker_ids(&crate::decode_keep::tests::marker_tokenizer());
+        let mut spy = KeepSpy::default();
+        install_keep_tokens(&mut spy, &keep);
+        assert_eq!(spy.calls, vec![keep]);
+    }
+
+    #[test]
+    fn an_empty_keep_list_never_reaches_the_shim() {
+        let mut spy = KeepSpy::default();
+        install_keep_tokens(&mut spy, &[]);
+        assert!(spy.calls.is_empty());
+    }
+
+    #[test]
+    fn a_refused_keep_list_does_not_fail_the_load() {
+        let keep = tool_marker_ids(&crate::decode_keep::tests::marker_tokenizer());
+        let mut spy = KeepSpy {
+            fail: true,
+            ..Default::default()
+        };
+        install_keep_tokens(&mut spy, &keep);
+        assert_eq!(spy.calls.len(), 1);
+    }
+
+    // ---- A best-effort grammar past a full schema budget -------------------
+
+    /// While the rebuild floor holds, a best-effort grammar past the budget
+    /// is dropped (too_complex) and the task runs unconstrained: no 400, no
+    /// refusal counted, nothing recorded. A strict one in the same state
+    /// gets the budget-full 400.
+    #[test]
+    fn stateful_best_effort_past_the_budget_under_the_floor_is_dropped_and_strict_gets_the_400() {
+        let clock = FakeClock::new(Duration::ZERO);
+        let (mut e, st) = stateful_full_budget(&clock);
+        clock.advance(Duration::from_secs(1));
+        // Back under the floor: rebuild once (the schema that triggered it
+        // is admitted on the new pipeline), then fill the new budget.
+        e.submit(schema_task("trigger", &full_budget_body(1000)))
+            .unwrap();
+        for i in 0..MAX_DISTINCT_SCHEMAS - 1 {
+            e.submit(schema_task(&format!("u{i}"), &full_budget_body(2000 + i)))
+                .unwrap();
+        }
+        while !e.pending.is_empty() {
+            e.step().unwrap();
+        }
+        assert!(e.rebuild.wait().is_some(), "the floor holds");
+        let builds = st.lock().unwrap().builds;
+
+        let before = unenforced(UnenforcedReason::TooComplex);
+        e.submit(soft_schema_task("soft", &full_budget_body(3000)))
+            .unwrap();
+        assert_eq!(e.pending.last().unwrap().grammar, None, "dropped");
+        assert!(unenforced(UnenforcedReason::TooComplex) > before);
+        assert_eq!(
+            (e.schema_budget.refused, e.schema_budget.full_warnings),
+            (0, 0)
+        );
+        assert_eq!(e.schema_budget.len(), MAX_DISTINCT_SCHEMAS);
+        assert_eq!(st.lock().unwrap().builds, builds, "no rebuild");
+
+        let m = refusal(e.submit(schema_task("strict", &full_budget_body(3001))));
+        assert!(
+            m.starts_with(
+                "structured output is not available for this model: this worker has reached its \
+                 limit of 64 distinct response_format schemas per pipeline"
+            ) && m.contains("the next rebuild can start in"),
+            "{m}"
+        );
+        assert_eq!(e.schema_budget.refused, 1);
+    }
+
+    /// Past the budget with a rebuild allowed, a best-effort grammar
+    /// triggers the rebuild like a strict one, then runs constrained on the
+    /// new pipeline (it is not refused: the budget has room again).
+    #[test]
+    fn stateful_best_effort_past_the_budget_rebuilds_then_runs_constrained() {
+        let clock = FakeClock::new(Duration::ZERO);
+        let (mut e, st) = stateful_full_budget(&clock);
+        let body = full_budget_body(1000);
+        e.submit(soft_schema_task("soft", &body)).unwrap();
+        assert_eq!(e.rebuild.rebuilds, 1);
+        assert_eq!(&st.lock().unwrap().events[..2], ["drop p0", "build"]);
+        assert!(e.pending[0].grammar.is_some(), "still constrained");
+        assert!(e.schema_budget.seen.contains(&body));
+        assert_eq!(e.schema_budget.refused, 0);
+        let out = e.step().unwrap();
+        assert_eq!(out[0].0, "soft");
+        assert!(out[0].1.is_final && out[0].1.error.is_none());
+    }
+
+    /// The rebuilt pipeline fails the structured-output check: the
+    /// best-effort grammar that triggered the rebuild is dropped as
+    /// probe_failed and the task runs unconstrained.
+    #[test]
+    fn stateful_best_effort_after_a_rebuild_whose_check_fails_runs_unconstrained() {
+        let clock = FakeClock::new(Duration::ZERO);
+        let (mut e, st) = stateful_full_budget(&clock);
+        st.lock().unwrap().probe_answer = Some("Hello".into());
+        let before = unenforced(UnenforcedReason::ProbeFailed);
+        e.submit(soft_schema_task("soft", &full_budget_body(1000)))
+            .unwrap();
+        assert_eq!(e.rebuild.rebuilds, 1);
+        assert_eq!(e.pending[0].grammar, None);
+        assert!(unenforced(UnenforcedReason::ProbeFailed) > before);
+        assert!(e.schema_budget.seen.is_empty());
+    }
+
+    /// A failed rebuild is a node fault: the best-effort request gets the
+    /// same 5xx as everyone.
+    #[test]
+    fn a_failed_rebuild_fails_a_best_effort_request_too() {
+        let clock = FakeClock::new(Duration::ZERO);
+        let (mut e, st) = stateful_full_budget(&clock);
+        st.lock().unwrap().build_err = Some("device lost".into());
+        assert!(matches!(
+            e.submit(soft_schema_task("soft", &full_budget_body(1000))),
+            Err(EngineError::Backend(_))
+        ));
+
+        let (mut e, st) = cb_full_budget(&clock);
+        st.lock().unwrap().build_err = Some("device lost".into());
+        assert!(matches!(
+            e.submit(soft_schema_task("soft", &full_budget_body(1000))),
+            Err(EngineError::Backend(_))
+        ));
+    }
+
+    #[test]
+    fn cb_best_effort_past_the_budget_on_an_idle_engine_rebuilds_then_runs_constrained() {
+        let clock = FakeClock::new(Duration::ZERO);
+        let (mut e, st) = cb_full_budget(&clock);
+        let body = full_budget_body(1000);
+        e.submit(soft_schema_task("soft", &body)).unwrap();
+        assert_eq!(st.lock().unwrap().events, vec!["drop", "build"]);
+        assert_eq!(e.rebuild.rebuilds, 1);
+        assert!(st.lock().unwrap().last_added_grammar, "sent constrained");
+        assert!(e.active.last().unwrap().grammar_hash.is_some());
+        assert!(e.schema_budget.seen.contains(&body));
+        assert_eq!(e.schema_budget.refused, 0);
+    }
+
+    /// With requests in flight a rebuild would need a drain, which would
+    /// cost requests a 503 for the forced tool's sake alone: a best-effort
+    /// grammar past the budget is dropped (too_complex) and runs now,
+    /// unconstrained. No drain starts, no refusal is counted, nothing is
+    /// recorded. A strict schema in the same state still starts the drain.
+    #[test]
+    fn cb_best_effort_past_the_budget_with_requests_in_flight_is_dropped_and_runs_now() {
+        let clock = FakeClock::new(Duration::ZERO);
+        let (mut e, st) = cb_full_budget(&clock);
+        st.lock().unwrap().default_read =
+            Some(read_of(CbStatus::Running, 1, "x", CbFinish::Unknown));
+        e.submit(task("a", 8)).unwrap();
+        let body = full_budget_body(1000);
+        let before = unenforced(UnenforcedReason::TooComplex);
+        e.submit(soft_schema_task("soft", &body)).unwrap();
+        assert_eq!(e.rebuild.draining_since, None, "no drain started");
+        assert!(!st.lock().unwrap().last_added_grammar, "sent unconstrained");
+        assert_eq!(e.active.last().unwrap().grammar_hash, None);
+        assert!(unenforced(UnenforcedReason::TooComplex) > before);
+        assert_eq!(
+            (e.schema_budget.refused, e.schema_budget.full_warnings),
+            (0, 0)
+        );
+        assert_eq!(e.schema_budget.len(), MAX_DISTINCT_SCHEMAS);
+        assert!(!e.schema_budget.seen.contains(&body));
+        assert!(st.lock().unwrap().events.is_empty(), "no rebuild");
+        assert_eq!(e.active.len(), 2);
+
+        // A strict schema in the same state: the parent's drain and 400.
+        assert_eq!(
+            refusal(e.submit(schema_task("strict", &full_budget_body(1001)))),
+            BUDGET_FULL_DRAIN_400
+        );
+        assert!(e.rebuild.draining_since.is_some());
+    }
+
+    /// During a drain every submit gets the retryable 503, a best-effort
+    /// one included: it is not a grammar error, nothing is dropped.
+    #[test]
+    fn cb_best_effort_during_a_drain_gets_unavailable_like_any_request() {
+        let clock = FakeClock::new(Duration::ZERO);
+        let (mut e, _st, _) = cb_draining(&clock);
+        for body in [full_budget_body(0), full_budget_body(5000)] {
+            assert!(matches!(
+                e.submit(soft_schema_task("soft", &body)),
+                Err(EngineError::Unavailable(_))
+            ));
+        }
+    }
+
+    /// CB under the floor: the best-effort grammar is dropped and runs now,
+    /// a strict one gets the budget-full 400 that says when the next
+    /// rebuild can start.
+    #[test]
+    fn cb_best_effort_past_the_budget_under_the_floor_is_dropped_and_strict_gets_the_400() {
+        let clock = FakeClock::new(Duration::ZERO);
+        let st = Arc::new(Mutex::new(MockState::default()));
+        let mut e = mock_engine_at(&st, &clock);
+        cb_fill_and_finish(&mut e, &st, 0);
+        e.submit(soft_schema_task("soft", &full_budget_body(1000)))
+            .unwrap();
+        assert!(!st.lock().unwrap().last_added_grammar, "sent unconstrained");
+        assert!(st.lock().unwrap().events.is_empty(), "no rebuild");
+        assert_eq!(e.schema_budget.refused, 0);
+        assert_eq!(
+            refusal(e.submit(schema_task("strict", &full_budget_body(1001)))),
+            BUDGET_FULL_400
+        );
+    }
+
+    /// A best-effort grammar goes by the floor the operator set, not the
+    /// default: under a 60 s floor it is dropped, and once the 60 s pass an
+    /// idle CB engine rebuilds and runs it constrained, long before the
+    /// default 10 minutes.
+    #[test]
+    fn a_best_effort_grammar_honours_a_non_default_rebuild_floor() {
+        let floor = rebuild_floor(Some("60"));
+        assert_eq!(floor, Duration::from_secs(60));
+        let clock = FakeClock::new(Duration::ZERO);
+        let st = Arc::new(Mutex::new(MockState::default()));
+        let mut e = mock_engine_at(&st, &clock);
+        e.rebuild = RebuildState::new(Box::new(clock.clone()), floor);
+        cb_fill_and_finish(&mut e, &st, 0);
+
+        clock.advance(floor - Duration::from_secs(1));
+        e.submit(soft_schema_task("under", &full_budget_body(1000)))
+            .unwrap();
+        assert!(!st.lock().unwrap().last_added_grammar, "sent unconstrained");
+        assert!(st.lock().unwrap().events.is_empty(), "no rebuild");
+        assert_eq!(e.rebuild.rebuilds, 0);
+        let out = e.step().unwrap();
+        assert!(out.iter().all(|(_, c)| c.is_final));
+        assert!(e.active.is_empty());
+
+        clock.advance(Duration::from_secs(1));
+        let body = full_budget_body(1001);
+        e.submit(soft_schema_task("past", &body)).unwrap();
+        assert_eq!(st.lock().unwrap().events, vec!["drop", "build"]);
+        assert_eq!(e.rebuild.rebuilds, 1);
+        assert!(st.lock().unwrap().last_added_grammar, "sent constrained");
+        assert!(e.schema_budget.seen.contains(&body));
+        assert_eq!(e.schema_budget.refused, 0);
+        assert!(REBUILD_FLOOR > floor);
+    }
+
+    /// Every pipeline built from a recipe, a rebuilt one included, is
+    /// handed the recipe's keep list.
+    #[test]
+    fn a_pipeline_built_from_the_recipe_gets_its_keep_tokens() {
+        let keep = tool_marker_ids(&crate::decode_keep::tests::marker_tokenizer());
+        let recipe = PipelineRecipe {
+            model_path: "m".into(),
+            device: "CPU".into(),
+            plugin: PluginConfig::default(),
+            kind: PipelineKind::Plain,
+            disable_prefix_caching: false,
+            keep: keep.clone(),
+        };
+        let spy = recipe.with_keep_tokens(KeepSpy::default());
+        assert_eq!(spy.calls, vec![keep]);
+        let recipe = PipelineRecipe {
+            keep: Vec::new(),
+            ..recipe
+        };
+        assert!(recipe.with_keep_tokens(KeepSpy::default()).calls.is_empty());
+    }
+
+    /// The stateful rebuild counts the queued tasks' schemas against the new
+    /// budget, which can fill it again. A best-effort grammar whose refusal
+    /// rebuilt the pipeline is then re-checked: dropped (too_complex), not
+    /// recorded, so the budget never passes its limit.
+    #[test]
+    fn stateful_best_effort_after_a_rebuild_refilled_by_the_queue_is_dropped() {
+        let clock = FakeClock::new(Duration::ZERO);
+        let (mut e, _st) = stateful_full_budget(&clock);
+        // 64 queued tasks whose schemas were let through already.
+        for i in 0..MAX_DISTINCT_SCHEMAS {
+            e.submit(schema_task(&format!("q{i}"), &full_budget_body(i)))
+                .unwrap();
+        }
+        let before = unenforced(UnenforcedReason::TooComplex);
+        e.submit(soft_schema_task("soft", &full_budget_body(1000)))
+            .unwrap();
+        assert_eq!(e.rebuild.rebuilds, 1);
+        assert_eq!(e.pending.last().unwrap().grammar, None, "dropped");
+        assert!(unenforced(UnenforcedReason::TooComplex) > before);
+        assert_eq!(e.schema_budget.len(), MAX_DISTINCT_SCHEMAS);
+        assert!(!e.schema_budget.seen.contains(&full_budget_body(1000)));
+    }
+
+    /// The CB rebuild runs with nothing in flight and starts an empty
+    /// budget: the best-effort schema that triggered it is the only one
+    /// recorded.
+    #[test]
+    fn cb_best_effort_rebuild_starts_an_empty_budget_and_records_only_its_schema() {
+        let clock = FakeClock::new(Duration::ZERO);
+        let (mut e, _st) = cb_full_budget(&clock);
+        assert_eq!(e.schema_budget.len(), MAX_DISTINCT_SCHEMAS);
+        let body = full_budget_body(1000);
+        e.submit(soft_schema_task("soft", &body)).unwrap();
+        assert_eq!(e.rebuild.rebuilds, 1);
+        assert_eq!(e.schema_budget.len(), 1);
+        assert!(e.schema_budget.seen.contains(&body));
+        assert!(e.active.last().unwrap().grammar_hash.is_some());
     }
 }

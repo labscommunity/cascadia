@@ -38,6 +38,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::decode_keep::{decode_keeping, tool_marker_ids};
 use crate::structured::{self, start_grammar};
 use async_trait::async_trait;
 use cascadia_engine::{Builder, Engine, EngineError, EngineResult, LoadStream};
@@ -1000,6 +1001,7 @@ fn final_chunk(task_id: TaskId, token: i64, delta: String, prompt_len: usize, st
         token_ids: Vec::new(),
         decision_logits: None,
         warm_prefix: None,
+        grammar_dropped: false,
         finish_reason: Some(if stop {
             FinishReason::Stop
         } else {
@@ -1023,6 +1025,47 @@ fn decode_token_chunk(task_id: TaskId, next: i32, delta: String, t: &ActiveTask)
     } else {
         chunk
     }
+}
+
+/// Decode `generated` (tool-call markers in `keep` kept as text) and return
+/// the text added since `last_text`, which is updated to the new decode. The
+/// bool is true when the decode diverged from `last_text` and was re-anchored.
+///
+/// Uses strip_prefix instead of byte-slice indexing — `last_text` is not
+/// always a clean byte-prefix of the new decode (BPE can emit a partial UTF-8
+/// sequence on token N and complete the glyph on token N+1, in which case the
+/// prefix bytes change). Slicing past a UTF-8 boundary panics.
+///
+/// On divergence RE-ANCHOR (empty delta), never `unwrap_or(&full_text)`: that
+/// re-emits everything decoded so far, which under Option B resume is the
+/// whole forced prefix duplicated into the client stream. Same contract as
+/// the shim's `advance_emitted` — bounded loss at the seam, never duplication.
+///
+/// A trailing U+FFFD means the newest token ends mid-glyph (byte-fallback
+/// BPE): the decode is TRANSIENT, not diverged. Hold — emit nothing and keep
+/// `last_text`, so the next token completes the glyph and the strip emits it
+/// whole. Updating `last_text` here (the old behavior) baked the replacement
+/// char into the anchor, so the completed glyph then failed strip_prefix and
+/// was dropped as a fake divergence.
+fn text_delta(
+    tok: &Tokenizer,
+    generated: &[i32],
+    last_text: &mut String,
+    keep: &[(u32, String)],
+) -> tokenizers::Result<(String, bool)> {
+    let ids: Vec<u32> = generated.iter().map(|&t| t as u32).collect();
+    let full_text = decode_keeping(tok, &ids, keep)?;
+    if full_text.ends_with('\u{FFFD}') {
+        return Ok((String::new(), false));
+    }
+    let delta = full_text
+        .strip_prefix(last_text.as_str())
+        .map(str::to_string);
+    *last_text = full_text;
+    Ok(match delta {
+        Some(d) => (d, false),
+        None => (String::new(), true),
+    })
 }
 
 /// How a task ends after `generated` tokens: `Stop` on EOS or a grammar finish
@@ -1145,6 +1188,9 @@ fn advance_grammar(active: &mut Option<ActiveTask>, token: i32) -> EngineResult<
     };
     match mask.accept(token as u32) {
         Ok(()) => Ok(mask.finished()),
+        // A best-effort grammar that fails here is dropped: the task runs on
+        // unconstrained with the token it picked.
+        Err(e) if structured::drop_failed_grammar(&mut a.task, &mut a.grammar, &e) => Ok(false),
         Err(e) => {
             let id = a.task.task_id.clone();
             *active = None;
@@ -2190,6 +2236,15 @@ impl MaskLatch {
         }
     }
 
+    /// Whether [`Self::refusal`] refuses at `now` (a stalled step's reply
+    /// still owed, or the latch), without dropping an expired latch.
+    fn refusing(&self, now: std::time::Instant) -> bool {
+        self.reply_owed
+            || self
+                .since
+                .is_some_and(|t| now.saturating_duration_since(t) < self.reprobe_after)
+    }
+
     /// `Err` while latched; an expired latch is dropped (the next masked
     /// step probes the chain again).
     fn refusal(&mut self, now: std::time::Instant) -> EngineResult<()> {
@@ -2224,6 +2279,25 @@ fn latched_refusal(
     } else {
         Ok(())
     }
+}
+
+/// [`latched_refusal`] at a task's admission, where a best-effort grammar on
+/// a multi-stage pipeline whose latch refuses now is dropped instead (see
+/// [`structured::drop_on_latched_link`]) and the task is stepped unmasked.
+/// An expired latch is cleared as for a strict task, which then re-probes.
+/// `Ok(true)` when the task keeps a grammar.
+fn admit_on_latch(
+    latch: &mut MaskLatch,
+    multi_stage: bool,
+    task: &mut GenerationTask,
+    has_grammar: bool,
+    now: std::time::Instant,
+) -> EngineResult<bool> {
+    if multi_stage && has_grammar && structured::drop_on_latched_link(task, latch.refusing(now)) {
+        return Ok(false);
+    }
+    latched_refusal(latch, multi_stage, has_grammar, now)?;
+    Ok(has_grammar)
 }
 
 /// The head's token from a masked step's wait, or the error that fails the
@@ -2520,6 +2594,9 @@ pub struct Gemma4Engine {
     tokenizer: Option<Arc<Tokenizer>>,
     /// The model's window, which `submit` refuses a longer prompt against.
     prompt_window: Option<u32>,
+    /// Tool-call marker tokens decoded as text (Gemma 4); empty for other
+    /// vocabularies or without a tokenizer. See `decode_keep`.
+    tool_markers: Vec<(u32, String)>,
     /// All EOS token ids configured for the model. Generation stops on
     /// the first token that matches ANY of these. See `lookup_eos`.
     eos_token_ids: Vec<u32>,
@@ -3002,7 +3079,7 @@ impl Gemma4Engine {
 
     fn step_first(&mut self) -> EngineResult<Vec<(TaskId, Chunk)>> {
         if self.active.is_none() && !self.pending.is_empty() {
-            let PendingTask { task, grammar } = self.pending.remove(0);
+            let PendingTask { mut task, grammar } = self.pending.remove(0);
             if let Some(refusal) = head_failed_refusal(&self.failure, &task.task_id) {
                 return Ok(refusal);
             }
@@ -3042,7 +3119,7 @@ impl Gemma4Engine {
             // Structured output: the matcher starts after the resume seed (if
             // any), before any model work, so a seed the grammar rejects costs
             // nothing and fails this task only.
-            let grammar = match grammar.as_ref().map(|g| {
+            let mut grammar = match grammar.as_ref().map(|g| {
                 start_grammar(g, &cascadia_types::resume_generated_seed(resume.as_deref()))
             }) {
                 None => None,
@@ -3063,22 +3140,37 @@ impl Gemma4Engine {
             {
                 self.drain_late_downstream_replies();
             }
-            if let Err(e) = latched_refusal(
+            match admit_on_latch(
                 &mut self.mask_latch,
                 multi_stage,
+                &mut task,
                 grammar.is_some(),
                 std::time::Instant::now(),
             ) {
-                self.grammar_failure = Some(self.mask_latch.refusal_kind());
-                return Err(e.for_task(task.task_id.clone()));
+                Ok(keep) => {
+                    if !keep {
+                        grammar = None;
+                    }
+                }
+                Err(e) => {
+                    self.grammar_failure = Some(self.mask_latch.refusal_kind());
+                    return Err(e.for_task(task.task_id.clone()));
+                }
             }
             // No evidence yet that every later stage masks: probe now, before
             // any warm-resume exchange or prefill, so an older stage costs this
             // task a short probe wait, not a token deadline.
             if needs_mask_probe(&self.mask_latch, multi_stage, grammar.is_some()) {
                 if let Err((e, kind)) = self.probe_downstream() {
-                    self.grammar_failure = kind;
-                    return Err(e.for_task(task.task_id.clone()));
+                    // An unanswered probe latched the pipeline: a best-effort
+                    // task is stepped unmasked instead of failing.
+                    if structured::drop_on_latched_link(&mut task, self.mask_latch.since.is_some())
+                    {
+                        grammar = None;
+                    } else {
+                        self.grammar_failure = kind;
+                        return Err(e.for_task(task.task_id.clone()));
+                    }
                 }
             }
             cascadia_types::append_resume_ids(&mut prompt_ids, resume.as_deref());
@@ -3188,7 +3280,7 @@ impl Gemma4Engine {
                 String::new()
             } else {
                 let seed_u32: Vec<u32> = resume_seed.iter().map(|&t| t as u32).collect();
-                match tok.decode(&seed_u32, true) {
+                match decode_keeping(&tok, &seed_u32, &self.tool_markers) {
                     Ok(t) => t,
                     Err(e) => {
                         // Attributed like the validation branch above: the task is
@@ -3374,7 +3466,8 @@ impl Gemma4Engine {
         if let Some(a) = self.active.as_mut() {
             a.t_alpha_compute += alpha;
             a.t_wire += wire;
-            a.grammar = grammar;
+            // A best-effort grammar dropped during the step leaves its matcher.
+            a.grammar = grammar.filter(|_| !a.task.grammar_dropped.get());
         }
 
         self.emit_token(next_token)
@@ -3401,6 +3494,11 @@ impl Gemma4Engine {
         if single_stage {
             match pick_tagged(out, shape, mask) {
                 Ok(token) => Ok((token, std::time::Duration::ZERO)),
+                // A best-effort grammar that fails here is dropped: the plain
+                // argmax.
+                Err((e, Some(_))) if self.drop_failed_grammar(&e) => {
+                    Ok((argmax_logits(out, shape)?, std::time::Duration::ZERO))
+                }
                 Err((e, kind)) => {
                     self.grammar_failure = kind;
                     Err(e)
@@ -3413,10 +3511,19 @@ impl Gemma4Engine {
                 .grammar_factory
                 .mask_width()
                 .map_err(EngineError::Backend)?;
-            // A zero width is a broken factory, not a schema dead end.
-            let words = mask_words(mask, width).inspect_err(|_| {
-                self.grammar_failure = (width > 0).then_some(GrammarFailure::DeadEnd)
-            })?;
+            let words = match mask_words(mask, width) {
+                Ok(words) => words,
+                // A best-effort grammar that fails here is dropped: this step
+                // and every later one go unmasked.
+                Err(e) if width > 0 && self.drop_failed_grammar(&e) => {
+                    return self.resolve_next_token(out, shape, false, position, prefill, None);
+                }
+                Err(e) => {
+                    // A zero width is a broken factory, not a schema dead end.
+                    self.grammar_failure = (width > 0).then_some(GrammarFailure::DeadEnd);
+                    return Err(e);
+                }
+            };
             let seq = self.active.as_ref().map(|a| a.kv_seq).ok_or_else(|| {
                 EngineError::Backend("downstream send with no active task".into())
             })?;
@@ -3466,6 +3573,15 @@ impl Gemma4Engine {
         }
     }
 
+    /// The active task's matcher (held apart for the step) failed: a
+    /// best-effort grammar is dropped from the task, and the step discards
+    /// the matcher (see [`structured::drop_failed_task_grammar`]).
+    fn drop_failed_grammar(&mut self, error: &EngineError) -> bool {
+        self.active
+            .as_mut()
+            .is_some_and(|a| structured::drop_failed_task_grammar(&mut a.task, error))
+    }
+
     /// Decode the delta text for `next_token`, append it to the active task,
     /// check stop conditions, and build the streamed chunk (first stage only).
     fn emit_token(&mut self, next_token: i32) -> EngineResult<Vec<(TaskId, Chunk)>> {
@@ -3489,46 +3605,19 @@ impl Gemma4Engine {
             .tokenizer
             .as_ref()
             .ok_or_else(|| EngineError::Backend("first stage requires tokenizer".into()))?;
-        let all_ids: Vec<u32> = active.generated.iter().map(|&t| t as u32).collect();
-        let full_text = tok
-            .decode(&all_ids, true)
-            .map_err(|e| EngineError::Backend(format!("tokenizer decode: {e}")))?;
-        // Use strip_prefix instead of byte-slice indexing — `last_text`
-        // is not always a clean byte-prefix of `full_text` (BPE can
-        // emit a partial UTF-8 sequence on token N and complete the
-        // glyph on token N+1, in which case the prefix bytes change).
-        // Slicing past a UTF-8 boundary panics.
-        //
-        // On divergence RE-ANCHOR (empty delta), never `unwrap_or(&full_text)`:
-        // that re-emits everything decoded so far, which under Option B resume is
-        // the whole forced prefix duplicated into the client stream. Same contract
-        // as the shim's `advance_emitted` — bounded loss at the seam, never
-        // duplication.
-        // A trailing U+FFFD means the newest token ends mid-glyph (byte-fallback
-        // BPE): the decode is TRANSIENT, not diverged. Hold — emit nothing and
-        // keep `last_text`, so the next token completes the glyph and the strip
-        // emits it whole. Updating `last_text` here (the old behavior) baked the
-        // replacement char into the anchor, so the completed glyph then failed
-        // strip_prefix and was dropped as a fake divergence.
-        let delta = if full_text.ends_with('\u{FFFD}') {
-            String::new()
-        } else {
-            match full_text.strip_prefix(active.last_text.as_str()) {
-                Some(d) => {
-                    let d = d.to_string();
-                    active.last_text = full_text;
-                    d
-                }
-                None => {
-                    warn!(
-                        task = %active.task.task_id,
-                        "decode diverged from the emitted prefix; re-anchoring (delta dropped)"
-                    );
-                    active.last_text = full_text;
-                    String::new()
-                }
-            }
-        };
+        let (delta, diverged) = text_delta(
+            tok,
+            &active.generated,
+            &mut active.last_text,
+            &self.tool_markers,
+        )
+        .map_err(|e| EngineError::Backend(format!("tokenizer decode: {e}")))?;
+        if diverged {
+            warn!(
+                task = %active.task.task_id,
+                "decode diverged from the emitted prefix; re-anchoring (delta dropped)"
+            );
+        }
 
         let max_tokens = active.task.max_tokens.max(1) as usize;
         let is_eos = self.eos_token_ids.contains(&(next_token as u32));
@@ -3886,7 +3975,7 @@ impl Engine for Gemma4Engine {
         }
     }
 
-    fn submit(&mut self, task: GenerationTask) -> EngineResult<()> {
+    fn submit(&mut self, mut task: GenerationTask) -> EngineResult<()> {
         if !self.spec.is_first_stage {
             warn!("gemma4 submit() ignored on non-first stage");
             return Err(EngineError::Backend(
@@ -3920,7 +4009,7 @@ impl Engine for Gemma4Engine {
         )?;
         let grammar = self
             .grammar_factory
-            .compile(self.tokenizer.as_deref(), &task)?;
+            .admit(self.tokenizer.as_deref(), &mut task)?;
         structured::log_grammar_warnings("gemma4", &task.task_id, grammar.as_ref());
         self.pending.push(PendingTask { task, grammar });
         Ok(())
@@ -5044,6 +5133,11 @@ impl Builder for Gemma4Builder {
                     window
                 }
             },
+            tool_markers: self
+                .tokenizer
+                .as_deref()
+                .map(tool_marker_ids)
+                .unwrap_or_default(),
             tokenizer: self.tokenizer,
             eos_token_ids: self.eos_token_ids.clone(),
             grammar_factory,
@@ -5084,6 +5178,25 @@ impl Builder for Gemma4Builder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Streaming a Gemma 4 call token by token hands the client the markers,
+    /// and the anchor it diffs against is decoded the same way.
+    #[test]
+    fn text_delta_streams_the_tool_call_markers() {
+        use crate::decode_keep::{tests as dk, tool_marker_ids};
+        let tok = dk::marker_tokenizer();
+        let keep = tool_marker_ids(&tok);
+        let mut last_text = String::new();
+        let mut client = String::new();
+        for n in 1..=dk::CALL_IDS.len() {
+            let ids: Vec<i32> = dk::CALL_IDS[..n].iter().map(|&t| t as i32).collect();
+            let (delta, diverged) = text_delta(&tok, &ids, &mut last_text, &keep).unwrap();
+            assert!(!diverged, "prefix {n} diverged");
+            client.push_str(&delta);
+        }
+        assert_eq!(client, dk::CALL_TEXT);
+        assert_eq!(last_text, dk::CALL_TEXT);
+    }
     use cascadia_types::PeerLayout;
 
     /// Gemma 4 E2B on two stages refused 11,428 tokens at 269,152,256 bytes on the rig: 23,552 per
@@ -6283,6 +6396,7 @@ mod tests {
             runtime: OvRuntime {},
             prompt_window: None,
             tokenizer: None,
+            tool_markers: Vec::new(),
             eos_token_ids: Vec::new(),
             grammar_factory: structured::LazyGrammarFactory::unavailable("no tokenizer"),
             upstream,
@@ -6779,10 +6893,7 @@ mod tests {
     const OK_ENUM: &str = r#"{"type":"string","enum":["ok"]}"#;
 
     fn json_spec(body: &str) -> cascadia_types::GrammarSpec {
-        cascadia_types::GrammarSpec {
-            kind: cascadia_types::GrammarKind::JsonSchema,
-            body: body.to_string(),
-        }
+        cascadia_types::GrammarSpec::json_schema(body)
     }
 
     fn ok_grammar() -> CompiledGrammar {
@@ -6966,6 +7077,44 @@ mod tests {
         let mut plain = Some(active_task(None));
         assert!(!advance_grammar(&mut plain, BAD as i32).unwrap());
         assert!(plain.is_some());
+    }
+
+    /// A matcher in llguidance's error state, as one is after a token commit
+    /// or a mask ran past a parser limit: every later mask and commit fails.
+    fn failed_mask() -> GrammarMask {
+        let mut m = start_grammar(&ok_grammar(), &[]).unwrap();
+        assert!(m.accept(BAD as u32).is_err());
+        m
+    }
+
+    /// A best-effort grammar that fails at run time (a token commit) is
+    /// dropped, counted as too complex, and the task runs on with the token
+    /// it picked; a strict one ends the task, as before.
+    #[test]
+    fn a_best_effort_grammar_that_fails_mid_task_is_dropped_and_the_task_runs_on() {
+        let count = || {
+            cascadia_metrics::CONSTRAINT_UNENFORCED_TOTAL
+                .with_label_values(&[cascadia_metrics::UnenforcedReason::TooComplex.as_str()])
+                .get()
+        };
+        let before = count();
+        let mut soft = active_task(Some(failed_mask()));
+        soft.task.grammar = Some(cascadia_types::GrammarSpec::best_effort_json_schema(
+            OK_ENUM,
+        ));
+        let dropped = soft.task.grammar_dropped.clone();
+        let mut active = Some(soft);
+        assert!(!advance_grammar(&mut active, b'"' as i32).unwrap());
+        let a = active.as_ref().expect("the task runs on");
+        assert!(a.grammar.is_none() && a.task.grammar.is_none());
+        assert!(dropped.get());
+        assert!(count() > before);
+
+        let mut strict = active_task(Some(failed_mask()));
+        strict.task.grammar = Some(json_spec(OK_ENUM));
+        let mut active = Some(strict);
+        assert!(advance_grammar(&mut active, b'"' as i32).is_err());
+        assert!(active.is_none());
     }
 
     #[test]
@@ -8205,6 +8354,106 @@ mod tests {
     #[tokio::test]
     async fn a_control_ack_at_the_head_settles_an_owed_reply() {
         a_control_ack_settles_an_owed_reply(false).await;
+    }
+
+    /// The head's latch check at admission: a best-effort task on a latched
+    /// pipeline is stepped unmasked, counted, and never pays for the
+    /// re-probe; a strict one is refused as before.
+    #[test]
+    fn a_best_effort_task_is_stepped_unmasked_on_a_latched_pipeline() {
+        let reason = cascadia_metrics::UnenforcedReason::StageUnsupported;
+        let count = || {
+            cascadia_metrics::CONSTRAINT_UNENFORCED_TOTAL
+                .with_label_values(&[reason.as_str()])
+                .get()
+        };
+        let soft = || {
+            GenerationTask::new("s", "p").with_grammar(
+                cascadia_types::GrammarSpec::best_effort_json_schema(OK_ENUM),
+            )
+        };
+        let strict = || GenerationTask::new("j", "p").with_grammar(json_spec(OK_ENUM));
+        let now = std::time::Instant::now();
+        let mut latch = MaskLatch::default();
+        let mut t = soft();
+        assert!(admit_on_latch(&mut latch, true, &mut t, true, now).unwrap());
+        assert!(t.grammar.is_some());
+
+        latch.trip_probe(now);
+        let before = count();
+        let mut t = soft();
+        assert!(!admit_on_latch(&mut latch, true, &mut t, true, now).unwrap());
+        assert_eq!(t.grammar, None);
+        assert!(count() > before);
+        let mut t = strict();
+        match admit_on_latch(&mut latch, true, &mut t, true, now) {
+            Err(EngineError::Backend(m)) => assert_eq!(m, UPGRADE_EVERY_STAGE),
+            other => panic!("{other:?}"),
+        }
+
+        // Due a re-probe: the best-effort task re-probes like a strict one
+        // (the expired latch is cleared).
+        let later = now + MASK_PROBE_REPROBE_AFTER;
+        let mut t = soft();
+        assert!(admit_on_latch(&mut latch, true, &mut t, true, later).unwrap());
+        assert!(t.grammar.is_some());
+        assert!(latch.since.is_none(), "the expired latch is cleared");
+        assert!(needs_mask_probe(&latch, true, true));
+        // That re-probe goes unanswered: it trips the latch again, and the
+        // best-effort task is stepped unmasked instead of failing.
+        latch.trip_probe(later);
+        assert!(structured::drop_on_latched_link(
+            &mut t,
+            latch.since.is_some()
+        ));
+        assert_eq!(t.grammar, None);
+        let mut t = strict();
+        assert!(admit_on_latch(&mut latch, true, &mut t, true, later).is_err());
+
+        // Single-stage pipelines and plain tasks are never touched.
+        let mut t = soft();
+        latch.trip(now);
+        assert!(admit_on_latch(&mut latch, false, &mut t, true, now).unwrap());
+        assert!(t.grammar.is_some());
+        let mut plain = GenerationTask::new("p", "p");
+        assert!(!admit_on_latch(&mut latch, true, &mut plain, false, now).unwrap());
+    }
+
+    /// While a stalled step's reply is still owed (no latch set), the head's
+    /// admission drops a best-effort grammar like a latch does, counted as
+    /// `stage_unsupported`; a strict task gets the still-answering refusal.
+    #[test]
+    fn a_best_effort_task_is_stepped_unmasked_while_a_reply_is_owed() {
+        let reason = cascadia_metrics::UnenforcedReason::StageUnsupported;
+        let count = || {
+            cascadia_metrics::CONSTRAINT_UNENFORCED_TOTAL
+                .with_label_values(&[reason.as_str()])
+                .get()
+        };
+        let now = std::time::Instant::now();
+        let mut latch = MaskLatch {
+            reply_owed: true,
+            ..MaskLatch::default()
+        };
+        assert!(latch.since.is_none());
+        let before = count();
+        let mut t = GenerationTask::new("s", "p").with_grammar(
+            cascadia_types::GrammarSpec::best_effort_json_schema(OK_ENUM),
+        );
+        assert!(!admit_on_latch(&mut latch, true, &mut t, true, now).unwrap());
+        assert_eq!(t.grammar, None);
+        assert!(count() > before);
+
+        let mut t = GenerationTask::new("j", "p").with_grammar(json_spec(OK_ENUM));
+        match admit_on_latch(&mut latch, true, &mut t, true, now) {
+            Err(EngineError::Backend(m)) => assert_eq!(m, STAGE_STILL_ANSWERING_MESSAGE),
+            other => panic!("{other:?}"),
+        }
+        assert!(t.grammar.is_some());
+        assert!(matches!(
+            latch.refusal_kind(),
+            GrammarFailure::StillAnswering
+        ));
     }
 
     #[cfg(feature = "kv_coord")]

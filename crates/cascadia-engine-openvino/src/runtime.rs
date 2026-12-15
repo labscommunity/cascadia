@@ -40,6 +40,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::decode_keep::{decode_keeping, tool_marker_ids};
 use crate::structured::{self, start_grammar};
 use async_trait::async_trait;
 use cascadia_engine::{Builder, Engine, EngineError, EngineResult, LoadStream};
@@ -479,17 +480,42 @@ fn pick_packed_rows(
 ) -> EngineResult<Vec<(usize, EngineResult<i32>)>> {
     let mut picks = Vec::with_capacity(sampled.len());
     for &(row, slot) in sampled {
-        let grammar = slots
-            .get_mut(slot)
-            .and_then(|s| s.as_mut())
-            .and_then(|s| s.grammar.as_mut());
-        let pick = match grammar {
-            Some(mask) => masked_argmax(logits_row(logits, shape, row)?, mask),
-            None => Ok(argmax_logits_row(logits, shape, row)?),
+        let pick = match slots.get_mut(slot).and_then(|s| s.as_mut()) {
+            Some(s) if s.grammar.is_some() => {
+                let r = logits_row(logits, shape, row)?;
+                // A best-effort grammar that fails here is dropped: the plain argmax.
+                let task = &mut s.task;
+                structured::pick_or_drop(
+                    &mut s.grammar,
+                    |mask| match mask {
+                        Some(mask) => masked_argmax(r, mask),
+                        None => argmax_logits_row(logits, shape, row),
+                    },
+                    |grammar, e| structured::drop_failed_grammar(task, grammar, e),
+                )
+            }
+            _ => Ok(argmax_logits_row(logits, shape, row)?),
         };
         picks.push((slot, pick));
     }
     Ok(picks)
+}
+
+/// Decode `generated` (tool-call markers in `keep` kept as text) and hand
+/// back only what `emitted` doesn't hold yet, via the shim's
+/// `advance_emitted`; `running` is false on the terminal read, which flushes
+/// anything held back. The bool is true when the decode diverged from
+/// `emitted` and was re-anchored.
+fn emitted_delta(
+    tok: &Tokenizer,
+    generated: &[i32],
+    emitted: &mut Vec<u8>,
+    running: bool,
+    keep: &[(u32, String)],
+) -> tokenizers::Result<(String, bool)> {
+    let ids: Vec<u32> = generated.iter().map(|&t| t as u32).collect();
+    let full_text = decode_keeping(tok, &ids, keep)?;
+    Ok(advance_emitted(emitted, full_text.as_bytes(), running))
 }
 
 /// After a token is committed: advance a grammar task's matcher. `Ok(true)`
@@ -501,6 +527,20 @@ fn commit_grammar_token(grammar: Option<&mut GrammarMask>, token: i32) -> Engine
     };
     mask.accept(token as u32)?;
     Ok(mask.finished())
+}
+
+/// [`commit_grammar_token`] for a running task: a best-effort grammar that
+/// fails on the token is dropped ([`structured::drop_failed_grammar`]) and
+/// the token commits unconstrained; a strict one's error is returned.
+fn commit_task_token(
+    task: &mut GenerationTask,
+    grammar: &mut Option<GrammarMask>,
+    token: i32,
+) -> EngineResult<bool> {
+    match commit_grammar_token(grammar.as_mut(), token) {
+        Err(e) if structured::drop_failed_grammar(task, grammar, &e) => Ok(false),
+        other => other,
+    }
 }
 
 /// Whether the task ends on the token just committed, and why. A grammar
@@ -528,7 +568,7 @@ fn commit_packed_token(
     token: i32,
     eos: &[u32],
 ) -> EngineResult<Option<cascadia_types::FinishReason>> {
-    let grammar_finished = commit_grammar_token(t.grammar.as_mut(), token)?;
+    let grammar_finished = commit_task_token(&mut t.task, &mut t.grammar, token)?;
     t.last_token = token;
     t.generated.push(token);
     let max_tokens = t.task.max_tokens.max(1) as usize;
@@ -3013,24 +3053,48 @@ async fn drain_late_replies(
     }
 }
 
-/// Head: the refusal of a structured-output task while a later stage that
-/// can't mask latched the link. A latched link is read first (see
+/// Head, before a structured-output task's latch check (see
+/// [`latched_link_check`]): a latched link is read first (see
 /// [`drain_late_replies`]): a slow but new tail's acknowledged late answer,
 /// already on the socket, clears the latch, and the task is admitted.
 /// Called at submit, which answers the HTTP request, and again at admission;
 /// between steps nothing is owed on the link but late replies.
-fn latched_refusal(
+fn read_latched_link(
     handle: &tokio::runtime::Handle,
     downstream: Option<&Arc<tokio::sync::Mutex<ActivationClient>>>,
     owed: &OwedAcks,
     link: &mut MaskLink,
-) -> Option<EngineError> {
+) {
     if link.latched_at.is_some() || link.reply_owed {
         if let Some(downstream) = downstream {
             crate::dist_spec::run_async_pub(handle, drain_late_replies(downstream, owed, link));
         }
     }
-    link.refusal(std::time::Instant::now())
+}
+
+/// Head: drops a best-effort grammar while the link's latch refuses (see
+/// [`structured::drop_on_latched_link`]). An expired latch drops nothing:
+/// the task re-probes like a strict one. `true` when dropped.
+fn drop_while_refused(task: &mut GenerationTask, link: &MaskLink, now: std::time::Instant) -> bool {
+    structured::drop_on_latched_link(task, link.refusal(now).is_some())
+}
+
+/// Head, at submit and at admission of a structured-output task on a
+/// multi-stage pipeline, after [`read_latched_link`], while the link's latch
+/// refuses: a best-effort grammar is dropped (see [`drop_while_refused`]); a
+/// strict one gets the refusal.
+fn latched_link_check(
+    task: &mut GenerationTask,
+    link: &MaskLink,
+    now: std::time::Instant,
+) -> EngineResult<()> {
+    if drop_while_refused(task, link, now) {
+        return Ok(());
+    }
+    match link.refusal(now) {
+        Some(refused) => Err(refused),
+        None => Ok(()),
+    }
 }
 
 /// Head: the token mask to send with a step whose last row is at
@@ -3062,7 +3126,14 @@ fn step_mask_words(
             "structured output is not available for this model: {reason}"
         ))
     })?;
-    grammar_mask_words(grammar, width).map(Some)
+    match grammar_mask_words(grammar, width) {
+        // A best-effort grammar that fails here is dropped: the step goes
+        // unmasked, and so does every later one.
+        Err(e) if structured::drop_failed_grammar(&mut active.task, &mut active.grammar, &e) => {
+            Ok(None)
+        }
+        other => other.map(Some),
+    }
 }
 
 /// Whether the step just finished on a warm-resumed chain must ABORT it: the
@@ -3076,7 +3147,8 @@ fn warm_abort_needed(active: Option<&mut ActiveTask>, ok: bool) -> bool {
 /// row of a grammar slot, `None` when no row is masked (today's plan frame).
 /// A grammar slot that can't be masked — the link is latched (`refused`), or
 /// its grammar hit a dead end — comes back with its error, for the caller to
-/// fail alone.
+/// fail alone; on a latched link a best-effort slot drops its grammar and
+/// its row goes unmasked instead.
 fn packed_step_masks(
     slots: &mut [Option<crate::packed_exec::PackedSlot>],
     sampled: &[(usize, usize)],
@@ -3087,11 +3159,23 @@ fn packed_step_masks(
     let mut masks: PlanMasks = vec![None; rows];
     let mut failed = Vec::new();
     for &(row, slot) in sampled {
-        let Some(grammar) = slots
-            .get_mut(slot)
-            .and_then(|s| s.as_mut())
-            .and_then(|s| s.grammar.as_mut())
-        else {
+        let Some(packed) = slots.get_mut(slot).and_then(|s| s.as_mut()) else {
+            continue;
+        };
+        // A best-effort slot admitted before the latch tripped (its probe
+        // or a sibling's went unanswered) runs unmasked from here, as one
+        // admitted after it would; only a strict one fails.
+        if refused
+            && packed.grammar.is_some()
+            && structured::drop_best_effort_grammar(
+                &mut packed.task,
+                cascadia_metrics::UnenforcedReason::StageUnsupported,
+            )
+        {
+            packed.grammar = None;
+            continue;
+        }
+        let Some(grammar) = packed.grammar.as_mut() else {
             continue;
         };
         let words = match width {
@@ -3099,7 +3183,20 @@ fn packed_step_masks(
             Err(reason) => Err(EngineError::Backend(format!(
                 "structured output is not available for this model: {reason}"
             ))),
-            Ok(width) => grammar_mask_words(grammar, *width),
+            Ok(width) => match grammar_mask_words(grammar, *width) {
+                // A best-effort grammar that fails here is dropped: its row
+                // goes unmasked.
+                Err(e)
+                    if structured::drop_failed_grammar(
+                        &mut packed.task,
+                        &mut packed.grammar,
+                        &e,
+                    ) =>
+                {
+                    continue;
+                }
+                other => other,
+            },
         };
         match words {
             Ok(w) if row < rows => masks[row] = Some(w),
@@ -3974,6 +4071,9 @@ pub struct OvRuntimeEngine {
     tokenizer: Option<Arc<Tokenizer>>,
     /// The model's window, which `submit` refuses a longer prompt against on a stateful export.
     prompt_window: Option<u32>,
+    /// Tool-call marker tokens decoded as text (Gemma 4); empty for other
+    /// vocabularies or without a tokenizer. See `decode_keep`.
+    tool_markers: Vec<(u32, String)>,
     /// All EOS token ids configured for the model. Generation stops on
     /// the first token that matches ANY of these. See `lookup_eos`.
     eos_token_ids: Vec<u32>,
@@ -4872,7 +4972,7 @@ impl OvRuntimeEngine {
             return self.step_first_packed();
         }
         if self.active.is_none() && !self.pending.is_empty() {
-            let PendingTask { task, grammar } = self.pending.remove(0);
+            let PendingTask { mut task, grammar } = self.pending.remove(0);
             info!(prompt_len = task.prompt.len(), "ov_prefill_begin");
             let tok = self
                 .tokenizer
@@ -4913,7 +5013,7 @@ impl OvRuntimeEngine {
             // Structured output: the matcher starts after the resume seed (if
             // any), before any model work, so a seed the grammar rejects costs
             // nothing and fails only this task.
-            let grammar = match grammar.as_ref() {
+            let mut grammar = match grammar.as_ref() {
                 Some(g) => {
                     let seed = cascadia_types::resume_generated_seed(resume.as_deref());
                     match start_grammar(g, &seed) {
@@ -4933,14 +5033,20 @@ impl OvRuntimeEngine {
             if grammar.is_some() && multi_stage {
                 // A slow but new tail's late acknowledged answer, already in
                 // the socket, clears the latch before it refuses.
-                if let Some(refused) = latched_refusal(
+                read_latched_link(
                     &self.runtime_handle,
                     self.downstream.as_ref(),
                     &self.control_acks_owed,
                     &mut self.mask_link,
-                ) {
+                );
+                if let Err(refused) =
+                    latched_link_check(&mut task, &self.mask_link, std::time::Instant::now())
+                {
                     let id = task.task_id.clone();
                     return Ok(vec![(id.clone(), Chunk::error(id, refused.to_string()))]);
+                }
+                if task.grammar.is_none() {
+                    grammar = None;
                 }
             }
             // No evidence yet that every later stage masks: probe the link
@@ -4948,8 +5054,15 @@ impl OvRuntimeEngine {
             // stage costs this task a short probe wait, not a token deadline.
             if needs_mask_probe(grammar.is_some(), multi_stage, &self.mask_link) {
                 if let Err(e) = self.probe_downstream() {
-                    let id = task.task_id.clone();
-                    return Ok(vec![(id.clone(), Chunk::error(id, e.to_string()))]);
+                    // An unanswered probe latched the link: a best-effort
+                    // task runs unmasked instead of failing (a link failure,
+                    // or an acknowledged NACK, still fails it).
+                    if drop_while_refused(&mut task, &self.mask_link, std::time::Instant::now()) {
+                        grammar = None;
+                    } else {
+                        let id = task.task_id.clone();
+                        return Ok(vec![(id.clone(), Chunk::error(id, e.to_string()))]);
+                    }
                 }
             }
             cascadia_types::append_resume_ids(&mut prompt_ids, resume.as_deref());
@@ -5087,7 +5200,7 @@ impl OvRuntimeEngine {
                 String::new()
             } else {
                 let seed_u32: Vec<u32> = resume_seed.iter().map(|&t| t as u32).collect();
-                match tok.decode(&seed_u32, true) {
+                match decode_keeping(&tok, &seed_u32, &self.tool_markers) {
                     Ok(t) => t,
                     Err(e) => {
                         // Attributed like the validation branch above: the task is
@@ -5208,7 +5321,10 @@ impl OvRuntimeEngine {
             let Some(slot) = self.packed.as_ref().unwrap().free_slot() else {
                 break;
             };
-            let PendingTask { task, grammar } = self.pending.remove(0);
+            let PendingTask {
+                mut task,
+                mut grammar,
+            } = self.pending.remove(0);
             // Option B: the packed path has no forced-prefix support — it neither
             // appends `resume_token_ids` to the prompt nor seeds `generated`/`emitted`.
             // Admitting a resume task here would regenerate the turn FROM SCRATCH and
@@ -5247,6 +5363,14 @@ impl OvRuntimeEngine {
                     EngineError::Backend("empty prompt: no tokens to prefill".into())
                         .for_task(task.task_id),
                 );
+            }
+            // A best-effort task admitted while the link's latch refuses runs
+            // unmasked (a strict one fails at its first masked step).
+            if grammar.is_some()
+                && !self.spec.is_last_stage
+                && drop_while_refused(&mut task, &self.mask_link, std::time::Instant::now())
+            {
+                grammar = None;
             }
             // Structured output: a fresh matcher (no resume seed on this path).
             // A failure is this task's error chunk only.
@@ -5777,11 +5901,14 @@ impl OvRuntimeEngine {
         let is_final = finish.is_some();
         let task_id = t.task.task_id.clone();
 
-        let all_ids: Vec<u32> = t.generated.iter().map(|&x| x as u32).collect();
-        let full_text = tok
-            .decode(&all_ids, true)
-            .map_err(|e| EngineError::Backend(format!("tokenizer decode: {e}")))?;
-        let (delta, resynced) = advance_emitted(&mut t.emitted, full_text.as_bytes(), !is_final);
+        let (delta, resynced) = emitted_delta(
+            &tok,
+            &t.generated,
+            &mut t.emitted,
+            !is_final,
+            &self.tool_markers,
+        )
+        .map_err(|e| EngineError::Backend(format!("tokenizer decode: {e}")))?;
         if resynced {
             warn!(task = %task_id, slot, "detokenizer decode diverged; re-anchored");
         }
@@ -6024,12 +6151,20 @@ impl OvRuntimeEngine {
         chunk_start: i64,
     ) -> EngineResult<(i32, std::time::Duration)> {
         if single_stage {
-            let prompt_len = self.active.as_ref().map_or(0, |a| a.prompt_ids.len());
-            let grammar = self.active.as_mut().and_then(|a| a.grammar.as_mut());
-            return Ok((
-                pick_chunk_token(out, shape, take, chunk_start, prompt_len, grammar)?,
-                std::time::Duration::ZERO,
-            ));
+            let Some(active) = self.active.as_mut() else {
+                return Ok((
+                    pick_chunk_token(out, shape, take, chunk_start, 0, None)?,
+                    std::time::Duration::ZERO,
+                ));
+            };
+            let prompt_len = active.prompt_ids.len();
+            let task = &mut active.task;
+            let token = structured::pick_or_drop(
+                &mut active.grammar,
+                |grammar| pick_chunk_token(out, shape, take, chunk_start, prompt_len, grammar),
+                |grammar, e| structured::drop_failed_grammar(task, grammar, e),
+            )?;
+            return Ok((token, std::time::Duration::ZERO));
         }
         let x = *shape.last().unwrap_or(&0);
         if x == 0 || out.len() != take * x {
@@ -6067,13 +6202,11 @@ impl OvRuntimeEngine {
             };
             let row = logits_row_count(out, shape)? - 1;
             let prompt_len = active.prompt_ids.len();
-            let token = pick_next_token(
-                out,
-                shape,
-                row,
-                last_row_position,
-                prompt_len,
-                active.grammar.as_mut(),
+            let task = &mut active.task;
+            let token = structured::pick_or_drop(
+                &mut active.grammar,
+                |grammar| pick_next_token(out, shape, row, last_row_position, prompt_len, grammar),
+                |grammar, e| structured::drop_failed_grammar(task, grammar, e),
             )?;
             Ok((token, std::time::Duration::ZERO))
         } else {
@@ -6094,7 +6227,8 @@ impl OvRuntimeEngine {
             .ok_or_else(|| EngineError::Backend("emit_token with no active task".into()))?;
         // Structured output: the matcher advances past the committed token; a
         // token it rejects fails the task (the caller attributes the error).
-        let grammar_finished = commit_grammar_token(active.grammar.as_mut(), next_token)?;
+        let grammar_finished =
+            commit_task_token(&mut active.task, &mut active.grammar, next_token)?;
         active.last_token = next_token;
         active.generated.push(next_token);
 
@@ -6111,12 +6245,14 @@ impl OvRuntimeEngine {
             .tokenizer
             .as_ref()
             .ok_or_else(|| EngineError::Backend("first stage requires tokenizer".into()))?;
-        let all_ids: Vec<u32> = active.generated.iter().map(|&t| t as u32).collect();
-        let full_text = tok
-            .decode(&all_ids, true)
-            .map_err(|e| EngineError::Backend(format!("tokenizer decode: {e}")))?;
-        let (delta, resynced) =
-            advance_emitted(&mut active.emitted, full_text.as_bytes(), !is_final);
+        let (delta, resynced) = emitted_delta(
+            tok,
+            &active.generated,
+            &mut active.emitted,
+            !is_final,
+            &self.tool_markers,
+        )
+        .map_err(|e| EngineError::Backend(format!("tokenizer decode: {e}")))?;
         if resynced {
             warn!(task = %task_id, "detokenizer decode diverged; re-anchored");
         }
@@ -7029,7 +7165,7 @@ impl Engine for OvRuntimeEngine {
         }
     }
 
-    fn submit(&mut self, task: GenerationTask) -> EngineResult<()> {
+    fn submit(&mut self, mut task: GenerationTask) -> EngineResult<()> {
         if !self.spec.is_first_stage {
             warn!("ov-runtime submit() ignored on non-first stage");
             return Err(EngineError::Backend(
@@ -7113,20 +7249,20 @@ impl Engine for OvRuntimeEngine {
         }
         self.refuse_one_token_cold_prompt(&task)?;
         // A later stage that can't mask latched this pipeline: structured-output
-        // tasks fail at once (5xx) instead of each stalling a token deadline.
+        // tasks fail at once (5xx) instead of each stalling a token deadline;
+        // a best-effort one runs unmasked instead.
         if task.grammar.is_some() && !self.spec.is_last_stage {
-            if let Some(refused) = latched_refusal(
+            read_latched_link(
                 &self.runtime_handle,
                 self.downstream.as_ref(),
                 &self.control_acks_owed,
                 &mut self.mask_link,
-            ) {
-                return Err(refused);
-            }
+            );
+            latched_link_check(&mut task, &self.mask_link, std::time::Instant::now())?;
         }
         let grammar = self
             .grammar_factory
-            .compile(self.tokenizer.as_deref(), &task)?;
+            .admit(self.tokenizer.as_deref(), &mut task)?;
         structured::log_grammar_warnings("ov-runtime", &task.task_id, grammar.as_ref());
         self.pending.push(PendingTask { task, grammar });
         Ok(())
@@ -9085,6 +9221,11 @@ impl Builder for OvRuntimeBuilder {
             runtime,
             rotary,
             hidden_size: self.hidden_size,
+            tool_markers: self
+                .tokenizer
+                .as_deref()
+                .map(tool_marker_ids)
+                .unwrap_or_default(),
             tokenizer: self.tokenizer,
             eos_token_ids: self.eos_token_ids.clone(),
             grammar_factory,
@@ -9181,6 +9322,7 @@ fn single_task_token_chunk(
             completion_tokens: None,
             error: None,
             invalid_request: false,
+            grammar_dropped: false,
             token_ids: Vec::new(),
             decision_logits: None,
             warm_prefix: None,
@@ -9206,6 +9348,26 @@ fn single_task_token_chunk(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Streaming a Gemma 4 call token by token hands the client the markers,
+    /// and the bytes it diffs against are decoded the same way.
+    #[test]
+    fn emitted_delta_streams_the_tool_call_markers() {
+        use crate::decode_keep::{tests as dk, tool_marker_ids};
+        let tok = dk::marker_tokenizer();
+        let keep = tool_marker_ids(&tok);
+        let mut emitted: Vec<u8> = Vec::new();
+        let mut client = String::new();
+        for n in 1..=dk::CALL_IDS.len() {
+            let ids: Vec<i32> = dk::CALL_IDS[..n].iter().map(|&t| t as i32).collect();
+            let running = n < dk::CALL_IDS.len();
+            let (delta, resynced) =
+                emitted_delta(&tok, &ids, &mut emitted, running, &keep).unwrap();
+            assert!(!resynced, "prefix {n} resynced");
+            client.push_str(&delta);
+        }
+        assert_eq!(client, dk::CALL_TEXT);
+    }
     use cascadia_types::PeerLayout;
 
     /// Each decoded token counts once, also when its text is held back (an
@@ -12160,6 +12322,7 @@ mod tests {
             rotary,
             hidden_size: 4,
             tokenizer: None,
+            tool_markers: Vec::new(),
             prompt_window: None,
             eos_token_ids: Vec::new(),
             grammar_factory: structured::LazyGrammarFactory::unavailable("no tokenizer"),
@@ -12977,10 +13140,7 @@ mod tests {
     }
 
     fn json_spec(body: &str) -> cascadia_types::GrammarSpec {
-        cascadia_types::GrammarSpec {
-            kind: cascadia_types::GrammarKind::JsonSchema,
-            body: body.to_string(),
-        }
+        cascadia_types::GrammarSpec::json_schema(body)
     }
 
     fn test_mask(body: &str, seed: &str) -> GrammarMask {
@@ -13475,6 +13635,146 @@ mod tests {
         let err = link.verdict(std::time::Instant::now(), got).unwrap_err();
         assert!(err.to_string().contains(MASK_UPGRADE_ERROR), "{err}");
         assert!(link.refusal(std::time::Instant::now()).is_some());
+    }
+
+    /// The head's latch check at submit and at admission: a best-effort task
+    /// on a latched link runs unmasked, counted, and never pays for the
+    /// re-probe; a strict one is refused while the latch holds, as before.
+    #[test]
+    fn a_best_effort_task_runs_unmasked_on_a_latched_link() {
+        let reason = cascadia_metrics::UnenforcedReason::StageUnsupported;
+        let count = || {
+            cascadia_metrics::CONSTRAINT_UNENFORCED_TOTAL
+                .with_label_values(&[reason.as_str()])
+                .get()
+        };
+        let soft = || {
+            GenerationTask::new("s", "p").with_grammar(
+                cascadia_types::GrammarSpec::best_effort_json_schema(OK_ENUM),
+            )
+        };
+        let strict = || GenerationTask::new("j", "p").with_grammar(json_spec(OK_ENUM));
+        let now = std::time::Instant::now();
+        let mut link = MaskLink::default();
+        let mut t = soft();
+        latched_link_check(&mut t, &link, now).unwrap();
+        assert!(t.grammar.is_some(), "an unlatched link keeps it");
+
+        let _ = link.on_probe_unanswered(now, &EngineError::Backend("silence".into()));
+        let before = count();
+        let mut t = soft();
+        latched_link_check(&mut t, &link, now).unwrap();
+        assert_eq!(t.grammar, None);
+        assert!(count() > before);
+        let mut t = strict();
+        let err = latched_link_check(&mut t, &link, now).unwrap_err();
+        assert!(err.to_string().contains(MASK_UPGRADE_ERROR), "{err}");
+        assert!(t.grammar.is_some());
+
+        // Due a re-probe: both go ahead and probe, the best-effort one too.
+        let later = now + MASK_PROBE_REPROBE_AFTER;
+        let mut t = strict();
+        latched_link_check(&mut t, &link, later).unwrap();
+        assert!(t.grammar.is_some());
+        let mut t = soft();
+        latched_link_check(&mut t, &link, later).unwrap();
+        assert!(t.grammar.is_some(), "it re-probes");
+        assert!(needs_mask_probe(true, true, &link));
+    }
+
+    /// Packed admission on a latched link: a best-effort task drops its
+    /// grammar and runs unmasked; a strict one keeps it (it fails at its
+    /// first masked step, as before); an expired latch drops nothing.
+    #[test]
+    fn a_best_effort_packed_task_admitted_on_a_latched_link_runs_unmasked() {
+        let now = std::time::Instant::now();
+        let mut link = MaskLink::default();
+        let soft = || {
+            GenerationTask::new("s", "p").with_grammar(
+                cascadia_types::GrammarSpec::best_effort_json_schema(OK_ENUM),
+            )
+        };
+        let mut t = soft();
+        assert!(!drop_while_refused(&mut t, &link, now));
+        let _ = link.on_probe_unanswered(now, &EngineError::Backend("silence".into()));
+        let mut t = soft();
+        assert!(drop_while_refused(&mut t, &link, now));
+        assert_eq!(t.grammar, None);
+        let mut strict = GenerationTask::new("j", "p").with_grammar(json_spec(OK_ENUM));
+        assert!(!drop_while_refused(&mut strict, &link, now));
+        assert!(strict.grammar.is_some());
+        let mut t = soft();
+        assert!(!drop_while_refused(
+            &mut t,
+            &link,
+            now + MASK_PROBE_REPROBE_AFTER
+        ));
+        assert!(t.grammar.is_some());
+    }
+
+    /// A best-effort task re-probing an expired latch that goes unanswered
+    /// again: it runs unmasked instead of failing, and the link latches
+    /// again for the next tasks.
+    #[test]
+    fn a_best_effort_re_probe_that_goes_unanswered_runs_unmasked() {
+        let now = std::time::Instant::now();
+        let mut link = MaskLink::default();
+        let _ = link.on_probe_unanswered(now, &EngineError::Backend("silence".into()));
+        let later = now + MASK_PROBE_REPROBE_AFTER;
+        let mut t = GenerationTask::new("s", "p").with_grammar(
+            cascadia_types::GrammarSpec::best_effort_json_schema(OK_ENUM),
+        );
+        latched_link_check(&mut t, &link, later).unwrap();
+        assert!(t.grammar.is_some());
+        let _ = link.on_probe_unanswered(later, &EngineError::Backend("silence".into()));
+        assert!(drop_while_refused(&mut t, &link, later));
+        assert_eq!(t.grammar, None, "runs unmasked");
+        assert!(link.refusal(later).is_some(), "latched again");
+        // A strict task is still refused by it.
+        let mut strict = GenerationTask::new("j", "p").with_grammar(json_spec(OK_ENUM));
+        assert!(latched_link_check(&mut strict, &link, later).is_err());
+    }
+
+    /// While a stalled step's reply is still owed (no latch set), a
+    /// best-effort grammar is dropped at submit, admission and packed
+    /// admission, counted as `stage_unsupported`; a strict task gets the
+    /// still-answering refusal.
+    #[test]
+    fn a_best_effort_task_runs_unmasked_while_a_reply_is_owed() {
+        let reason = cascadia_metrics::UnenforcedReason::StageUnsupported;
+        let count = || {
+            cascadia_metrics::CONSTRAINT_UNENFORCED_TOTAL
+                .with_label_values(&[reason.as_str()])
+                .get()
+        };
+        let soft = || {
+            GenerationTask::new("s", "p").with_grammar(
+                cascadia_types::GrammarSpec::best_effort_json_schema(OK_ENUM),
+            )
+        };
+        let now = std::time::Instant::now();
+        let link = MaskLink {
+            reply_owed: true,
+            ..MaskLink::default()
+        };
+        assert!(link.latched_at.is_none());
+        let before = count();
+        let mut t = soft();
+        latched_link_check(&mut t, &link, now).unwrap();
+        assert_eq!(t.grammar, None);
+        assert!(count() > before);
+
+        let mut t = soft();
+        assert!(drop_while_refused(&mut t, &link, now));
+        assert_eq!(t.grammar, None);
+
+        let mut strict = GenerationTask::new("j", "p").with_grammar(json_spec(OK_ENUM));
+        let err = latched_link_check(&mut strict, &link, now).unwrap_err();
+        assert!(
+            err.to_string().contains(STAGE_STILL_ANSWERING_MESSAGE),
+            "{err}"
+        );
+        assert!(strict.grammar.is_some());
     }
 
     /// An acknowledged NACK is a stage failure on a chain that masks: the task
@@ -14686,6 +14986,125 @@ mod tests {
         assert!(masks.is_none() && failed.len() == 1);
     }
 
+    /// A best-effort slot admitted before the latch tripped (a second
+    /// forced request in the same packed step, whose probe went unanswered)
+    /// is not failed by the latch: its grammar is dropped and its row goes
+    /// unmasked. A strict slot still fails with the upgrade error.
+    #[test]
+    fn a_latched_link_drops_a_best_effort_slots_grammar_instead_of_failing_it() {
+        let width: Result<usize, String> = Ok(test_factory().mask_width());
+        let mut soft = packed_slot(Some(test_mask(OK_ENUM, "")));
+        soft.task.grammar = Some(cascadia_types::GrammarSpec::best_effort_json_schema(
+            OK_ENUM,
+        ));
+        let dropped = soft.task.grammar_dropped.clone();
+        let mut strict = packed_slot(Some(test_mask(OK_ENUM, "")));
+        strict.task.grammar = Some(cascadia_types::GrammarSpec::json_schema(OK_ENUM));
+        let mut slots = vec![Some(soft), Some(strict)];
+        let (masks, failed) = packed_step_masks(&mut slots, &[(0, 0), (1, 1)], 2, &width, true);
+        assert_eq!(masks, None, "no row is masked");
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert_eq!(failed[0].0, 1);
+        let soft = slots[0].as_ref().unwrap();
+        assert!(soft.grammar.is_none() && soft.task.grammar.is_none());
+        assert!(dropped.get());
+    }
+
+    /// A matcher in llguidance's error state, as one is after a token commit
+    /// or a mask ran past a parser limit (`max_items_in_row`): every later
+    /// mask and commit fails.
+    fn failed_mask() -> GrammarMask {
+        let mut m = test_mask(OK_ENUM, "");
+        assert!(m.accept(BAD as u32).is_err());
+        assert!(m.mask_words().is_err());
+        m
+    }
+
+    fn too_complex_count() -> u64 {
+        cascadia_metrics::CONSTRAINT_UNENFORCED_TOTAL
+            .with_label_values(&[cascadia_metrics::UnenforcedReason::TooComplex.as_str()])
+            .get()
+    }
+
+    fn with_spec(task: &mut GenerationTask, best_effort: bool) {
+        task.grammar = Some(if best_effort {
+            cascadia_types::GrammarSpec::best_effort_json_schema(OK_ENUM)
+        } else {
+            json_spec(OK_ENUM)
+        });
+    }
+
+    /// The head's mask for a step whose best-effort grammar fails at run
+    /// time: the grammar is dropped (counted as too complex, recorded on the
+    /// task) and the step goes downstream unmasked. A strict one fails the
+    /// task, as before.
+    #[test]
+    fn a_best_effort_grammar_whose_mask_fails_mid_task_is_dropped_and_the_step_goes_unmasked() {
+        let gf = structured::LazyGrammarFactory::ready(Ok(test_factory()));
+        let now = std::time::Instant::now();
+        let link = MaskLink::default();
+        let before = too_complex_count();
+        let mut soft = active_task(4, Some(failed_mask()));
+        with_spec(&mut soft.task, true);
+        assert_eq!(
+            step_mask_words(Some(&mut soft), &gf, &link, 3, now).unwrap(),
+            None
+        );
+        assert!(soft.grammar.is_none() && soft.task.grammar.is_none());
+        assert!(soft.task.grammar_dropped.get());
+        assert!(too_complex_count() > before);
+        let mut strict = active_task(4, Some(failed_mask()));
+        with_spec(&mut strict.task, false);
+        assert!(step_mask_words(Some(&mut strict), &gf, &link, 3, now).is_err());
+        assert!(strict.grammar.is_some() && !strict.task.grammar_dropped.get());
+    }
+
+    /// Single-stage and packed picks and commits under a best-effort grammar
+    /// that fails at run time: the plain pick, the token committed, the
+    /// grammar dropped; the slot runs on. A strict slot fails alone, as
+    /// before.
+    #[test]
+    fn a_best_effort_grammar_that_fails_mid_task_lets_the_task_run_on_unconstrained() {
+        let w = test_factory().mask_width();
+        let before = too_complex_count();
+        // Packed commit: the token is kept, the slot is not failed.
+        let mut soft = packed_slot(Some(failed_mask()));
+        with_spec(&mut soft.task, true);
+        assert_eq!(
+            commit_packed_token(&mut soft, b'"' as i32, &[TEST_EOS]).unwrap(),
+            None
+        );
+        assert_eq!(soft.generated, vec![b'"' as i32]);
+        assert!(soft.grammar.is_none() && soft.task.grammar_dropped.get());
+        let mut strict = packed_slot(Some(failed_mask()));
+        with_spec(&mut strict.task, false);
+        assert!(commit_packed_token(&mut strict, b'"' as i32, &[TEST_EOS]).is_err());
+        // Packed mask: the soft slot's row goes unmasked, the strict one fails.
+        let width: Result<usize, String> = Ok(w);
+        let mut soft = packed_slot(Some(failed_mask()));
+        with_spec(&mut soft.task, true);
+        let mut strict = packed_slot(Some(failed_mask()));
+        with_spec(&mut strict.task, false);
+        let mut slots = vec![Some(soft), Some(strict)];
+        let (masks, failed) = packed_step_masks(&mut slots, &[(0, 0), (1, 1)], 2, &width, false);
+        assert_eq!(masks, None, "no row is masked");
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert_eq!(failed[0].0, 1);
+        assert!(slots[0].as_ref().unwrap().grammar.is_none());
+        // Packed pick: the soft slot takes the plain argmax.
+        let mut soft = packed_slot(Some(failed_mask()));
+        with_spec(&mut soft.task, true);
+        let mut strict = packed_slot(Some(failed_mask()));
+        with_spec(&mut strict.task, false);
+        let mut slots = vec![Some(soft), Some(strict)];
+        let (out, shape) = rows(&[bad_then(w, b'"'), bad_then(w, b'"')]);
+        let picks = pick_packed_rows(&out, &shape, &[(0, 0), (1, 1)], &mut slots).unwrap();
+        assert_eq!(*picks[0].1.as_ref().unwrap(), BAD as i32);
+        assert!(picks[1].1.is_err());
+        assert!(slots[0].as_ref().unwrap().grammar.is_none());
+        assert!(too_complex_count() >= before + 3);
+    }
+
     /// The relay side of a packed masked plan: `relay_downstream_answer`
     /// picks the vouch that `step_relay_packed` turns into its reply frame.
     #[test]
@@ -14705,6 +15124,45 @@ mod tests {
         );
         assert_eq!(frame_for(&packed_nack_frame()), packed_nack_frame());
         assert_eq!(frame_for(&encode_wire_tokens(&[4, 5])), packed_nack_frame());
+    }
+
+    /// `send_restore_downstream` with a carried blob past the send cap: the
+    /// RESTORE tensor is refused with nothing written, and the head's fallback
+    /// (`Ok(false)` ⇒ `send_abort_downstream`) needs the same link, which it
+    /// cannot redial. The refusal must leave the link open, so the ABORT goes
+    /// out and is acknowledged on it.
+    #[cfg(feature = "kv_coord")]
+    #[tokio::test]
+    async fn an_oversize_restore_is_refused_and_the_abort_still_goes_out_on_the_link() {
+        let (client, server) = loopback().await;
+        let downstream = Arc::new(tokio::sync::Mutex::new(client));
+        let upstream = Arc::new(tokio::sync::Mutex::new(server));
+
+        // Zeroed allocation: only the first page is touched.
+        let mut data = vec![0u8; cascadia_transport::MAX_TENSOR_BYTES + 1];
+        data[0] = OPCODE_RESTORE;
+        let len = data.len() as u32;
+        let restore = WireTensor::new(WireDType::I8, [1, 1, len], data);
+        let err = downstream.lock().await.send(&restore).await.unwrap_err();
+        assert!(
+            matches!(err, cascadia_transport::TransportError::PayloadTooLarge(_)),
+            "got {err:?}"
+        );
+        drop(restore);
+
+        let tail = async {
+            let (frame, _) = upstream.lock().await.recv().await.unwrap();
+            assert_eq!(
+                frame.data,
+                vec![OPCODE_ABORT],
+                "ABORT is the next frame whole"
+            );
+            let ack = WireTensor::new(WireDType::I8, [1, 1, 1], vec![OPCODE_ABORT_ACK]);
+            upstream.lock().await.send(&ack).await.unwrap();
+        };
+        let ((), sent) = tokio::join!(tail, send_abort_frame(&downstream, Duration::from_secs(5)));
+        let (ack, _) = sent.expect("ABORT goes out on the still-open link");
+        assert_eq!(ack.unwrap().data, vec![OPCODE_ABORT_ACK]);
     }
 
     /// An older tail (the stage wire before masks: today's lead decoder and
@@ -16029,6 +16487,97 @@ mod tests {
         assert_eq!(streak, 0, "no token wait timed out");
     }
 
+    /// The best-effort side of the head failure above: the head commits the
+    /// tail's `{` through `commit_task_token` (as `emit_token` does), the
+    /// grammar fails on it and is dropped (counted, recorded on the task),
+    /// the token stands and the task runs on. Its next step carries no mask,
+    /// and goes down the same link at once as a plain step.
+    #[tokio::test]
+    async fn a_best_effort_grammar_failure_at_the_head_drops_it_and_the_next_step_goes_plain() {
+        let props: Vec<String> = (0..600).map(|i| format!("\"p{i}\":{{}}")).collect();
+        let wide = format!(
+            r#"{{"type":"object","properties":{{{}}}}}"#,
+            props.join(",")
+        );
+        let capped = GrammarFactory::byte_level_with_row_cap_for_tests(2000);
+        let w = capped.mask_width();
+        let spec = cascadia_types::GrammarSpec::best_effort_json_schema(wide.as_str());
+        let mut active = active_task(
+            4,
+            Some(start_grammar(&capped.compile(&spec).unwrap(), &[]).unwrap()),
+        );
+        active.task.grammar = Some(spec);
+        let words = grammar_mask_words(active.grammar.as_mut().unwrap(), w).unwrap();
+        let (picks_open, picks_plain) = (rows(&[bad_then(w, b'{')]), rows(&[bad_then(w, b'"')]));
+        let (client, server) = loopback().await;
+        let down = Arc::new(tokio::sync::Mutex::new(client));
+        let up = Arc::new(tokio::sync::Mutex::new(server));
+        let (mut link, mut recv, mut streak) = (MaskLink::default(), MaskRecvCache::default(), 0);
+        let owed_none = OwedAcks::default();
+        let (head, tail) = tokio::join!(
+            masked_exchange(
+                &down,
+                1,
+                None,
+                &words,
+                f16_hidden(1),
+                decode_budget(),
+                &owed_none,
+                &mut streak,
+                &mut link,
+            ),
+            tail_step(&up, &mut recv, &picks_open)
+        );
+        assert_eq!(tail, (1, Some(Ok(words.clone()))));
+        let token = head.unwrap();
+        assert_eq!(token, b'{' as i32);
+        let before = too_complex_count();
+        assert!(!commit_task_token(&mut active.task, &mut active.grammar, token).unwrap());
+        assert!(active.grammar.is_none() && active.task.grammar.is_none());
+        assert!(active.task.grammar_dropped.get());
+        assert!(too_complex_count() > before);
+
+        // The task's next step: no mask, a plain step on the same link.
+        let gf = structured::LazyGrammarFactory::ready(Ok(capped));
+        let now = std::time::Instant::now();
+        assert_eq!(
+            step_mask_words(Some(&mut active), &gf, &link, 4, now).unwrap(),
+            None
+        );
+        let started = std::time::Instant::now();
+        let send = send_hidden_frames_cached(&down, 2, None, None, &mut link.send, f16_hidden(2));
+        let (sent, tail) = tokio::join!(send, tail_step(&up, &mut recv, &picks_plain));
+        sent.unwrap();
+        assert_eq!(tail, (2, None));
+        assert_eq!(
+            recv_token_seq_checked(&down, 2, false, &owed_none)
+                .await
+                .unwrap(),
+            BAD as i32,
+            "the plain argmax"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(streak, 0, "no token wait timed out");
+
+        // Under the limits engines build with, the same grammar takes `{`
+        // and masks on: enforced, nothing dropped.
+        let gf = test_factory();
+        let mut enforced = active_task(
+            4,
+            Some(start_grammar(&gf.compile(&best_effort_spec(&wide)).unwrap(), &[]).unwrap()),
+        );
+        enforced.task.grammar = Some(best_effort_spec(&wide));
+        assert!(
+            !commit_task_token(&mut enforced.task, &mut enforced.grammar, b'{' as i32).unwrap()
+        );
+        assert!(enforced.grammar.is_some() && !enforced.task.grammar_dropped.get());
+        grammar_mask_words(enforced.grammar.as_mut().unwrap(), gf.mask_width()).unwrap();
+    }
+
+    fn best_effort_spec(body: &str) -> cascadia_types::GrammarSpec {
+        cascadia_types::GrammarSpec::best_effort_json_schema(body)
+    }
+
     /// A middle resolves the upstream's marker from its own receive cache and
     /// re-encodes for its downstream with its own send cache. When it fails a
     /// step it decoded without forwarding it, its downstream still holds the
@@ -16978,6 +17527,19 @@ mod tests {
         drain_late_replies(&downstream, &owed, &mut link).await;
         assert!(lock_owed(&owed).is_empty());
         assert!(!link.reply_owed);
+    }
+
+    /// The head's latch check of a strict structured-output task, as submit
+    /// and admission run it: the latched link read first, then the refusal.
+    fn latched_refusal(
+        handle: &tokio::runtime::Handle,
+        downstream: Option<&Arc<tokio::sync::Mutex<ActivationClient>>>,
+        owed: &OwedAcks,
+        link: &mut MaskLink,
+    ) -> Option<EngineError> {
+        read_latched_link(handle, downstream, owed, link);
+        let mut task = GenerationTask::new("j", "p").with_grammar(json_spec(OK_ENUM));
+        latched_link_check(&mut task, link, std::time::Instant::now()).err()
     }
 
     /// A latched head reads a slow but new tail's late probe answer at the

@@ -5,9 +5,10 @@
 
 use cascadia_engine::{EngineError, EngineResult};
 use cascadia_grammar::{CompiledGrammar, GrammarFactory, GrammarMask};
-use cascadia_types::{GenerationTask, TaskId};
+use cascadia_metrics::{count_constraint_unenforced, unenforced_warns, UnenforcedReason};
+use cascadia_types::{GenerationTask, GrammarDropped, TaskId};
 use tokenizers::Tokenizer;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 /// The grammar factory for `tokenizer`, built from every EOS id generation
 /// stops on, or why structured output is unavailable. A failure is logged once
@@ -80,8 +81,22 @@ impl LazyGrammarFactory {
         self.cell.get()
     }
 
+    /// [`admit_task_grammar`], building the factory only for a task that
+    /// has a grammar.
+    pub(crate) fn admit(
+        &self,
+        tokenizer: Option<&Tokenizer>,
+        task: &mut GenerationTask,
+    ) -> EngineResult<Option<CompiledGrammar>> {
+        if task.grammar.is_none() {
+            return Ok(None);
+        }
+        admit_task_grammar(self.get(tokenizer), task)
+    }
+
     /// [`compile_task_grammar`], building the factory only for a task that
     /// has a grammar.
+    #[cfg(test)]
     pub(crate) fn compile(
         &self,
         tokenizer: Option<&Tokenizer>,
@@ -125,6 +140,153 @@ pub(crate) fn compile_task_grammar(
         ))
     })?;
     factory.compile(spec).map(Some)
+}
+
+/// Removes a best-effort grammar the engine can't apply from `task`, logging
+/// and counting why, so the task runs unconstrained. `false` (the task is
+/// untouched) when the task has no grammar or a strict one: the caller then
+/// refuses it as before.
+pub(crate) fn drop_best_effort_grammar(
+    task: &mut GenerationTask,
+    reason: UnenforcedReason,
+) -> bool {
+    // Recorded on the task: its final chunk then says the answer was
+    // generated unconstrained.
+    if !task.drop_best_effort_grammar() {
+        return false;
+    }
+    note_dropped(&task.task_id, reason);
+    true
+}
+
+/// Logs and counts one best-effort grammar dropped for `reason`.
+fn note_dropped(task_id: &TaskId, reason: UnenforcedReason) {
+    // A per-server reason would warn on every request: once, then debug.
+    if unenforced_warns(reason) {
+        warn!(
+            task = %task_id,
+            reason = reason.as_str(),
+            "output constraint not enforced; answering unconstrained"
+        );
+    } else {
+        debug!(
+            task = %task_id,
+            reason = reason.as_str(),
+            "output constraint not enforced; answering unconstrained"
+        );
+    }
+    count_constraint_unenforced(reason);
+}
+
+/// A running task's matcher failed (a token commit or a mask ran past a
+/// parser limit, or the grammar allows no token): a best-effort grammar is
+/// dropped, `grammar` cleared and the drop recorded on `task`, logged and
+/// counted as `too_complex`, and the task carries on unconstrained from the
+/// output it has. `false`, nothing changed, for a strict grammar (or none):
+/// the caller fails the task as before.
+pub(crate) fn drop_failed_grammar<G>(
+    task: &mut GenerationTask,
+    grammar: &mut Option<G>,
+    error: &EngineError,
+) -> bool {
+    let dropped = grammar.is_some() && drop_failed_task_grammar(task, error);
+    if dropped {
+        *grammar = None;
+    }
+    dropped
+}
+
+/// [`drop_failed_grammar`] for an engine holding the task's matcher apart
+/// from the task during a step: it discards the matcher once the step sees
+/// `task.grammar_dropped`.
+pub(crate) fn drop_failed_task_grammar(task: &mut GenerationTask, error: &EngineError) -> bool {
+    if !task.drop_best_effort_grammar() {
+        return false;
+    }
+    info!(task = %task.task_id, %error, "a best-effort grammar failed while generating");
+    note_dropped(&task.task_id, UnenforcedReason::TooComplex);
+    true
+}
+
+/// A pick under a running task's grammar: `pick(Some(matcher))`, or when
+/// that fails and `drop` drops the grammar (see [`drop_failed_grammar`]),
+/// the plain `pick(None)`. The grammar's error otherwise, also when the
+/// plain pick fails too (the failure was not the grammar's).
+pub(crate) fn pick_or_drop<T>(
+    grammar: &mut Option<GrammarMask>,
+    mut pick: impl FnMut(Option<&mut GrammarMask>) -> EngineResult<T>,
+    drop: impl FnOnce(&mut Option<GrammarMask>, &EngineError) -> bool,
+) -> EngineResult<T> {
+    let error = match pick(grammar.as_mut()) {
+        Err(e) if grammar.is_some() => e,
+        other => return other,
+    };
+    match pick(None) {
+        Ok(plain) if drop(grammar, &error) => Ok(plain),
+        _ => Err(error),
+    }
+}
+
+/// The drop flag of `task`'s grammar when it is best-effort, for an engine
+/// that keeps only the task's id while it runs (see
+/// [`drop_failed_grammar_flag`]).
+pub(crate) fn best_effort_flag(task: &GenerationTask) -> Option<GrammarDropped> {
+    task.grammar
+        .as_ref()
+        .filter(|g| g.best_effort)
+        .map(|_| task.grammar_dropped.clone())
+}
+
+/// [`drop_failed_grammar`] for a running task kept as its id and its
+/// [`best_effort_flag`] (`None` for a strict grammar), which a drop takes.
+pub(crate) fn drop_failed_grammar_flag<G>(
+    task_id: &TaskId,
+    best_effort: &mut Option<GrammarDropped>,
+    grammar: &mut Option<G>,
+    error: &EngineError,
+) -> bool {
+    if grammar.is_none() {
+        return false;
+    }
+    let Some(flag) = best_effort.take() else {
+        return false;
+    };
+    flag.set();
+    *grammar = None;
+    info!(task = %task_id, %error, "a best-effort grammar failed while generating");
+    note_dropped(task_id, UnenforcedReason::TooComplex);
+    true
+}
+
+/// A pipeline head's admission of a structured-output task whose link has
+/// `latched` (refusing, due a re-probe, or just tripped by an unanswered
+/// probe): a best-effort grammar is dropped and the task runs unmasked; it
+/// never fails on the latch nor pays for the re-probe. `true` when dropped.
+pub(crate) fn drop_on_latched_link(task: &mut GenerationTask, latched: bool) -> bool {
+    latched && drop_best_effort_grammar(task, UnenforcedReason::StageUnsupported)
+}
+
+/// [`compile_task_grammar`] at submit: a best-effort grammar that has no
+/// factory or doesn't compile is dropped from the task (see
+/// [`drop_best_effort_grammar`]) and the task runs unconstrained; a strict
+/// one is refused as before.
+pub(crate) fn admit_task_grammar(
+    factory: &Result<GrammarFactory, String>,
+    task: &mut GenerationTask,
+) -> EngineResult<Option<CompiledGrammar>> {
+    match compile_task_grammar(factory, task) {
+        Err(e) if task.grammar.as_ref().is_some_and(|g| g.best_effort) => {
+            let reason = if factory.is_err() {
+                UnenforcedReason::NoTokenizer
+            } else {
+                UnenforcedReason::SchemaRejected
+            };
+            info!(task = %task.task_id, error = %e, "a best-effort grammar can't be built");
+            drop_best_effort_grammar(task, reason);
+            Ok(None)
+        }
+        other => other,
+    }
 }
 
 /// One `info!` per task whose schema uses keywords the grammar accepts but
@@ -191,6 +353,7 @@ pub(crate) fn words_via_apply(mask: &mut GrammarMask, width: usize) -> EngineRes
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cascadia_types::GrammarSpec;
 
     /// The EOS of [`GrammarFactory::single_byte_for_tests`].
     const TEST_EOS: u32 = 261;
@@ -198,10 +361,7 @@ mod tests {
     const WEATHER: &str = r#"{"type":"object","properties":{"city":{"type":"string"},"temperature_celsius":{"type":"number"},"conditions":{"type":"string","enum":["sunny","cloudy","rainy"]}},"required":["city","temperature_celsius","conditions"],"additionalProperties":false}"#;
 
     fn json_spec(body: &str) -> cascadia_types::GrammarSpec {
-        cascadia_types::GrammarSpec {
-            kind: cascadia_types::GrammarKind::JsonSchema,
-            body: body.to_string(),
-        }
+        cascadia_types::GrammarSpec::json_schema(body)
     }
 
     fn compiled(body: &str) -> CompiledGrammar {
@@ -247,6 +407,88 @@ mod tests {
         .to_string()
         .parse()
         .unwrap()
+    }
+
+    /// A matcher in llguidance's error state, as one is after a token commit
+    /// or a mask ran past a parser limit (`max_items_in_row`).
+    fn failed_matcher() -> GrammarMask {
+        let mut m = compiled(OK_ENUM).matcher().unwrap();
+        assert!(m.accept(0x01).is_err());
+        m
+    }
+
+    fn too_complex_count() -> u64 {
+        cascadia_metrics::CONSTRAINT_UNENFORCED_TOTAL
+            .with_label_values(&[UnenforcedReason::TooComplex.as_str()])
+            .get()
+    }
+
+    #[test]
+    fn a_best_effort_grammar_that_fails_while_generating_is_dropped_as_too_complex() {
+        let before = too_complex_count();
+        let mut grammar = Some(failed_matcher());
+        let e = grammar.as_mut().unwrap().mask_words().unwrap_err();
+        let mut soft = GenerationTask::new("s", "p")
+            .with_grammar(GrammarSpec::best_effort_json_schema(OK_ENUM));
+        assert!(drop_failed_grammar(&mut soft, &mut grammar, &e));
+        assert!(grammar.is_none() && soft.grammar.is_none() && soft.grammar_dropped.get());
+        assert!(too_complex_count() > before);
+
+        let mut grammar = Some(failed_matcher());
+        let mut strict = GenerationTask::new("j", "p").with_grammar(json_spec(OK_ENUM));
+        assert!(!drop_failed_grammar(&mut strict, &mut grammar, &e));
+        assert!(grammar.is_some() && strict.grammar.is_some() && !strict.grammar_dropped.get());
+
+        // The flag form: only a best-effort task has a flag to take.
+        let soft = GenerationTask::new("s", "p")
+            .with_grammar(GrammarSpec::best_effort_json_schema(OK_ENUM));
+        let mut flag = best_effort_flag(&soft);
+        let mut grammar = Some(failed_matcher());
+        assert!(drop_failed_grammar_flag(
+            &soft.task_id,
+            &mut flag,
+            &mut grammar,
+            &e
+        ));
+        assert!(grammar.is_none() && flag.is_none() && soft.grammar_dropped.get());
+        let strict = GenerationTask::new("j", "p").with_grammar(json_spec(OK_ENUM));
+        let mut flag = best_effort_flag(&strict);
+        let mut grammar = Some(failed_matcher());
+        assert!(!drop_failed_grammar_flag(
+            &strict.task_id,
+            &mut flag,
+            &mut grammar,
+            &e
+        ));
+        assert!(grammar.is_some());
+    }
+
+    #[test]
+    fn a_failed_pick_falls_back_to_the_plain_pick_only_when_the_grammar_is_dropped() {
+        let row = {
+            let mut r = vec![0.0f32; 300];
+            r[1] = 10.0;
+            r[usize::from(b'"')] = 5.0;
+            r
+        };
+        let pick = |m: Option<&mut GrammarMask>| match m {
+            Some(m) => m.pick_greedy(&row),
+            None => Ok(1),
+        };
+        let mut healthy = Some(compiled(OK_ENUM).matcher().unwrap());
+        assert_eq!(
+            pick_or_drop(&mut healthy, pick, |_, _| unreachable!()).unwrap(),
+            usize::from(b'"')
+        );
+        let mut failed = Some(failed_matcher());
+        assert_eq!(
+            pick_or_drop(&mut failed, pick, |g, _| g.take().is_some()).unwrap(),
+            1
+        );
+        assert!(failed.is_none());
+        let mut failed = Some(failed_matcher());
+        assert!(pick_or_drop(&mut failed, pick, |_, _| false).is_err());
+        assert!(failed.is_some());
     }
 
     #[test]
@@ -324,6 +566,96 @@ mod tests {
                 other.map(|g| g.is_some())
             ),
         }
+    }
+
+    fn unenforced(reason: UnenforcedReason) -> u64 {
+        cascadia_metrics::CONSTRAINT_UNENFORCED_TOTAL
+            .with_label_values(&[reason.as_str()])
+            .get()
+    }
+
+    #[test]
+    fn admit_task_grammar_drops_best_effort_on_compile_error() {
+        let gf: Result<GrammarFactory, String> = Ok(GrammarFactory::single_byte_for_tests());
+        let before = unenforced(UnenforcedReason::SchemaRejected);
+        let mut soft = GenerationTask::new("t", "p")
+            .with_grammar(GrammarSpec::best_effort_json_schema(r#"{"type":42}"#));
+        assert!(admit_task_grammar(&gf, &mut soft).unwrap().is_none());
+        assert_eq!(soft.grammar, None, "the dropped grammar leaves the task");
+        assert!(unenforced(UnenforcedReason::SchemaRejected) > before);
+
+        // A best-effort grammar that compiles is kept.
+        let mut good = GenerationTask::new("t", "p")
+            .with_grammar(GrammarSpec::best_effort_json_schema(WEATHER));
+        assert!(admit_task_grammar(&gf, &mut good).unwrap().is_some());
+        assert!(good.grammar.is_some());
+
+        // A strict one is refused as before, and kept on the task.
+        let mut strict = GenerationTask::new("t", "p").with_grammar(json_spec(r#"{"type":42}"#));
+        assert!(matches!(
+            admit_task_grammar(&gf, &mut strict),
+            Err(EngineError::InvalidConfig(_))
+        ));
+        assert!(strict.grammar.is_some());
+    }
+
+    #[test]
+    fn admit_task_grammar_drops_best_effort_without_a_factory() {
+        let none: Result<GrammarFactory, String> = Err("no tokenizer loaded".into());
+        let before = unenforced(UnenforcedReason::NoTokenizer);
+        let mut soft = GenerationTask::new("t", "p")
+            .with_grammar(GrammarSpec::best_effort_json_schema(WEATHER));
+        assert!(admit_task_grammar(&none, &mut soft).unwrap().is_none());
+        assert_eq!(soft.grammar, None);
+        assert!(unenforced(UnenforcedReason::NoTokenizer) > before);
+
+        let mut strict = GenerationTask::new("t", "p").with_grammar(json_spec(WEATHER));
+        match admit_task_grammar(&none, &mut strict) {
+            Err(EngineError::InvalidConfig(m)) => assert_eq!(
+                m,
+                "structured output is not available for this model: no tokenizer loaded"
+            ),
+            other => panic!(
+                "expected InvalidConfig, got {:?}",
+                other.map(|g| g.is_some())
+            ),
+        }
+
+        // Through the lazy factory too: a stage without a tokenizer.
+        let lazy = LazyGrammarFactory::unavailable("this stage has no tokenizer");
+        let mut soft = GenerationTask::new("t", "p")
+            .with_grammar(GrammarSpec::best_effort_json_schema(WEATHER));
+        assert!(lazy.admit(None, &mut soft).unwrap().is_none());
+        assert_eq!(soft.grammar, None);
+        let mut plain = GenerationTask::new("t", "p");
+        assert!(lazy.admit(None, &mut plain).unwrap().is_none());
+    }
+
+    #[test]
+    fn drop_best_effort_grammar_leaves_a_strict_one() {
+        let before = unenforced(UnenforcedReason::StageUnsupported);
+        let mut strict = GenerationTask::new("t", "p").with_grammar(json_spec(WEATHER));
+        assert!(!drop_best_effort_grammar(
+            &mut strict,
+            UnenforcedReason::StageUnsupported
+        ));
+        assert!(strict.grammar.is_some());
+        assert!(!strict.grammar_dropped.get());
+        let mut plain = GenerationTask::new("t", "p");
+        assert!(!drop_best_effort_grammar(
+            &mut plain,
+            UnenforcedReason::StageUnsupported
+        ));
+        let mut soft = GenerationTask::new("t", "p")
+            .with_grammar(GrammarSpec::best_effort_json_schema(WEATHER));
+        assert!(drop_best_effort_grammar(
+            &mut soft,
+            UnenforcedReason::StageUnsupported
+        ));
+        assert_eq!(soft.grammar, None);
+        // Recorded on the task, for its final chunk.
+        assert!(soft.grammar_dropped.get());
+        assert!(unenforced(UnenforcedReason::StageUnsupported) > before);
     }
 
     #[test]

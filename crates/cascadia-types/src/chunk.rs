@@ -123,6 +123,12 @@ pub struct Chunk {
     /// unknown (the task was never admitted, or the engine cannot tell). Additive on the wire.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warm_prefix: Option<u32>,
+    /// Set on the FINAL chunk when the engine dropped the task's best-effort
+    /// grammar and answered unconstrained, so the answer is read as one
+    /// generated without it. `false` on every other chunk, and left off the
+    /// wire then.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub grammar_dropped: bool,
 }
 
 impl Chunk {
@@ -142,6 +148,7 @@ impl Chunk {
             token_ids: Vec::new(),
             decision_logits: None,
             warm_prefix: None,
+            grammar_dropped: false,
         }
     }
 
@@ -166,6 +173,7 @@ impl Chunk {
             finish_reason: None,
             decision_logits: None,
             warm_prefix: None,
+            grammar_dropped: false,
         }
     }
 
@@ -190,6 +198,7 @@ impl Chunk {
             token_ids: Vec::new(),
             decision_logits: None,
             warm_prefix: None,
+            grammar_dropped: false,
         }
     }
 
@@ -212,6 +221,7 @@ impl Chunk {
             token_ids: Vec::new(),
             decision_logits: None,
             warm_prefix: None,
+            grammar_dropped: false,
         }
     }
 
@@ -351,6 +361,7 @@ mod tests {
             token_ids: Vec::new(),
             decision_logits: None,
             warm_prefix: None,
+            grammar_dropped: false,
         };
         let json = serde_json::to_string(&c).unwrap();
         let back: Chunk = serde_json::from_str(&json).unwrap();

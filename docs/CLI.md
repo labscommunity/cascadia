@@ -397,8 +397,10 @@ stored. `/v1/completions` accepts `user` and `metadata` the same way.
 assistant message's `function_call` becomes a tool call, and the `function`-role
 message after it becomes the `tool` reply to it. A request that used
 `functions` gets the old answer shape: `message.function_call` (or
-`delta.function_call` when streaming) with `finish_reason: "function_call"`,
-and only the first call, since that field holds one. Sending `functions` with
+`delta.function_call` when streaming) with `finish_reason: "function_call"`
+(`"stop"` when `function_call` names the function, as a named `tool_choice`
+does, and `"length"` when the answer was cut at the token limit), and only the
+first call, since that field holds one. Sending `functions` with
 `tools`, or `function_call` with `tool_choice`, is a 400, as is a
 `function_call` that is not `"none"`, `"auto"` or `{"name": ...}`, or that
 names a function not in `functions` (or `tools`). A malformed message
@@ -1058,12 +1060,16 @@ Behaviour:
 
 - Thinking is turned off for a JSON request: a JSON answer has no room for
   a reasoning preamble.
-- The format is **not enforced** when the request offers tools the model may
-  call (`tools` non-empty and `tool_choice` other than `"none"`): the model may
-  answer with a tool call, which the format does not constrain. The server logs
-  `response_format not enforced` for such a request. Thinking then
-  stays as requested, except on `ov-genai`, where it is turned off (thinking
-  with tools is otherwise refused there).
+- When the request also offers tools the model may call (`tools` non-empty
+  and `tool_choice` `"auto"` or absent), the answer is constrained to either
+  a tool call or JSON matching the format; see
+  [Tool calling](#tool-calling-tools-tool_choice). Under `"required"` or a
+  named tool the format plays no part: the answer is the call. Where that
+  constraint can't be applied, the format is **not enforced** and the server
+  logs `response_format not enforced`; thinking then stays as requested,
+  except on `ov-genai`, where it is turned off (thinking with tools is
+  otherwise refused there). Such a request is answered (200) even on a node
+  where `response_format` alone gets a 400 (NPU, `--draft-model`).
 - A token limit can cut the JSON short: the response then has
   `finish_reason: "length"` and the content does not parse. Leave room in
   `max_tokens`.
@@ -1252,3 +1258,219 @@ last one; its first success clears the limit and that request is admitted.
 Schemas refused during a run of failures (since the last successful step)
 in which the health check failed, or that ended with the limit clearing, are
 released when the run ends; in any other run they stay refused.
+
+## Tool calling (`tools`, `tool_choice`)
+
+`/v1/chat/completions` accepts OpenAI's `tools`, `tool_choice` and
+`parallel_tool_calls`. Tools reach the model through its chat template; the
+answer is read back into `message.tool_calls`. Streamed, each call is a
+header delta and then its argument fragments, one `index` per call; a custom
+tool's call is one whole `{index, id, type: "custom", custom: {name, input}}`
+entry, sent when its arguments object closes. When no tool constraint was
+sent (no forced call grammar and no "a call or the JSON" union) and the model
+is not a Gemma 4 model, each call goes out as it is generated, whatever the
+`tool_choice`: a call the choice drops (an unlisted or unnamed tool, or a
+second call under `parallel_tool_calls: false`) is read and never sent, and
+the calls sent keep indices 0, 1, 2…; when every call is dropped, the text
+goes out as content at the end with the engine's `finish_reason`. A streamed
+call is committed once its name and the start of its arguments arrive, so a
+block that turns malformed after that (a trailing comma, or `</tool_call>`
+before its arguments close) stays sent, and counts as the one call under
+`parallel_tool_calls: false`, where the non-streamed answer skips it. Under a
+sent constraint the answer is a call array (or the client's JSON) that only
+the whole text decides, so the calls are decided when the answer ends, as
+for a non-streamed reply, and sent then.
+
+`tool_choice`:
+
+| Value | What the model may do |
+|---|---|
+| absent or `"auto"` | Call any tool or answer in text. |
+| `"none"` | Answer in text; the tools may still be rendered, and nothing is read as a call. |
+| `"required"` | Call at least one tool. |
+| `{"type":"function","function":{"name":N}}` | Call function `N`. |
+| `{"type":"custom","custom":{"name":N}}` | Call custom tool `N` (see below). |
+| `{"type":"allowed_tools","allowed_tools":{"mode":"auto"\|"required","tools":[…]}}` | Only the listed tools (each `{"type":"function","function":{"name":N}}` or `{"type":"custom","custom":{"name":N}}`) exist for this turn: the prompt, the constraint and the answer use that subset. `mode` then acts as `"auto"` or `"required"`. A call to an unlisted tool is dropped from the answer. |
+
+A malformed `tool_choice` is a 400 (`{"error": "<message>"}`) before the
+request reaches the engine: an unknown string or `type`, a named choice
+without a name, a name not in `tools` or of the other kind (a function
+choice naming a custom tool, or the reverse), and for `allowed_tools` a
+`mode` other than `"auto"`/`"required"`, an empty or missing `tools` list,
+or an entry that is malformed or not in `tools`. A custom tool without a
+name, or whose name another tool already uses, is a 400 too. As before,
+`"required"` with no `tools` is accepted and answered as text.
+
+### Enforcement
+
+A turn that must call a tool (`"required"`, a named function or custom
+tool, `allowed_tools` with mode `"required"`) is enforced by constrained
+decoding, the same machinery as `response_format`: the output is a JSON
+array of `{"name": …, "parameters": …}` objects, each `name` one of the
+callable tools and `parameters` that tool's JSON Schema (a named choice: one
+item, that tool). It does not depend on the model's own tool-call syntax.
+This runs on every engine with structured output: `ov-genai`, `ov-runtime`,
+`ov-dist-spec`, `gemma4`, `qwen35`, `sparse-moe`, and `sycl-llama` (sent to
+llama-server as a `json_schema` `response_format`; llama-server's own
+`tool_choice` handling does not force a call). Each tool's `$defs` /
+`definitions` are kept (moved to the root of the combined schema, and its
+`$ref`s rewritten to match). On `sycl-llama` the constraint is built from
+each tool's `parameters` as llama-server is sent them, every `$ref`
+replaced by its target (see the refs paragraph under Structured output),
+and the `response_format` schema beside tools is inlined the same way: the
+constraint holds no ref of the client's, so refs llama-server would give
+the wrong shape (two `$defs` names such as `a_b` and `a-b`, a pointer
+outside `$defs`) are enforced as written. A recursive tool keeps refs only
+to the hoisted copies (`$defs/__cascadia_t<i>r<N>x`) it is sent with, under
+the same names. A forced tool whose refs can't be inlined is a 400 there,
+as for any tool llama-server receives (`invalid tools:
+tools[<i>].function.parameters: …`), and so is a recursive one with
+`--no-jinja`.
+
+A tool whose `parameters` hold a bound pair no value can meet, such as
+`minLength` above `maxLength`, `minItems` above `maxItems`, or an integer
+range holding no integer, is accepted with that pair dropped: the API
+removes exactly those two keywords at that place, logs a warning naming the
+tool and the pair (the first time the tool's name is seen; later at debug),
+and uses the tool without them everywhere (the prompt, the tools sent to
+the engine, and the constraint), in every `tool_choice` mode. The rest of
+the call shape is still enforced; a forced call stays forced. When the
+constraint is sent over such a tool and the engine applies it,
+`cascadia_constraint_unenforced_total{reason="schema_rejected"}` counts it
+once, when the answer is in (not when the engine dropped the constraint and
+counted its own reason, and not for a request that ends on an error or is
+cancelled before its final chunk). Left in, no call could match the schema and a backend that
+builds its own grammar from the tools (llama-server on `sycl-llama`) would
+decode until the request is killed. A `response_format` schema with such a
+pair is still a 400.
+
+- Thinking is turned off for an enforced turn: the constraint starts at the
+  first token. On `ov-genai` it is also off for a forced turn that could not
+  be constrained. On `sycl-llama` an enforced turn also sets
+  `reasoning_budget_tokens: 0`, as a JSON request with thinking off does,
+  and keeps it when the request is sent again without the constraint.
+- `finish_reason` is `"stop"` for a named function or custom tool (as OpenAI
+  reports it) and `"tool_calls"` for every other answer with calls. An
+  answer cut by `max_tokens` reports `"length"`: with the calls that came
+  out whole, or, when none parses, with the text as content.
+- `parallel_tool_calls: false` gives at most one call: enforced in the
+  constraint when one is sent, otherwise the first parsed call is kept
+  (streamed and not). Only an explicit `false` counts; a non-boolean value is
+  ignored.
+- `response_format` `json_object` / `json_schema` together with callable
+  tools under `"auto"`: the answer is either a tool call or JSON matching the
+  format. A JSON answer whose root is itself an array of
+  `{"name", "parameters"}` objects naming declared tools is read as tool
+  calls.
+
+**Best effort.** The tool constraint never turns a request into an error.
+Where it can't be applied, the request is still answered (200) without it:
+the answer is read as the model wrote it (the array form first, then the
+model's own tool-call syntax), the server logs `output constraint not
+enforced; answering unconstrained` (or `tool-call output constraint not
+enforced` when the API could not build it) with the reason, and
+`cascadia_constraint_unenforced_total{reason}` counts it
+([METRICS.md](METRICS.md)). When the engine drops the constraint, its final
+chunk says so and the answer is read exactly as one sent without it: under
+`"auto"` beside a JSON `response_format`, the model's own bare JSON call
+(`{"name": …, "parameters": …}`) is then a tool call, as before the
+constraint existed, streamed and not. A reason that holds for every request
+on the server (`npu`, `draft_model`, `genai_version`, `probe_failed`,
+`no_tokenizer`, `stage_unsupported`) is logged at warn the first time in
+the process and at debug after; the counter counts every request. Reasons:
+
+| `reason` | When |
+|---|---|
+| `npu` | `ov-genai` on NPU (`--device NPU`, or a `HETERO:`/`AUTO:` list with NPU). |
+| `draft_model` | `ov-genai` with `--draft-model`. |
+| `genai_version` | `ov-genai` on OpenVINO GenAI older than 2026.4. |
+| `probe_failed` | `ov-genai`: the startup structured-output check failed for this model. |
+| `schema_rejected` | The backend refused the combined schema (`ov-genai`, the llguidance engines, or llama-server on `sycl-llama`, which is then sent the request again once without it), or `ov-genai --cb` refuses the schema after a failed compile, or (`ov-genai`) xgrammar would reject it. Also counted, once the answer is in, when the constraint was applied without a tool's bound pair no value can meet (see above): the rest is enforced, that pair is not. A request that ends on an error or is cancelled before its final chunk is not counted. |
+| `too_complex` | The combined schema is over the [schema limits](#structured-output-response_format), or took longer than the 2 s build budget (llguidance engines). A schema over the build budget is remembered for 10 minutes (up to 256), so a later turn resending it runs unconstrained at once instead of waiting out the budget again; after that it is built again, in case the machine was only busy. On `ov-genai`, also a schema xgrammar would take too long to compile (the estimate behind that engine's 400 for `response_format`, made again for each request), and a new schema once the pipeline has let its 64 distinct schemas through to GenAI while the 10-minute floor between pipeline rebuilds holds (where a strict schema gets the budget-full 400); a dropped schema is not counted against those 64, nor as a refusal (it raises no budget-full warning). Past the floor, a forced tool's new schema rebuilds the pipeline as a strict one would and then runs constrained on it (unconstrained if the requests queued without `--cb`, which count against the new budget, fill it already). With `--cb` and requests in flight (a rebuild would need a drain) it is dropped instead and runs unconstrained at once, starting no drain; a strict schema there still starts it. During a drain another request started, it gets the drain's retryable 503 like any request. On the llguidance engines, also a grammar that fails while the answer is generated (a token or a mask runs past the parser's limits, such as an object with hundreds of optional properties): the constraint is dropped there and the rest of the answer is generated unconstrained, keeping what was already produced. On `sycl-llama`, also a constraint whose grammar cost, added to the tools' own (see below), is over llama.cpp's grammar cost limit. |
+| `busy` | The llguidance engines' schema check had no free slot. A tool constraint does not wait for one, so it never delays a `response_format` request queued for a slot. |
+| `unsupported_ref` | A tool schema (or the `response_format` schema beside it) has a `$ref` that can't be kept once nested: anything other than `#` or `#/$defs/…` / `#/definitions/…` naming its own definitions, or a `$ref` beside a nested `$id`. On `sycl-llama`, where schemas are inlined instead (see above), only a `response_format` schema beside callable tools whose refs can't be inlined (it is not sent on its own, so it is not a 400); a tool's are a 400. |
+| `no_tokenizer` | A llguidance engine could not build its grammar factory from the model's tokenizer. |
+| `stage_unsupported` | A later pipeline stage can't apply token masks now: it runs an older build, or (`ov-runtime`, `gemma4`) it still owes the reply to an earlier step that stalled (see below). |
+
+**`sycl-llama`: tools too costly for llama-server are a 400.** llama-server
+builds a grammar from every forwarded tool's `parameters` itself (a lazy
+tool-call grammar), under any `tool_choice` including `"auto"`, with the
+same JSON Schema converter it uses for `response_format`, inside the
+request and with no time limit. That converter's work on an object is cubic
+in its count of properties not in `required`, so a tool with a long run of
+optional properties would stall llama-server for seconds to minutes. The
+bridge estimates the converter's time from the tools it forwards (all of
+them; only the named one under a named choice; none under `"none"`, which
+sends no tools), with the same estimate and limit as a `response_format`
+schema (cost 134217728, 512³, about 0.13 s of converter time; one object of
+about 430 optional properties with short names is at the limit), sums it
+over the tools and, when the sum is over the limit, refuses the request
+before sending it: 400 `{"error": "invalid configuration: tools:
+llama-server would take too long to build a grammar from the tools'
+parameters: their cost is over the limit of 134217728; the costliest is
+tools[<i>] (<name>)…"}`. When that one tool is over the limit alone, the
+message goes on with the reason for its schema (`: llama-server would take
+too long to build a grammar for this schema: …`, naming the object with the
+most optional properties). This is a refusal of the tools, not of the
+constraint, so it is not best effort: the request is not answered without
+the tools. Split such a tool, or mark more of its properties `required`.
+
+Multi-stage pipelines: enforcement needs every stage to run a build with
+structured-output support, so upgrade every stage before relying on it.
+With an older later stage, the first enforced request on a link waits for
+the first stage's mask check (about 10 s on `ov-runtime`, `gemma4` and
+`sparse-moe`; `qwen35` knows from its handshake) and then runs
+unconstrained; later enforced requests on that link run unconstrained at
+once (`stage_unsupported`) until the check runs again. On `ov-runtime`
+and `gemma4`, an enforced request that arrives while a later stage still
+owes the reply to an earlier masked step that stalled (where a JSON request
+gets the `still answering` 503) also runs unconstrained at once
+(`stage_unsupported`), until that reply is read. A link that fails
+outright, or a masked step that fails mid-generation, still fails that
+request (5xx) as for a JSON request.
+
+### Custom tools
+
+`{"type":"custom","custom":{"name":N,"description"?:D,"format"?:F}}` tools
+are accepted. The model sees each one as a function with a single required
+string parameter, `input`, described by `D`. When `F` is a grammar
+(`{"type":"grammar","grammar":{"syntax","definition"}}`), its syntax and
+definition are added to that description so the model can follow it; the
+grammar is **not enforced** inside `input`.
+
+A call to a custom tool comes back as
+`{"id","type":"custom","custom":{"name":N,"input":"…"}}`, in the message and
+streamed alike (the streamed delta adds `index`; OpenAI's chunk schema has
+no custom shape). `input` is the call's `input` string, else its only string
+argument, else the raw arguments text. An assistant message replaying a
+custom call in `tool_calls` is accepted and rendered to the template as the
+function form with arguments `{"input": …}`.
+
+### Gemma 4
+
+Gemma 4's own tool-call syntax
+(`<|tool_call>call:NAME{key:<|"|>text<|"|>,…}<tool_call|>`) is parsed into
+`tool_calls`. `ov-runtime`, `gemma4`, `ov-dist-spec` and `ov-genai` keep
+those three marker tokens when decoding a model whose vocabulary has them
+(`ov-genai` in continuous batching and for stateful and VLM-layout exports
+such as `OpenVINO/gemma-4-E2B-it-int4-ov`, checked end to end on Linux), and
+`sycl-llama` gets Gemma 4 calls back from llama-server already parsed. The
+markers never appear in `content`, with or without tools: the API removes
+them when the chat template writes Gemma 4 calls or a `tokenizer.json` the
+engines read (`tokenizer/tokenizer.json` or `tokenizer.json` in the model
+directory) has `<|tool_call>`.
+
+### Unchanged for existing requests
+
+A request without `tool_choice`, or with `"auto"` or `"none"`, and without
+`response_format`, is decoded and read as before: no constraint, and an
+answer with calls reports `finish_reason: "tool_calls"` as before. What is
+new: `"required"` and named choices are now enforced; `parallel_tool_calls:
+false` now limits the answer to one call; `response_format` beside callable
+tools is now enforced as "a call or the JSON"; custom tools and
+`allowed_tools` (previously a 422 / 400) are accepted; Gemma 4 calls are
+parsed on the engines above. A tool whose `parameters` hold a bound pair
+no value can meet is sent without that pair in every mode, `"auto"` and
+`"none"` included (see Enforcement). Under a named choice, a call to
+another tool is dropped from the answer; when no call is left, the text is
+the content.

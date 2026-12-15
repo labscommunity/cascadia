@@ -36,6 +36,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use cascadia_engine::{Builder, Engine, EngineError, EngineResult, LoadStream};
+use cascadia_metrics::{count_constraint_unenforced, UnenforcedReason};
 use cascadia_types::{
     Chunk, FinishReason, GenerationTask, LoadProgress, PeerLayout, SamplingParams, ShardSpec,
     TaskId,
@@ -1211,7 +1212,8 @@ pub struct LlamaCppEngine {
     /// receive, so `step()` can poll briefly and let the runtime thread go.
     last_chunk_at: Instant,
     cancelled: Arc<AtomicBool>,
-    socket: Option<TcpStream>,
+    /// The active request's connection; see [`RequestSocket`].
+    socket: Option<Arc<RequestSocket>>,
 }
 
 impl LlamaCppEngine {
@@ -1244,7 +1246,7 @@ impl LlamaCppEngine {
         self.active = None;
         self.rx = None;
         if let Some(s) = self.socket.take() {
-            let _ = s.shutdown(std::net::Shutdown::Both);
+            s.close();
         }
         self.pending.insert(0, task);
         self.start_respawn();
@@ -1346,13 +1348,16 @@ impl LlamaCppEngine {
             // for some templates (Gemma 4) allows a thought block before the
             // JSON whatever enable_thinking says, and a thought can run to
             // the token cap. A reasoning budget of 0 makes its sampler close
-            // a thought block the moment one opens.
-            if task.grammar.is_some() && !task.enable_thinking {
+            // a thought block the moment one opens. A grammar dropped at
+            // submit keeps it, as the resend without one does: thinking is
+            // still off.
+            if (task.grammar.is_some() || task.grammar_dropped.get()) && !task.enable_thinking {
                 body["reasoning_budget_tokens"] = serde_json::json!(0);
             }
             // The schema is added after serialization (below), verbatim.
             if let Some(g) = &task.grammar {
-                if let Err(e) = check_grammar_body(&g.body) {
+                // priced at submit already
+                if let Err(e) = parse_grammar_body(&g.body) {
                     let _ = tx.send(Err(e));
                     return;
                 }
@@ -1377,92 +1382,118 @@ impl LlamaCppEngine {
             }
         }
         apply_sampling(&mut body, &task.sampling);
-        let body = match (&task.grammar, task.messages.is_empty()) {
-            (Some(g), false) => with_response_format(body.to_string(), &sanitized_schema(&g.body)),
-            _ => body.to_string(),
+        let plain = body.to_string();
+        // A best-effort constraint the child refuses is dropped: the reader
+        // resends the request once without it (see below).
+        let (body, mut fallback) = match (&task.grammar, task.messages.is_empty()) {
+            (Some(g), false) => (
+                with_response_format(plain.clone(), &sanitized_schema(&g.body)),
+                g.best_effort.then_some(plain),
+            ),
+            _ => (plain, None),
         };
-        let mut s = match TcpStream::connect(("127.0.0.1", port)) {
+        let s = match connect_child(port) {
             Ok(s) => s,
             Err(e) => {
-                let _ = tx.send(Err(EngineError::Backend(format!("connect: {e}"))));
+                let _ = tx.send(Err(e));
                 return;
             }
         };
-        let _ = s.set_read_timeout(Some(READ_TIMEOUT));
-        self.socket = s.try_clone().ok();
+        let live = Arc::new(RequestSocket::new(s.try_clone().ok()));
+        self.socket = Some(live.clone());
+        let grammar_dropped = task.grammar_dropped.clone();
 
         std::thread::spawn(move || {
             let send = |r: EngineResult<(TaskId, Chunk)>| {
                 let _ = tx.send(r);
             };
-            let req = format!(
-                "POST {} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-                endpoint,
-                body.len(),
-                body
-            );
-            if s.write_all(req.as_bytes()).is_err() {
-                send(Err(EngineError::Backend("write request".into())));
-                return;
-            }
-            let mut reader = BufReader::new(s);
-            // Skip response headers.
-            let mut chunked = false;
-            let mut content_length = None;
-            let mut status = String::new();
-            loop {
-                let mut line = String::new();
-                if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                    send(Err(EngineError::Backend("no response".into())));
+            let (mut s, mut body) = (s, body);
+            let (mut reader, chunked) = loop {
+                let req = format!(
+                    "POST {} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    endpoint,
+                    body.len(),
+                    body
+                );
+                if s.write_all(req.as_bytes()).is_err() {
+                    send(Err(EngineError::Backend("write request".into())));
                     return;
                 }
-                if status.is_empty() {
-                    status = line.trim().to_string();
+                let mut reader = BufReader::new(s);
+                let Some(head) = read_response_head(&mut reader) else {
+                    send(Err(EngineError::Backend("no response".into())));
+                    return;
+                };
+                if head.status.contains(" 200") {
+                    break (reader, head.chunked);
                 }
-                let lower = line.to_lowercase();
-                if lower.contains("transfer-encoding:") && lower.contains("chunked") {
-                    chunked = true;
-                }
-                if let Some(v) = lower.strip_prefix("content-length:") {
-                    content_length = v.trim().parse::<usize>().ok();
-                }
-                if line == "\r\n" {
-                    break;
-                }
-            }
-            if !status.contains(" 200") {
+                let status = head.status;
                 let code = status_code(&status);
-                if code.is_some_and(|c| (400..500).contains(&c)) {
-                    let body = read_error_body(&mut reader, chunked, content_length);
-                    // A prompt over the child's window is the prompt's fault.
-                    if let Some(e) = child_over_window(&body) {
-                        send(Err(e));
-                        return;
-                    }
-                    // A 400, 413 or 422 means the child refused this
-                    // request itself (e.g. a schema its grammar converter
-                    // rejects): resending it fails the same way, so it
-                    // reaches the client as a 400 with the child's reason.
-                    if code.is_some_and(is_request_rejection) {
-                        let reason = format!(
-                            "llama-server rejected the request: {}",
-                            child_error_message(body.as_bytes())
-                        );
-                        send(Ok((tid.clone(), Chunk::rejected(tid.clone(), reason))));
-                        return;
-                    }
-                    // Any other 4xx but a timeout or a rate limit (a 401,
-                    // 403 or 404: an `--api-key` or `--api-prefix` in the
-                    // child's args) is how the node set the child up, not
-                    // the request: a node fault, as invalid configuration.
-                    if !code.is_some_and(|c| c == 408 || c == 429) {
-                        send(Err(child_setup_refusal(&status, &body)));
-                        return;
-                    }
+                // Only a 4xx can be the request's fault; anything else is a
+                // backend error.
+                if !code.is_some_and(|c| (400..500).contains(&c)) {
+                    send(Err(EngineError::Backend(format!("server {status}"))));
+                    return;
                 }
-                send(Err(EngineError::Backend(format!("server {status}"))));
+                let err = read_error_body(&mut reader, head.chunked, head.content_length);
+                // A prompt over the child's window is the prompt's fault.
+                if let Some(e) = child_over_window(&err) {
+                    send(Err(e));
+                    return;
+                }
+                // A 400, 413 or 422 means the child refused this request
+                // itself (e.g. a schema its grammar converter rejects):
+                // resending it fails the same way, so it reaches the client
+                // as a 400 with the child's reason. Timeouts and rate limits
+                // are not the request's fault and stay backend errors like a
+                // 5xx. Any other 4xx (a 401, 403 or 404: an `--api-key` or
+                // `--api-prefix` in the child's args) is how the node set the
+                // child up, not the request: a node fault, as invalid
+                // configuration.
+                if !code.is_some_and(is_request_rejection) {
+                    if code.is_some_and(|c| c == 408 || c == 429) {
+                        send(Err(EngineError::Backend(format!("server {status}"))));
+                    } else {
+                        send(Err(child_setup_refusal(&status, &err)));
+                    }
+                    return;
+                }
+                let reason = child_error_message(err.as_bytes());
+                // ...unless the refused part is a best-effort constraint:
+                // then the request is resent once without it, before any
+                // output, and answered unconstrained.
+                if let Some(plain) = fallback.take().filter(|_| names_the_constraint(&reason)) {
+                    let next = match connect_child(port) {
+                        Ok(n) => n,
+                        Err(e) => {
+                            send(Err(e));
+                            return;
+                        }
+                    };
+                    // cancelled or aborted meanwhile: nothing to resend
+                    if !live.replace(&next) {
+                        let _ = next.shutdown(std::net::Shutdown::Both);
+                        return;
+                    }
+                    // Counted once the resend is under way, so a request
+                    // cancelled in between is not. A failed connect above
+                    // requeues the task on a respawned child, which may
+                    // count the same request again.
+                    tracing::warn!(
+                        task = %tid,
+                        reason = UnenforcedReason::SchemaRejected.as_str(),
+                        child_error = %reason.chars().take(ERROR_TEXT_CHARS).collect::<String>(),
+                        "output constraint not enforced (llama-server refused the schema); answering unconstrained"
+                    );
+                    count_constraint_unenforced(UnenforcedReason::SchemaRejected);
+                    grammar_dropped.set();
+                    (s, body) = (next, plain);
+                    continue;
+                }
+                let reason = format!("llama-server rejected the request: {reason}");
+                send(Ok((tid.clone(), Chunk::rejected(tid.clone(), reason))));
                 return;
-            }
+            };
             // Body is one byte stream of SSE `data: ...` lines, possibly
             // chunk-framed. Read chunk sizes as hex when chunked.
             let mut st = SseState::default();
@@ -1641,6 +1672,106 @@ fn apply_sampling(body: &mut serde_json::Value, sp: &SamplingParams) {
 /// The most characters of a non-JSON error body quoted to the client.
 const ERROR_TEXT_CHARS: usize = 300;
 
+/// The active request's connection to the child, shared with its reader
+/// thread. A reader that resends the request on a new connection registers
+/// it here, so cancel and abort shut down whichever connection is live.
+struct RequestSocket(Mutex<(bool, Option<TcpStream>)>);
+
+impl RequestSocket {
+    fn new(s: Option<TcpStream>) -> Self {
+        Self(Mutex::new((false, s)))
+    }
+
+    /// Shut the live connection down (waking its reader); later
+    /// [`replace`](Self::replace) calls are refused.
+    fn close(&self) {
+        let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        g.0 = true;
+        if let Some(s) = g.1.take() {
+            let _ = s.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    /// Make `s` the live connection; false once closed.
+    fn replace(&self, s: &TcpStream) -> bool {
+        let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if g.0 {
+            return false;
+        }
+        g.1 = s.try_clone().ok();
+        true
+    }
+}
+
+/// A connection to the child's HTTP port, with the reader's
+/// [`READ_TIMEOUT`] (longer than the stall limit, so `step()` decides).
+fn connect_child(port: u16) -> EngineResult<TcpStream> {
+    let s = TcpStream::connect(("127.0.0.1", port))
+        .map_err(|e| EngineError::Backend(format!("connect: {e}")))?;
+    let _ = s.set_read_timeout(Some(READ_TIMEOUT));
+    Ok(s)
+}
+
+/// What the reader needs from a response's head.
+struct ResponseHead {
+    /// The status line, trimmed.
+    status: String,
+    chunked: bool,
+    content_length: Option<usize>,
+}
+
+/// Read a response's status line and headers, up to the blank line; `None`
+/// when the connection ends first.
+fn read_response_head(r: &mut impl BufRead) -> Option<ResponseHead> {
+    let mut head = ResponseHead {
+        status: String::new(),
+        chunked: false,
+        content_length: None,
+    };
+    loop {
+        let mut line = String::new();
+        if r.read_line(&mut line).unwrap_or(0) == 0 {
+            return None;
+        }
+        if head.status.is_empty() {
+            head.status = line.trim().to_string();
+        }
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("transfer-encoding:") && lower.contains("chunked") {
+            head.chunked = true;
+        }
+        if let Some(v) = lower.strip_prefix("content-length:") {
+            head.content_length = v.trim().parse::<usize>().ok();
+        }
+        if line == "\r\n" {
+            return Some(head);
+        }
+    }
+}
+
+/// Whether a child's error message is about the output constraint:
+/// llama-server names the grammar or the schema when it refuses one
+/// ("failed to parse grammar", "JSON schema conversion failed"), or fails to
+/// build the samplers, which a request's grammar is part of ("Failed to
+/// initialize samplers"). Case-insensitive. Its tools and messages parse
+/// errors are never a constraint refusal, and they echo the request
+/// ("...; tools = [...]"), whose own schemas may say "schema": only the
+/// text before such an echo is read.
+fn names_the_constraint(message: &str) -> bool {
+    let text = message.to_lowercase();
+    if text.starts_with("failed to parse tools") || text.starts_with("failed to parse messages") {
+        return false;
+    }
+    let text = ["; tools =", "; messages ="]
+        .iter()
+        .filter_map(|echo| text.find(echo))
+        .min()
+        .map_or(text.as_str(), |at| &text[..at]);
+    ["grammar", "schema", "failed to initialize samplers"]
+        .iter()
+        .any(|k| text.contains(k))
+}
+
 /// The numeric code of an HTTP status line (`HTTP/1.1 400 Bad Request`).
 fn status_code(status_line: &str) -> Option<u16> {
     status_line.split_whitespace().nth(1)?.parse().ok()
@@ -1686,19 +1817,102 @@ fn child_error_message(body: &[u8]) -> String {
         .collect()
 }
 
-/// Refuse a grammar body that is not JSON (it is spliced into the request
-/// text as is, see [`with_response_format`]), or that llama-server would
-/// take too long to build a grammar from: its converter has no time limit
-/// and runs inside the request (see [`cascadia_grammar::llama_grammar_cost`]).
-fn check_grammar_body(body: &str) -> EngineResult<()> {
-    let schema = serde_json::from_str::<serde_json::Value>(body)
-        .map_err(|e| EngineError::InvalidConfig(format!("response_format json_schema: {e}")))?;
-    match cascadia_grammar::llama_grammar_cost_error(&schema) {
-        Some(e) => Err(EngineError::InvalidConfig(format!(
-            "response_format json_schema: {e}"
-        ))),
-        None => Ok(()),
+/// Refuse a grammar body that is not JSON: it is spliced into the request
+/// text as is (see [`with_response_format`]). Submit also prices the
+/// parsed schema: llama-server's converter has no time limit and runs
+/// inside the request (see [`cascadia_grammar::llama_grammar_cost`]).
+fn parse_grammar_body(body: &str) -> EngineResult<serde_json::Value> {
+    serde_json::from_str::<serde_json::Value>(body)
+        .map_err(|e| EngineError::InvalidConfig(format!("response_format json_schema: {e}")))
+}
+
+/// Drops `task`'s best-effort grammar as too complex for llama-server,
+/// logging (at warn the first time for this reason's policy) and counting
+/// it; the drop is recorded on the task for its final chunk.
+fn drop_too_complex_grammar(task: &mut GenerationTask) {
+    if !task.drop_best_effort_grammar() {
+        return;
     }
+    let reason = UnenforcedReason::TooComplex;
+    if cascadia_metrics::unenforced_warns(reason) {
+        tracing::warn!(
+            task = %task.task_id,
+            reason = reason.as_str(),
+            "output constraint not enforced (llama-server would take too long to build its grammar); answering unconstrained"
+        );
+    } else {
+        tracing::debug!(
+            task = %task.task_id,
+            reason = reason.as_str(),
+            "output constraint not enforced (llama-server would take too long to build its grammar); answering unconstrained"
+        );
+    }
+    count_constraint_unenforced(reason);
+}
+
+/// Refuse `tools` llama-server would take too long to build its tool-call
+/// grammar from: it builds one from every forwarded tool's `parameters`
+/// under any tool_choice (a lazy grammar), with the same converter and no
+/// time limit (see [`cascadia_grammar::llama_grammar_cost`]). Only the tools
+/// [`apply_tool_choice`] forwards are priced: none under `"none"`, the named
+/// one under a named choice. Their costs are summed and the sum returned;
+/// the error names the costliest by its index in `tools`.
+fn check_tools_cost(
+    tools: &serde_json::Value,
+    choice: Option<&serde_json::Value>,
+) -> EngineResult<u64> {
+    let Some(list) = tools.as_array() else {
+        return Ok(0);
+    };
+    let named = match choice {
+        Some(serde_json::Value::String(s)) if s == "none" => return Ok(0),
+        Some(c) => c
+            .get("function")
+            .and_then(|f| f.get("name"))
+            .and_then(|n| n.as_str()),
+        None => None,
+    };
+    let name_of = |t: &serde_json::Value| {
+        t.get("function")
+            .and_then(|f| f.get("name"))
+            .and_then(|n| n.as_str())
+            .map(str::to_owned)
+    };
+    let mut total = 0u64;
+    let mut costliest: Option<(usize, u64)> = None;
+    for (i, t) in list.iter().enumerate() {
+        if named.is_some() && name_of(t).as_deref() != named {
+            continue;
+        }
+        let Some(params) = t.get("function").and_then(|f| f.get("parameters")) else {
+            continue;
+        };
+        let cost = cascadia_grammar::llama_grammar_cost(params);
+        total = total.saturating_add(cost);
+        if costliest.is_none_or(|(_, c)| cost > c) {
+            costliest = Some((i, cost));
+        }
+    }
+    let max = cascadia_grammar::MAX_LLAMA_GRAMMAR_COST;
+    let Some((i, cost)) = costliest.filter(|_| total > max) else {
+        return Ok(total);
+    };
+    let name = name_of(&list[i]).unwrap_or_default();
+    // the costliest alone over the limit: its own message says where
+    let why = (cost > max)
+        .then(|| {
+            list[i]["function"]
+                .get("parameters")
+                .and_then(cascadia_grammar::llama_grammar_cost_error)
+        })
+        .flatten()
+        .map(|m| format!(": {m}"))
+        .unwrap_or_default();
+    Err(EngineError::InvalidConfig(format!(
+        "tools: llama-server would take too long to build a grammar from the tools' \
+         parameters: their cost is over the limit of {max}; the costliest is tools[{i}] \
+         ({name}){why}"
+    )))
 }
 
 /// The `response_format` schema `body` as llama-server is sent it: every
@@ -1721,13 +1935,83 @@ fn inlined_schema(
         .map_err(|e| EngineError::InvalidConfig(format!("response_format json_schema: {e}")))
 }
 
+/// The tool-call grammar `body` (best-effort) as llama-server is sent it.
+/// On sycl-llama the API builds it from the tools' `parameters` inlined as
+/// [`inline_tool_parameters`] inlines them, so its only refs point at their
+/// hoisted copies, under the names and with the targets the tools are sent
+/// with: it is sent as built. A client ref in it is inlined as in a
+/// `response_format` schema; what can't be is the error, for the caller to
+/// drop the grammar rather than refuse the task.
+fn call_grammar_body(
+    body: &str,
+    no_jinja: bool,
+    budget: &mut cascadia_grammar::Budget,
+) -> Result<String, cascadia_grammar::InlineError> {
+    // Not JSON: `parse_grammar_body` refuses it.
+    let Ok(schema) = serde_json::from_str::<serde_json::Value>(body) else {
+        return Ok(body.to_owned());
+    };
+    if only_hoisted_copy_refs(&schema) {
+        return Ok(body.to_owned());
+    }
+    cascadia_grammar::inline_refs_with(&schema, "", !no_jinja, budget).map(|i| i.schema.to_string())
+}
+
+/// Whether every `$ref` in `schema` (none at all included) points at a
+/// hoisted copy in its root `$defs` (`#/$defs/__cascadia_...`).
+fn only_hoisted_copy_refs(schema: &serde_json::Value) -> bool {
+    let mut stack = vec![schema];
+    while let Some(v) = stack.pop() {
+        match v {
+            serde_json::Value::Object(o) => {
+                if let Some(r) = o.get("$ref") {
+                    let copy = r
+                        .as_str()
+                        .and_then(|r| r.strip_prefix("#/$defs/"))
+                        .filter(|name| name.starts_with(cascadia_grammar::RESERVED_PREFIX))
+                        .and_then(|name| schema.get("$defs").and_then(|d| d.get(name)));
+                    if copy.is_none() {
+                        return false;
+                    }
+                }
+                stack.extend(o.values());
+            }
+            serde_json::Value::Array(a) => stack.extend(a),
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Drops `task`'s best-effort grammar that can't be sent inlined (`e`),
+/// logging and counting it (`too_complex` over the inlining limits,
+/// `unsupported_ref` otherwise); the drop is recorded on the task.
+fn drop_uninlinable_grammar(task: &mut GenerationTask, e: &cascadia_grammar::InlineError) {
+    if !task.drop_best_effort_grammar() {
+        return;
+    }
+    let reason = match e {
+        cascadia_grammar::InlineError::TooBig | cascadia_grammar::InlineError::TooDeep => {
+            UnenforcedReason::TooComplex
+        }
+        _ => UnenforcedReason::UnsupportedRef,
+    };
+    tracing::warn!(
+        task = %task.task_id,
+        reason = reason.as_str(),
+        error = %e,
+        "output constraint not enforced (its refs can't be inlined for llama-server); answering unconstrained"
+    );
+    count_constraint_unenforced(reason);
+}
+
 /// Each tool's `parameters` in `tools` (OpenAI wire form) that llama-server
 /// receives under `tool_choice`, with its `$ref`s inlined like a
 /// `response_format` schema's, charging the same `budget`;
 /// tool `i`'s hoisted copies are named apart from the others' (llama-server
 /// reads all of them into one table of refs). A tool without a `$ref` is
-/// left exactly as it is (the chat template shows it to the model). Each
-/// tool's parameters then get the llama-server cost guard.
+/// left exactly as it is (the chat template shows it to the model).
+/// [`check_tools_cost`] then prices what is sent.
 fn inline_tool_parameters(
     tools: &mut serde_json::Value,
     tool_choice: Option<&serde_json::Value>,
@@ -1749,9 +2033,6 @@ fn inline_tool_parameters(
                 cascadia_grammar::inline_refs_with(params, &format!("t{i}"), !no_jinja, budget)
                     .map_err(|e| refused(e.to_string()))?;
             *params = inlined.schema;
-        }
-        if let Some(e) = cascadia_grammar::llama_grammar_cost_error(params) {
-            return Err(refused(e));
         }
     }
     Ok(())
@@ -2236,12 +2517,58 @@ impl Engine for LlamaCppEngine {
         let no_jinja = llama_args_disable_jinja(&self.cfg.extra_args);
         // One inlining budget for the whole request.
         let mut budget = cascadia_grammar::Budget::default();
-        if let Some(g) = &mut task.grammar {
-            g.body = inlined_schema(&g.body, no_jinja, &mut budget)?;
-            check_grammar_body(&g.body)?;
-        }
         if let Some(tools) = &mut task.tools {
             inline_tool_parameters(tools, task.tool_choice.as_ref(), no_jinja, &mut budget)?;
+        }
+        // Tools are priced whenever the task carries them, as llama-server
+        // receives them (inlined), even on a task that would not forward
+        // them (only a chat task does, see `start_stream`).
+        let tools_cost = match &task.tools {
+            Some(tools) => check_tools_cost(tools, task.tool_choice.as_ref())?,
+            None => 0,
+        };
+        let mut uninlinable = None;
+        if let Some(g) = &mut task.grammar {
+            if g.best_effort {
+                match call_grammar_body(&g.body, no_jinja, &mut budget) {
+                    Ok(body) => g.body = body,
+                    Err(e) => uninlinable = Some(e),
+                }
+            } else {
+                g.body = inlined_schema(&g.body, no_jinja, &mut budget)?;
+            }
+        }
+        if let Some(e) = uninlinable {
+            drop_uninlinable_grammar(&mut task, &e);
+        }
+        if let Some(g) = &mut task.grammar {
+            let schema = parse_grammar_body(&g.body)?;
+            // llama-server may build its tool-call grammar and this one in
+            // the same request, so they are priced together.
+            let max = cascadia_grammar::MAX_LLAMA_GRAMMAR_COST;
+            let too_costly = cascadia_grammar::llama_grammar_cost_error(&schema).or_else(|| {
+                (tools_cost > 0
+                    && tools_cost.saturating_add(cascadia_grammar::llama_grammar_cost(&schema))
+                        > max)
+                    .then(|| {
+                        format!(
+                            "llama-server would take too long to build a grammar for this \
+                             schema together with the tools' parameters: their cost is over \
+                             the limit of {max}"
+                        )
+                    })
+            });
+            if let Some(e) = too_costly {
+                // A best-effort grammar (the tool-call grammar) is dropped,
+                // as engines drop one they can't apply; a strict one is
+                // refused.
+                if !g.best_effort {
+                    return Err(EngineError::InvalidConfig(format!(
+                        "response_format json_schema: {e}"
+                    )));
+                }
+                drop_too_complex_grammar(&mut task);
+            }
         }
         self.pending.push(task);
         Ok(())
@@ -2403,7 +2730,7 @@ impl Engine for LlamaCppEngine {
             // from read_line() now instead of lingering until the child's
             // own read timeout fires (300s) after a stall-side abort.
             if let Some(s) = self.socket.take() {
-                let _ = s.shutdown(std::net::Shutdown::Both);
+                s.close();
             }
         }
         // Child died mid-stream? A request it never answered is retried on
@@ -2421,7 +2748,7 @@ impl Engine for LlamaCppEngine {
             self.rx = None;
             // wake the SSE reader now rather than at its read timeout
             if let Some(s) = self.socket.take() {
-                let _ = s.shutdown(std::net::Shutdown::Both);
+                s.close();
             }
         }
         Ok(out)
@@ -2432,7 +2759,7 @@ impl Engine for LlamaCppEngine {
         if self.active.as_ref() == Some(task_id) {
             self.cancelled.store(true, Ordering::Relaxed);
             if let Some(s) = self.socket.take() {
-                let _ = s.shutdown(std::net::Shutdown::Both);
+                s.close();
             }
             self.active = None;
             self.active_retry = None;
@@ -2444,7 +2771,7 @@ impl Engine for LlamaCppEngine {
         self.closing.store(true, Ordering::Relaxed);
         self.cancelled.store(true, Ordering::Relaxed);
         if let Some(s) = self.socket.take() {
-            let _ = s.shutdown(std::net::Shutdown::Both);
+            s.close();
         }
         self.proc.kill();
     }
@@ -3996,10 +4323,7 @@ mod unix_tests {
     #[test]
     fn chat_body_keeps_the_schema_key_order() {
         let schema = r#"{"type":"object","properties":{"thinking":{"type":"string"},"action":{"type":"string"}},"required":["thinking","action"]}"#;
-        let task = chat_task().with_grammar(cascadia_types::GrammarSpec {
-            kind: cascadia_types::GrammarKind::JsonSchema,
-            body: schema.into(),
-        });
+        let task = chat_task().with_grammar(cascadia_types::GrammarSpec::json_schema(schema));
         let text = captured_chat_text(task);
         assert!(text.contains(schema), "{text}");
         let body: serde_json::Value = serde_json::from_str(&text).unwrap();
@@ -4120,12 +4444,550 @@ mod unix_tests {
         assert_eq!(child_error_message(b"  \n"), "");
     }
 
+    /// A mock child that answers its n-th connection with `replies[n]` (the
+    /// whole raw HTTP response). It keeps accepting until `stop` is set and
+    /// then returns the request bodies it received, in order; a connection
+    /// past the last reply is recorded and closed without an answer.
+    fn mock_server_replies(
+        replies: Vec<String>,
+    ) -> (u16, Arc<AtomicBool>, std::thread::JoinHandle<Vec<String>>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.set_nonblocking(true).unwrap();
+        let port = l.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = stop.clone();
+        let t = std::thread::spawn(move || {
+            let mut bodies = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !stop2.load(Ordering::Relaxed) && Instant::now() < deadline {
+                let mut s = match l.accept() {
+                    Ok((s, _)) => s,
+                    Err(_) => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                };
+                s.set_nonblocking(false).unwrap();
+                let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
+                let mut reader = BufReader::new(s.try_clone().unwrap());
+                let mut content_length = 0usize;
+                let mut sent_request = false;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    sent_request = true;
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        content_length = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                if !sent_request {
+                    continue; // connected and closed without a request
+                }
+                let mut body = vec![0u8; content_length];
+                let _ = reader.read_exact(&mut body);
+                if let Some(reply) = replies.get(bodies.len()) {
+                    s.write_all(reply.as_bytes()).unwrap();
+                }
+                bodies.push(String::from_utf8_lossy(&body).into_owned());
+            }
+            bodies
+        });
+        (port, stop, t)
+    }
+
+    /// llama-server's JSON error reply with `status` and `message`.
+    fn error_reply(status: &str, message: &str) -> String {
+        let body = serde_json::json!({
+            "error": {"code": 400, "message": message, "type": "invalid_request_error"}
+        })
+        .to_string();
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    /// A streamed 200 whose answer is `text`.
+    fn ok_reply(text: &str) -> String {
+        let mut r = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n".to_string();
+        let delta = serde_json::json!({"choices":[{"delta":{"content": text}}]});
+        for p in [
+            format!("data: {delta}\n"),
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n".to_string(),
+            "data: [DONE]\n".to_string(),
+        ] {
+            r.push_str(&chunked(&p));
+        }
+        r.push_str("0\r\n\r\n");
+        r
+    }
+
+    /// Held by the tests that read or move the `schema_rejected` counter,
+    /// so one test's count is not moved by another running in parallel.
+    static SCHEMA_REJECTED_COUNTER: Mutex<()> = Mutex::new(());
+
+    fn schema_rejected_count() -> u64 {
+        cascadia_metrics::CONSTRAINT_UNENFORCED_TOTAL
+            .with_label_values(&[cascadia_metrics::UnenforcedReason::SchemaRejected.as_str()])
+            .get()
+    }
+
+    const TOOL_SCHEMA: &str = r#"{"type":"array","items":{"type":"object","properties":{"name":{"const":"get_weather"}},"required":["name"]},"minItems":1}"#;
+
+    /// What a task run against a scripted child produced.
+    struct Run {
+        chunks: Vec<(TaskId, Chunk)>,
+        /// The request bodies the child got, in order.
+        bodies: Vec<String>,
+        /// How much the `schema_rejected` counter grew meanwhile.
+        counted: u64,
+    }
+
+    /// Run `task` against a child answering `replies` in order.
+    fn run_against(task: GenerationTask, replies: Vec<String>) -> Run {
+        let _counter = SCHEMA_REJECTED_COUNTER
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let before = schema_rejected_count();
+        let (port, stop, server) = mock_server_replies(replies);
+        let mut engine = test_engine(port);
+        engine.submit(task).unwrap();
+        let chunks = drain(&mut engine);
+        // a retry, if any, has connected by the time the final chunk is out
+        std::thread::sleep(Duration::from_millis(50));
+        stop.store(true, Ordering::Relaxed);
+        let bodies = server.join().unwrap();
+        Run {
+            chunks,
+            bodies,
+            counted: schema_rejected_count() - before,
+        }
+    }
+
+    #[test]
+    fn best_effort_grammar_is_forwarded_as_response_format() {
+        let task = chat_task().with_grammar(cascadia_types::GrammarSpec::best_effort_json_schema(
+            TOOL_SCHEMA,
+        ));
+        let dropped = task.grammar_dropped.clone();
+        let Run {
+            chunks,
+            bodies,
+            counted,
+        } = run_against(task, vec![ok_reply("[]")]);
+        assert!(!dropped.get());
+        assert_eq!(bodies.len(), 1, "{bodies:?}");
+        assert!(bodies[0].contains(TOOL_SCHEMA), "{}", bodies[0]);
+        let body: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
+        assert_eq!(body["response_format"]["type"], "json_schema");
+        assert_eq!(body["response_format"]["json_schema"]["name"], "response");
+        assert_eq!(
+            body["response_format"]["json_schema"]["schema"],
+            serde_json::from_str::<serde_json::Value>(TOOL_SCHEMA).unwrap()
+        );
+        assert!(chunks.iter().all(|(_, c)| c.error.is_none()), "{chunks:?}");
+        assert_eq!(counted, 0);
+    }
+
+    #[test]
+    fn best_effort_grammar_refused_by_the_child_is_retried_without_it() {
+        let task = chat_task().with_grammar(cascadia_types::GrammarSpec::best_effort_json_schema(
+            TOOL_SCHEMA,
+        ));
+        let dropped = task.grammar_dropped.clone();
+        let Run {
+            chunks,
+            bodies,
+            counted,
+        } = run_against(
+            task,
+            vec![
+                error_reply("400 Bad Request", "failed to parse grammar"),
+                ok_reply("Sunny."),
+            ],
+        );
+        // Recorded on the task, for its final chunk.
+        assert!(dropped.get());
+        assert_eq!(bodies.len(), 2, "{bodies:?}");
+        let first: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
+        assert!(first.get("response_format").is_some(), "{}", bodies[0]);
+        let second: serde_json::Value = serde_json::from_str(&bodies[1]).unwrap();
+        assert!(second.get("response_format").is_none(), "{}", bodies[1]);
+        // the resent request is the same request otherwise
+        let mut first = first;
+        first.as_object_mut().unwrap().remove("response_format");
+        assert_eq!(first, second);
+        let texts: String = chunks.iter().map(|(_, c)| c.text.as_str()).collect();
+        assert_eq!(texts, "Sunny.");
+        let last = &chunks.last().unwrap().1;
+        assert!(last.is_final);
+        assert!(last.error.is_none() && !last.invalid_request, "{last:?}");
+        assert_eq!(last.finish_reason, Some(FinishReason::Stop));
+        assert_eq!(counted, 1);
+    }
+
+    /// A tool-call grammar travels as `response_format` like a json one, so
+    /// with thinking off it caps reasoning at 0 too, and the resend without
+    /// the grammar keeps the cap: thinking is still off.
+    #[test]
+    fn a_tool_call_grammar_with_thinking_off_caps_reasoning_on_both_sends() {
+        let mut task = chat_task().with_grammar(
+            cascadia_types::GrammarSpec::best_effort_json_schema(TOOL_SCHEMA),
+        );
+        task.enable_thinking = false;
+        task.tools = Some(serde_json::json!([{"type": "function",
+            "function": {"name": "get_weather", "parameters": {"type": "object"}}}]));
+        let Run { bodies, .. } = run_against(
+            task,
+            vec![
+                error_reply("400 Bad Request", "failed to parse grammar"),
+                ok_reply("Sunny."),
+            ],
+        );
+        assert_eq!(bodies.len(), 2, "{bodies:?}");
+        for (i, text) in bodies.iter().enumerate() {
+            let body: serde_json::Value = serde_json::from_str(text).unwrap();
+            assert_eq!(body["reasoning_budget_tokens"], 0, "send {i}: {text}");
+            assert_eq!(
+                body["response_format"].is_object(),
+                i == 0,
+                "send {i}: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn names_the_constraint_matches_grammar_and_schema_refusals() {
+        for body in [
+            r#"{"error":{"message":"failed to parse grammar"}}"#,
+            r#"{"error":{"message":"JSON Schema conversion failed"}}"#,
+            r#"{"error":{"message":"Unrecognized json_schema"}}"#,
+            r#"{"error":{"message":"Failed to initialize samplers"}}"#,
+        ] {
+            assert!(
+                names_the_constraint(&child_error_message(body.as_bytes())),
+                "{body}"
+            );
+        }
+        for message in [
+            r#"Failed to parse tools: bad type; tools = [{"$schema":"x"}]"#,
+            "failed to parse messages: oops; messages = [] grammar",
+            r#"unexpected input; tools = [{"$schema":"x"}]"#,
+            "unexpected input; messages = [{\"content\":\"a grammar\"}]",
+        ] {
+            assert!(!names_the_constraint(message), "{message}");
+        }
+        assert!(!names_the_constraint(
+            "the request exceeds the available context size"
+        ));
+    }
+
+    #[test]
+    fn request_socket_refuses_a_new_connection_once_closed() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let a = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let live = RequestSocket::new(None);
+        assert!(live.replace(&a));
+        live.close();
+        let b = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        assert!(!live.replace(&b), "a cancelled request must not resend");
+    }
+
+    #[test]
+    fn best_effort_fallback_is_tried_once() {
+        let task = chat_task().with_grammar(cascadia_types::GrammarSpec::best_effort_json_schema(
+            TOOL_SCHEMA,
+        ));
+        let Run {
+            chunks,
+            bodies,
+            counted,
+        } = run_against(
+            task,
+            vec![
+                error_reply("400 Bad Request", "JSON schema conversion failed"),
+                error_reply(
+                    "400 Bad Request",
+                    "Failed to initialize samplers: bad grammar",
+                ),
+            ],
+        );
+        assert_eq!(bodies.len(), 2, "{bodies:?}");
+        let last = &chunks.last().unwrap().1;
+        assert!(last.invalid_request, "{last:?}");
+        assert_eq!(
+            last.error.as_deref(),
+            Some("llama-server rejected the request: Failed to initialize samplers: bad grammar")
+        );
+        assert_eq!(counted, 1);
+    }
+
+    #[test]
+    fn non_best_effort_refusal_is_unchanged() {
+        let task = chat_task().with_grammar(cascadia_types::GrammarSpec::json_schema(TOOL_SCHEMA));
+        let Run {
+            chunks,
+            bodies,
+            counted,
+        } = run_against(
+            task,
+            vec![
+                error_reply("400 Bad Request", "failed to parse grammar"),
+                ok_reply("unreachable"),
+            ],
+        );
+        assert_eq!(bodies.len(), 1, "{bodies:?}");
+        let last = &chunks.last().unwrap().1;
+        assert!(last.is_final && last.invalid_request, "{last:?}");
+        assert_eq!(
+            last.error.as_deref(),
+            Some("llama-server rejected the request: failed to parse grammar")
+        );
+        assert_eq!(counted, 0);
+    }
+
+    /// A timeout or rate limit is never a schema refusal, even when its
+    /// message names the schema: the request is not resent without the
+    /// constraint, and it ends as a backend error, not a rejection.
+    #[test]
+    fn best_effort_timeout_or_rate_limit_naming_the_schema_is_not_resent() {
+        for status in ["408 Request Timeout", "429 Too Many Requests"] {
+            let task = chat_task().with_grammar(
+                cascadia_types::GrammarSpec::best_effort_json_schema(TOOL_SCHEMA),
+            );
+            let Run {
+                chunks,
+                bodies,
+                counted,
+            } = run_against(
+                task,
+                vec![
+                    error_reply(status, "timed out converting the JSON schema to a grammar"),
+                    ok_reply("unreachable"),
+                ],
+            );
+            assert_eq!(bodies.len(), 1, "{status}: {bodies:?}");
+            let last = &chunks.last().unwrap().1;
+            assert!(last.is_final && !last.invalid_request, "{status}: {last:?}");
+            assert_eq!(
+                last.error.as_deref(),
+                Some(format!("backend error: server HTTP/1.1 {status}").as_str()),
+                "{status}"
+            );
+            assert_eq!(counted, 0, "{status}");
+        }
+    }
+
+    #[test]
+    fn best_effort_refusal_not_about_the_schema_is_unchanged() {
+        let task = chat_task().with_grammar(cascadia_types::GrammarSpec::best_effort_json_schema(
+            TOOL_SCHEMA,
+        ));
+        let Run {
+            chunks,
+            bodies,
+            counted,
+        } = run_against(
+            task,
+            vec![
+                error_reply("400 Bad Request", "the request exceeds the context size"),
+                ok_reply("unreachable"),
+            ],
+        );
+        assert_eq!(bodies.len(), 1, "{bodies:?}");
+        let last = &chunks.last().unwrap().1;
+        assert!(last.invalid_request, "{last:?}");
+        assert_eq!(
+            last.error.as_deref(),
+            Some("llama-server rejected the request: the request exceeds the context size")
+        );
+        assert_eq!(counted, 0);
+    }
+
+    #[test]
+    fn best_effort_request_whose_tools_fail_to_parse_is_unchanged() {
+        let message = r#"Failed to parse tools: unsupported type; tools = [{"type":"function","function":{"name":"f","parameters":{"$schema":"http://json-schema.org/draft-07/schema#"}}}]"#;
+        let task = chat_task().with_grammar(cascadia_types::GrammarSpec::best_effort_json_schema(
+            TOOL_SCHEMA,
+        ));
+        let Run {
+            chunks,
+            bodies,
+            counted,
+        } = run_against(
+            task,
+            vec![
+                error_reply("400 Bad Request", message),
+                ok_reply("unreachable"),
+            ],
+        );
+        assert_eq!(bodies.len(), 1, "{bodies:?}");
+        let last = &chunks.last().unwrap().1;
+        assert!(last.is_final && last.invalid_request, "{last:?}");
+        assert_eq!(
+            last.error.as_deref(),
+            Some(format!("llama-server rejected the request: {message}").as_str())
+        );
+        assert_eq!(counted, 0);
+    }
+
+    #[test]
+    fn best_effort_request_cancelled_before_the_resend_is_not_resent() {
+        let _counter = SCHEMA_REJECTED_COUNTER
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let before = schema_rejected_count();
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let (refusing, refusing_rx) = std::sync::mpsc::channel();
+        let (cancelled, cancelled_rx) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut reader = BufReader::new(s.try_clone().unwrap());
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            // A refusal naming the grammar whose body never completes: the
+            // reader waits for the rest until the cancel shuts it down.
+            let part = r#"{"error":{"message":"failed to parse grammar"#;
+            let head = "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: 4096\r\n\r\n";
+            s.write_all(head.as_bytes()).unwrap();
+            s.write_all(part.as_bytes()).unwrap();
+            refusing.send(()).unwrap();
+            cancelled_rx.recv().unwrap();
+            // Any later connection that carries a request is a resend.
+            l.set_nonblocking(true).unwrap();
+            let mut resent = 0;
+            let deadline = Instant::now() + Duration::from_millis(300);
+            while Instant::now() < deadline {
+                match l.accept() {
+                    Ok((c, _)) => {
+                        c.set_nonblocking(false).unwrap();
+                        let _ = c.set_read_timeout(Some(Duration::from_millis(200)));
+                        let mut line = String::new();
+                        if BufReader::new(c).read_line(&mut line).unwrap_or(0) > 0 {
+                            resent += 1;
+                        }
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+            resent
+        });
+        let mut engine = test_engine(port);
+        let task = chat_task().with_grammar(cascadia_types::GrammarSpec::best_effort_json_schema(
+            TOOL_SCHEMA,
+        ));
+        engine.submit(task).unwrap();
+        // start the stream, then let the reader take the partial refusal
+        let _ = engine.step().unwrap();
+        refusing_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the child got the request");
+        std::thread::sleep(Duration::from_millis(100));
+        engine.cancel(&"task-1".to_string());
+        cancelled.send(()).unwrap();
+        assert_eq!(server.join().unwrap(), 0, "a cancelled request was resent");
+        assert_eq!(schema_rejected_count(), before);
+    }
+
+    /// A child that goes silent on the resend without the grammar (wedged,
+    /// as in a schema conversion) is stalled out and killed like any other:
+    /// the request ends with the stall error and is not sent a third time.
+    #[test]
+    fn a_stall_during_the_resend_kills_the_child_and_does_not_resend_again() {
+        // The resend counts schema_rejected: hold the counter's lock.
+        let _counter = SCHEMA_REJECTED_COUNTER
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let (resent, resent_rx) = std::sync::mpsc::channel();
+        let read_request = |s: &TcpStream| {
+            let mut reader = BufReader::new(s.try_clone().unwrap());
+            let mut content_length = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    content_length = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; content_length];
+            let _ = reader.read_exact(&mut body);
+        };
+        let server = std::thread::spawn(move || {
+            let (mut first, _) = l.accept().unwrap();
+            read_request(&first);
+            first
+                .write_all(error_reply("400 Bad Request", "failed to parse grammar").as_bytes())
+                .unwrap();
+            // The resend: read it, then answer nothing until the client goes.
+            let (mut second, _) = l.accept().unwrap();
+            read_request(&second);
+            resent.send(()).unwrap();
+            let _ = second.set_read_timeout(Some(Duration::from_secs(30)));
+            let mut buf = [0u8; 64];
+            let _ = second.read(&mut buf);
+            // Any later connection that carries a request is a second resend.
+            l.set_nonblocking(true).unwrap();
+            let mut again = 0;
+            let deadline = Instant::now() + Duration::from_millis(300);
+            while Instant::now() < deadline {
+                match l.accept() {
+                    Ok((c, _)) => {
+                        c.set_nonblocking(false).unwrap();
+                        let _ = c.set_read_timeout(Some(Duration::from_millis(200)));
+                        let mut line = String::new();
+                        if BufReader::new(c).read_line(&mut line).unwrap_or(0) > 0 {
+                            again += 1;
+                        }
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+            again
+        });
+        let mut engine = test_engine(port);
+        let task = chat_task().with_grammar(cascadia_types::GrammarSpec::best_effort_json_schema(
+            TOOL_SCHEMA,
+        ));
+        engine.submit(task).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let out = engine.step().unwrap();
+            assert!(out.iter().all(|(_, c)| c.is_progress()), "{out:?}");
+            if resent_rx.try_recv().is_ok() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the request was never resent");
+        }
+        engine.last_chunk_at = Instant::now() - STALL_LIMIT;
+        let out = engine.step().unwrap();
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert!(out[0].1.is_final);
+        assert!(
+            out[0].1.error.as_deref().unwrap().contains("stalled"),
+            "{:?}",
+            out[0].1
+        );
+        assert!(engine.active.is_none());
+        assert!(engine.proc.exited(), "the stalled child must be killed");
+        // Nothing is left to run: no requeue onto a respawned child.
+        assert!(engine.pending.is_empty());
+        assert_eq!(server.join().unwrap(), 0, "the request was resent again");
+    }
+
     #[test]
     fn grammar_that_is_not_json_is_refused_at_submit() {
-        let task = chat_task().with_grammar(cascadia_types::GrammarSpec {
-            kind: cascadia_types::GrammarKind::JsonSchema,
-            body: "{not json".into(),
-        });
+        let task = chat_task().with_grammar(cascadia_types::GrammarSpec::json_schema("{not json"));
         let mut engine = test_engine(1);
         match engine.submit(task) {
             Err(EngineError::InvalidConfig(m)) => {
@@ -4136,10 +4998,7 @@ mod unix_tests {
     }
 
     fn grammar(body: serde_json::Value) -> cascadia_types::GrammarSpec {
-        cascadia_types::GrammarSpec {
-            kind: cascadia_types::GrammarKind::JsonSchema,
-            body: body.to_string(),
-        }
+        cascadia_types::GrammarSpec::json_schema(body.to_string())
     }
 
     fn list_schema() -> serde_json::Value {
@@ -4217,10 +5076,7 @@ mod unix_tests {
     #[test]
     fn an_escaped_ref_key_is_inlined_too() {
         let escaped = r##"{"$defs":{"B":{"type":"integer"}},"type":"object","properties":{"b":{"\u0024ref":"#/$defs/B"}}}"##;
-        let mut task = chat_task().with_grammar(cascadia_types::GrammarSpec {
-            kind: cascadia_types::GrammarKind::JsonSchema,
-            body: escaped.into(),
-        });
+        let mut task = chat_task().with_grammar(cascadia_types::GrammarSpec::json_schema(escaped));
         let params: serde_json::Value = serde_json::from_str(escaped).unwrap();
         task.tools = Some(
             serde_json::json!([{"type": "function", "function": {"name": "f", "parameters": params}}]),
@@ -4295,7 +5151,8 @@ mod unix_tests {
         ));
         match engine.submit(task) {
             Err(EngineError::InvalidConfig(m)) => assert!(
-                m.starts_with("tools[0].function.parameters: llama-server would take too long"),
+                m.starts_with("tools: llama-server would take too long")
+                    && m.contains("tools[0] (f)"),
                 "{m}"
             ),
             other => panic!("expected InvalidConfig, got {other:?}"),
@@ -4346,6 +5203,96 @@ mod unix_tests {
         assert!(engine.submit(task).is_err());
     }
 
+    /// A call grammar as the API builds it for sycl-llama: the call array
+    /// for tool `f`, its `parameters` inlined as `inline_tool_parameters`
+    /// inlines `params` for tool 0, the hoisted copies at the root.
+    fn call_grammar_for(params: &serde_json::Value) -> serde_json::Value {
+        let mut inlined = cascadia_grammar::inline_refs(params, "t0", true)
+            .unwrap()
+            .schema;
+        let copies = inlined
+            .as_object_mut()
+            .unwrap()
+            .shift_remove("$defs")
+            .unwrap_or_else(|| serde_json::json!({}));
+        serde_json::json!({
+            "type": "array", "minItems": 1,
+            "items": {"anyOf": [{"type": "object", "properties": {
+                "name": {"type": "string", "enum": ["f"]}, "parameters": inlined,
+            }, "required": ["name", "parameters"], "additionalProperties": false}]},
+            "$defs": copies,
+        })
+    }
+
+    /// The tool-call grammar (best-effort) comes from the API built from
+    /// the tools' `parameters` inlined as here: its only refs point at the
+    /// tool's hoisted copies, under the names the tool is sent with
+    /// (llama-server reads both into one table of refs, so each name has
+    /// one target). It is sent as built, not inlined again.
+    #[test]
+    fn a_tool_call_grammar_is_sent_as_the_api_built_it() {
+        let body = call_grammar_for(&list_schema());
+        assert!(body["$defs"]["__cascadia_t0r0x"].is_object(), "{body}");
+        let mut task = chat_task().with_grammar(
+            cascadia_types::GrammarSpec::best_effort_json_schema(body.to_string()),
+        );
+        task.tools = Some(
+            serde_json::json!([{"type": "function", "function": {"name": "f", "parameters": list_schema()}}]),
+        );
+        task.tool_choice = Some(serde_json::json!("required"));
+        let mut engine = test_engine(1);
+        engine.submit(task).unwrap();
+        let sent = &engine.pending[0];
+        let g = sent.grammar.as_ref().expect("the grammar is kept");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&g.body).unwrap(),
+            body
+        );
+        let params = &sent.tools.as_ref().unwrap()[0]["function"]["parameters"];
+        for (name, copy) in body["$defs"].as_object().unwrap() {
+            assert_eq!(&params["$defs"][name], copy, "{name}");
+        }
+    }
+
+    /// A best-effort grammar holding a client ref is inlined like any
+    /// schema; one that can't be inlined is dropped (counted as
+    /// `unsupported_ref`), not refused: the task runs unconstrained.
+    #[test]
+    fn a_best_effort_grammar_that_cannot_be_inlined_is_dropped() {
+        let unsupported = || {
+            cascadia_metrics::CONSTRAINT_UNENFORCED_TOTAL
+                .with_label_values(&[cascadia_metrics::UnenforcedReason::UnsupportedRef.as_str()])
+                .get()
+        };
+        let mut engine = test_engine(1);
+        let ok = serde_json::json!({"$defs": {"B": {"type": "integer"}}, "type": "object", "properties": {"b": {"$ref": "#/$defs/B"}}});
+        engine
+            .submit(
+                chat_task().with_grammar(cascadia_types::GrammarSpec::best_effort_json_schema(
+                    ok.to_string(),
+                )),
+            )
+            .unwrap();
+        let body: serde_json::Value =
+            serde_json::from_str(&engine.pending[0].grammar.as_ref().unwrap().body).unwrap();
+        assert_eq!(
+            body["properties"]["b"],
+            serde_json::json!({"type": "integer"})
+        );
+
+        let remote = serde_json::json!({"type": "object", "properties": {"a": {"$ref": "https://example.com/a.json"}}});
+        let before = unsupported();
+        let mut task = chat_task().with_grammar(
+            cascadia_types::GrammarSpec::best_effort_json_schema(remote.to_string()),
+        );
+        task.task_id = "task-2".into();
+        engine.submit(task).unwrap();
+        let sent = &engine.pending[1];
+        assert!(sent.grammar.is_none());
+        assert!(sent.grammar_dropped.get());
+        assert!(unsupported() > before);
+    }
+
     #[test]
     fn the_last_jinja_flag_wins() {
         let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
@@ -4365,10 +5312,7 @@ mod unix_tests {
             .map(|i| (format!("p{i}"), serde_json::json!({})))
             .collect();
         let body = serde_json::json!({"type": "object", "properties": props}).to_string();
-        let task = chat_task().with_grammar(cascadia_types::GrammarSpec {
-            kind: cascadia_types::GrammarKind::JsonSchema,
-            body,
-        });
+        let task = chat_task().with_grammar(cascadia_types::GrammarSpec::json_schema(body));
         let mut engine = test_engine(1);
         match engine.submit(task) {
             Err(EngineError::InvalidConfig(m)) => {
@@ -4377,6 +5321,248 @@ mod unix_tests {
                     "{m}"
                 );
                 assert!(m.contains("600 at #"), "{m}");
+            }
+            other => panic!("expected InvalidConfig, got {other:?}"),
+        }
+    }
+
+    /// An object schema of `n` properties, none of them required: its
+    /// llama.cpp grammar cost is about `n` cubed.
+    fn optional_object(n: usize) -> serde_json::Value {
+        let props: serde_json::Map<String, serde_json::Value> = (0..n)
+            .map(|i| (format!("p{i}"), serde_json::json!({})))
+            .collect();
+        serde_json::json!({"type": "object", "properties": props})
+    }
+
+    fn tool(name: &str, parameters: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({"type": "function", "function": {"name": name, "parameters": parameters}})
+    }
+
+    /// Tools are priced whenever a request carries them, with or without
+    /// chat messages: one tool just over llama-server's cost limit is a 400
+    /// on its own, and so are two tools each under it whose sum is over.
+    #[test]
+    fn tools_are_priced_whenever_a_request_carries_them() {
+        let over = (300..2000)
+            .find(|&n| cascadia_grammar::llama_grammar_cost_error(&optional_object(n)).is_some())
+            .expect("an object over the limit");
+        let under = optional_object(over - 1);
+        assert!(cascadia_grammar::llama_grammar_cost_error(&under).is_none());
+        let refused = |tools: serde_json::Value, chat: bool| {
+            let mut task = if chat {
+                chat_task()
+            } else {
+                GenerationTask::new("task-1", "ignored")
+            };
+            task.tools = Some(tools);
+            match test_engine(1).submit(task) {
+                Err(EngineError::InvalidConfig(m)) => {
+                    assert!(
+                        m.starts_with("tools: llama-server would take too long"),
+                        "{m}"
+                    )
+                }
+                other => panic!("expected InvalidConfig, got {other:?}"),
+            }
+        };
+        let one = serde_json::json!([tool("extract", optional_object(over))]);
+        refused(one.clone(), true);
+        refused(one, false);
+        let two = serde_json::json!([tool("a", under.clone()), tool("b", under)]);
+        refused(two.clone(), true);
+        refused(two, false);
+    }
+
+    /// Held by the tests that read or move the `too_complex` counter.
+    static TOO_COMPLEX_COUNTER: Mutex<()> = Mutex::new(());
+
+    fn too_complex_count() -> u64 {
+        cascadia_metrics::CONSTRAINT_UNENFORCED_TOTAL
+            .with_label_values(&[cascadia_metrics::UnenforcedReason::TooComplex.as_str()])
+            .get()
+    }
+
+    /// A best-effort grammar (the tool-call grammar) llama-server would take
+    /// too long to build is dropped, not refused: the request goes out
+    /// without `response_format`, the task runs, its final chunk can say so,
+    /// and the drop is counted as `too_complex`.
+    #[test]
+    fn a_best_effort_grammar_too_costly_for_llama_server_is_dropped() {
+        let _counter = TOO_COMPLEX_COUNTER
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let before = too_complex_count();
+        let task = chat_task().with_grammar(cascadia_types::GrammarSpec::best_effort_json_schema(
+            optional_object(600).to_string(),
+        ));
+        let dropped = task.grammar_dropped.clone();
+        let Run { chunks, bodies, .. } = run_against(task, vec![ok_reply("Sunny.")]);
+        assert!(dropped.get());
+        assert_eq!(too_complex_count() - before, 1);
+        assert_eq!(bodies.len(), 1, "{bodies:?}");
+        let body: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
+        assert!(body.get("response_format").is_none(), "{}", bodies[0]);
+        assert!(chunks.iter().all(|(_, c)| c.error.is_none()), "{chunks:?}");
+        let texts: String = chunks.iter().map(|(_, c)| c.text.as_str()).collect();
+        assert_eq!(texts, "Sunny.");
+    }
+
+    /// llama-server builds a grammar from the forwarded tools' parameters
+    /// under any tool_choice: tools whose summed cost is over the limit are
+    /// refused at submit, naming the costliest one, even when each is under
+    /// the limit alone.
+    #[test]
+    fn tools_too_costly_for_llama_server_are_refused_at_submit() {
+        let mut task = chat_task();
+        task.tools = Some(serde_json::json!([
+            tool("a", optional_object(380)),
+            tool("extract", optional_object(400)),
+            tool("c", optional_object(390)),
+        ]));
+        match test_engine(1).submit(task) {
+            Err(EngineError::InvalidConfig(m)) => {
+                assert!(
+                    m.starts_with("tools: llama-server would take too long"),
+                    "{m}"
+                );
+                assert!(m.contains("tools[1] (extract)"), "{m}");
+            }
+            other => panic!("expected InvalidConfig, got {other:?}"),
+        }
+
+        // one tool over the limit alone: its own cost message too
+        let mut task = chat_task();
+        task.tools = Some(serde_json::json!([
+            tool("small", serde_json::json!({"type": "object"})),
+            tool("extract", optional_object(600)),
+        ]));
+        match test_engine(1).submit(task) {
+            Err(EngineError::InvalidConfig(m)) => {
+                assert!(m.starts_with("tools: "), "{m}");
+                assert!(m.contains("tools[1] (extract)"), "{m}");
+                assert!(m.contains("600 at #"), "{m}");
+            }
+            other => panic!("expected InvalidConfig, got {other:?}"),
+        }
+    }
+
+    /// Only the tools that are forwarded are priced: none under
+    /// `tool_choice: "none"`, the named one under a named choice.
+    #[test]
+    fn tools_not_forwarded_are_not_priced() {
+        let tools = serde_json::json!([
+            tool("small", serde_json::json!({"type": "object"})),
+            tool("extract", optional_object(600)),
+        ]);
+        for choice in [
+            serde_json::json!("none"),
+            serde_json::json!({"type": "function", "function": {"name": "small"}}),
+        ] {
+            let mut task = chat_task();
+            task.tools = Some(tools.clone());
+            task.tool_choice = Some(choice.clone());
+            let mut engine = test_engine(1);
+            assert!(engine.submit(task).is_ok(), "{choice}");
+        }
+    }
+
+    /// Tools under the limit go out exactly as before.
+    #[test]
+    fn tools_under_the_cost_limit_are_forwarded_unchanged() {
+        let tools = serde_json::json!([
+            tool(
+                "get_city",
+                serde_json::json!({"type": "object",
+                "properties": {"city": {"type": "string"}}, "required": ["city"]})
+            ),
+            tool("extract", optional_object(100)),
+        ]);
+        let mut task = chat_task();
+        task.tools = Some(tools.clone());
+        let text = captured_chat_text(task);
+        assert!(text.contains(&format!(r#""tools":{tools}"#)), "{text}");
+    }
+
+    /// A tool-call grammar dropped at submit as too costly keeps the
+    /// reasoning cap: thinking is still off, and llama-server's own grammar
+    /// for the tools (Gemma 4) allows a thought block before the call.
+    #[test]
+    fn a_grammar_dropped_at_submit_with_thinking_off_keeps_the_reasoning_cap() {
+        let _counter = TOO_COMPLEX_COUNTER
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut task = chat_task().with_grammar(
+            cascadia_types::GrammarSpec::best_effort_json_schema(optional_object(600).to_string()),
+        );
+        task.enable_thinking = false;
+        task.tools = Some(serde_json::json!([tool(
+            "get_weather",
+            serde_json::json!({"type": "object"})
+        )]));
+        let dropped = task.grammar_dropped.clone();
+        let body = captured_chat_body(task);
+        assert!(dropped.get());
+        assert!(body.get("response_format").is_none(), "{body}");
+        assert!(body["tools"].is_array(), "{body}");
+        assert_eq!(body["reasoning_budget_tokens"], 0, "{body}");
+        assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
+    }
+
+    /// llama-server may build its tool-call grammar and the response_format
+    /// grammar in one request, so the two are priced together: tools under
+    /// the limit whose cost with a best-effort grammar is over it keep the
+    /// tools and drop the grammar (counted as `too_complex`).
+    #[test]
+    fn tools_and_a_best_effort_grammar_over_the_limit_together_drop_the_grammar() {
+        let _counter = TOO_COMPLEX_COUNTER
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let before = too_complex_count();
+        let tools = serde_json::json!([tool("extract", optional_object(420))]);
+        let mut task = chat_task().with_grammar(
+            cascadia_types::GrammarSpec::best_effort_json_schema(optional_object(420).to_string()),
+        );
+        task.tools = Some(tools.clone());
+        let dropped = task.grammar_dropped.clone();
+        let text = captured_chat_text(task);
+        assert!(dropped.get());
+        assert_eq!(too_complex_count() - before, 1);
+        let body: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(body.get("response_format").is_none(), "{text}");
+        assert!(text.contains(&format!(r#""tools":{tools}"#)), "{text}");
+    }
+
+    /// Tools over the limit alone are refused naming the tools, whatever
+    /// grammar comes with them.
+    #[test]
+    fn tools_over_the_limit_alone_are_refused_with_a_grammar_too() {
+        let mut task = chat_task().with_grammar(
+            cascadia_types::GrammarSpec::best_effort_json_schema(optional_object(10).to_string()),
+        );
+        task.tools = Some(serde_json::json!([tool("extract", optional_object(600))]));
+        let dropped = task.grammar_dropped.clone();
+        match test_engine(1).submit(task) {
+            Err(EngineError::InvalidConfig(m)) => assert!(m.starts_with("tools: "), "{m}"),
+            other => panic!("expected InvalidConfig, got {other:?}"),
+        }
+        assert!(!dropped.get());
+    }
+
+    /// A strict response_format whose cost with the tools' is over the
+    /// limit is refused like one over the limit alone.
+    #[test]
+    fn a_strict_format_over_the_limit_with_the_tools_is_refused() {
+        let mut task = chat_task().with_grammar(cascadia_types::GrammarSpec {
+            kind: cascadia_types::GrammarKind::JsonSchema,
+            body: optional_object(420).to_string(),
+            best_effort: false,
+        });
+        task.tools = Some(serde_json::json!([tool("extract", optional_object(420))]));
+        match test_engine(1).submit(task) {
+            Err(EngineError::InvalidConfig(m)) => {
+                assert!(m.starts_with("response_format json_schema: "), "{m}");
+                assert!(m.contains("tools"), "{m}");
             }
             other => panic!("expected InvalidConfig, got {other:?}"),
         }
@@ -4397,10 +5583,7 @@ mod unix_tests {
     #[test]
     fn chat_body_forwards_grammar_as_response_format() {
         let schema = r#"{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]}"#;
-        let task = chat_task().with_grammar(cascadia_types::GrammarSpec {
-            kind: cascadia_types::GrammarKind::JsonSchema,
-            body: schema.into(),
-        });
+        let task = chat_task().with_grammar(cascadia_types::GrammarSpec::json_schema(schema));
         let body = captured_chat_body(task);
         assert_eq!(body["response_format"]["type"], "json_schema");
         assert_eq!(body["response_format"]["json_schema"]["name"], "response");
@@ -4410,10 +5593,7 @@ mod unix_tests {
 
     /// The schema text forwarded for a chat task whose grammar is `schema`.
     fn forwarded_schema(schema: &str) -> String {
-        let task = chat_task().with_grammar(cascadia_types::GrammarSpec {
-            kind: cascadia_types::GrammarKind::JsonSchema,
-            body: schema.into(),
-        });
+        let task = chat_task().with_grammar(cascadia_types::GrammarSpec::json_schema(schema));
         let text = captured_chat_text(task);
         let tag = r#""json_schema":{"name":"response","schema":"#;
         let start = text.find(tag).expect("response_format in body") + tag.len();
@@ -4466,6 +5646,7 @@ mod unix_tests {
             chat_task().with_grammar(cascadia_types::GrammarSpec {
                 kind: cascadia_types::GrammarKind::JsonSchema,
                 body: r#"{"type":"object"}"#.into(),
+                best_effort: false,
             })
         };
         let mut task = json();
@@ -4483,6 +5664,23 @@ mod unix_tests {
         task.enable_thinking = false;
         let body = captured_chat_body(task);
         assert!(body.get("reasoning_budget_tokens").is_none(), "{body}");
+    }
+
+    #[test]
+    fn chat_body_forwards_the_tools_exactly_as_the_api_sent_them() {
+        // llama-server builds its own grammar from these, so the API drops a
+        // bound pair no value can meet before they get here; nothing on the
+        // way may change them, or put such a pair back.
+        let tools = serde_json::json!([{"type": "function", "function": {"name": "get_city",
+            "parameters": {"type": "object", "properties": {
+                "city": {"type": "string", "description": "Its name.", "pattern": "^[A-Z]"}},
+                "required": ["city"]}}}]);
+        let mut task = chat_task();
+        task.tools = Some(tools.clone());
+        task.tool_choice = Some(serde_json::json!("required"));
+        let body = captured_chat_body(task);
+        assert_eq!(body["tools"], tools, "{body}");
+        assert_eq!(body["tool_choice"], "required", "{body}");
     }
 
     #[test]

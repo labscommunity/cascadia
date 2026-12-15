@@ -162,6 +162,37 @@ pub struct GenerationTask {
     /// leaves generation unconstrained and is not serialized.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grammar: Option<GrammarSpec>,
+    /// Raised by the engine when it drops this task's best-effort
+    /// `grammar` ([`GenerationTask::drop_best_effort_grammar`]); the runner
+    /// copies it onto the task's final chunk ([`crate::Chunk::grammar_dropped`]).
+    /// Shared by every clone of the task, and never on the wire.
+    #[serde(skip)]
+    pub grammar_dropped: GrammarDropped,
+}
+
+/// Whether an engine dropped a task's best-effort grammar: one flag shared
+/// by the task and its clones, so the caller that submitted the task can
+/// read what the engine decided. Always equal to another flag: it is not
+/// part of what a task asks for.
+#[derive(Clone, Debug, Default)]
+pub struct GrammarDropped(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl GrammarDropped {
+    /// Record that the grammar was dropped.
+    pub fn set(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether the grammar was dropped.
+    pub fn get(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+impl PartialEq for GrammarDropped {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 /// Which grammar language a [`GrammarSpec`] body is written in.
@@ -171,11 +202,38 @@ pub enum GrammarKind {
 }
 
 /// Backend-neutral constraint on the output. `body` is a JSON Schema as compact JSON.
-/// Engines that cannot enforce it reject the task at submit or are never sent one (the API checks the server's capability).
+/// Engines that cannot enforce it reject the task at submit or are never sent one (the API checks the server's capability);
+/// a `best_effort` one is dropped instead, and the task runs unconstrained.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GrammarSpec {
     pub kind: GrammarKind,
     pub body: String,
+    /// The constraint is wanted but not required: an engine that can't apply
+    /// it drops it and answers unconstrained (logged and counted) instead of
+    /// refusing the task. Absent on the wire when false, so older payloads
+    /// and older peers keep the strict meaning.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub best_effort: bool,
+}
+
+impl GrammarSpec {
+    /// A JSON Schema constraint the engine must apply or refuse.
+    pub fn json_schema(body: impl Into<String>) -> Self {
+        Self {
+            kind: GrammarKind::JsonSchema,
+            body: body.into(),
+            best_effort: false,
+        }
+    }
+
+    /// A JSON Schema constraint an engine that can't apply it may drop,
+    /// answering unconstrained instead of refusing the task.
+    pub fn best_effort_json_schema(body: impl Into<String>) -> Self {
+        Self {
+            best_effort: true,
+            ..Self::json_schema(body)
+        }
+    }
 }
 
 /// See `resume_token_ids`: `Some([])` on the wire normalizes to `None`.
@@ -254,7 +312,20 @@ impl GenerationTask {
             resume_token_ids: None,
             decision: None,
             grammar: None,
+            grammar_dropped: GrammarDropped::default(),
         }
+    }
+
+    /// Removes a best-effort grammar the engine can't apply, and records
+    /// that on the task (see [`Self::grammar_dropped`]). `false`, the task
+    /// untouched, when it has no grammar or a strict one.
+    pub fn drop_best_effort_grammar(&mut self) -> bool {
+        if !self.grammar.as_ref().is_some_and(|g| g.best_effort) {
+            return false;
+        }
+        self.grammar = None;
+        self.grammar_dropped.set();
+        true
     }
 
     /// Issue-34 H.1b: set the tenant this turn's KV is namespaced under (both capture and resume).
@@ -300,10 +371,7 @@ mod tests {
             !json.contains("grammar"),
             "absent grammar is not serialized: {json}"
         );
-        let g = GrammarSpec {
-            kind: GrammarKind::JsonSchema,
-            body: r#"{"type":"object"}"#.into(),
-        };
+        let g = GrammarSpec::json_schema(r#"{"type":"object"}"#);
         let t2 = t.with_grammar(g.clone());
         let back: GenerationTask =
             serde_json::from_str(&serde_json::to_string(&t2).unwrap()).unwrap();
@@ -313,6 +381,49 @@ mod tests {
         v.as_object_mut().unwrap().remove("grammar");
         let old: GenerationTask = serde_json::from_value(v).unwrap();
         assert_eq!(old.grammar, None);
+    }
+
+    #[test]
+    fn grammar_spec_best_effort_round_trips_and_defaults_false() {
+        let strict = GrammarSpec::json_schema(r#"{"type":"object"}"#);
+        assert!(!strict.best_effort);
+        assert_eq!(strict.kind, GrammarKind::JsonSchema);
+        let json = serde_json::to_string(&strict).unwrap();
+        assert!(
+            !json.contains("best_effort"),
+            "a strict grammar is serialized as before: {json}"
+        );
+        let soft = GrammarSpec::best_effort_json_schema(r#"{"type":"array"}"#);
+        assert!(soft.best_effort);
+        assert_eq!(soft.body, r#"{"type":"array"}"#);
+        let json = serde_json::to_string(&soft).unwrap();
+        assert!(json.contains(r#""best_effort":true"#), "{json}");
+        let back: GrammarSpec = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, soft);
+        // A payload from before the field existed decodes as strict.
+        let old: GrammarSpec =
+            serde_json::from_str(r#"{"kind":"JsonSchema","body":"{}"}"#).unwrap();
+        assert!(!old.best_effort);
+    }
+
+    /// Dropping a best-effort grammar raises the flag every clone of the
+    /// task shares; a strict grammar is kept. The flag never goes on the
+    /// wire.
+    #[test]
+    fn dropping_a_best_effort_grammar_is_seen_by_every_clone() {
+        let mut soft =
+            GenerationTask::new("t", "p").with_grammar(GrammarSpec::best_effort_json_schema("{}"));
+        let seen = soft.clone();
+        assert!(soft.drop_best_effort_grammar());
+        assert_eq!(soft.grammar, None);
+        assert!(seen.grammar_dropped.get());
+        assert!(!serde_json::to_string(&soft)
+            .unwrap()
+            .contains("grammar_dropped"));
+        let mut strict = GenerationTask::new("t", "p").with_grammar(GrammarSpec::json_schema("{}"));
+        assert!(!strict.drop_best_effort_grammar());
+        assert!(strict.grammar.is_some() && !strict.grammar_dropped.get());
+        assert!(!GenerationTask::new("t", "p").drop_best_effort_grammar());
     }
 
     #[test]
@@ -333,6 +444,7 @@ mod tests {
             resume_token_ids: None,
             decision: None,
             grammar: None,
+            grammar_dropped: GrammarDropped::default(),
         };
         let json = serde_json::to_string(&t).unwrap();
         let back: GenerationTask = serde_json::from_str(&json).unwrap();

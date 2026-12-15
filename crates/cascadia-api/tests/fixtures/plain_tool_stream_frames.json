@@ -1,0 +1,508 @@
+[
+  [
+    {
+      "id": "ID",
+      "object": "chat.completion.chunk",
+      "created": 0,
+      "model": "mock-model",
+      "system_fingerprint": "fp_152a27c157",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "id": "CALL",
+                "type": "function",
+                "function": {
+                  "name": "get_weather",
+                  "arguments": ""
+                }
+              }
+            ],
+            "role": "assistant"
+          },
+          "logprobs": null,
+          "finish_reason": null
+        }
+      ]
+    },
+    {
+      "id": "ID",
+      "object": "chat.completion.chunk",
+      "created": 0,
+      "model": "mock-model",
+      "system_fingerprint": "fp_152a27c157",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "arguments": "{\"city\":\"Paris\"}"
+                }
+              }
+            ]
+          },
+          "logprobs": null,
+          "finish_reason": null
+        }
+      ]
+    },
+    {
+      "id": "ID",
+      "object": "chat.completion.chunk",
+      "created": 0,
+      "model": "mock-model",
+      "system_fingerprint": "fp_152a27c157",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {},
+          "logprobs": null,
+          "finish_reason": "tool_calls"
+        }
+      ]
+    }
+  ],
+  [
+    {
+      "id": "ID",
+      "object": "chat.completion.chunk",
+      "created": 0,
+      "model": "mock-model",
+      "system_fingerprint": "fp_152a27c157",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "content": "[{\"function\": {\"name\": \"get_weather\"}, \"type\": \"function\"}, {\"function\": {\"name\": \"get_time\"}, \"type\": \"function\"}]user: hello there ",
+            "role": "assistant"
+          },
+          "logprobs": null,
+          "finish_reason": "stop"
+        }
+      ],
+      "usage": null
+    },
+    {
+      "id": "ID",
+      "object": "chat.completion.chunk",
+      "created": 0,
+      "model": "mock-model",
+      "system_fingerprint": "fp_152a27c157",
+      "choices": [],
+      "usage": {
+        "prompt_tokens": 12,
+        "completion_tokens": 12,
+        "total_tokens": 24,
+        "prompt_tokens_details": {},
+        "completion_tokens_details": {}
+      }
+    }
+  ],
+  [
+    {
+      "id": "ID",
+      "object": "chat.completion.chunk",
+      "created": 0,
+      "model": "mock-model",
+      "system_fingerprint": "fp_152a27c157",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "content": "[{\"function\": ",
+            "role": "assistant"
+          },
+          "logprobs": null,
+          "finish_reason": null
+        }
+      ]
+    },
+    {
+      "id": "ID",
+      "object": "chat.completion.chunk",
+      "created": 0,
+      "model": "mock-model",
+      "system_fingerprint": "fp_152a27c157",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "content": "{\"name\": "
+          },
+          "logprobs": null,
+          "finish_reason": null
+        }
+      ]
+    },
+    {
+      "id": "ID",
+      "object": "chat.completion.chunk",
+      "created": 0,
+      "model": "mock-model",
+      "system_fingerprint": "fp_152a27c157",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "content": "\"get_weather\"}, "
+          },
+          "logprobs": null,
+          "finish_reason": null
+        }
+      ]
+    },
+    {
+      "id": "ID",
+      "object": "chat.completion.chunk",
+      "created": 0,
+      "model": "mock-model",
+      "system_fingerprint": "fp_152a27c157",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "content": "\"type\": "
+          },
+          "logprobs": null,
+          "finish_reason": null
+        }
+      ]
+    },
+    {
+      "id": "ID",
+      "object": "chat.completion.chunk",
+      "created": 0,
+      "model": "mock-model",
+      "system_fingerprint": "fp_152a27c157",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "content": "\"function\"}, "
+          },
+          "logprobs": null,
+          "finish_reason": null
+        }
+      ]
+    },
+    {
+      "id": "ID",
+      "object": "chat.completion.chunk",
+      "created": 0,
+      "model": "mock-model",
+      "system_fingerprint": "fp_152a27c157",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "content": "{\"function\": "
+          },
+          "logprobs": null,
+          "finish_reason": null
+        }
+      ]
+    },
+    {
+      "id": "ID",
+      "object": "chat.completion.chunk",
+      "created": 0,
+      "model": "mock-model",
+      "system_fingerprint": "fp_152a27c157",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "content": "{\"name\": "
+          },
+          "logprobs": null,
+          "finish_reason": null
+        }
+      ]
+    },
+    {
+      "id": "ID",
+      "object": "chat.completion.chunk",
+      "created": 0,
+      "model": "mock-model",
+      "system_fingerprint": "fp_152a27c157",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "content": "\"get_time\"}, "
+          },
+          "logprobs": null,
+          "finish_reason": null
+        }
+      ]
+    },
+    {
+      "id": "ID",
+      "object": "chat.completion.chunk",
+      "created": 0,
+      "model": "mock-model",
+      "system_fingerprint": "fp_152a27c157",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "content": "\"type\": "
+          },
+          "logprobs": null,
+          "finish_reason": null
+        }
+      ]
+    },
+    {
+      "id": "ID",
+      "object": "chat.completion.chunk",
+      "created": 0,
+      "model": "mock-model",
+      "system_fingerprint": "fp_152a27c157",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "content": "\"function\"}]user: "
+          },
+          "logprobs": null,
+          "finish_reason": null
+        }
+      ]
+    },
+    {
+      "id": "ID",
+      "object": "chat.completion.chunk",
+      "created": 0,
+      "model": "mock-model",
+      "system_fingerprint": "fp_152a27c157",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "content": "<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\"}}</tool_call> "
+          },
+          "logprobs": null,
+          "finish_reason": null
+        }
+      ]
+    },
+    {
+      "id": "ID",
+      "object": "chat.completion.chunk",
+      "created": 0,
+      "model": "mock-model",
+      "system_fingerprint": "fp_152a27c157",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "content": ""
+          },
+          "logprobs": null,
+          "finish_reason": "stop"
+        }
+      ]
+    }
+  ],
+  [
+    {
+      "id": "ID",
+      "object": "chat.completion.chunk",
+      "created": 0,
+      "model": "mock-model",
+      "system_fingerprint": "fp_152a27c157",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "id": "CALL",
+                "type": "function",
+                "function": {
+                  "name": "get_weather",
+                  "arguments": ""
+                }
+              }
+            ],
+            "role": "assistant"
+          },
+          "logprobs": null,
+          "finish_reason": null
+        }
+      ],
+      "usage": null
+    },
+    {
+      "id": "ID",
+      "object": "chat.completion.chunk",
+      "created": 0,
+      "model": "mock-model",
+      "system_fingerprint": "fp_152a27c157",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "arguments": "{\"city\":\"Paris\"}"
+                }
+              }
+            ]
+          },
+          "logprobs": null,
+          "finish_reason": null
+        }
+      ],
+      "usage": null
+    },
+    {
+      "id": "ID",
+      "object": "chat.completion.chunk",
+      "created": 0,
+      "model": "mock-model",
+      "system_fingerprint": "fp_152a27c157",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 1,
+                "id": "CALL",
+                "type": "function",
+                "function": {
+                  "name": "get_time",
+                  "arguments": ""
+                }
+              }
+            ]
+          },
+          "logprobs": null,
+          "finish_reason": null
+        }
+      ],
+      "usage": null
+    },
+    {
+      "id": "ID",
+      "object": "chat.completion.chunk",
+      "created": 0,
+      "model": "mock-model",
+      "system_fingerprint": "fp_152a27c157",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 1,
+                "function": {
+                  "arguments": "{\"tz\":\"CET\"}"
+                }
+              }
+            ]
+          },
+          "logprobs": null,
+          "finish_reason": null
+        }
+      ],
+      "usage": null
+    },
+    {
+      "id": "ID",
+      "object": "chat.completion.chunk",
+      "created": 0,
+      "model": "mock-model",
+      "system_fingerprint": "fp_152a27c157",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {},
+          "logprobs": null,
+          "finish_reason": "tool_calls"
+        }
+      ],
+      "usage": null
+    },
+    {
+      "id": "ID",
+      "object": "chat.completion.chunk",
+      "created": 0,
+      "model": "mock-model",
+      "system_fingerprint": "fp_152a27c157",
+      "choices": [],
+      "usage": {
+        "prompt_tokens": 12,
+        "completion_tokens": 12,
+        "total_tokens": 24,
+        "prompt_tokens_details": {},
+        "completion_tokens_details": {}
+      }
+    }
+  ],
+  [
+    {
+      "id": "ID",
+      "object": "chat.completion.chunk",
+      "created": 0,
+      "model": "mock-model",
+      "system_fingerprint": "fp_152a27c157",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "content": "user: ",
+            "role": "assistant"
+          },
+          "logprobs": null,
+          "finish_reason": null
+        }
+      ]
+    },
+    {
+      "id": "ID",
+      "object": "chat.completion.chunk",
+      "created": 0,
+      "model": "mock-model",
+      "system_fingerprint": "fp_152a27c157",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "content": "<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\"}}</tool_call> "
+          },
+          "logprobs": null,
+          "finish_reason": null
+        }
+      ]
+    },
+    {
+      "id": "ID",
+      "object": "chat.completion.chunk",
+      "created": 0,
+      "model": "mock-model",
+      "system_fingerprint": "fp_152a27c157",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "content": ""
+          },
+          "logprobs": null,
+          "finish_reason": "stop"
+        }
+      ]
+    }
+  ]
+]

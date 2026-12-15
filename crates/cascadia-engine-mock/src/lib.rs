@@ -490,6 +490,7 @@ mod tests {
             resume_token_ids: None,
             decision: None,
             grammar: None,
+            grammar_dropped: Default::default(),
         };
         t.decision = Some(cascadia_types::DecisionReadout {
             prompt_ids: vec![5, 6, 7, 8],
@@ -535,6 +536,7 @@ mod tests {
                 needs_snapshot: false,
             }),
             grammar: None,
+            grammar_dropped: Default::default(),
         };
         e.submit(t).unwrap();
         let out = e.step().unwrap();
@@ -575,6 +577,7 @@ mod tests {
                 needs_snapshot: false,
             }),
             grammar: None,
+            grammar_dropped: Default::default(),
         };
         e.submit(t).unwrap();
         let out = e.step().unwrap();
@@ -584,10 +587,8 @@ mod tests {
     }
 
     fn json_schema_task(id: &str, body: &str) -> GenerationTask {
-        GenerationTask::new(id, "ignored prompt words").with_grammar(cascadia_types::GrammarSpec {
-            kind: cascadia_types::GrammarKind::JsonSchema,
-            body: body.to_string(),
-        })
+        GenerationTask::new(id, "ignored prompt words")
+            .with_grammar(cascadia_types::GrammarSpec::json_schema(body))
     }
 
     fn drain(e: &mut MockEngine) -> Vec<Chunk> {

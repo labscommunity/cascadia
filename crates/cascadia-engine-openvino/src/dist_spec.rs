@@ -27,6 +27,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::decode_keep::{decode_keeping, tool_marker_ids};
 use crate::structured::{self, start_grammar};
 use async_trait::async_trait;
 use cascadia_engine::{Builder, Engine, EngineError, EngineResult, LoadStream};
@@ -336,6 +337,18 @@ fn round_kv(drafts_len: usize, d_advanced: usize, kept: usize, ended: bool) -> R
             draft_rewind: d_advanced - kept,
             draft_feed: DraftFeed::Correction,
         }
+    }
+}
+
+/// The rewinds that undo a verify round whose grammar failed before any token
+/// of it was kept: the target back before `prev_correction` (the round fed
+/// it and the `drafts_len` drafts), the draft model back to just after it.
+/// The round then runs again from where it started.
+fn dropped_round_kv(drafts_len: usize, d_advanced: usize) -> RoundKv {
+    RoundKv {
+        target_rewind: drafts_len + 1,
+        draft_rewind: d_advanced,
+        draft_feed: DraftFeed::Nothing,
     }
 }
 
@@ -1771,6 +1784,7 @@ fn first_token_chunk(token: i64, text: String, active: &ActiveSpec) -> Chunk {
         completion_tokens: None,
         error: None,
         invalid_request: false,
+        grammar_dropped: false,
         token_ids: Vec::new(),
         decision_logits: None,
         warm_prefix: None,
@@ -1784,6 +1798,9 @@ pub struct OvDistSpecEngine {
     tokenizer: Arc<Tokenizer>,
     /// The model's window, which `submit` refuses a longer prompt against.
     prompt_window: Option<u32>,
+    /// Tool-call marker tokens decoded as text (Gemma 4); empty for other
+    /// vocabularies. See `decode_keep`.
+    tool_markers: Vec<(u32, String)>,
     /// All EOS token ids configured for the model. Generation truncates
     /// at the first token that matches ANY of these.
     eos_token_ids: Vec<u32>,
@@ -1835,7 +1852,7 @@ impl Engine for OvDistSpecEngine {
         }
     }
 
-    fn submit(&mut self, task: GenerationTask) -> EngineResult<()> {
+    fn submit(&mut self, mut task: GenerationTask) -> EngineResult<()> {
         if self.pending.iter().any(|p| p.task.task_id == task.task_id)
             || self
                 .active
@@ -1861,7 +1878,9 @@ impl Engine for OvDistSpecEngine {
             self.prompt_window,
             task.resume_ids().map_or(0, <[i32]>::len),
         )?;
-        let grammar = self.grammar_factory.compile(Some(&self.tokenizer), &task)?;
+        let grammar = self
+            .grammar_factory
+            .admit(Some(&self.tokenizer), &mut task)?;
         structured::log_grammar_warnings("ov-dist-spec", &task.task_id, grammar.as_ref());
         self.pending.push(PendingSpec { task, grammar });
         Ok(())
@@ -2004,8 +2023,13 @@ impl Engine for OvDistSpecEngine {
                     .or((active.out.len() >= max_tokens).then_some(MaskedEnd::Budget)),
             );
             let finished = active.out.len() >= max_tokens || hit_eos || grammar_end.is_some();
-            let new_text =
-                decode_delta(&self.tokenizer, &active.out, &mut active.emitted, !finished);
+            let new_text = decode_delta(
+                &self.tokenizer,
+                &active.out,
+                &mut active.emitted,
+                !finished,
+                &self.tool_markers,
+            );
             if finished {
                 self.draft.rewind(FIRST_TOKEN_FINISH_DRAFT_REWIND);
                 let reason = grammar_end.map(MaskedEnd::finish_reason);
@@ -2057,6 +2081,7 @@ impl Engine for OvDistSpecEngine {
                                 token_ids,
                                 decision_logits: None,
                                 warm_prefix: None,
+                                grammar_dropped: false,
                                 finish_reason: None,
                             },
                         )]
@@ -2233,7 +2258,7 @@ impl OvDistSpecEngine {
     /// the first round.
     fn start_task(
         &mut self,
-        task: GenerationTask,
+        mut task: GenerationTask,
         grammar: Option<CompiledGrammar>,
         prompt_ids: &[i64],
     ) -> Result<ActiveSpec, EngineError> {
@@ -2269,8 +2294,12 @@ impl OvDistSpecEngine {
         let feed_ids = &prompt_ids[warm_len..];
         let last_row = target_prefill(&mut self.target, feed_ids)?;
         draft_prefill(&mut self.draft, feed_ids)?;
-        let (first, first_end) =
-            pick_first_token(&last_row, grammar.as_mut(), &self.eos_token_ids)?;
+        // A best-effort grammar that fails here is dropped: the plain argmax.
+        let (first, first_end) = structured::pick_or_drop(
+            &mut grammar,
+            |mask| pick_first_token(&last_row, mask, &self.eos_token_ids),
+            |grammar, e| structured::drop_failed_grammar(&mut task, grammar, e),
+        )?;
 
         let (d_logits, d_shape) = self.draft.feed(&[first])?;
         let dv = d_shape[2];
@@ -2292,8 +2321,7 @@ impl OvDistSpecEngine {
             // Propagate, never `unwrap_or_default()`: an empty seed here would make the
             // first delta re-emit the entire forced prefix to the client. Failing the
             // task is the honest outcome — same call as the qwen36 seed-decode fix.
-            self.tokenizer
-                .decode(&seed_u32, true)
+            decode_keeping(&self.tokenizer, &seed_u32, &self.tool_markers)
                 .map_err(|e| EngineError::Backend(format!("resume seed decode failed: {e}")))?
                 .into_bytes()
         };
@@ -2328,6 +2356,7 @@ impl OvDistSpecEngine {
             &mut self.draft,
             &mut self.target,
             &self.tokenizer,
+            &self.tool_markers,
             &self.eos_token_ids,
             self.k,
             max_tokens,
@@ -2340,6 +2369,7 @@ impl OvDistSpecEngine {
         draft: &mut impl RoundModel,
         target: &mut impl RoundModel,
         tokenizer: &Tokenizer,
+        tool_markers: &[(u32, String)],
         eos_token_ids: &[u32],
         k: usize,
         max_tokens: usize,
@@ -2440,6 +2470,7 @@ impl OvDistSpecEngine {
             &active.out,
             &mut active.emitted,
             !(hit_eos || hit_max),
+            tool_markers,
         );
         Ok(RoundResult {
             delta,
@@ -2486,7 +2517,23 @@ impl OvDistSpecEngine {
         let rows: Vec<&[f32]> = t_logits.chunks_exact(v).take(verify.len()).collect();
         let mask = active.grammar.as_mut().expect("grammar task");
         let remaining = max_tokens.saturating_sub(active.out.len());
-        let round = masked_accept(mask, &rows, &drafts, &self.eos_token_ids, remaining)?;
+        let round = match masked_accept(mask, &rows, &drafts, &self.eos_token_ids, remaining) {
+            Ok(round) => round,
+            // A best-effort grammar that fails here is dropped, and the round
+            // is run again unmasked from where it started.
+            Err(e)
+                if structured::drop_failed_grammar(&mut active.task, &mut active.grammar, &e) =>
+            {
+                let undo = dropped_round_kv(drafts.len(), d_advanced);
+                self.target.rewind(undo.target_rewind);
+                self.draft.rewind(undo.draft_rewind);
+                // The rerun counts this round again; take it back here.
+                active.stats.n_steps -= 1;
+                active.stats.total_drafts -= drafts.len() as u32;
+                return self.do_one_round(max_tokens);
+            }
+            Err(e) => return Err(e),
+        };
         active.stats.total_accepted += round.kept as u32;
 
         let out_len_before = active.out.len();
@@ -2510,7 +2557,13 @@ impl OvDistSpecEngine {
         }
 
         let finished = round.end.is_some();
-        let delta = decode_delta(&self.tokenizer, &active.out, &mut active.emitted, !finished);
+        let delta = decode_delta(
+            &self.tokenizer,
+            &active.out,
+            &mut active.emitted,
+            !finished,
+            &self.tool_markers,
+        );
         Ok(RoundResult {
             delta,
             finished,
@@ -2586,6 +2639,7 @@ impl OvDistSpecEngine {
                 token_ids,
                 decision_logits: None,
                 warm_prefix: None,
+                grammar_dropped: false,
                 // A grammar task says why it ended; any other task decides
                 // from its last token and the limit.
                 finish_reason: Some(finish_reason.unwrap_or_else(|| {
@@ -2622,7 +2676,8 @@ fn spec_finish_reason(
 
 /// Detokenize `tokens` and return only the text added since the last call.
 /// `emitted` holds the bytes already handed out; `running` is false on the
-/// terminal read, which flushes anything held back.
+/// terminal read, which flushes anything held back. The ids in `keep` are
+/// decoded as their literal text (see `decode_keep`).
 ///
 /// Delegates to the shim's `advance_emitted` rather than remembering a byte
 /// LENGTH and slicing at it. That offset is not safe: a detokenizer can rewrite
@@ -2634,9 +2689,10 @@ fn decode_delta(
     tokens: &[i64],
     emitted: &mut Vec<u8>,
     running: bool,
+    keep: &[(u32, String)],
 ) -> String {
     let ids: Vec<u32> = tokens.iter().map(|&t| t as u32).collect();
-    let full = tokenizer.decode(&ids, true).unwrap_or_default();
+    let full = decode_keeping(tokenizer, &ids, keep).unwrap_or_default();
     let (delta, diverged) = advance_emitted(emitted, full.as_bytes(), running);
     if diverged {
         warn!("spec-decode detokenizer decode diverged; re-anchored");
@@ -2861,6 +2917,7 @@ impl Builder for OvDistSpecBuilder {
             target,
             draft: masked_draft,
             prompt_window: driver_prompt_window(&self.pipeline_dir),
+            tool_markers: tool_marker_ids(&tokenizer),
             tokenizer,
             eos_token_ids: self.eos_token_ids.clone(),
             grammar_factory,
@@ -4228,6 +4285,28 @@ fn lookup_eos(model_dir: &std::path::Path) -> Vec<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A spec round's tokens decode with the tool-call markers kept, against
+    /// bytes decoded the same way.
+    #[test]
+    fn decode_delta_streams_the_tool_call_markers() {
+        use crate::decode_keep::{tests as dk, tool_marker_ids};
+        let tok = dk::marker_tokenizer();
+        let keep = tool_marker_ids(&tok);
+        let mut emitted: Vec<u8> = Vec::new();
+        let mut client = String::new();
+        for n in 1..=dk::CALL_IDS.len() {
+            let ids: Vec<i64> = dk::CALL_IDS[..n].iter().map(|&t| t as i64).collect();
+            client.push_str(&decode_delta(
+                &tok,
+                &ids,
+                &mut emitted,
+                n < dk::CALL_IDS.len(),
+                &keep,
+            ));
+        }
+        assert_eq!(client, dk::CALL_TEXT);
+    }
     use cascadia_transport::{ActivationClient, ActivationServer};
 
     /// A finished answer says why it ended: its last token is EOS → `stop`;
@@ -4332,10 +4411,7 @@ mod tests {
     }
 
     fn json_spec(body: &str) -> cascadia_types::GrammarSpec {
-        cascadia_types::GrammarSpec {
-            kind: cascadia_types::GrammarKind::JsonSchema,
-            body: body.to_string(),
-        }
+        cascadia_types::GrammarSpec::json_schema(body)
     }
 
     fn compiled(gf: &GrammarFactory, body: &str) -> CompiledGrammar {
@@ -4548,6 +4624,23 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// A round whose grammar failed is undone whole: both caches back where
+    /// the round started (target before `prev_correction`, draft one past it),
+    /// so the unmasked rerun verifies the same `prev_correction` again.
+    #[test]
+    fn a_round_whose_grammar_failed_is_undone_to_its_start() {
+        for drafts_len in 1..=5usize {
+            let d_advanced = drafts_len - 1;
+            let r = dropped_round_kv(drafts_len, d_advanced);
+            let t0 = 100usize;
+            // The round fed prev_correction + drafts to the target, d_advanced
+            // drafts to the draft model.
+            assert_eq!(t0 + 1 + drafts_len - r.target_rewind, t0);
+            assert_eq!(t0 + 1 + d_advanced - r.draft_rewind, t0 + 1);
+            assert_eq!(r.draft_feed, DraftFeed::Nothing);
         }
     }
 
@@ -5646,6 +5739,7 @@ mod tests {
                 state_restored: false,
             },
             tokenizer: Arc::new(tiny_tokenizer()),
+            tool_markers: Vec::new(),
             prompt_window: None,
             eos_token_ids: Vec::new(),
             grammar_factory: structured::LazyGrammarFactory::unavailable("no tokenizer"),
@@ -6056,6 +6150,7 @@ mod tests {
             &mut draft,
             &mut target,
             &tiny_tokenizer(),
+            &[],
             eos,
             3,
             16,

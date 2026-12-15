@@ -3,7 +3,7 @@
 //! lists JSON Schema keywords the decoder cannot enforce.
 
 use cascadia_grammar::GrammarFactory;
-use cascadia_types::{GrammarKind, GrammarSpec};
+use cascadia_types::GrammarSpec;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
@@ -104,25 +104,40 @@ pub enum SchemaCheckError {
 /// Most passed schemas [`SchemaCompileCheck`] remembers.
 pub const SCHEMA_PASS_CACHE: usize = 256;
 
-/// The schemas that built within the budget, by a keyed hash of the schema
-/// text, at most `cap` of them; the least recently used leaves first. Only
-/// passes are kept: a build that ran long on a busy machine may pass when
-/// tried again.
+/// How long [`SchemaCompileCheck`] refuses a best-effort schema from memory
+/// after its build ran past the budget; it is built again after that.
+pub const SLOW_SCHEMA_TTL: Duration = Duration::from_secs(10 * 60);
+
+/// Schemas by a keyed hash of the schema text, at most `cap` of them; the
+/// least recently used leaves first, and with a `ttl` an entry is forgotten
+/// that long after it was added. [`SchemaCompileCheck`] keeps its passes
+/// here for good, and its slow best-effort builds for [`SLOW_SCHEMA_TTL`].
 #[derive(Debug)]
 struct PassedSchemas {
     cap: usize,
+    ttl: Option<Duration>,
     hasher: std::hash::RandomState,
     tick: u64,
-    entries: HashMap<u64, u64>,
+    /// Last use and when added, by key.
+    entries: HashMap<u64, (u64, std::time::Instant)>,
 }
 
 impl PassedSchemas {
     fn new(cap: usize) -> Self {
         Self {
             cap,
+            ttl: None,
             hasher: std::hash::RandomState::new(),
             tick: 0,
             entries: HashMap::new(),
+        }
+    }
+
+    /// Entries forgotten `ttl` after they were added.
+    fn expiring(cap: usize, ttl: Duration) -> Self {
+        Self {
+            ttl: Some(ttl),
+            ..Self::new(cap)
         }
     }
 
@@ -131,18 +146,28 @@ impl PassedSchemas {
         self.hasher.hash_one(text)
     }
 
-    /// Whether `text` passed before; marks it used.
-    fn contains(&mut self, text: &str) -> bool {
+    /// Whether `text` is held at `now`; marks it used. An entry past its
+    /// `ttl` is forgotten.
+    fn contains(&mut self, text: &str, now: std::time::Instant) -> bool {
         let key = self.key(text);
         self.tick += 1;
         let tick = self.tick;
-        self.entries
-            .get_mut(&key)
-            .map(|used| *used = tick)
-            .is_some()
+        let Some((used, added)) = self.entries.get_mut(&key) else {
+            return false;
+        };
+        if self
+            .ttl
+            .is_some_and(|ttl| now.saturating_duration_since(*added) >= ttl)
+        {
+            self.entries.remove(&key);
+            return false;
+        }
+        *used = tick;
+        true
     }
 
-    fn insert(&mut self, text: &str) {
+    /// Holds `text` from `now` on.
+    fn insert(&mut self, text: &str, now: std::time::Instant) {
         if self.cap == 0 {
             return;
         }
@@ -151,14 +176,14 @@ impl PassedSchemas {
             let oldest = self
                 .entries
                 .iter()
-                .min_by_key(|(_, used)| **used)
+                .min_by_key(|(_, (used, _))| *used)
                 .map(|(k, _)| *k);
             if let Some(oldest) = oldest {
                 self.entries.remove(&oldest);
             }
         }
         self.tick += 1;
-        self.entries.insert(key, self.tick);
+        self.entries.insert(key, (self.tick, now));
     }
 }
 
@@ -186,6 +211,30 @@ pub struct SchemaCompileCheck {
     budget: Duration,
     passed: Arc<std::sync::Mutex<PassedSchemas>>,
     factory: GrammarFactory,
+    /// Best-effort schemas that ran past the budget, at most
+    /// [`SCHEMA_PASS_CACHE`] of them, each for [`SLOW_SCHEMA_TTL`]: a
+    /// tool-call grammar is resent every turn, and would otherwise cost each
+    /// turn the whole budget and a slot; it may have been slow only because
+    /// the machine was busy, so it is built again after a while.
+    slow: Arc<std::sync::Mutex<PassedSchemas>>,
+    clock: Clock,
+}
+
+/// Where [`SchemaCompileCheck`] reads the time: `Instant::now`, or a test's
+/// own clock.
+#[derive(Clone)]
+struct Clock(Arc<dyn Fn() -> std::time::Instant + Send + Sync>);
+
+impl Default for Clock {
+    fn default() -> Self {
+        Self(Arc::new(std::time::Instant::now))
+    }
+}
+
+impl std::fmt::Debug for Clock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Clock")
+    }
 }
 
 impl std::fmt::Debug for SchemaCompileCheck {
@@ -218,6 +267,11 @@ impl SchemaCompileCheck {
             budget,
             passed: Arc::new(std::sync::Mutex::new(PassedSchemas::new(SCHEMA_PASS_CACHE))),
             factory: GrammarFactory::byte_level(),
+            slow: Arc::new(std::sync::Mutex::new(PassedSchemas::expiring(
+                SCHEMA_PASS_CACHE,
+                SLOW_SCHEMA_TTL,
+            ))),
+            clock: Clock::default(),
         }
     }
 
@@ -228,23 +282,47 @@ impl SchemaCompileCheck {
     }
 
     /// Builds `spec` within the budget, or says why not.
+    ///
+    /// A best-effort `spec` (answered unconstrained on any refusal) never
+    /// waits for a slot: none free is `Busy` at once, so it never delays a
+    /// strict request waiting for one. One that ran past the budget is
+    /// remembered and refused `TooComplex` at once for [`SLOW_SCHEMA_TTL`]
+    /// after that, then built again. A strict
+    /// `spec` waits for a slot and is built every time it hasn't passed.
     pub async fn check(&self, spec: &GrammarSpec) -> Result<(), SchemaCheckError> {
         if spec.body == JSON_OBJECT_SCHEMA {
             return Ok(());
         }
+        let now = (self.clock.0)();
         let passed = self
             .passed
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .contains(&spec.body);
+            .contains(&spec.body, now);
         if passed {
             return Ok(());
         }
-        let permit =
+        let best_effort = spec.best_effort;
+        if best_effort
+            && self
+                .slow
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains(&spec.body, now)
+        {
+            return Err(SchemaCheckError::TooComplex);
+        }
+        let permit = if best_effort {
+            match self.permits.clone().try_acquire_owned() {
+                Ok(permit) => permit,
+                Err(_) => return Err(SchemaCheckError::Busy),
+            }
+        } else {
             match tokio::time::timeout(self.wait, self.permits.clone().acquire_owned()).await {
                 Ok(Ok(permit)) => permit,
                 _ => return Err(SchemaCheckError::Busy),
-            };
+            }
+        };
         let spec = spec.clone();
         let body = spec.body.clone();
         let factory = self.factory.clone();
@@ -265,7 +343,9 @@ impl SchemaCompileCheck {
             }
         });
         let joined = tokio::time::timeout(self.budget, build).await;
-        if joined.is_err() {
+        // Past the budget, not a panic (which proved nothing).
+        let timed_out = joined.is_err();
+        if timed_out {
             abandoned.store(true, Ordering::Relaxed);
         }
         let verdict = build_verdict(joined);
@@ -273,7 +353,12 @@ impl SchemaCompileCheck {
             self.passed
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .insert(&body);
+                .insert(&body, (self.clock.0)());
+        } else if best_effort && timed_out {
+            self.slow
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(&body, (self.clock.0)());
         }
         verdict
     }
@@ -389,22 +474,7 @@ fn parse_json_schema(js: Option<&Value>, raw: &str) -> Result<ResponseFormat, St
             let text = raw_schema_text(raw)?;
             check_limits(schema, &text)?;
             check_bounds(schema)?;
-            let (schema, text) = match merge_object_all_of(&text) {
-                Some(merged) => (
-                    serde_json::from_str(&merged).map_err(|e| format!("{FIELD}: {e}"))?,
-                    merged,
-                ),
-                None => (schema.clone(), text),
-            };
-            let raw: Box<RawValue> =
-                serde_json::from_str(&text).map_err(|e| format!("{FIELD}: {e}"))?;
-            check_converter_depth(&Node::parse(raw).map_err(|e| format!("{FIELD}: {e}"))?)?;
-            check_ref_depth_bound(&schema)?;
-            // A ref to a document outside the schema: no backend fetches
-            // one, refused for every engine.
-            if let Some(why) = cascadia_grammar::ref_outside_the_schema(&schema) {
-                return Err(format!("{FIELD}: {why}"));
-            }
+            let (schema, text) = normalized_schema(schema, &text)?;
             Ok(ResponseFormat::JsonSchema {
                 name: js.get("name").and_then(Value::as_str).map(str::to_owned),
                 schema,
@@ -414,6 +484,41 @@ fn parse_json_schema(js: Option<&Value>, raw: &str) -> Result<ResponseFormat, St
         }
         Some(_) => Err("response_format.json_schema.schema must be a JSON Schema object".into()),
     }
+}
+
+/// The limits and normalisation every enforced schema goes through:
+/// [`check_limits`] on `raw` (the schema's compact text), each object
+/// `allOf` merged ([`merge_object_all_of`]), then the depth checks on the
+/// merged schema. Returns the schema as the decoder gets it: the merged
+/// text, or `raw` when nothing was merged. A bound pair no value meets is
+/// not refused here ([`unsatisfiable_bound`] reports it).
+pub(crate) fn check_schema(schema: &Value, raw: &str) -> Result<String, String> {
+    check_limits(schema, raw)?;
+    normalized_schema(schema, raw).map(|(_, text)| text)
+}
+
+/// The normalisation half of [`check_schema`], for a schema whose limits
+/// were checked: each object `allOf` merged, then the depth checks and the
+/// ref check ([`cascadia_grammar::ref_outside_the_schema`]) on the merged
+/// schema. Returns the merged schema and its text (`raw` when nothing was
+/// merged).
+fn normalized_schema(schema: &Value, raw: &str) -> Result<(Value, String), String> {
+    let (schema, text) = match merge_object_all_of(raw) {
+        Some(merged) => (
+            serde_json::from_str(&merged).map_err(|e| format!("{FIELD}: {e}"))?,
+            merged,
+        ),
+        None => (schema.clone(), raw.to_owned()),
+    };
+    let tree: Box<RawValue> = serde_json::from_str(&text).map_err(|e| format!("{FIELD}: {e}"))?;
+    check_converter_depth(&Node::parse(tree).map_err(|e| format!("{FIELD}: {e}"))?)?;
+    check_ref_depth_bound(&schema)?;
+    // A ref to a document outside the schema: no backend fetches one,
+    // refused for every engine.
+    if let Some(why) = cascadia_grammar::ref_outside_the_schema(&schema) {
+        return Err(format!("{FIELD}: {why}"));
+    }
+    Ok((schema, text))
 }
 
 /// Keywords whose value is a repetition count, capped at [`MAX_SCHEMA_COUNT`],
@@ -491,8 +596,9 @@ const BOUND_PAIRS: [(&str, &str, bool); 7] = [
 /// grammar no output can finish (llama-server then decodes until the
 /// request is killed), so [`parse_response_format`] refuses it up front,
 /// wherever it sits: a pair no value meets is a mistake in the schema even
-/// in a branch a value need not take. This only reports, for callers that
-/// would rather drop the constraint.
+/// in a branch a value need not take. This only reports;
+/// [`relax_unsatisfiable_bounds`] drops such pairs from a schema the server
+/// must accept anyway (a tool's parameters).
 ///
 /// It visits every schema in the document, `$defs` included, and skips
 /// `enum`, `const`, `default` and `examples`, whose values are data: a
@@ -691,6 +797,13 @@ fn violated_pair(obj: &Map<String, Value>) -> Option<(&'static str, &'static str
     Some((lower, upper, None))
 }
 
+/// [`bound_violation`] with the two keywords that leave nothing.
+fn violated_bound(obj: &Map<String, Value>) -> Option<(&'static str, &'static str, String, bool)> {
+    let (lower, upper, _) = violated_pair(obj)?;
+    let (detail, pair) = bound_violation(obj)?;
+    Some((lower, upper, detail, pair))
+}
+
 /// The 400 detail for `found` at `path`.
 fn locate((detail, pair): (String, bool), path: &[String]) -> String {
     let at = json_pointer(path);
@@ -887,6 +1000,292 @@ fn merged_violation(arena: &[Source], sources: &[usize], base: &[String]) -> Opt
         ),
         None => format!("no integer meets {lower} ({lo}) at {lo_at} and {upper} ({hi}) at {hi_at}"),
     })
+}
+
+/// A bound pair no value can meet, as [`relax_unsatisfiable_bounds`] drops
+/// it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnsatisfiableBound {
+    /// The keys (array indices as decimal text) from the root to the object
+    /// holding the pair.
+    pub path: Vec<String>,
+    /// The lower bound's keyword, such as `minLength`.
+    pub lower: &'static str,
+    /// The upper bound's keyword, such as `maxLength`.
+    pub upper: &'static str,
+    /// The pair, its values and its pointer, as [`unsatisfiable_bound`]
+    /// words a pair one object holds.
+    pub detail: String,
+}
+
+/// The first bound pair no value can meet on the schema object `obj` itself
+/// (not its subschemas), at `path`, worded as [`unsatisfiable_bound`]
+/// words it.
+fn bound_pair_here(obj: &Map<String, Value>, path: &[String]) -> Option<UnsatisfiableBound> {
+    let (lower, upper, detail, pair) = violated_bound(obj)?;
+    Some(UnsatisfiableBound {
+        path: path.to_vec(),
+        lower,
+        upper,
+        detail: locate((detail, pair), path),
+    })
+}
+
+/// The keys from `root` to `target`, one of [`backstop_targets`] for the
+/// local `$ref` `r`: its RFC 6901 keys (`~1`, `~0` unescaped), or the raw
+/// keys for the converter's reading. `None` when neither leads there, so
+/// [`relax_unsatisfiable_bounds`] never gets a path it cannot follow.
+fn path_to_target(root: &Value, r: &str, target: &Value) -> Option<Vec<String>> {
+    let pointer = r.trim_start_matches('#');
+    let raw: Vec<String> = pointer
+        .split('/')
+        .filter(|k| !k.is_empty())
+        .map(str::to_string)
+        .collect();
+    // RFC 6901 keeps empty segments: `#/x/` names `x[""]`, as
+    // [`backstop_targets`] reads it.
+    let unescaped: Vec<String> = match pointer.strip_prefix('/') {
+        Some(tokens) => tokens
+            .split('/')
+            .map(|k| k.replace("~1", "/").replace("~0", "~"))
+            .collect(),
+        None => Vec::new(),
+    };
+    [unescaped, raw].into_iter().find(|path| {
+        path.iter()
+            .try_fold(root, |v, k| match v {
+                Value::Object(o) => o.get(k),
+                Value::Array(a) => k.parse::<usize>().ok().and_then(|i| a.get(i)),
+                _ => None,
+            })
+            .is_some_and(|v| std::ptr::eq(v, target))
+    })
+}
+
+/// `schema` with every bound pair no value can meet removed, for a schema
+/// the server must accept anyway (a tool's parameters) and that a
+/// downstream server may build its own grammar from. Exactly each pair's
+/// two keywords are dropped from the object holding it, everything else
+/// kept in order. Returns what was dropped, in the order found; empty (and
+/// `schema` untouched) when there was nothing to drop.
+///
+/// One pass, visiting only the places a grammar builder reads a schema
+/// from: the root, `properties`/`patternProperties`/`$defs`/`definitions`
+/// entries, `additionalProperties`, `items`, `contains`, `propertyNames`,
+/// `unevaluatedItems`, `unevaluatedProperties`, and the members of
+/// `prefixItems`, `allOf`, `anyOf`, `oneOf` (and of an array `items`).
+/// Data (`enum`, `const`, `default`, `examples`) is never edited, nor are
+/// `not`, `if`, `then`, `else` and `dependentSchemas`: grammar builders
+/// skip those, and dropping a pair under `not` would flip its meaning.
+/// Whatever a local `$ref` met on the way points to is a schema and is
+/// relaxed too, each target once.
+///
+/// There is no depth cap: the server builds its grammar at any depth, and
+/// the request parser (serde_json, 128 levels) already bounds the nesting,
+/// so the recursion stays shallow.
+pub fn relax_unsatisfiable_bounds(schema: &mut Value) -> Vec<UnsatisfiableBound> {
+    let mut dropped = Vec::new();
+    let mut refs = Vec::new();
+    // One record of every place relaxed, shared by the root pass and every
+    // target walk: no walk enters a place an earlier one relaxed, so each
+    // object is relaxed at most once however the targets nest.
+    let mut visited = Visited::new();
+    relax_in_place(
+        schema,
+        &mut Vec::new(),
+        Visited::ROOT,
+        &mut visited,
+        &mut dropped,
+        &mut refs,
+    );
+    // Each ref string is resolved once.
+    let mut seen: HashSet<String> = HashSet::new();
+    while !refs.is_empty() {
+        let mut paths: Vec<Vec<String>> = Vec::new();
+        for r in std::mem::take(&mut refs) {
+            if !seen.insert(r.clone()) {
+                continue;
+            }
+            paths.extend(
+                backstop_targets(schema, &r)
+                    .filter_map(|target| path_to_target(schema, &r, target)),
+            );
+        }
+        paths.sort_by_key(Vec::len);
+        paths.dedup();
+        for mut path in paths {
+            let at = path
+                .iter()
+                .fold(Visited::ROOT, |at, key| visited.place(at, key));
+            if visited.relaxed[at] || !schema_position(schema, &path) {
+                continue;
+            }
+            let mut node = &mut *schema;
+            for key in &path {
+                node = match node {
+                    Value::Object(obj) => obj.get_mut(key),
+                    Value::Array(items) => key.parse::<usize>().ok().and_then(|i| items.get_mut(i)),
+                    _ => None,
+                }
+                .expect("path_to_target only returns a path that leads somewhere");
+            }
+            relax_in_place(node, &mut path, at, &mut visited, &mut dropped, &mut refs);
+        }
+    }
+    dropped
+}
+
+/// The places in a schema [`relax_in_place`] has relaxed, as a tree of
+/// path keys: a place is an index, its children found by key, so a path is
+/// stored once per key rather than once per place under it.
+struct Visited {
+    children: Vec<HashMap<String, usize>>,
+    relaxed: Vec<bool>,
+}
+
+impl Visited {
+    const ROOT: usize = 0;
+
+    /// Only the root, not yet relaxed.
+    fn new() -> Self {
+        Self {
+            children: vec![HashMap::new()],
+            relaxed: vec![false],
+        }
+    }
+
+    /// The place `key` names under `at`, added (not relaxed) when new.
+    fn place(&mut self, at: usize, key: &str) -> usize {
+        if let Some(&child) = self.children[at].get(key) {
+            return child;
+        }
+        let child = self.children.len();
+        self.children.push(HashMap::new());
+        self.relaxed.push(false);
+        self.children[at].insert(key.to_owned(), child);
+        child
+    }
+
+    /// Marks `at` relaxed; false when it already was.
+    fn enter(&mut self, at: usize) -> bool {
+        !std::mem::replace(&mut self.relaxed[at], true)
+    }
+}
+
+/// False when `path` from `root` passes through a data keyword (`enum`,
+/// `const`, `default`, `examples`) or through `not`, `if`, `then`, `else`
+/// or `dependentSchemas` where a keyword stands, so a `$ref` target is
+/// relaxed by the same rules as [`relax_in_place`]. A key inside a map of
+/// named schemas or an array of member schemas is a name or an index, not
+/// a keyword: `#/properties/default` is a schema position.
+fn schema_position(root: &Value, path: &[String]) -> bool {
+    let mut node = root;
+    let mut at_keyword = true;
+    for key in path {
+        let child = match node {
+            Value::Object(obj) => obj.get(key),
+            Value::Array(items) => key.parse::<usize>().ok().and_then(|i| items.get(i)),
+            _ => None,
+        };
+        let Some(child) = child else {
+            return false;
+        };
+        if at_keyword {
+            if DATA_KEYS.contains(&key.as_str())
+                || matches!(
+                    key.as_str(),
+                    "not" | "if" | "then" | "else" | "dependentSchemas"
+                )
+            {
+                return false;
+            }
+            // The next key names an entry of a schema map or an array.
+            at_keyword = !(matches!(child, Value::Array(_))
+                || (matches!(child, Value::Object(_)) && SCHEMA_MAPS.contains(&key.as_str())));
+        } else {
+            at_keyword = true;
+        }
+        node = child;
+    }
+    true
+}
+
+#[cfg(test)]
+thread_local! {
+    /// When set, every path [`relax_in_place`] relaxes an object at, in order.
+    static RELAX_VISITS: std::cell::RefCell<Option<Vec<Vec<String>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// [`relax_unsatisfiable_bounds`] on `v`, at `path`, and the schemas
+/// below it; the local `$ref`s met are added to `refs`.
+fn relax_in_place(
+    v: &mut Value,
+    path: &mut Vec<String>,
+    at: usize,
+    visited: &mut Visited,
+    dropped: &mut Vec<UnsatisfiableBound>,
+    refs: &mut Vec<String>,
+) {
+    let Value::Object(obj) = v else {
+        return;
+    };
+    if !visited.enter(at) {
+        return;
+    }
+    #[cfg(test)]
+    RELAX_VISITS.with(|visits| {
+        if let Some(visits) = visits.borrow_mut().as_mut() {
+            visits.push(path.clone());
+        }
+    });
+    // An object can hold more than one such pair.
+    while let Some(found) = bound_pair_here(obj, path) {
+        obj.shift_remove(found.lower);
+        obj.shift_remove(found.upper);
+        dropped.push(found);
+    }
+    if let Some(r) = obj.get("$ref").and_then(Value::as_str) {
+        refs.push(r.to_owned());
+    }
+    for (key, child) in obj.iter_mut() {
+        path.push(key.clone());
+        match (key.as_str(), child) {
+            ("properties" | "patternProperties" | "$defs" | "definitions", Value::Object(map)) => {
+                let here = visited.place(at, key);
+                for (name, sub) in map.iter_mut() {
+                    let entry = visited.place(here, name);
+                    path.push(name.clone());
+                    relax_in_place(sub, path, entry, visited, dropped, refs);
+                    path.pop();
+                }
+            }
+            ("prefixItems" | "allOf" | "anyOf" | "oneOf" | "items", Value::Array(subs)) => {
+                let here = visited.place(at, key);
+                for (i, sub) in subs.iter_mut().enumerate() {
+                    let index = i.to_string();
+                    let entry = visited.place(here, &index);
+                    path.push(index);
+                    relax_in_place(sub, path, entry, visited, dropped, refs);
+                    path.pop();
+                }
+            }
+            (
+                "additionalProperties"
+                | "items"
+                | "contains"
+                | "propertyNames"
+                | "unevaluatedItems"
+                | "unevaluatedProperties",
+                sub,
+            ) => {
+                let here = visited.place(at, key);
+                relax_in_place(sub, path, here, visited, dropped, refs);
+            }
+            _ => {}
+        }
+        path.pop();
+    }
 }
 
 /// The RFC 6901 pointer of `path`, as a URI fragment: `#`, `#/items`, ...
@@ -2365,10 +2764,7 @@ pub fn grammar_for(rf: &ResponseFormat) -> Option<GrammarSpec> {
         ResponseFormat::JsonObject => JSON_OBJECT_SCHEMA.to_owned(),
         ResponseFormat::JsonSchema { raw, .. } => raw.clone(),
     };
-    Some(GrammarSpec {
-        kind: GrammarKind::JsonSchema,
-        body,
-    })
+    Some(GrammarSpec::json_schema(body))
 }
 
 const SIBLINGS: &str = "siblings of $ref/const/enum/anyOf/oneOf/allOf";
@@ -2409,7 +2805,7 @@ const ALWAYS_UNENFORCED: [&str; 10] = [
 
 /// Keys whose value is a map from names to subschemas: walk the values,
 /// never treat the names as keywords.
-const SCHEMA_MAPS: [&str; 6] = [
+pub(crate) const SCHEMA_MAPS: [&str; 6] = [
     "properties",
     "patternProperties",
     "$defs",
@@ -2419,7 +2815,7 @@ const SCHEMA_MAPS: [&str; 6] = [
 ];
 
 /// Keys whose value is instance data, not a schema.
-const DATA_KEYS: [&str; 4] = ["enum", "const", "default", "examples"];
+pub(crate) const DATA_KEYS: [&str; 4] = ["enum", "const", "default", "examples"];
 
 /// JSON Schema keywords in `schema` the output grammar does not enforce,
 /// sorted and de-duplicated. Output may still be valid JSON that violates them.
@@ -2793,10 +3189,7 @@ mod tests {
     }
 
     fn spec_of(body: &str) -> GrammarSpec {
-        GrammarSpec {
-            kind: GrammarKind::JsonSchema,
-            body: body.to_owned(),
-        }
+        GrammarSpec::json_schema(body)
     }
 
     /// `json_object`'s grammar is the same constant every time: no build, no
@@ -2829,13 +3222,14 @@ mod tests {
     /// first.
     #[test]
     fn the_pass_cache_evicts_the_least_recently_used() {
+        let now = std::time::Instant::now();
         let mut cache = PassedSchemas::new(2);
-        cache.insert("a");
-        cache.insert("b");
-        assert!(cache.contains("a"));
-        cache.insert("c");
-        assert!(!cache.contains("b"), "b was the least recently used");
-        assert!(cache.contains("a") && cache.contains("c"));
+        cache.insert("a", now);
+        cache.insert("b", now);
+        assert!(cache.contains("a", now));
+        cache.insert("c", now);
+        assert!(!cache.contains("b", now), "b was the least recently used");
+        assert!(cache.contains("a", now) && cache.contains("c", now));
     }
 
     /// A schema that ran past the budget is tried again next time (the
@@ -2848,7 +3242,11 @@ mod tests {
             check.check(&schema).await,
             Err(SchemaCheckError::TooComplex)
         );
-        assert!(!check.passed.lock().unwrap().contains(&schema.body));
+        assert!(!check
+            .passed
+            .lock()
+            .unwrap()
+            .contains(&schema.body, std::time::Instant::now()));
     }
 
     /// 600 optional properties: past a row cap of 2000 (llguidance's
@@ -2873,7 +3271,11 @@ mod tests {
             check.check(&schema).await,
             Err(SchemaCheckError::TooComplex)
         );
-        assert!(!check.passed.lock().unwrap().contains(&schema.body));
+        assert!(!check
+            .passed
+            .lock()
+            .unwrap()
+            .contains(&schema.body, std::time::Instant::now()));
         // Under the limits engines use, it passes.
         assert_eq!(SchemaCompileCheck::default().check(&schema).await, Ok(()));
     }
@@ -2909,6 +3311,88 @@ mod tests {
         let check = SchemaCompileCheck::default()
             .with_factory(GrammarFactory::byte_level_with_row_cap_for_tests(2000));
         assert_eq!(check.check(&spec_of(body)).await, Ok(()));
+    }
+
+    /// A best-effort schema (a tool-call grammar, resent every turn) that ran
+    /// past the budget is remembered: the next turn is told `TooComplex` at
+    /// once, without a permit or a build, and runs unconstrained. A strict
+    /// one is still tried again (see above).
+    #[tokio::test]
+    async fn a_best_effort_schema_over_the_budget_is_built_once() {
+        let check = SchemaCompileCheck::new(1, Duration::from_millis(500), Duration::from_nanos(1));
+        // A build long enough that it can't end before the 1 ns timer is
+        // first polled.
+        let wide = wide_optional_object().body;
+        let body = wide.as_str();
+        let soft = GrammarSpec::best_effort_json_schema(body);
+        assert_eq!(check.check(&soft).await, Err(SchemaCheckError::TooComplex));
+        // The only permit taken (once the abandoned build lets go of it).
+        let _all = check.permits.clone().acquire_owned().await.unwrap();
+        let start = std::time::Instant::now();
+        assert_eq!(check.check(&soft).await, Err(SchemaCheckError::TooComplex));
+        assert!(
+            start.elapsed() < Duration::from_millis(250),
+            "{:?}",
+            start.elapsed()
+        );
+        // The same text as a strict schema is not refused from memory: it
+        // waits for a permit as before.
+        assert_eq!(
+            check.check(&spec_of(body)).await,
+            Err(SchemaCheckError::Busy)
+        );
+    }
+
+    /// A best-effort schema remembered as slow is tried again once
+    /// [`SLOW_SCHEMA_TTL`] has passed: one overloaded turn doesn't leave a
+    /// normally fast tool grammar unenforced for the life of the process.
+    #[tokio::test]
+    async fn a_slow_best_effort_schema_is_tried_again_after_a_while() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let mut check =
+            SchemaCompileCheck::new(1, Duration::from_millis(500), Duration::from_nanos(1));
+        let base = std::time::Instant::now();
+        let elapsed = Arc::new(AtomicU64::new(0));
+        let clock = Arc::clone(&elapsed);
+        check.clock = Clock(Arc::new(move || {
+            base + Duration::from_secs(clock.load(Ordering::Relaxed))
+        }));
+        // A build long enough that it can't end before the 1 ns timer is
+        // first polled.
+        let soft = GrammarSpec::best_effort_json_schema(wide_optional_object().body);
+        assert_eq!(check.check(&soft).await, Err(SchemaCheckError::TooComplex));
+        // With the only permit taken, a remembered schema is `TooComplex`
+        // and one tried again is `Busy`.
+        let _all = check.permits.clone().acquire_owned().await.unwrap();
+        elapsed.store(SLOW_SCHEMA_TTL.as_secs() - 1, Ordering::Relaxed);
+        assert_eq!(check.check(&soft).await, Err(SchemaCheckError::TooComplex));
+        elapsed.store(SLOW_SCHEMA_TTL.as_secs(), Ordering::Relaxed);
+        assert_eq!(check.check(&soft).await, Err(SchemaCheckError::Busy));
+    }
+
+    /// A best-effort check never waits for a permit: with every one taken it
+    /// is `Busy` at once (the turn runs unconstrained), so it never delays a
+    /// strict request queued for one. A strict check still waits.
+    #[tokio::test]
+    async fn a_best_effort_check_does_not_wait_for_a_permit() {
+        let wait = Duration::from_millis(300);
+        let check = SchemaCompileCheck::new(1, wait, Duration::from_secs(2));
+        let _all = check.permits.clone().acquire_owned().await.unwrap();
+        let body = r#"{"type":"object","properties":{"b":{"type":"integer"}}}"#;
+        let start = std::time::Instant::now();
+        assert_eq!(
+            check
+                .check(&GrammarSpec::best_effort_json_schema(body))
+                .await,
+            Err(SchemaCheckError::Busy)
+        );
+        assert!(start.elapsed() < wait / 2, "{:?}", start.elapsed());
+        let start = std::time::Instant::now();
+        assert_eq!(
+            check.check(&spec_of(body)).await,
+            Err(SchemaCheckError::Busy)
+        );
+        assert!(start.elapsed() >= wait, "{:?}", start.elapsed());
     }
 
     /// A build that panicked proved nothing about the schema: it is neither
@@ -4540,6 +5024,478 @@ mod tests {
     }
 
     #[test]
+    fn relax_names_the_pair_and_where() {
+        let mut schema = json!({
+            "type": "object",
+            "properties": {"a": {"type": "array", "items": [{"type": "string", "minLength": 5, "maxLength": 2}]}}
+        });
+        let [found] =
+            <[UnsatisfiableBound; 1]>::try_from(relax_unsatisfiable_bounds(&mut schema)).unwrap();
+        assert_eq!(found.path, ["properties", "a", "items", "0"]);
+        assert_eq!((found.lower, found.upper), ("minLength", "maxLength"));
+        assert_eq!(
+            found.detail,
+            "minLength (5) is greater than maxLength (2) at #/properties/a/items/0; no value can satisfy both"
+        );
+    }
+
+    /// `schema` relaxed, and the details of what was dropped.
+    fn relaxed(mut schema: Value) -> (Value, Vec<String>) {
+        let dropped = relax_unsatisfiable_bounds(&mut schema);
+        (schema, dropped.into_iter().map(|d| d.detail).collect())
+    }
+
+    #[test]
+    fn relax_drops_a_nested_length_pair_and_keeps_the_rest() {
+        let (schema, dropped) = relaxed(json!({
+            "type": "object",
+            "properties": {
+                "city": {"type": "string", "description": "A city.", "minLength": 5,
+                    "pattern": "^[A-Z]", "maxLength": 2},
+                "n": {"type": "integer", "minimum": 1}
+            },
+            "required": ["city"]
+        }));
+        assert_eq!(
+            schema,
+            json!({
+                "type": "object",
+                "properties": {
+                    "city": {"type": "string", "description": "A city.", "pattern": "^[A-Z]"},
+                    "n": {"type": "integer", "minimum": 1}
+                },
+                "required": ["city"]
+            })
+        );
+        assert_eq!(
+            dropped,
+            ["minLength (5) is greater than maxLength (2) at #/properties/city; no value can satisfy both"]
+        );
+    }
+
+    #[test]
+    fn relax_drops_an_integer_range_holding_no_integer() {
+        let (schema, dropped) = relaxed(json!({
+            "type": "object",
+            "properties": {"n": {"type": "integer", "exclusiveMinimum": 2,
+                "exclusiveMaximum": 3, "multipleOf": 1}}
+        }));
+        assert_eq!(
+            schema,
+            json!({"type": "object", "properties": {"n": {"type": "integer", "multipleOf": 1}}})
+        );
+        assert_eq!(
+            dropped,
+            ["no integer meets exclusiveMinimum (2) and exclusiveMaximum (3) at #/properties/n"]
+        );
+    }
+
+    #[test]
+    fn relax_drops_an_items_count_pair() {
+        let (schema, dropped) = relaxed(json!({
+            "type": "array", "items": {"type": "string", "maxLength": 9},
+            "minItems": 4, "maxItems": 3, "uniqueItems": true
+        }));
+        assert_eq!(
+            schema,
+            json!({"type": "array", "items": {"type": "string", "maxLength": 9}, "uniqueItems": true})
+        );
+        assert_eq!(
+            dropped,
+            ["minItems (4) is greater than maxItems (3) at #; no value can satisfy both"]
+        );
+    }
+
+    #[test]
+    fn relax_drops_every_pair_in_one_schema() {
+        let (schema, dropped) = relaxed(json!({
+            "type": "object",
+            "properties": {
+                "a": {"type": "string", "minLength": 5, "maxLength": 2},
+                "b": {"type": "number", "minimum": 3, "maximum": 1, "multipleOf": 0.5}
+            }
+        }));
+        assert_eq!(
+            schema,
+            json!({
+                "type": "object",
+                "properties": {
+                    "a": {"type": "string"},
+                    "b": {"type": "number", "multipleOf": 0.5}
+                }
+            })
+        );
+        assert_eq!(
+            dropped,
+            [
+                "minLength (5) is greater than maxLength (2) at #/properties/a; no value can satisfy both",
+                "minimum (3) is greater than maximum (1) at #/properties/b; no value can satisfy both",
+            ]
+        );
+        assert_eq!(unsatisfiable_bound(&schema), None);
+    }
+
+    /// A `$ref` into a data keyword makes the literal a schema, but relaxing
+    /// it would rewrite data: it stays as sent, and [`unsatisfiable_bound`]
+    /// (which the call grammar checks on each tool) still reports the pair.
+    #[test]
+    fn relax_leaves_a_ref_target_inside_a_data_keyword() {
+        for schema in [
+            json!({
+                "type": "object",
+                "properties": {"a": {"$ref": "#/default/x"}},
+                "default": {"x": {"type": "string", "minLength": 5, "maxLength": 2}}
+            }),
+            json!({
+                "type": "object",
+                "properties": {"a": {"$ref": "#/default/"}},
+                "default": {"": {"type": "string", "minLength": 5, "maxLength": 2}}
+            }),
+            json!({
+                "type": "object",
+                "properties": {
+                    "a": {"$ref": "#/properties/b/enum/0"},
+                    "b": {"enum": [{"type": "string", "minLength": 5, "maxLength": 2}]}
+                }
+            }),
+        ] {
+            let (out, dropped) = relaxed(schema.clone());
+            assert_eq!(out, schema);
+            assert!(dropped.is_empty(), "{dropped:?}");
+            assert!(unsatisfiable_bound(&out).is_some(), "{out}");
+        }
+    }
+
+    /// A `$ref` to a subschema under `not` must not relax it: dropping the
+    /// pair would flip what `not` rejects.
+    #[test]
+    fn relax_leaves_a_ref_target_under_not() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "a": {"$ref": "#/properties/b/not"},
+                "b": {"type": "number", "not": {"minimum": 3, "maximum": 1}}
+            }
+        });
+        let (out, dropped) = relaxed(schema.clone());
+        assert_eq!(out, schema);
+        assert!(dropped.is_empty(), "{dropped:?}");
+    }
+
+    /// An empty pointer segment names the `""` key, as in
+    /// [`backstop_targets`]: `#/x/` reaches `x[""]`, not `x`.
+    #[test]
+    fn relax_follows_an_empty_pointer_segment() {
+        let (schema, dropped) = relaxed(json!({
+            "type": "object",
+            "properties": {"a": {"$ref": "#/x/"}},
+            "x": {"": {"type": "string", "minLength": 5, "maxLength": 2}}
+        }));
+        assert_eq!(
+            schema,
+            json!({
+                "type": "object",
+                "properties": {"a": {"$ref": "#/x/"}},
+                "x": {"": {"type": "string"}}
+            })
+        );
+        assert_eq!(
+            dropped,
+            ["minLength (5) is greater than maxLength (2) at #/x/; no value can satisfy both"]
+        );
+        assert_eq!(unsatisfiable_bound(&schema), None);
+    }
+
+    /// Two refs naming each other: each target is relaxed once and the
+    /// walk ends.
+    #[test]
+    fn relax_ends_on_a_ref_cycle() {
+        let (schema, dropped) = relaxed(json!({
+            "type": "object",
+            "properties": {"p": {"$ref": "#/x/a"}},
+            "x": {
+                "a": {"type": "object", "properties": {"q": {"$ref": "#/x/b"}},
+                    "minProperties": 3, "maxProperties": 1},
+                "b": {"type": "object", "properties": {"r": {"$ref": "#/x/a"}},
+                    "minLength": 5, "maxLength": 2}
+            }
+        }));
+        assert_eq!(
+            schema,
+            json!({
+                "type": "object",
+                "properties": {"p": {"$ref": "#/x/a"}},
+                "x": {
+                    "a": {"type": "object", "properties": {"q": {"$ref": "#/x/b"}}},
+                    "b": {"type": "object", "properties": {"r": {"$ref": "#/x/a"}}}
+                }
+            })
+        );
+        assert_eq!(
+            dropped,
+            [
+                "minProperties (3) is greater than maxProperties (1) at #/x/a; no value can satisfy both",
+                "minLength (5) is greater than maxLength (2) at #/x/b; no value can satisfy both",
+            ]
+        );
+        assert_eq!(unsatisfiable_bound(&schema), None);
+    }
+
+    /// A `"#"` self-ref names the root, already relaxed: the walk ends and
+    /// each pair is dropped once.
+    #[test]
+    fn relax_ends_on_a_root_self_ref() {
+        let (schema, dropped) = relaxed(json!({
+            "type": "object",
+            "properties": {
+                "self": {"$ref": "#"},
+                "s": {"type": "string", "minLength": 5, "maxLength": 2}
+            },
+            "minProperties": 3, "maxProperties": 1
+        }));
+        assert_eq!(
+            schema,
+            json!({
+                "type": "object",
+                "properties": {"self": {"$ref": "#"}, "s": {"type": "string"}}
+            })
+        );
+        assert_eq!(dropped.len(), 2, "{dropped:?}");
+        assert_eq!(unsatisfiable_bound(&schema), None);
+    }
+
+    /// `leaf` under `levels` nested `properties` maps, each holding `a`.
+    fn nested_properties(levels: usize, leaf: Value) -> Value {
+        (0..levels).fold(
+            leaf,
+            |inner, _| json!({"type": "object", "properties": {"a": inner}}),
+        )
+    }
+
+    /// A downstream server builds its grammar from the forwarded tool at any
+    /// depth, so a pair far below the response_format nesting cap is dropped
+    /// too.
+    #[test]
+    fn relax_drops_a_pair_past_the_nesting_cap() {
+        let (schema, dropped) = relaxed(nested_properties(
+            40,
+            json!({"type": "string", "minLength": 5, "maxLength": 2}),
+        ));
+        assert_eq!(schema, nested_properties(40, json!({"type": "string"})));
+        let pointer = format!("#{}", "/properties/a".repeat(40));
+        assert_eq!(
+            dropped,
+            [format!(
+                "minLength (5) is greater than maxLength (2) at {pointer}; no value can satisfy both"
+            )]
+        );
+    }
+
+    /// `items` nests one JSON level per schema level: 100 of them fit a
+    /// request body (serde_json parses 128 levels), well past the cap.
+    #[test]
+    fn relax_drops_a_pair_100_items_levels_deep() {
+        let nested =
+            |leaf: Value| (0..100).fold(leaf, |inner, _| json!({"type": "array", "items": inner}));
+        let (schema, dropped) = relaxed(nested(json!({"type": "string", "minLength": 5,
+            "maxLength": 2})));
+        assert_eq!(schema, nested(json!({"type": "string"})));
+        assert_eq!(dropped.len(), 1, "{dropped:?}");
+    }
+
+    #[test]
+    fn relax_drops_every_pair_one_object_holds() {
+        let (schema, dropped) = relaxed(json!({
+            "type": "array", "items": {"type": "string"},
+            "minItems": 4, "maxItems": 3, "minLength": 5, "maxLength": 2
+        }));
+        assert_eq!(
+            schema,
+            json!({"type": "array", "items": {"type": "string"}})
+        );
+        assert_eq!(dropped.len(), 2, "{dropped:?}");
+    }
+
+    /// `enum`, `const`, `default` and `examples` hold data: a bound-named
+    /// key there is not a bound.
+    #[test]
+    fn relax_leaves_data_literals_alone() {
+        let pair = json!({"minLength": 5, "maxLength": 2, "minimum": 3, "maximum": 1});
+        let schema = json!({
+            "type": "object",
+            "properties": {"a": {"type": "object", "enum": [pair.clone()],
+                "const": pair.clone(), "default": pair.clone(), "examples": [pair.clone()]}},
+            "default": pair.clone(),
+            "examples": [pair]
+        });
+        let (out, dropped) = relaxed(schema.clone());
+        assert_eq!(out, schema);
+        assert!(dropped.is_empty(), "{dropped:?}");
+    }
+
+    /// Dropping a pair under `not` would flip its meaning (an empty `not`
+    /// rejects every value), and a grammar builder skips `not` and the
+    /// conditional keywords anyway: they are left as sent.
+    #[test]
+    fn relax_leaves_not_and_conditionals_alone() {
+        let schema = json!({
+            "type": "object",
+            "properties": {"n": {"type": "number", "not": {"minimum": 3, "maximum": 1}}},
+            "if": {"properties": {"s": {"minLength": 5, "maxLength": 2}}},
+            "then": {"minProperties": 3, "maxProperties": 1},
+            "else": {"properties": {"s": {"minItems": 4, "maxItems": 3}}},
+            "dependentSchemas": {"s": {"minimum": 3, "maximum": 1}}
+        });
+        let (out, dropped) = relaxed(schema.clone());
+        assert_eq!(out, schema);
+        assert!(dropped.is_empty(), "{dropped:?}");
+    }
+
+    /// One pass over the schema however many pairs it holds: a request's
+    /// tools are relaxed before any size limit applies.
+    #[test]
+    fn relax_drops_thousands_of_pairs_in_one_pass() {
+        let properties: Map<String, Value> = (0..5000)
+            .map(|i| {
+                (
+                    format!("p{i}"),
+                    json!({"type": "string", "minLength": 5, "maxLength": 2}),
+                )
+            })
+            .collect();
+        let mut schema = json!({"type": "object", "properties": properties});
+        let start = std::time::Instant::now();
+        let dropped = relax_unsatisfiable_bounds(&mut schema);
+        let elapsed = start.elapsed();
+        eprintln!("relaxed {} pairs in {elapsed:?}", dropped.len());
+        assert_eq!(dropped.len(), 5000);
+        assert!(schema["properties"]
+            .as_object()
+            .unwrap()
+            .values()
+            .all(|p| *p == json!({"type": "string"})));
+        // Linear work takes milliseconds here; a quadratic walk (25M steps
+        // with a clone each) takes far longer. A fixed 5 s ceiling keeps
+        // that signal without failing on a loaded CI runner, where a
+        // ratio against a smaller run would be timer noise.
+        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+    }
+
+    /// A chain of `items` whose every level names its own path by `$ref`,
+    /// over many leaves that `$ref` the bottom of the chain: no pair at all.
+    /// Each ref string is read once and a target the walk already relaxed is
+    /// not walked again, so this is linear, not levels x leaves x levels.
+    /// The same chain under a keyword the walk skips is walked once from its
+    /// top, not once per level.
+    #[test]
+    fn relax_walks_a_ref_heavy_schema_once() {
+        fn chain(prefix: &str, levels: usize, leaves: usize) -> Value {
+            let leaf = json!({"$ref": format!("#{prefix}{}", "/items".repeat(levels))});
+            let properties: Map<String, Value> = (0..leaves)
+                .map(|i| (format!("{i:x}"), leaf.clone()))
+                .collect();
+            let mut s = json!({"type": "object", "properties": properties});
+            for k in (1..=levels).rev() {
+                s = json!({"$ref": format!("#{prefix}{}", "/items".repeat(k)), "items": s});
+            }
+            s
+        }
+        let walked = chain("", 60, 600);
+        let mut skipped = json!({"type": "object", "properties": {"p": {"$ref": "#/x"}}});
+        skipped["x"] = chain("/x", 60, 600);
+        for schema in [walked, skipped] {
+            let start = std::time::Instant::now();
+            let (out, dropped) = relaxed(schema.clone());
+            let elapsed = start.elapsed();
+            assert!(dropped.is_empty(), "{dropped:?}");
+            assert_eq!(out, schema);
+            assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+        }
+    }
+
+    /// A `$ref` to a whole map of named schemas reads that map as a schema:
+    /// a def named `properties` is then its `properties`, and a pair in an
+    /// entry of it is relaxed, though the walk had only passed the map.
+    #[test]
+    fn relax_follows_a_ref_to_a_schema_map() {
+        let (schema, dropped) = relaxed(json!({
+            "type": "object",
+            "properties": {"a": {"$ref": "#/$defs"}},
+            "$defs": {"properties": {"x": {"type": "string", "minLength": 5, "maxLength": 1}}}
+        }));
+        assert_eq!(
+            dropped,
+            ["minLength (5) is greater than maxLength (1) at #/$defs/properties/x; no value can satisfy both"]
+        );
+        assert_eq!(
+            schema["$defs"]["properties"]["x"],
+            json!({"type": "string"})
+        );
+    }
+
+    /// The paths [`relax_in_place`] relaxed an object at while relaxing
+    /// `schema`, in order.
+    fn relax_visits(schema: &mut Value) -> Vec<Vec<String>> {
+        RELAX_VISITS.with(|v| *v.borrow_mut() = Some(Vec::new()));
+        relax_unsatisfiable_bounds(schema);
+        RELAX_VISITS.with(|v| v.borrow_mut().take().unwrap())
+    }
+
+    /// Each `$ref` target names the parent of the one before it, so every
+    /// round of refs finds a shallower target holding the targets already
+    /// walked: each object is still relaxed at most once, not levels x
+    /// leaves times.
+    #[test]
+    fn relax_visits_each_object_once_when_targets_climb_a_chain() {
+        let (levels, leaves) = (115, 300);
+        let ptr = |d: usize| format!("#/x{}", "/items".repeat(d));
+        let properties: Map<String, Value> = (0..leaves)
+            .map(|i| (format!("{i:x}"), json!({"type": "string"})))
+            .collect();
+        let mut chain =
+            json!({"type": "object", "$ref": ptr(levels - 1), "properties": properties});
+        for d in (0..levels).rev() {
+            chain = if d == 0 {
+                json!({"items": chain})
+            } else {
+                json!({"$ref": ptr(d - 1), "items": chain})
+            };
+        }
+        let mut schema = json!({
+            "type": "object",
+            "properties": {"p": {"$ref": ptr(levels)}},
+            "x": chain
+        });
+        let start = std::time::Instant::now();
+        let visits = relax_visits(&mut schema);
+        let elapsed = start.elapsed();
+        let distinct: HashSet<&Vec<String>> = visits.iter().collect();
+        assert_eq!(distinct.len(), visits.len(), "an object was relaxed twice");
+        // The root, `p`, every chain level from `#/x` down, and the leaves.
+        assert_eq!(visits.len(), 2 + levels + 1 + leaves);
+        assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+    }
+
+    #[test]
+    fn relax_leaves_a_satisfiable_schema_untouched() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "city": {"type": "string", "minLength": 2, "maxLength": 5},
+                "n": {"type": "integer", "exclusiveMinimum": 2, "exclusiveMaximum": 4}
+            },
+            "required": ["city"]
+        });
+        let (relaxed_schema, dropped) = relaxed(schema.clone());
+        assert!(dropped.is_empty());
+        assert_eq!(relaxed_schema, schema);
+        assert_eq!(
+            serde_json::to_string(&relaxed_schema).unwrap(),
+            serde_json::to_string(&schema).unwrap()
+        );
+    }
+
+    #[test]
     fn integer_range_with_no_integer_is_rejected() {
         assert_eq!(
             parse_schema(json!({"type": "integer", "exclusiveMinimum": 2, "exclusiveMaximum": 3})),
@@ -4611,6 +5567,44 @@ mod tests {
                 "{schema}"
             );
             assert_eq!(unsatisfiable_bound(&schema), None, "{schema}");
+        }
+    }
+
+    #[test]
+    fn check_schema_is_what_parse_json_schema_applied() {
+        let merged = json!({"allOf": [
+            {"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a"]},
+            {"type": "object", "properties": {"b": {"type": "integer"}}}
+        ]});
+        let plain = json!({"type": "object", "properties": {"z": {"type": "string"}, "a": {}}});
+        for schema in [merged, plain] {
+            let text = schema.to_string();
+            let Ok(ResponseFormat::JsonSchema { raw, .. }) = parse_schema(schema.clone()) else {
+                panic!("{schema} parses");
+            };
+            assert_eq!(check_schema(&schema, &text), Ok(raw), "{schema}");
+        }
+        assert_eq!(
+            check_schema(
+                &json!({"allOf": [{"type": "object"}, {"type": "object"}]}),
+                r#"{"allOf":[{"type":"object"},{"type":"object"}]}"#
+            ),
+            Ok(r#"{"type":"object"}"#.to_owned())
+        );
+        // The same limits, with the same messages.
+        let deep = (0..70).fold(
+            json!({"type": "string"}),
+            |s, _| json!({"type": "array", "items": s}),
+        );
+        let wide = json!({"type": "string", "maxLength": 10_001});
+        let big = json!({"type": "string", "description": "x".repeat(70_000)});
+        for schema in [deep, wide, big] {
+            let want = parse_schema(schema.clone()).unwrap_err();
+            assert_eq!(
+                check_schema(&schema, &schema.to_string()),
+                Err(want),
+                "{schema}"
+            );
         }
     }
 }

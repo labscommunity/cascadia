@@ -497,6 +497,7 @@ async fn run_passes(
             resume_token_ids: None,
             decision: Some(pass.readout.clone()),
             grammar: None,
+            grammar_dropped: Default::default(),
         };
         let started = std::time::Instant::now();
         let mut stream = match runner.run_pass(task).await {

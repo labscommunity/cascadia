@@ -388,9 +388,31 @@ runs within 2.5% of the median). Chart: [fig17](../perf/sycl-elastic/fig17_mtp.p
   `tools` narrowed to that one function (llama-server itself parses only the
   string forms, silently treating an object as `"auto"`). llama-server's
   `"required"` is weaker than OpenAI's: its grammar allows free text before
-  the call, so a model can spend `max_tokens` on text and return
-  `finish_reason: "length"` with no call (seen once with Qwen2.5-1.5B on an
-  Arc B390, named choice). An unknown string,
+  the call, and a named choice may be ignored. So for a forced choice
+  (`"required"`, a named function or custom tool, `allowed_tools` with mode
+  `"required"`), and for `response_format` beside callable tools, the API
+  also sends its tool-call constraint, which the bridge forwards as a
+  `json_schema` `response_format`; llama-server's grammar then enforces it
+  (see [CLI.md § Tool calling](../CLI.md#tool-calling-tools-tool_choice)).
+  The API builds that constraint from the tools' `parameters` with their
+  refs inlined exactly as they are sent (a recursive tool's refs point at
+  the same `__cascadia_t<i>r<N>x` copies the tool is sent with), so the
+  bridge sends it as built; a client ref still in it is inlined like a
+  `response_format` schema's, and one that can't be is dropped rather than
+  refused (`unsupported_ref`, or `too_complex` when it is over the inlining
+  limits).
+  If llama-server refuses that schema with a 4xx naming the grammar or
+  schema, the bridge sends the request again once without it and answers
+  unconstrained (counted as `schema_rejected`). Tools whose `parameters`
+  llama-server would take too long to build its own tool-call grammar from
+  (it builds one under any `tool_choice`, and its converter's work is cubic
+  in an object's optional properties: about 430 optional properties with
+  short names is the limit) are refused before the request is sent, with a
+  400 `invalid configuration: tools: llama-server would take too long to
+  build a grammar from the tools' parameters: … the costliest is
+  tools[<i>] (<name>)…`; a tool-call constraint that would push the total
+  over that limit is dropped instead (`too_complex`) (see
+  [CLI.md § Tool calling](../CLI.md#tool-calling-tools-tool_choice)). An unknown string,
   a malformed object, or a name absent from `tools` is rejected with a 400
   before the request reaches the engine. The child's streamed `delta.tool_calls` fragments
   are passed on as `<tool_call>` text as they arrive: a call goes out as

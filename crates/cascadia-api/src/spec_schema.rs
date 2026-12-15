@@ -89,7 +89,10 @@ pub(crate) fn assert_stream_chunk_spec(event: &Value) {
             return;
         }
         Some("chat.completion.chunk") => {
-            assert_spec("CreateChatCompletionStreamResponse", event);
+            assert_spec(
+                "CreateChatCompletionStreamResponse",
+                &without_custom_calls(event),
+            );
         }
         Some("text_completion") => {
             // The pinned completions schema is the non-streamed object, whose
@@ -116,6 +119,33 @@ pub(crate) fn assert_stream_chunk_spec(event: &Value) {
             "choice without logprobs: {event}"
         );
     }
+}
+
+/// `event` without its custom tool-call entries, each checked here: the
+/// pinned chunk schema knows function call chunks only, while the message
+/// schema has the custom call a custom tool's streamed answer carries whole
+/// (`{index, id, type: "custom", custom: {name, input}}`).
+fn without_custom_calls(event: &Value) -> Value {
+    let mut event = event.clone();
+    let calls = event
+        .get_mut("choices")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c.get_mut("delta")?.get_mut("tool_calls")?.as_array_mut());
+    for calls in calls {
+        calls.retain(|call| {
+            if call["type"] != "custom" {
+                return true;
+            }
+            assert!(call["index"].is_u64(), "custom call without index: {call}");
+            assert!(call["id"].is_string(), "custom call without id: {call}");
+            assert!(call["custom"]["name"].is_string(), "{call}");
+            assert!(call["custom"]["input"].is_string(), "{call}");
+            false
+        });
+    }
+    event
 }
 
 /// Checks a whole SSE body of a chat or completions stream: only `data:`
@@ -253,7 +283,8 @@ pub(crate) fn assert_stream_spec(body: &str) {
 }
 
 /// Tool-call deltas: every `tool_calls` entry has an `index` and a
-/// `function` object (some clients read `function` unchecked); the first
+/// `function` object (some clients read `function` unchecked), but a custom
+/// call, which comes whole in its own entry; the first
 /// entry of an index introduces the call (`id`, `type`, `function.name`),
 /// later ones carry none of them (clients that concatenate would repeat the
 /// name). The first `function_call` names the function, later ones don't.
@@ -267,6 +298,12 @@ fn check_call_deltas(deltas: &[&Value], body: &str) {
         let index = call["index"]
             .as_u64()
             .unwrap_or_else(|| panic!("tool call delta without an index: {body}"));
+        if call["type"] == "custom" {
+            // A custom call comes whole in one entry (see
+            // `without_custom_calls`); no other delta shares its index.
+            assert!(seen.insert(index), "a custom call shares its index: {body}");
+            continue;
+        }
         assert!(
             call["function"].is_object(),
             "tool call delta without a function object: {body}"
