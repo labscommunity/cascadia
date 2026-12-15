@@ -409,8 +409,21 @@ impl ToolCallEmitter {
                         name,
                         from,
                     } if end || !matches!(scanned, Scanned::Wait) => {
-                        let args = buf.get(from..upto).unwrap_or_default();
-                        out.push(Self::custom(index, id, name, args));
+                        let raw = buf.get(from..upto).unwrap_or_default();
+                        // A closed object as the whole-reply parse gives it
+                        // (re-serialised, key order kept), so an input
+                        // recovered as the whole arguments text matches the
+                        // non-streamed answer; a cut one as written.
+                        let parsed = matches!(scanned, Scanned::Closed(_))
+                            .then(|| serde_json::from_str::<serde_json::Value>(raw).ok())
+                            .flatten()
+                            .map(|v| v.to_string());
+                        out.push(Self::custom(
+                            index,
+                            id,
+                            name,
+                            parsed.as_deref().unwrap_or(raw),
+                        ));
                         if !matches!(scanned, Scanned::Closed(_)) {
                             self.cut = true;
                         }
@@ -1720,13 +1733,14 @@ mod tests {
                 unreachable!()
             };
             assert_eq!((*index, name.as_str()), (0, "apply_patch"));
-            // Not before its object (or block) closes.
+            // On the piece that closes its arguments object (or, parsed
+            // whole, its block).
             let closes = if call.contains("<function=") {
                 piece_at_end_of(&text, "</tool_call>")
             } else {
                 piece_at_end_of(&text, "}}") - 1
             };
-            assert!(*at >= closes, "{call}: {:?}", r.events);
+            assert_eq!(*at, closes, "{call}: {:?}", r.events);
             let calls = assemble(&r.events);
             assert_eq!(calls.len(), 2, "{call}: {:?}", r.events);
             assert_eq!(calls[0].2, input, "{call}");
@@ -1770,7 +1784,8 @@ mod tests {
 
     /// Skipped blocks are read in linear time too: long arguments of a
     /// skipped Hermes call, a skipped call parsed whole, and many short
-    /// skipped calls, fed a byte at a time.
+    /// skipped calls, fed a byte at a time, under an `allowed_tools` list of
+    /// 200 tools (each call's name is looked up once, not per tool).
     #[test]
     fn skipped_blocks_cost_linear_work() {
         let big = "x".repeat(64 * 1024);
@@ -1780,14 +1795,24 @@ mod tests {
             format!(
                 "<tool_call><function=g><parameter=v>{big}</parameter></function></tool_call>{kept}"
             ),
-            format!("{}{kept}", hermes("g", "{}").repeat(2000)),
+            format!("{}{kept}", hermes("g", "{}").repeat(8000)),
         ];
+        let many: Vec<String> = (0..198).map(|i| format!("t{i}")).collect();
+        let mut names: Vec<&str> = vec!["f", "g"];
+        names.extend(many.iter().map(String::as_str));
+        let allowed: Vec<Value> = names
+            .iter()
+            .filter(|n| **n != "g")
+            .map(|n| serde_json::json!({"type": "function", "function": {"name": n}}))
+            .collect();
         let p = policy(
-            functions(&["f", "g"]),
-            Some(serde_json::json!({"type": "function", "function": {"name": "f"}})),
+            functions(&names),
+            Some(serde_json::json!({"type": "allowed_tools",
+                "allowed_tools": {"mode": "auto", "tools": allowed}})),
             None,
         );
         for text in &texts {
+            let started = std::time::Instant::now();
             let mut splitter = ToolStreamSplitter::new(false, false, false);
             let mut emitter = ToolCallEmitter::new(false).filtered(p.clone());
             let mut events = Vec::new();
@@ -1816,6 +1841,34 @@ mod tests {
                 "work {work} for {} bytes: {head}",
                 text.len()
             );
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < std::time::Duration::from_secs(2),
+                "{elapsed:?}: {head}"
+            );
+        }
+    }
+
+    /// A custom call's input recovered as its whole arguments text (no
+    /// `input`, more than one string field) is the text the non-streamed
+    /// answer gives: the object re-serialised compactly, escapes decoded,
+    /// key order kept.
+    #[test]
+    fn a_custom_input_from_the_whole_arguments_matches_the_non_streamed_answer() {
+        let tools = serde_json::json!([{"type": "custom", "custom": {"name": "apply_patch"}}]);
+        for args in [
+            r#"{"patch": "a", "note": "b"}"#,
+            r#"{ "patch" : "caf\u00e9" , "note" : "b", "n": [1, 2] }"#,
+        ] {
+            let text = hermes("apply_patch", args);
+            let p = policy(tools.clone(), None, None);
+            let streamed = assemble(&run_filtered(&text, p.clone()).events);
+            let whole = crate::output_calls(crate::parse_tool_calls(&text).unwrap(), &p);
+            let crate::OutputToolCall::Custom { custom, .. } = &whole[0] else {
+                panic!("a custom call: {whole:?}")
+            };
+            assert_eq!(streamed.len(), 1, "{args}");
+            assert_eq!(streamed[0].2, custom.input, "{args}");
         }
     }
 }

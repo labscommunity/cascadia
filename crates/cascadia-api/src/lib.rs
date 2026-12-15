@@ -23469,23 +23469,59 @@ level={{ effort_map[eff] }}";
     }
 
     /// A custom tool's call streams as one whole custom entry when its
-    /// object closes, its input recovered from a renamed (only string)
-    /// field as the non-streamed answer does.
+    /// object closes, before its closing tag arrives, its input recovered
+    /// from a renamed (only string) field as the non-streamed answer does.
     #[tokio::test]
     async fn streamed_custom_call_is_one_whole_entry_with_its_input_recovered() {
         let r = reading(
             serde_json::json!([city_tool("get_weather"), custom_tool("apply_patch")]),
             serde_json::json!({}),
         );
-        let parts = [
+        let id = "task-custom";
+        let tid: cascadia_types::TaskId = id.into();
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        let live = stream_shape::LiveStreams::default();
+        let engine = EngineChunks {
+            rx,
+            early: Arc::new(std::sync::OnceLock::new()),
+        };
+        let mut s = unit_tool_stream(engine, &live, id);
+        s.incremental = r.incremental();
+        s.calls = r.emitter(false);
+        s.tools = r;
+        let mut body = String::new();
+        // The object closes in the second piece: the entry goes out with
+        // no more text, while the closing tag has not arrived.
+        for (i, part) in [
             r#"<tool_call>{"name":"apply_patch","arguments":{"#,
             r#""patch":"*** Begin Patch"}}"#,
-            "</tool_call>",
-        ];
-        let frames = tool_stream_frames(r, &parts, cascadia_types::FinishReason::Stop).await;
-        let (call, finish) = call_and_finish_frames(&frames);
-        assert!(call < finish, "sent when its object closed: {frames:?}");
-        let events: Vec<Value> = frames.concat();
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            tx.try_send(Chunk::token(&tid, i as i64, part)).unwrap();
+        }
+        let frame = tokio::time::timeout(Duration::from_secs(2), s.next_frame())
+            .await
+            .expect("the entry goes out before the closing tag")
+            .unwrap();
+        let first = sse_events_partial(std::str::from_utf8(&frame).unwrap());
+        assert_eq!(
+            streamed_calls(&first).len(),
+            1,
+            "the entry is the first frame: {first:?}"
+        );
+        push_frame(&mut body, &frame);
+        tx.try_send(Chunk::token(&tid, 2, "</tool_call>")).unwrap();
+        tx.try_send(
+            Chunk::final_marker(&tid, "").with_finish_reason(cascadia_types::FinishReason::Stop),
+        )
+        .unwrap();
+        drop(tx);
+        while let Some(frame) = s.next_frame().await {
+            push_frame(&mut body, &frame);
+        }
+        let events = sse_events(&body);
         let calls = streamed_calls(&events);
         assert_eq!(calls.len(), 1, "{events:?}");
         let id = calls[0]["id"].as_str().expect("an id");
@@ -23520,6 +23556,148 @@ level={{ effort_map[eff] }}";
             assert!(streamed_calls(&events).is_empty(), "{events:?}");
             assert_eq!(streamed_content(&events), parts.concat(), "{events:?}");
             assert_eq!(streamed_finishes(&events), [want]);
+        }
+    }
+
+    /// A call as a client reads it, ids aside: its type, name and
+    /// arguments (a custom call's input as a string).
+    fn call_summary(c: &Value) -> (String, String, Value) {
+        match c["type"].as_str() {
+            Some("custom") => (
+                "custom".into(),
+                c["custom"]["name"].as_str().unwrap().to_owned(),
+                c["custom"]["input"].clone(),
+            ),
+            _ => (
+                "function".into(),
+                c["function"]["name"].as_str().unwrap().to_owned(),
+                json_of(c["function"]["arguments"].as_str().unwrap()),
+            ),
+        }
+    }
+
+    /// Streamed and non-streamed answers to the same well-formed text keep
+    /// the same calls and finish under every filtering choice (a named
+    /// tool, `allowed_tools`, `parallel_tool_calls: false`, a custom tool),
+    /// with no tool grammar sent so the stream sends its calls as they are
+    /// generated. (A block malformed after its header is outside this: the
+    /// stream committed to it at its header, see docs/CLI.md.)
+    #[tokio::test]
+    async fn streamed_and_non_streamed_filtered_calls_match() {
+        let weather =
+            r#"<tool_call>{"name":"get_weather","arguments":{"city":"Paris"}}</tool_call>"#;
+        let time = r#"<tool_call>{"name": "get_time", "arguments": {"city": "Rome"}}</tool_call>"#;
+        let news =
+            "<tool_call><function=get_news><parameter=city>Oslo</parameter></function></tool_call>";
+        let patch2 = r#"<tool_call>{"name":"apply_patch","arguments":{"patch": "café", "note": "b"}}</tool_call>"#;
+        let patch1 =
+            r#"<tool_call>{"name":"apply_patch","arguments":{ "diff" : "*** x" }}</tool_call>"#;
+        let tools = serde_json::json!([
+            city_tool("get_weather"),
+            city_tool("get_time"),
+            city_tool("get_news"),
+            custom_tool("apply_patch")
+        ]);
+        let three = format!("{weather}\n{time}\n{news}");
+        let cases: Vec<(Value, String)> = vec![
+            (
+                serde_json::json!({"tool_choice": named("get_time")}),
+                three.clone(),
+            ),
+            (
+                serde_json::json!({"tool_choice": named("get_news")}),
+                format!("{weather}{news}"),
+            ),
+            (
+                serde_json::json!({"tool_choice": named("get_time")}),
+                format!("Hm. {weather}"),
+            ),
+            (
+                serde_json::json!({"tool_choice": allowed("auto", &["get_weather", "get_news"])}),
+                three.clone(),
+            ),
+            (
+                serde_json::json!({"tool_choice": allowed("required", &["get_time"])}),
+                three.clone(),
+            ),
+            (
+                serde_json::json!({"parallel_tool_calls": false}),
+                three.clone(),
+            ),
+            (
+                serde_json::json!({"parallel_tool_calls": false}),
+                format!("{news}{time}"),
+            ),
+            (serde_json::json!({}), format!("{patch2}{weather}{patch1}")),
+            (
+                serde_json::json!({"tool_choice": {"type": "custom", "custom": {"name": "apply_patch"}}}),
+                format!("{time}{patch2}"),
+            ),
+        ];
+        for (extra, text) in cases {
+            // Split mid-call, so the stream sees each call arrive in pieces.
+            let parts: Vec<String> = text
+                .chars()
+                .collect::<Vec<_>>()
+                .chunks(5)
+                .map(|c| c.iter().collect())
+                .collect();
+            let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+            let ctx = format!("{extra} {text}");
+            let mut decided = Vec::new();
+            for stream in [false, true] {
+                let cfg = Config {
+                    chat_template: ChatTemplateConfig {
+                        template: Some(TOOLS_TEMPLATE.into()),
+                        bos_token: None,
+                        eos_token: None,
+                    },
+                    ..Config::default()
+                };
+                let (app, release, seen) = gated_app_cfg(&parts, false, cfg).await;
+                release.store(true, Ordering::SeqCst);
+                let mut body = tool_body(tools.clone(), extra.clone());
+                body["stream"] = Value::from(stream);
+                let (status, out) = post_text(app, "/v1/chat/completions", &body).await;
+                assert_eq!(status, StatusCode::OK, "{ctx}: {out}");
+                assert!(last_task(&seen).grammar.is_none(), "{ctx}");
+                let (calls, finish, content) = if stream {
+                    let events = sse_events(&out);
+                    (
+                        streamed_calls(&events)
+                            .iter()
+                            .map(call_summary)
+                            .collect::<Vec<_>>(),
+                        streamed_finishes(&events).concat(),
+                        streamed_content(&events),
+                    )
+                } else {
+                    let v: Value = serde_json::from_str(&out).unwrap();
+                    let choice = &v["choices"][0];
+                    (
+                        choice["message"]["tool_calls"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .map(call_summary)
+                            .collect(),
+                        choice["finish_reason"].as_str().unwrap().to_owned(),
+                        choice["message"]["content"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned(),
+                    )
+                };
+                // Content before a call streams; the non-streamed answer
+                // has none then, so content counts only without calls.
+                let content = if calls.is_empty() {
+                    content
+                } else {
+                    String::new()
+                };
+                decided.push((calls, finish, content));
+            }
+            assert_eq!(decided[0], decided[1], "{ctx}");
         }
     }
 

@@ -1272,7 +1272,11 @@ is not a Gemma 4 model, each call goes out as it is generated, whatever the
 `tool_choice`: a call the choice drops (an unlisted or unnamed tool, or a
 second call under `parallel_tool_calls: false`) is read and never sent, and
 the calls sent keep indices 0, 1, 2…; when every call is dropped, the text
-goes out as content at the end with the engine's `finish_reason`. Under a
+goes out as content at the end with the engine's `finish_reason`. A streamed
+call is committed once its name and the start of its arguments arrive, so a
+block that turns malformed after that (a trailing comma, or `</tool_call>`
+before its arguments close) stays sent, and counts as the one call under
+`parallel_tool_calls: false`, where the non-streamed answer skips it. Under a
 sent constraint the answer is a call array (or the client's JSON) that only
 the whole text decides, so the calls are decided when the answer ends, as
 for a non-streamed reply, and sent then.

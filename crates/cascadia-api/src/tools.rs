@@ -163,6 +163,9 @@ pub struct ToolPolicy {
     pub mode: ToolMode,
     /// Names of the effective tools that are custom tools.
     pub custom_names: BTreeSet<String>,
+    /// Names of the effective tools (`tools`), for [`Self::keeps_call`]'s
+    /// per-call lookup.
+    names: HashSet<String>,
     /// `parallel_tool_calls: false`: at most one call.
     pub single_call: bool,
     /// `allowed_tools` narrowed the tool list.
@@ -264,6 +267,7 @@ impl ToolPolicy {
         let mut effective = Vec::with_capacity(tools.len());
         let mut custom_names = BTreeSet::new();
         let mut relaxed = BTreeSet::new();
+        let mut names = HashSet::with_capacity(tools.len());
         for tool in tools {
             if let Some(allowed) = &allowed {
                 if !tool.name().is_some_and(|n| allowed.contains(n)) {
@@ -277,12 +281,16 @@ impl ToolPolicy {
             if relax_parameters(&mut tool) {
                 relaxed.insert(effective.len());
             }
+            if let Some(name) = tool.function.get("name").and_then(Value::as_str) {
+                names.insert(name.to_owned());
+            }
             effective.push(tool);
         }
         Ok(ToolPolicy {
             tools: effective,
             mode,
             custom_names,
+            names,
             single_call: parallel_tool_calls == Some(false),
             narrowed: allowed.is_some(),
             choice_given: tool_choice.is_some(),
@@ -338,12 +346,7 @@ impl ToolPolicy {
         if self.single_call && kept > 0 {
             return false;
         }
-        if (self.narrowed || grammar_sent)
-            && !self
-                .tools
-                .iter()
-                .any(|t| t.function.get("name").and_then(Value::as_str) == Some(name))
-        {
+        if (self.narrowed || grammar_sent) && !self.names.contains(name) {
             return false;
         }
         match &self.mode {
