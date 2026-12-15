@@ -4116,16 +4116,31 @@ async fn chat_completions(
                     Seg::Answer(t) => answer.push_str(&t),
                 }
             }
+            // Reasoning that never closes leaves the answer empty: as when the
+            // reply is not split, calls are then decided on the whole reply.
+            let unclosed = split
+                .in_reasoning()
+                .then(|| {
+                    build_choice(
+                        buf,
+                        &req.tool_choice,
+                        tools_present,
+                        state.thinking_applies(enable_thinking),
+                    )
+                })
+                .filter(|(_, finish)| *finish == "tool_calls");
             // Once the split consumed a `</think>`, the answer holds no reasoning.
             // When it never did (no `<think>` opened, e.g. a bare `</think>` from
             // a template that opened the block unseen), keep the scan's own rule
             // of reading only past the first `</think>`.
-            let (mut message, finish) = build_choice(
-                answer,
-                &req.tool_choice,
-                tools_present,
-                state.thinking_applies(enable_thinking) && !split.consumed_close(),
-            );
+            let (mut message, finish) = unclosed.unwrap_or_else(|| {
+                build_choice(
+                    answer,
+                    &req.tool_choice,
+                    tools_present,
+                    state.thinking_applies(enable_thinking) && !split.consumed_close(),
+                )
+            });
             message.reasoning_content = (!reasoning.is_empty()).then_some(reasoning);
             (message, finish)
         } else {
@@ -4516,6 +4531,7 @@ async fn stream_completion(
             splitter: (!split.out).then(|| ToolStreamSplitter::new(enable_thinking)),
             thinking: enable_thinking,
             split,
+            unclosed: String::new(),
             calls: tool_stream::ToolCallEmitter::new(legacy_functions),
             logprobs,
             stats: state.stats.clone(),
@@ -5445,6 +5461,10 @@ struct ToolStream {
     /// Whether thinking applies ([`AppState::thinking_applies`]).
     thinking: bool,
     split: StreamSplit,
+    /// With the split out, the reply's text while the split has not left
+    /// reasoning: when the reasoning never closes, calls are decided on the
+    /// whole reply, as when the reply is not split.
+    unclosed: String,
     /// Sends each tool call from the splitter's held text as it arrives.
     calls: tool_stream::ToolCallEmitter,
     /// Items wait here until the stop matcher and the splitter release
@@ -5602,6 +5622,7 @@ impl ToolStream {
             } else {
                 let counts = self.counts();
                 let (reasoning, answer, consumed) = self.split.route(&text, tokens, false);
+                self.keep_unclosed(&text);
                 // Items of the reasoning (and of the tags) never go out.
                 let _ = self.logprobs.release(consumed.saturating_sub(answer.len()));
                 let content = if answer.is_empty() {
@@ -5658,7 +5679,9 @@ impl ToolStream {
     fn close_choice(&mut self, text: &str, tokens: u32, finish_reason: &str) -> Bytes {
         let counts = self.counts();
         let mut out = String::new();
-        let (reasoning, text, consumed) = self.split.route(text, tokens, true);
+        let last = text;
+        let (reasoning, text, consumed) = self.split.route(last, tokens, true);
+        self.keep_unclosed(last);
         let _ = self.logprobs.release(consumed.saturating_sub(text.len()));
         if !reasoning.is_empty() {
             out.push_str(&self.meta.chat_chunk(
@@ -5692,6 +5715,10 @@ impl ToolStream {
             let (scan, from) = (splitter.text().to_owned(), splitter.scan_from());
             early.extend(self.calls.finish(&scan, from));
             early
+        } else if let Some(calls) = self.unclosed_calls() {
+            // The reply is all reasoning: its items never go out.
+            let _ = self.logprobs.finish(0);
+            tool_stream::whole_calls(calls, self.legacy_functions)
         } else {
             let legacy = self.legacy_functions;
             let thinking = self.splitter_thinking();
@@ -5753,6 +5780,26 @@ impl ToolStream {
     /// scan-past-the-first-`</think>` rule stays.
     fn splitter_thinking(&self) -> bool {
         self.thinking && !(self.split.out && self.split.counter.consumed_close())
+    }
+
+    /// Add routed `text` to [`Self::unclosed`] while the split may still be
+    /// inside reasoning; drop it once the split has left reasoning.
+    fn keep_unclosed(&mut self, text: &str) {
+        let counter = &self.split.counter;
+        if self.split.out && (counter.in_reasoning() || counter.held_len() > 0) {
+            self.unclosed.push_str(text);
+        } else if !self.unclosed.is_empty() {
+            self.unclosed = String::new();
+        }
+    }
+
+    /// The calls of a reply whose reasoning never closed, decided on the
+    /// whole reply.
+    fn unclosed_calls(&self) -> Option<Vec<ToolCall>> {
+        if !(self.split.out && self.split.counter.in_reasoning()) {
+            return None;
+        }
+        parse_tool_calls(tool_call_scan_text(&self.unclosed, self.thinking))
     }
 
     /// The tool-call splitter, built on first use (see `splitter`).
@@ -18410,6 +18457,7 @@ level={{ effort_map[eff] }}";
             splitter: Some(ToolStreamSplitter::new(false)),
             thinking: false,
             split: StreamSplit::new(false, false, false),
+            unclosed: String::new(),
             calls: tool_stream::ToolCallEmitter::new(false),
             logprobs: stream_shape::LogprobQueue::new(None),
             stats: Arc::new(ApiStats::default()),
