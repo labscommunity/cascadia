@@ -72,29 +72,40 @@ fn cb_generate(pipe: &CbPipeline, id: u64, prompt: &str, cfg: &GenConfig) -> Str
     text
 }
 
-/// The rendered prompt and its token counts without and with special tokens,
-/// after checking the tokenizer does add special tokens on top of it (else a
-/// doubled BOS cannot happen and the check proves nothing), unless
-/// CASCADIA_BOS_PARITY_NO_BOS=1 accepts one that adds none.
-fn rendered_prompt(pipe: &LlmPipeline, model: &str) -> (String, u32, u32) {
+/// The rendered prompt, its token count without special tokens, its count
+/// with them, and how many special tokens the tokenizer adds to plain text.
+/// On LLMPipeline the count with them follows the shim's rule for a prompt
+/// not flagged templated: a prompt that starts with the BOS text is encoded
+/// without special tokens (encode_bos_rendered), so a template that writes
+/// BOS gives the same count both ways. A VLM tokenizer handle counts with
+/// plain encoding, so there the count with them shows the doubled BOS.
+/// The added count comes from the raw user message, which never starts with
+/// BOS. It must be nonzero (else a doubled BOS cannot happen and the check
+/// proves nothing), unless CASCADIA_BOS_PARITY_NO_BOS=1 accepts zero.
+fn rendered_prompt(pipe: &LlmPipeline, model: &str) -> (String, u32, u32, u32) {
     let rendered = pipe.apply_chat_template(USER).expect("render template");
     let with = pipe.count_tokens(&rendered, true).expect("count with");
     let without = pipe.count_tokens(&rendered, false).expect("count without");
-    eprintln!("{model}: rendered {rendered:?}, {without} tokens (+special: {with})");
-    if with == without && std::env::var("CASCADIA_BOS_PARITY_NO_BOS").as_deref() == Ok("1") {
+    let added = pipe.count_tokens(USER, true).expect("count user with")
+        - pipe.count_tokens(USER, false).expect("count user without");
+    eprintln!(
+        "{model}: rendered {rendered:?}, {without} tokens (+special: {with}); \
+         the tokenizer adds {added} special tokens to plain text"
+    );
+    if added == 0 && std::env::var("CASCADIA_BOS_PARITY_NO_BOS").as_deref() == Ok("1") {
         eprintln!(
             "{model}'s tokenizer adds no special tokens (CASCADIA_BOS_PARITY_NO_BOS=1): \
              checking only that the templated prompt arrives untouched and matches the reference"
         );
-        return (rendered, without, with);
+        return (rendered, without, with, added);
     }
     assert!(
-        with > without,
-        "{model}'s tokenizer adds no special tokens to its rendered template; \
+        added > 0,
+        "{model}'s tokenizer adds no special tokens to plain text; \
          pick a BOS-template model (Llama-3.x, gemma-2b-it) or the check proves nothing \
          (CASCADIA_BOS_PARITY_NO_BOS=1 checks only the untouched prompt)"
     );
-    (rendered, without, with)
+    (rendered, without, with, added)
 }
 
 #[test]
@@ -106,7 +117,7 @@ fn a_templated_prompt_carries_one_bos_on_both_pipelines() {
     let device = std::env::var("CASCADIA_BOS_PARITY_DEVICE").unwrap_or_else(|_| "CPU".into());
 
     let llm = LlmPipeline::new(&model, &device, &PluginConfig::new()).expect("llm pipeline");
-    let (rendered, templated_tokens, with_special) = rendered_prompt(&llm, &model);
+    let (rendered, templated_tokens, with_special, added) = rendered_prompt(&llm, &model);
 
     let reference = llm.generate(USER, &cfg(false)).expect("reference generate");
     let ours = llm
@@ -142,12 +153,22 @@ fn a_templated_prompt_carries_one_bos_on_both_pipelines() {
         ours.text, reference.text,
         "LLMPipeline templated vs reference"
     );
-    // A prompt not flagged templated keeps ov-genai's own encoding, special
-    // tokens added: the doubled BOS this check exists to catch.
+    // A prompt not flagged templated goes through encode_bos_rendered. A
+    // template that writes BOS keeps only that BOS (the count with special
+    // tokens equals the count without). A template that writes none gets the
+    // BOS the tokenizer adds. A doubled BOS is the template's BOS plus the
+    // added tokens: the raw path must not give that count.
+    let doubled = templated_tokens + added;
+    assert!(
+        with_special == templated_tokens || with_special == doubled,
+        "count with special tokens is {with_special}: \
+         neither {templated_tokens} (template BOS) nor {doubled} (tokenizer BOS)"
+    );
     assert_eq!(
         raw.prompt_tokens,
         Some(with_special),
-        "raw string path changed"
+        "raw string path changed ({doubled} tokens is a doubled BOS \
+         when the template writes one)"
     );
     drop(llm);
     if device.eq_ignore_ascii_case("NPU") {
@@ -192,7 +213,7 @@ fn a_templated_prompt_carries_one_bos_on_the_vlm_pipeline() {
     };
     let device = std::env::var("CASCADIA_BOS_PARITY_DEVICE").unwrap_or_else(|_| "CPU".into());
     let vlm = LlmPipeline::vlm(&model, &device, false, &PluginConfig::new()).expect("vlm pipeline");
-    let (rendered, templated_tokens, with_special) = rendered_prompt(&vlm, &model);
+    let (rendered, templated_tokens, with_special, _) = rendered_prompt(&vlm, &model);
     let reference = vlm.generate(USER, &cfg(false)).expect("reference generate");
     let ours = vlm
         .generate(&rendered, &cfg(true))
