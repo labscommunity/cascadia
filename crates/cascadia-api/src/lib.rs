@@ -3128,8 +3128,8 @@ struct ToolStreamSplitter {
     scan_start: usize,
     /// Thinking on, no `</think>` yet: where the next search for it starts.
     think_from: Option<usize>,
-    /// Thinking applies only if the text opens with `<think>`, and the
-    /// text so far is still a prefix of it: no scan yet.
+    /// Thinking applies only if the text opens with `<think>` after any
+    /// blank text, and the text so far may still open it: no scan yet.
     think_undecided: bool,
     /// First non-whitespace byte at/after `scan_start` (`buf.len()` while
     /// only whitespace has arrived). Advanced per feed, so a long leading
@@ -3220,11 +3220,13 @@ impl ToolStreamSplitter {
     fn push(&mut self, text: &str) {
         self.buf.push_str(text);
         if self.think_undecided {
-            if self.buf.starts_with(THINK_OPEN) {
+            // The engine can send blank text before its `<think>`.
+            let opened = self.buf.trim_start();
+            if opened.starts_with(THINK_OPEN) {
                 self.think_undecided = false;
                 self.enable_thinking = true;
-                self.think_from = Some(0);
-            } else if !THINK_OPEN.starts_with(self.buf.as_str()) {
+                self.think_from = Some(self.buf.len() - opened.len());
+            } else if !THINK_OPEN.starts_with(opened) {
                 self.think_undecided = false;
             }
         }
@@ -4180,9 +4182,10 @@ async fn chat_completions(
         } else {
             // Reasoning an engine folds into the text stays there under
             // `--reasoning-format none`: a call drafted in it is not a call.
-            // The engine writes its `<think>` first, and only when reasoning
-            // came, so a reply that does not open one has no scratchpad.
-            let folded = task.reasoning_as_text && buf.starts_with(THINK_OPEN);
+            // The engine writes its `<think>` first (after any blank text),
+            // and only when reasoning came, so a reply that does not open one
+            // has no scratchpad.
+            let folded = task.reasoning_as_text && buf.trim_start().starts_with(THINK_OPEN);
             build_choice(
                 buf,
                 &req.tool_choice,
@@ -13474,6 +13477,15 @@ level={{ effort_map[eff] }}";
         ]);
         assert_eq!(scans, [None, Some(0), Some(0)]);
         assert_eq!(calls.expect("real call")[0].function.name, "real");
+        // The engine sends blank text before `<think>`: still a scratchpad.
+        let (scans, calls) = run(&["\n", "<thi", "nk>", draft, "</think>", "ok", ""]);
+        let past = Some(format!("\n<think>{draft}</think>").len());
+        assert_eq!(scans, [None, None, None, None, past, past]);
+        assert!(calls.is_none());
+        // Only blank text, then the end: no scratchpad, the scan is off.
+        let (scans, calls) = run(&["\n", " ", ""]);
+        assert_eq!(scans, [None, None]);
+        assert!(calls.is_none());
     }
 
     #[test]
@@ -14543,6 +14555,59 @@ level={{ effort_map[eff] }}";
     #[tokio::test]
     async fn sycl_reasoning_as_text_keeps_drafted_calls_out() {
         let parts = [
+            "<think>",
+            r#"<tool_call>{"name":"get_weather","arguments":{}}</tool_call>"#,
+            "</think>",
+            "It is sunny.",
+        ];
+        for stream in [false, true] {
+            let cfg = Config {
+                engine_applies_template: true,
+                engine_template: Some(QWEN3_LIKE_TEMPLATE.into()),
+                engine_separates_reasoning: true,
+                reasoning_format: ReasoningFormat::None,
+                ..Config::default()
+            };
+            let (app, release, seen) = gated_app_cfg(&parts, false, cfg).await;
+            release.store(true, Ordering::SeqCst);
+            let mut payload = weather_stream_payload(Some(true));
+            payload["stream"] = stream.into();
+            let (status, body) = post_text(app, "/v1/chat/completions", &payload).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(seen.lock().unwrap()[0].reasoning_as_text);
+            let (calls, finish, content) = if stream {
+                let events = sse_events(&body);
+                (
+                    stream_calls(&events).len(),
+                    finish_reasons(&events).concat(),
+                    streamed_content(&events),
+                )
+            } else {
+                let v: Value = serde_json::from_str(&body).unwrap();
+                let choice = &v["choices"][0];
+                (
+                    choice["message"]["tool_calls"]
+                        .as_array()
+                        .map_or(0, Vec::len),
+                    choice["finish_reason"].as_str().unwrap().to_owned(),
+                    choice["message"]["content"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                )
+            };
+            assert_eq!(calls, 0, "stream={stream}: {body}");
+            assert_eq!(finish, "stop", "stream={stream}: {body}");
+            assert_eq!(content, parts.concat(), "stream={stream}: {body}");
+        }
+    }
+
+    /// The engine sends leading blank text before its `<think>`: a call
+    /// drafted in the reasoning is still never returned, streamed or not.
+    #[tokio::test]
+    async fn sycl_leading_newline_keeps_drafted_calls_out() {
+        let parts = [
+            "\n",
             "<think>",
             r#"<tool_call>{"name":"get_weather","arguments":{}}</tool_call>"#,
             "</think>",
