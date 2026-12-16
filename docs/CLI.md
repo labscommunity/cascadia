@@ -87,6 +87,7 @@ cascadia run [OPTIONS] <MODEL>
 | `--default-max-tokens <N>` | one context window | Output-token limit for a request that sets none. `256` restores the old cap. See [Request defaults](#request-defaults). |
 | `--default-temperature <T>` | `generation_config.json`, else `1` (sycl-llama: llama-server's own; ov-runtime, dist-spec, `gemma4`, `qwen35`: greedy) | Temperature (0–2) for a request that sets none. `0` restores the old greedy default. See [Request defaults](#request-defaults). |
 | `--default-top-p <P>` | `generation_config.json`, else `1` | top_p (above 0, at most 1) for a request that sets none. See [Request defaults](#request-defaults). |
+| `--reasoning-format <deepseek\|none>` | `deepseek` | How a thinking model's reasoning is returned. `deepseek`: in `message.reasoning_content` / `delta.reasoning_content`, separate from `content`. `none`: left in `content` as `<think>…</think>`, the output of earlier releases; kept for one release so clients that parse `<think>` themselves can move over. `usage.completion_tokens_details.reasoning_tokens` is reported in both, present when the reply contained reasoning. On `sycl-llama`, `none` now shows the reasoning as `<think>` text in `content` (earlier releases dropped it). See [Reasoning models](../README.md#reasoning-thinking-models). |
 
 Note the defaults differ from `worker` (`GPU`/`ov-genai` here, `CPU`/`mock`
 there): `run` assumes you want real inference on the accelerator.
@@ -218,6 +219,7 @@ a few each. MiniMax-M2 `sparse-moe` only.
 | `--default-max-tokens <N>` | one context window | Output-token limit for a `/v1/chat/completions` or `/v1/completions` request that sets none (`max_tokens` / `max_completion_tokens` absent or `null`). `256` restores the old cap. See [Request defaults](#request-defaults). `0` is rejected. |
 | `--default-temperature <T>` | `generation_config.json`, else `1` (sycl-llama: llama-server's own; ov-runtime, dist-spec, `gemma4`, `qwen35`: greedy) | Temperature for a request that sets none. `0` restores the old greedy default. Must be in 0–2. See [Request defaults](#request-defaults). |
 | `--default-top-p <P>` | `generation_config.json`, else `1` | top_p for a request that sets none. `1` restores the old default. Must be above 0 and at most 1. See [Request defaults](#request-defaults). |
+| `--reasoning-format <deepseek\|none>` | `deepseek` | How a thinking model's reasoning is returned. `deepseek`: in `message.reasoning_content` / `delta.reasoning_content`, separate from `content`. `none`: left in `content` as `<think>…</think>`, the output of earlier releases; kept for one release so clients that parse `<think>` themselves can move over. `usage.completion_tokens_details.reasoning_tokens` is reported in both, present when the reply contained reasoning. On `sycl-llama`, `none` now shows the reasoning as `<think>` text in `content` (earlier releases dropped it). See [Reasoning models](../README.md#reasoning-thinking-models). |
 | `--ep-workers <host:port,...>` | — | `sparse-moe` (Inkling) expert-parallel **driver**: dispatch each MoE layer's selected experts to these running workers (each entry may also be a [unix socket](#unix-domain-sockets) `unix:/path.sock`); this rank runs every layer's attention/router locally and holds no expert weights. Implies `--total 1`. Start the workers first. |
 | `--ep-worker-index <N>` / `--ep-worker-count <W>` | — | `sparse-moe` (Inkling) expert-parallel **worker**: serve expert shard N of W (experts with `id % W == N`, shared experts included) for every MoE layer on `--listen`; no API, no attention, no sequence state. |
 | `--ov-config <KEY=VALUE>` | — | Raw OV plugin property passthrough, repeatable. See below. |
@@ -418,8 +420,11 @@ ending with `data: [DONE]`) or not:
 - `usage` (the non-streamed response, the `include_usage` chunk, and
   continuous usage below) always has `prompt_tokens_details` and
   `completion_tokens_details` objects. A count goes inside only when the server
-  measures it; it measures neither cached nor reasoning tokens yet, so both
-  objects are `{}` rather than a made-up `0`.
+  measures it, so an object with no count is `{}` rather than a made-up `0`.
+  Cached tokens are not measured yet, so `prompt_tokens_details` is `{}`.
+  `completion_tokens_details` has `reasoning_tokens` when a chat reply had a
+  reasoning block: in the non-streamed response and in the closing usage
+  chunk, not in the running usage of continuous usage. Otherwise it is `{}`.
 - A chat stream sends `delta.role: "assistant"` on its first chunk only (with
   `content: ""` when that chunk has nothing else to say). The last chunk with a
   choice carries `finish_reason`; earlier chunks carry `finish_reason: null`.
@@ -474,8 +479,14 @@ ending with `data: [DONE]`) or not:
   count from the start. On sycl-llama, llama-server renders the prompt and
   parses the calls; the engine passes each call's arguments on as llama-server
   streams them. By default (`--reasoning-format` `auto` or `deepseek`)
-  llama-server keeps reasoning out of the text, so nothing waits for
-  `</think>`. With `--llama-args "--reasoning-format none"` (or
+  llama-server parses the calls from the answer alone and sends the reasoning
+  apart. With thinking on, the engine puts that reasoning back into the text as
+  `<think>…</think>` ahead of the answer and its calls. The API then returns it
+  as `reasoning_content`, or in `content` under cascadia's own
+  `--reasoning-format none`. A call drafted inside reasoning that closes is
+  never returned; a reply whose reasoning never closes (for example, a
+  `max_tokens` cut) has its calls decided on the whole reply, as above. With
+  `--llama-args "--reasoning-format none"` (or
   `deepseek-legacy`, or the same in `LLAMA_ARG_THINK`) the reasoning stays in
   the text and the rule above applies, decided from the GGUF's
   `tokenizer.chat_template`, which the API reads at load for this alone (it

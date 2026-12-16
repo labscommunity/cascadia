@@ -397,10 +397,15 @@ runs within 2.5% of the median). Chart: [fig17](../perf/sycl-elastic/fig17_mtp.p
   Whether a call can be drafted inside reasoning depends on the child's
   `--reasoning-format` (from `--llama-args`, `--reasoning_format` too, else
   `LLAMA_ARG_THINK`, else `auto`): `auto` and `deepseek` put reasoning in
-  `reasoning_content`, which never reaches the text, so no call waits for
-  `</think>`; `none` and `deepseek-legacy` leave `<think>…</think>` in the
+  `reasoning_content` and parse calls from the answer alone, so a call drafted
+  inside reasoning that closes is never returned; a reply whose reasoning
+  never closes (for example, a `max_tokens` cut) has its calls decided on the
+  whole reply.
+  With thinking on, the engine still
+  puts that reasoning into the text as `<think>…</think>`, ahead of the answer
+  and its calls (see **Reasoning** below); `none` and `deepseek-legacy` leave `<think>…</think>` in the
   text (llama-server refuses to start with any other value; the engine counts
-  one as inline, to keep the guard on). With reasoning in the text the API
+  one as inline, to keep the guard on). With those two the API
   guards calls by the GGUF's `tokenizer.chat_template` (read at load from the
   file `--model` names, a split GGUF's first shard, only for this; the prompt
   is still rendered by the child alone). When the child renders another
@@ -416,6 +421,18 @@ delta followed by its arguments in the pieces the child streams them in (a call
 re-assembled as above: one piece) ([stream shape](../CLI.md#streaming)); they
 include a final usage
 event when `stream_options.include_usage` is true.
+
+**Reasoning.** `llama-server` returns a thinking model's reasoning on its own
+channel (`reasoning_content` deltas), which earlier releases dropped. With
+thinking on, the engine now passes it to the API as `<think>…</think>` text
+ahead of the answer, so the reply carries it like every other engine's: in
+`message.reasoning_content` / `delta.reasoning_content` by default, or as
+`<think>…</think>` text inside `content` under `--reasoning-format none`
+(earlier releases showed nothing there). A literal `</think>` inside the
+reasoning is sent with a zero-width space after the `<` so it cannot end the
+block early. An assistant turn's replayed `reasoning_content` is forwarded to
+`llama-server`, so the GGUF's template can place it. See
+[Reasoning models](../../README.md#reasoning-thinking-models).
 
 
 ## Doctor

@@ -109,6 +109,9 @@ void cascadia_genconfig_set_max_ngram_size(cascadia_genconfig_t* cfg, uint32_t v
 // When enabled==0 the pipeline skips its internal chat-template apply (caller
 // pre-rendered the template, e.g. to honor enable_thinking). Default: apply.
 void cascadia_genconfig_set_apply_chat_template(cascadia_genconfig_t* cfg, int32_t enabled);
+/// The prompt is the model's chat template already rendered (it carries the
+/// template's BOS): encode it without adding special tokens. Default off.
+void cascadia_genconfig_set_prompt_templated(cascadia_genconfig_t* cfg, int32_t enabled);
 // OpenAI-compatible sampling knobs (#14): map to ov::genai::GenerationConfig
 // fields top_p / top_k / frequency_penalty / presence_penalty / rng_seed.
 void cascadia_genconfig_set_top_p(cascadia_genconfig_t* cfg, float v);
@@ -120,14 +123,16 @@ void cascadia_genconfig_set_rng_seed(cascadia_genconfig_t* cfg, uint64_t v);
 // ---- Generation -----------------------------------------------------------
 
 /// `out_finish_reason` (may be null) is one of CASCADIA_CB_FINISH_*; NONE when
-/// the pipeline reports no reason.
+/// the pipeline reports no reason. `out_prompt_tokens` (may be null) is the
+/// prompt tokens the pipeline reports it fed the model, 0 when it reports none.
 int32_t cascadia_pipeline_generate(
     cascadia_pipeline_t* handle,
     const char* prompt,
     const cascadia_genconfig_t* cfg,
     char** out_text,
     uint32_t* out_token_count,
-    int32_t* out_finish_reason);
+    int32_t* out_finish_reason,
+    uint32_t* out_prompt_tokens);
 
 void cascadia_free_string(char* s);
 
@@ -222,15 +227,18 @@ int32_t cascadia_cb_handle_cancel(cascadia_cb_handle_t* handle);
 void cascadia_cb_handle_destroy(cascadia_cb_handle_t* handle);
 
 /// Token count via the CB pipeline's tokenizer (usage reporting).
+/// `add_special_tokens` nonzero counts as plain text is encoded (BOS added).
 int32_t cascadia_cb_count_tokens(
-    cascadia_cb_pipeline_t* handle, const char* text, uint32_t* out_count);
+    cascadia_cb_pipeline_t* handle, const char* text, int32_t add_special_tokens,
+    uint32_t* out_count);
 
 /// Tokens cascadia_cb_add_request will hand the scheduler for `text` under a
-/// config whose apply_chat_template is `apply_chat_template` (0/1): the
-/// rendered template when it applies one, else what it encodes.
+/// config whose apply_chat_template is `apply_chat_template` (0/1) and whose
+/// prompt_templated is `prompt_templated` (0/1): the rendered template when it
+/// applies one, else what it encodes.
 int32_t cascadia_cb_count_request_tokens(
     cascadia_cb_pipeline_t* handle, const char* text, int32_t apply_chat_template,
-    uint32_t* out_count);
+    int32_t prompt_templated, uint32_t* out_count);
 
 // ---- Tokenizer (workaround for missing C API) -----------------------------
 
@@ -246,7 +254,16 @@ void cascadia_tokenizer_destroy(cascadia_tokenizer_t* tok);
 int32_t cascadia_tokenizer_count_tokens(
     cascadia_tokenizer_t* tok,
     const char* text,
+    int32_t add_special_tokens,
     uint32_t* out_count);
+
+/// Render one user message through the pipeline's own chat template, with the
+/// generation prompt (what the pipeline does itself when
+/// apply_chat_template is on). `out_text` is freed via cascadia_free_string.
+int32_t cascadia_pipeline_apply_chat_template(
+    cascadia_pipeline_t* handle,
+    const char* user,
+    char** out_text);
 
 // ---- Lower-level OV runtime (Core + CompiledModel + InferRequest) ---------
 //

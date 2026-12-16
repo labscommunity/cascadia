@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{anyhow, Context, Result};
+use cascadia_api::reasoning::ReasoningFormat;
 use cascadia_engine::Builder;
 use cascadia_engine_llamacpp::{
     probe_stream_weights, resolve_llama_bin, validate_extra_args, ElasticVram, LlamaCppBuilder,
@@ -487,6 +488,12 @@ pub struct WorkerArgs {
     #[arg(long, value_name = "P")]
     pub default_top_p: Option<f32>,
 
+    /// deepseek: return a thinking model's reasoning in reasoning_content;
+    /// none: leave it in content as <think>…</think> (the output before this
+    /// release; kept for one release).
+    #[arg(long, value_name = "deepseek|none", default_value_t = ReasoningFormat::default())]
+    pub reasoning_format: ReasoningFormat,
+
     /// OV performance hint (PERFORMANCE_HINT). LATENCY suits single-user
     /// decode; THROUGHPUT enables NUM_STREAMS auto-tuning. See OpenVINO
     /// high-level-performance-hints docs (2026).
@@ -929,6 +936,12 @@ pub struct RunArgs {
     #[arg(long, value_name = "P")]
     pub default_top_p: Option<f32>,
 
+    /// deepseek: return a thinking model's reasoning in reasoning_content;
+    /// none: leave it in content as <think>…</think> (the output before this
+    /// release; kept for one release).
+    #[arg(long, value_name = "deepseek|none", default_value_t = ReasoningFormat::default())]
+    pub reasoning_format: ReasoningFormat,
+
     /// Expert placement JSON (requires --ep-workers). See worker --help.
     #[arg(long)]
     pub ep_placement: Option<PathBuf>,
@@ -1034,6 +1047,7 @@ impl WorkerArgs {
         api: String,
         prefix_cache_gb: Option<f64>,
         api_max_body_mb: f64,
+        reasoning_format: ReasoningFormat,
         ep_workers: Vec<String>,
         ep_placement: Option<PathBuf>,
         decision_dump: Option<PathBuf>,
@@ -1061,6 +1075,7 @@ impl WorkerArgs {
             default_max_tokens: None,
             default_temperature: None,
             default_top_p: None,
+            reasoning_format,
             ep_workers,
             ep_worker_index: None,
             ep_worker_count: None,
@@ -1379,6 +1394,7 @@ fn worker_from_run(args: RunArgs) -> WorkerArgs {
         args.api,
         args.prefix_cache_gb,
         args.api_max_body_mb,
+        args.reasoning_format,
         args.ep_workers,
         args.ep_placement,
         args.decision_dump,
@@ -2099,6 +2115,22 @@ fn ovgenai_chat_template(model: &str) -> cascadia_api::ChatTemplateConfig {
     }
 }
 
+/// Whether the API will render ov-genai's prompts through the model's chat
+/// template, so the engine should skip ov-genai's own apply by default: a
+/// template file is present and builds, by the same build the API runs. Chat
+/// requests also carry their own flag (a render error at request time falls
+/// back to untemplated text); this default covers the rest.
+fn ovgenai_prompt_pretemplated(model: &str) -> bool {
+    cascadia_api::chat_template_builds(&ovgenai_chat_template(model))
+}
+
+/// ov-genai renders with the template inside its tokenizer IR, but the API
+/// reads the template files beside the model to tell whether the prompt
+/// opens `<think>`. With no such file that cannot be told (startup warns).
+fn ovgenai_template_unprobed(template: &cascadia_api::ChatTemplateConfig) -> bool {
+    template.template.is_none()
+}
+
 /// Warn when a performance flag the user explicitly set will be silently
 /// ignored for the chosen engine/device, so an ineffective flag is visible at
 /// runtime instead of vanishing (mirrors the `--ffn-sparsity-capture-dir`
@@ -2315,11 +2347,7 @@ fn ov_genai_builder(args: &WorkerArgs) -> Result<OvGenaiBuilder> {
     // API renders it (honoring enable_thinking) and the engine tells
     // ov-genai to skip its own internal apply. No parseable template →
     // leave ov-genai's apply on as a safe fallback.
-    let api_renders_template = ovgenai_chat_template(&args.model)
-        .template
-        .as_deref()
-        .is_some_and(cascadia_api::chat_template_is_parseable);
-    b = b.with_prompt_pretemplated(api_renders_template);
+    b = b.with_prompt_pretemplated(ovgenai_prompt_pretemplated(&args.model));
     // Without --cb one generate() call makes the whole answer, so the
     // engine cuts its limit to what the prompt leaves of the window.
     let info = cascadia_api::read_model_generation_info(std::path::Path::new(&args.model));
@@ -3388,10 +3416,22 @@ async fn cmd_worker(args: WorkerArgs) -> Result<()> {
         // to the legacy "role: content" join if the file or fields are
         // missing.
         let chat_template = match args.engine {
-            // ov-genai: render the template API-side so enable_thinking is
-            // honored; the engine sets apply_chat_template=false so ov-genai
-            // doesn't double-wrap (build_builder mirrors via with_prompt_pretemplated).
-            EngineKind::OvGenai => ovgenai_chat_template(&args.model),
+            // ov-genai: render the template API-side for every request so the
+            // system prompt, history, tools and enable_thinking all reach it;
+            // the engine sets apply_chat_template=false so ov-genai doesn't
+            // double-wrap (build_builder mirrors via with_prompt_pretemplated).
+            EngineKind::OvGenai => {
+                let template = ovgenai_chat_template(&args.model);
+                if ovgenai_template_unprobed(&template) {
+                    warn!(
+                        model = %args.model,
+                        "no chat template file next to the model; a template that opens \
+                         <think> in the prompt can't be detected, so such a model's \
+                         reasoning stays in content"
+                    );
+                }
+                template
+            }
             // qwen36 surgery trees keep chat_template.jinja at the model
             // root with no tokenizer_config.json.
             EngineKind::Qwen36Moe => {
@@ -3474,13 +3514,10 @@ async fn cmd_worker(args: WorkerArgs) -> Result<()> {
             warn!(temperature = defaults.temperature, "{w}");
         }
         cfg.generation_defaults = defaults;
-        // ov-genai: always render the full chat template API-side (system prompt,
-        // multi-turn history, tools, enable_thinking, reasoning_effort) when a
-        // template loaded; build_builder mirrors this via with_prompt_pretemplated
-        // so ov-genai skips its own single-turn template apply.
-        cfg.defer_template_on_thinking = false;
-        // ...and when that template refuses a tool-less request, serve the
-        // last user turn alone, as ov-genai did before (see the field).
+        // ov-genai: the API renders the model's template for every request
+        // (build_builder mirrors this with with_prompt_pretemplated). When that
+        // template refuses a tool-less request, serve the last user turn alone,
+        // as ov-genai did before (see the field).
         cfg.single_turn_on_template_reject = matches!(args.engine, EngineKind::OvGenai);
         // sycl-llama's child renders the GGUF template itself (the engine
         // forwards the structured turns + tools); the API-side render is
@@ -3531,6 +3568,10 @@ async fn cmd_worker(args: WorkerArgs) -> Result<()> {
             cfg.engine_template = t.engine_template;
         }
         cfg.engine_name = engine_name(args.engine).to_owned();
+        // ov-genai wraps a prompt the API did not template (no template, or
+        // the legacy text after a render error) in the model's own template.
+        cfg.engine_templates_raw_prompts = matches!(args.engine, EngineKind::OvGenai);
+        cfg.reasoning_format = args.reasoning_format;
         // Chat's pool and decision admission, sized and checked before the model load.
         cfg.max_concurrent_requests = max_concurrent_requests;
         cfg.max_concurrent_decisions = args.max_decision_requests;
@@ -3697,6 +3738,10 @@ where
             tenant: String::new(), // H.1b: single-tenant CLI path — LOCAL_NS
             resume_token_ids: None,
             decision: None,
+            reasoning_as_text: false,
+            preserve_thinking: None,
+            template_default_thinking: false,
+            prompt_pretemplated: None,
         };
         // `generate_async`, not `generate`: this loop runs on the tokio
         // runtime, and the sync path would block a worker on the engine
@@ -4314,6 +4359,7 @@ mod python_tests {
             ":8000".into(),
             None,
             1.0,
+            ReasoningFormat::default(),
             Vec::new(),
             None,
             None,
@@ -4493,6 +4539,39 @@ mod python_tests {
         a.cb = false;
         a.device = "CPU".to_string();
         assert!(!cb_on_plain_cpu(&a));
+    }
+
+    /// ov-genai with no template file beside the model is flagged: the API
+    /// cannot see whether the template opens `<think>` in the prompt.
+    #[test]
+    fn ovgenai_without_a_template_file_is_flagged() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = dir.path().to_str().unwrap();
+        assert!(ovgenai_template_unprobed(&ovgenai_chat_template(model)));
+        std::fs::write(
+            dir.path().join("chat_template.jinja"),
+            "{% for m in messages %}{{ m.content }}{% endfor %}",
+        )
+        .unwrap();
+        assert!(!ovgenai_template_unprobed(&ovgenai_chat_template(model)));
+    }
+
+    /// ov-genai skips its own template by default only when the API will
+    /// render one: a template file the API cannot parse leaves ov-genai's
+    /// own apply on, as does no file at all.
+    #[test]
+    fn ovgenai_skips_its_template_only_for_one_the_api_can_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = dir.path().to_str().unwrap();
+        assert!(!ovgenai_prompt_pretemplated(model), "no template file");
+        std::fs::write(dir.path().join("chat_template.jinja"), "{% for m in %}").unwrap();
+        assert!(!ovgenai_prompt_pretemplated(model), "unparseable template");
+        std::fs::write(
+            dir.path().join("chat_template.jinja"),
+            "{% for m in messages %}{{ m.content }}{% endfor %}",
+        )
+        .unwrap();
+        assert!(ovgenai_prompt_pretemplated(model), "usable template");
     }
 
     /// `--cb` on an NPU device is rejected up front. The docs say paged
@@ -4760,6 +4839,7 @@ mod ov_property_tests {
             "127.0.0.1:8080".into(),
             None,
             1.0,
+            ReasoningFormat::default(),
             Vec::new(),
             None,
             None,
@@ -5287,6 +5367,7 @@ mod engine_failure_tests {
                 ":8000".into(),
                 None,
                 1.0,
+                ReasoningFormat::default(),
                 Vec::new(),
                 None,
                 None,
@@ -5370,6 +5451,7 @@ mod engine_failure_tests {
             ":8000".into(),
             None,
             1.0,
+            ReasoningFormat::default(),
             Vec::new(),
             None,
             None,
@@ -5782,6 +5864,7 @@ mod tests {
             args.api,
             args.prefix_cache_gb,
             args.api_max_body_mb,
+            args.reasoning_format,
             Vec::new(),
             args.ep_placement,
             None,
@@ -5826,6 +5909,7 @@ mod tests {
             args.api,
             args.prefix_cache_gb,
             args.api_max_body_mb,
+            args.reasoning_format,
             Vec::new(),
             args.ep_placement,
             args.decision_dump,
@@ -5879,6 +5963,7 @@ mod tests {
             args.api,
             args.prefix_cache_gb,
             args.api_max_body_mb,
+            args.reasoning_format,
             Vec::new(),
             args.ep_placement,
             args.decision_dump,
@@ -5994,6 +6079,7 @@ mod tests {
             args.api,
             args.prefix_cache_gb,
             args.api_max_body_mb,
+            args.reasoning_format,
             args.ep_workers,
             args.ep_placement,
             None,
@@ -6211,6 +6297,51 @@ mod sycl_llama_flag_tests {
         assert!(bad.is_err(), "the period is an integer number of ms");
     }
 
+    /// `run --reasoning-format` reaches the worker args `cmd_worker` reads.
+    #[test]
+    fn run_passes_reasoning_format_to_the_worker() {
+        use cascadia_api::reasoning::ReasoningFormat;
+        let w = worker_from_run(run_args(&[
+            "cascadia",
+            "run",
+            "m",
+            "--reasoning-format",
+            "none",
+        ]));
+        assert_eq!(w.reasoning_format, ReasoningFormat::None);
+        let w = worker_from_run(run_args(&["cascadia", "run", "m"]));
+        assert_eq!(w.reasoning_format, ReasoningFormat::ReasoningContent);
+    }
+
+    #[test]
+    fn reasoning_format_parses_and_defaults_to_reasoning_content() {
+        use cascadia_api::reasoning::ReasoningFormat;
+        let r = run_args(&["cascadia", "run", "m", "--reasoning-format", "none"]);
+        assert_eq!(r.reasoning_format, ReasoningFormat::None);
+        let r = run_args(&["cascadia", "run", "m"]);
+        assert_eq!(r.reasoning_format, ReasoningFormat::ReasoningContent);
+        let w = worker_args(&[
+            "cascadia",
+            "worker",
+            "--rank",
+            "0",
+            "--total",
+            "1",
+            "--model",
+            "m",
+            "--reasoning-format",
+            "none",
+        ]);
+        assert_eq!(w.reasoning_format, ReasoningFormat::None);
+        let w = worker_args(&[
+            "cascadia", "worker", "--rank", "0", "--total", "1", "--model", "m",
+        ]);
+        assert_eq!(w.reasoning_format, ReasoningFormat::ReasoningContent);
+        let bad = Cli::try_parse_from(["cascadia", "run", "m", "--reasoning-format", "raw"]);
+        let err = bad.expect_err("an unknown format is a parse error");
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+    }
+
     #[test]
     fn run_llama_args_split_on_spaces_and_following_flags_parse() {
         let a = run_args(&[
@@ -6401,6 +6532,7 @@ mod generation_defaults_tests {
             ":8000".into(),
             None,
             1.0,
+            ReasoningFormat::default(),
             Vec::new(),
             None,
             None,

@@ -134,6 +134,10 @@ mod sys {
             cfg: *mut cascadia_genconfig_t,
             enabled: i32,
         );
+        pub fn cascadia_genconfig_set_prompt_templated(
+            cfg: *mut cascadia_genconfig_t,
+            enabled: i32,
+        );
         pub fn cascadia_genconfig_set_top_p(cfg: *mut cascadia_genconfig_t, v: f32);
         pub fn cascadia_genconfig_set_top_k(cfg: *mut cascadia_genconfig_t, v: u32);
         pub fn cascadia_genconfig_set_frequency_penalty(cfg: *mut cascadia_genconfig_t, v: f32);
@@ -147,6 +151,7 @@ mod sys {
             out_text: *mut *mut c_char,
             out_token_count: *mut u32,
             out_finish_reason: *mut i32,
+            out_prompt_tokens: *mut u32,
         ) -> c_int;
 
         pub fn cascadia_free_string(s: *mut c_char);
@@ -186,12 +191,14 @@ mod sys {
         pub fn cascadia_cb_count_tokens(
             handle: *mut cascadia_cb_pipeline_t,
             text: *const c_char,
+            add_special_tokens: i32,
             out_count: *mut u32,
         ) -> c_int;
         pub fn cascadia_cb_count_request_tokens(
             handle: *mut cascadia_cb_pipeline_t,
             text: *const c_char,
             apply_chat_template: i32,
+            prompt_templated: i32,
             out_count: *mut u32,
         ) -> c_int;
 
@@ -204,7 +211,14 @@ mod sys {
         pub fn cascadia_tokenizer_count_tokens(
             tok: *mut cascadia_tokenizer_t,
             text: *const c_char,
+            add_special_tokens: i32,
             out_count: *mut u32,
+        ) -> c_int;
+
+        pub fn cascadia_pipeline_apply_chat_template(
+            handle: *mut cascadia_pipeline_t,
+            user: *const c_char,
+            out_text: *mut *mut c_char,
         ) -> c_int;
 
         pub fn cascadia_runtime_compile(
@@ -403,6 +417,7 @@ unsafe fn native_genconfig(cfg: &GenConfig) -> Result<*mut sys::cascadia_genconf
         raw_cfg,
         if cfg.skip_chat_template { 0 } else { 1 },
     );
+    sys::cascadia_genconfig_set_prompt_templated(raw_cfg, i32::from(cfg.prompt_templated));
     // OpenAI-compatible sampling knobs (#14). top_p / penalties take
     // their OV defaults (1.0 / 0.0) when unset; top_k=0 and seed=None
     // keep the GenerationConfig defaults (forward only when explicitly
@@ -459,6 +474,11 @@ pub struct GenConfig {
     /// the caller pre-rendered the template (e.g. to honor enable_thinking).
     /// Default false = apply (matches OV's `apply_chat_template = true`).
     pub skip_chat_template: bool,
+    /// The prompt is the model's chat template already rendered, so it
+    /// carries the template's own special tokens (BOS): encode it without
+    /// adding them again. Only meaningful with `skip_chat_template`. Default
+    /// false = the pipeline's own encoding (special tokens added).
+    pub prompt_templated: bool,
     /// OpenAI-compatible sampling knobs (#14). Forwarded to the matching
     /// `ov::genai::GenerationConfig` fields. Defaults (top_p=1.0 via the
     /// builder, penalties=0, top_k=0, seed=None) are no-ops.
@@ -495,6 +515,9 @@ pub struct GenResult {
     pub generated_tokens: u32,
     /// OpenVINO's own reason for stopping.
     pub finish: CbFinish,
+    /// Prompt tokens the pipeline fed the model (its perf metrics), when it
+    /// reports them.
+    pub prompt_tokens: Option<u32>,
 }
 
 /// Owned LLMPipeline handle.
@@ -667,6 +690,7 @@ impl LlmPipeline {
             let mut text_p: *mut c_char = ptr::null_mut();
             let mut tok_count: u32 = 0;
             let mut finish: i32 = 0;
+            let mut prompt_tokens: u32 = 0;
             let rc = sys::cascadia_pipeline_generate(
                 self.handle,
                 prompt_c.as_ptr(),
@@ -674,6 +698,7 @@ impl LlmPipeline {
                 &mut text_p,
                 &mut tok_count,
                 &mut finish,
+                &mut prompt_tokens,
             );
             sys::cascadia_genconfig_destroy(raw_cfg);
             if rc != 0 || text_p.is_null() {
@@ -685,20 +710,51 @@ impl LlmPipeline {
                 text,
                 generated_tokens: tok_count,
                 finish: CbFinish::from_code(finish),
+                prompt_tokens: (prompt_tokens > 0).then_some(prompt_tokens),
             })
+        }
+    }
+
+    /// One user message rendered through the pipeline's own chat template,
+    /// with the generation prompt: the text the pipeline itself would feed
+    /// the model with `apply_chat_template` on.
+    #[cfg(not(feature = "openvino"))]
+    pub fn apply_chat_template(&self, _user: &str) -> Result<String> {
+        Err(Error::Stub)
+    }
+
+    #[cfg(feature = "openvino")]
+    pub fn apply_chat_template(&self, user: &str) -> Result<String> {
+        let user_c = cstr(user)?;
+        unsafe {
+            let mut text_p: *mut c_char = ptr::null_mut();
+            let rc = sys::cascadia_pipeline_apply_chat_template(
+                self.handle,
+                user_c.as_ptr(),
+                &mut text_p,
+            );
+            if rc != 0 || text_p.is_null() {
+                return Err(Error::Native(last_native_error()));
+            }
+            let text = CStr::from_ptr(text_p).to_string_lossy().into_owned();
+            sys::cascadia_free_string(text_p);
+            Ok(text)
         }
     }
 
     /// Best-effort token count via the pipeline's tokenizer. Returns
     /// `None` when the underlying call fails (e.g. tokenizer not available
-    /// in stub builds).
+    /// in stub builds). `add_special_tokens`: count as the tokenizer encodes
+    /// plain text (BOS added); false for text that already carries them (a
+    /// rendered chat template) or for generated text.
     #[cfg(not(feature = "openvino"))]
-    pub fn count_tokens(&self, _text: &str) -> Option<u32> {
+    pub fn count_tokens(&self, _text: &str, _add_special_tokens: bool) -> Option<u32> {
         None
     }
 
+    /// See the stub build's `count_tokens`.
     #[cfg(feature = "openvino")]
-    pub fn count_tokens(&self, text: &str) -> Option<u32> {
+    pub fn count_tokens(&self, text: &str, add_special_tokens: bool) -> Option<u32> {
         let text_c = cstr(text).ok()?;
         unsafe {
             let tok = sys::cascadia_pipeline_get_tokenizer(self.handle);
@@ -708,7 +764,12 @@ impl LlmPipeline {
             // Always destroy the borrowed tokenizer handle, even on
             // count failure — otherwise we leak heap on every call.
             let mut out: u32 = 0;
-            let rc = sys::cascadia_tokenizer_count_tokens(tok, text_c.as_ptr(), &mut out);
+            let rc = sys::cascadia_tokenizer_count_tokens(
+                tok,
+                text_c.as_ptr(),
+                i32::from(add_special_tokens),
+                &mut out,
+            );
             sys::cascadia_tokenizer_destroy(tok);
             if rc != 0 {
                 return None;
@@ -1037,17 +1098,24 @@ impl CbPipeline {
     }
 
     #[cfg(not(feature = "openvino"))]
-    pub fn count_tokens(&self, _text: &str) -> Option<u32> {
+    pub fn count_tokens(&self, _text: &str, _add_special_tokens: bool) -> Option<u32> {
         None
     }
 
-    /// Best-effort token count via the pipeline's tokenizer.
+    /// Best-effort token count via the pipeline's tokenizer; see
+    /// [`LlmPipeline::count_tokens`] for `add_special_tokens`.
     #[cfg(feature = "openvino")]
-    pub fn count_tokens(&self, text: &str) -> Option<u32> {
+    pub fn count_tokens(&self, text: &str, add_special_tokens: bool) -> Option<u32> {
         let text_c = cstr(text).ok()?;
         let mut out: u32 = 0;
-        let rc =
-            unsafe { sys::cascadia_cb_count_tokens(self.inner.ptr, text_c.as_ptr(), &mut out) };
+        let rc = unsafe {
+            sys::cascadia_cb_count_tokens(
+                self.inner.ptr,
+                text_c.as_ptr(),
+                i32::from(add_special_tokens),
+                &mut out,
+            )
+        };
         if rc != 0 {
             None
         } else {
@@ -1056,7 +1124,12 @@ impl CbPipeline {
     }
 
     #[cfg(not(feature = "openvino"))]
-    pub fn count_request_tokens(&self, _text: &str, _apply_chat_template: bool) -> Option<u32> {
+    pub fn count_request_tokens(
+        &self,
+        _text: &str,
+        _apply_chat_template: bool,
+        _prompt_templated: bool,
+    ) -> Option<u32> {
         None
     }
 
@@ -1064,9 +1137,15 @@ impl CbPipeline {
     /// under a config with `apply_chat_template` (`!GenConfig::skip_chat_template`):
     /// the rendered chat template when it applies one. The scheduler's
     /// per-iteration token budget is checked against this length, not the raw
-    /// prompt's. None when the tokenizer fails.
+    /// prompt's. `prompt_templated` is [`GenConfig::prompt_templated`]: the
+    /// prompt is encoded without special tokens. None when the tokenizer fails.
     #[cfg(feature = "openvino")]
-    pub fn count_request_tokens(&self, text: &str, apply_chat_template: bool) -> Option<u32> {
+    pub fn count_request_tokens(
+        &self,
+        text: &str,
+        apply_chat_template: bool,
+        prompt_templated: bool,
+    ) -> Option<u32> {
         let text_c = cstr(text).ok()?;
         let mut out: u32 = 0;
         let rc = unsafe {
@@ -1074,6 +1153,7 @@ impl CbPipeline {
                 self.inner.ptr,
                 text_c.as_ptr(),
                 i32::from(apply_chat_template),
+                i32::from(prompt_templated),
                 &mut out,
             )
         };

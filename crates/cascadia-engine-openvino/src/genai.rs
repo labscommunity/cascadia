@@ -49,8 +49,9 @@ pub struct OvGenaiBuilder {
     pub draft_device: Option<String>,
     pub speculative_k: u32,
     pub prompt_lookup_ngram: u32,
-    /// True when the API pre-renders the model's chat template (so the engine
-    /// tells ov-genai to skip its internal apply — lets `enable_thinking` work).
+    /// True when the API pre-renders the model's chat template, so the engine
+    /// tells ov-genai to skip its internal apply (thinking on or off). A
+    /// task's own `prompt_pretemplated` overrides it for that request.
     pub prompt_pretemplated: bool,
     /// Continuous batching (#20): serve concurrent requests through one
     /// `ContinuousBatchingPipeline` instead of one-generation-per-`step()`.
@@ -621,15 +622,16 @@ fn stateful_finish(
 /// [`CbPipe`], it exists so the engine is testable without OpenVINO.
 trait StatefulPipe: Send {
     fn generate(&self, prompt: &str, cfg: &GenConfig) -> Result<GenResult, OvError>;
-    fn count_tokens(&self, text: &str) -> Option<u32>;
+    /// See [`LlmPipeline::count_tokens`] for `add_special_tokens`.
+    fn count_tokens(&self, text: &str, add_special_tokens: bool) -> Option<u32>;
 }
 
 impl StatefulPipe for LlmPipeline {
     fn generate(&self, prompt: &str, cfg: &GenConfig) -> Result<GenResult, OvError> {
         LlmPipeline::generate(self, prompt, cfg)
     }
-    fn count_tokens(&self, text: &str) -> Option<u32> {
-        LlmPipeline::count_tokens(self, text)
+    fn count_tokens(&self, text: &str, add_special_tokens: bool) -> Option<u32> {
+        LlmPipeline::count_tokens(self, text, add_special_tokens)
     }
 }
 
@@ -649,9 +651,10 @@ pub struct OvGenaiEngine {
 impl Engine for OvGenaiEngine {
     fn warmup(&mut self) {
         let cfg = self.gen_config(
+            self.prompt_pretemplated,
+            /*prompt_templated*/ false,
             /*max_tokens*/ 4,
             /*temperature*/ 0.0,
-            /*enable_thinking*/ false,
             &SamplingParams::default(),
         );
         match self.pipe.generate("Hi", &cfg) {
@@ -690,7 +693,9 @@ impl Engine for OvGenaiEngine {
             });
         }
         if self.prompt_token_limit > 0 {
-            let n = self.pipe.count_tokens(&task.prompt);
+            let n = self
+                .pipe
+                .count_tokens(&task.prompt, !prompt_templated(&task));
             refuse_over_limit(&task.task_id, n, self.prompt_token_limit)?;
         }
         self.pending.push(task);
@@ -716,14 +721,17 @@ impl Engine for OvGenaiEngine {
         } else {
             self.max_tokens_default
         };
-        let prompt_tokens = self.pipe.count_tokens(&task.prompt);
+        let templated = prompt_templated(&task);
+        // Counted the way the prompt is encoded (see `prompt_templated`).
+        let prompt_tokens = self.pipe.count_tokens(&task.prompt, !templated);
         // The pipeline does not stop at the window itself; capped here,
         // `stateful_finish` below reports `length` there.
         let max_new = stateful_max_new(max_new, prompt_tokens, self.context_window);
         let cfg = self.gen_config(
+            prompt_pretemplated(&task, self.prompt_pretemplated),
+            templated,
             max_new,
             task.temperature,
-            task.enable_thinking,
             &task.sampling,
         );
 
@@ -749,8 +757,9 @@ impl Engine for OvGenaiEngine {
         if let Some(stripped) = text.strip_prefix(&task.prompt) {
             text = stripped.trim_start().to_string();
         }
-        // Prefer tokenizer-based count; fall back to perf_metrics value.
-        let text_tokens = self.pipe.count_tokens(&text);
+        // Prefer tokenizer-based count (generated text carries no BOS, so
+        // no special tokens are added); fall back to perf_metrics value.
+        let text_tokens = self.pipe.count_tokens(&text, false);
         let tokens = text_tokens.unwrap_or(result.generated_tokens);
         let tok_s = if elapsed > 0.0 {
             tokens as f64 / elapsed
@@ -768,15 +777,18 @@ impl Engine for OvGenaiEngine {
         // Carry the real token counts on the final chunk so the API's
         // `usage` block is populated (issue #55 — previously always 0 for
         // this engine because the whole response lands on one chunk with no
-        // per-token count). `prompt_tokens` is the rendered-prompt token
-        // count; it is exact when the API pre-templated the prompt
-        // (`skip_chat_template`) and a slight undercount when ov-genai
-        // applies its own template internally (the template wrapping isn't
-        // counted). None when the tokenizer is unavailable.
+        // per-token count). `prompt_tokens` is what ov-genai reports it fed
+        // the model (perf metrics), so its own template wrapping is counted
+        // too. Failing that, the tokenizer counts the prompt: exact when the
+        // API's template rendered this prompt (counted without special
+        // tokens, as it was encoded, so its BOS counts once), a slight
+        // undercount when ov-genai wraps a raw prompt in its own template.
+        // None when neither is available.
         let finish = stateful_finish(result.finish, max_new, result.generated_tokens, text_tokens);
         let mut chunk = Chunk::final_marker(task.task_id.clone(), text)
             .with_n_tokens(tokens)
             .with_finish_reason(finish);
+        let prompt_tokens = result.prompt_tokens.or(prompt_tokens);
         if let Some(prompt_tokens) = prompt_tokens {
             chunk = chunk.with_prompt_tokens(prompt_tokens);
         }
@@ -828,8 +840,15 @@ trait CbPipe: Send {
     ) -> Result<Box<dyn CbReq>, OvError>;
     fn step(&self) -> Result<(), OvError>;
     /// The tokens `add_request` hands the scheduler for `text`: with
-    /// `apply_chat_template`, the rendered template's.
-    fn count_tokens(&self, text: &str, apply_chat_template: bool) -> Option<u32>;
+    /// `apply_chat_template`, the rendered template's; with
+    /// `prompt_templated` (see `prompt_templated`), encoded without special
+    /// tokens.
+    fn count_tokens(
+        &self,
+        text: &str,
+        apply_chat_template: bool,
+        prompt_templated: bool,
+    ) -> Option<u32>;
 }
 
 /// Builds a fresh CB pipeline from the model path, device, scheduler and plugin
@@ -865,8 +884,13 @@ impl CbPipe for CbPipeline {
     fn step(&self) -> Result<(), OvError> {
         CbPipeline::step(self)
     }
-    fn count_tokens(&self, text: &str, apply_chat_template: bool) -> Option<u32> {
-        CbPipeline::count_request_tokens(self, text, apply_chat_template)
+    fn count_tokens(
+        &self,
+        text: &str,
+        apply_chat_template: bool,
+        prompt_templated: bool,
+    ) -> Option<u32> {
+        CbPipeline::count_request_tokens(self, text, apply_chat_template, prompt_templated)
     }
 }
 
@@ -973,9 +997,9 @@ impl Engine for OvGenaiCbEngine {
             0,
             0,
             self.prompt_pretemplated,
+            /*prompt_templated*/ false,
             /*max_tokens*/ 4,
             /*temperature*/ 0.0,
-            /*enable_thinking*/ false,
             &SamplingParams::default(),
         );
         let CbPipeSlot::Ready(pipe) = &self.pipe else {
@@ -1069,7 +1093,11 @@ impl Engine for OvGenaiCbEngine {
         // Count what add_request will hand the scheduler: the shim renders the
         // chat template itself unless the API already did, and the batch cap
         // applies to the rendered length.
-        let prompt_tokens = pipe.count_tokens(&task.prompt, !self.prompt_pretemplated);
+        let prompt_tokens = pipe.count_tokens(
+            &task.prompt,
+            !prompt_pretemplated(&task, self.prompt_pretemplated),
+            prompt_templated(&task),
+        );
         // No count means the tokenizer failed (the real pipeline always has
         // one), and add_request encodes with the same tokenizer. Without a count
         // the batch cap cannot be checked, and a prompt over it would fail the
@@ -1090,10 +1118,10 @@ impl Engine for OvGenaiCbEngine {
         let cfg = build_gen_config(
             0,
             0,
-            self.prompt_pretemplated,
+            prompt_pretemplated(&task, self.prompt_pretemplated),
+            prompt_templated(&task),
             max_tokens,
             task.temperature,
-            task.enable_thinking,
             &task.sampling,
         );
         let request_id = self.next_request_id;
@@ -1357,15 +1385,32 @@ impl Engine for OvGenaiCbEngine {
     }
 }
 
+/// Whether `task.prompt` was rendered through the model's chat template, so
+/// ov-genai must not apply its own: the task's own flag when the API set one
+/// (it knows whether this request's render fell back to the legacy text),
+/// else the engine's setting.
+fn prompt_pretemplated(task: &GenerationTask, engine_default: bool) -> bool {
+    task.prompt_pretemplated.unwrap_or(engine_default)
+}
+
+/// Whether the API says it rendered `task.prompt` through the chat template,
+/// so it already carries the template's special tokens (BOS) and must be
+/// encoded, and counted, without adding them. Only an explicit `Some(true)`:
+/// a task without the flag (a raw `/v1/completions` prompt, an embedder)
+/// keeps ov-genai's own encoding, special tokens added.
+fn prompt_templated(task: &GenerationTask) -> bool {
+    task.prompt_pretemplated == Some(true)
+}
+
 /// Shared `GenConfig` assembly for both ov-genai engines (the CB engine
 /// passes 0 for the speculative knobs — the CB scheduler owns batching).
 fn build_gen_config(
     speculative_k: u32,
     prompt_lookup_ngram: u32,
     prompt_pretemplated: bool,
+    prompt_templated: bool,
     max_tokens: u32,
     temperature: f32,
-    _enable_thinking: bool,
     sampling: &SamplingParams,
 ) -> GenConfig {
     let do_sample = temperature > 0.0;
@@ -1375,10 +1420,13 @@ fn build_gen_config(
         temperature: if do_sample { temperature } else { 0.0 },
         num_assistant_tokens: 0,
         max_ngram_size: 0,
-        // When the API rendered the chat template (both thinking-ON and
-        // thinking-OFF, preserving system prompt, multi-turn history, and
-        // tools), tell ov-genai to skip its own single-turn template apply.
+        // The prompt already went through the model's template (see
+        // `prompt_pretemplated`), so ov-genai's own apply would wrap it
+        // twice. Otherwise it is the raw user text and ov-genai wraps it.
         skip_chat_template: prompt_pretemplated,
+        // Only a prompt the API's template rendered for this request carries
+        // the template's BOS; anything else keeps ov-genai's own encoding.
+        prompt_templated: prompt_pretemplated && prompt_templated,
         // OpenAI sampling knobs (#14). top_p/top_k take effect in the
         // sampling regime (do_sample, i.e. temperature > 0); penalties and
         // seed are forwarded regardless.
@@ -1425,18 +1473,19 @@ impl OvGenaiEngine {
     /// practice is untested here.
     fn gen_config(
         &self,
+        prompt_pretemplated: bool,
+        prompt_templated: bool,
         max_tokens: u32,
         temperature: f32,
-        enable_thinking: bool,
         sampling: &SamplingParams,
     ) -> GenConfig {
         build_gen_config(
             self.speculative_k,
             self.prompt_lookup_ngram,
-            self.prompt_pretemplated,
+            prompt_pretemplated,
+            prompt_templated,
             max_tokens,
             temperature,
-            enable_thinking,
             sampling,
         )
     }
@@ -1541,9 +1590,10 @@ mod tests {
                 text: "answer".into(),
                 generated_tokens: cfg.max_new_tokens,
                 finish: self.finish,
+                prompt_tokens: None,
             })
         }
-        fn count_tokens(&self, text: &str) -> Option<u32> {
+        fn count_tokens(&self, text: &str, _add_special_tokens: bool) -> Option<u32> {
             Some(if text == "hello" { 1000 } else { 1 })
         }
     }
@@ -1621,6 +1671,12 @@ mod tests {
         prompt_tokens: Option<u32>,
         steps: usize,
         added: Vec<u64>,
+        /// `skip_chat_template` of each added request's config, in order.
+        skips: Vec<bool>,
+        /// `prompt_templated` of each added request's config, in order.
+        templated: Vec<bool>,
+        /// `add_special_tokens` of each token count, in order.
+        counted_with_special: Vec<bool>,
         cancelled: Vec<u64>,
     }
 
@@ -1638,10 +1694,12 @@ mod tests {
             &self,
             request_id: u64,
             _prompt: &str,
-            _cfg: &GenConfig,
+            cfg: &GenConfig,
         ) -> Result<Box<dyn CbReq>, OvError> {
             let mut st = self.st.lock().unwrap();
             st.added.push(request_id);
+            st.skips.push(cfg.skip_chat_template);
+            st.templated.push(cfg.prompt_templated);
             let idx = st.added.len() - 1;
             while st.reads.len() <= idx {
                 st.reads.push(VecDeque::new());
@@ -1665,8 +1723,14 @@ mod tests {
                 Ok(())
             }
         }
-        fn count_tokens(&self, _text: &str, apply_chat_template: bool) -> Option<u32> {
-            let st = self.st.lock().unwrap();
+        fn count_tokens(
+            &self,
+            _text: &str,
+            apply_chat_template: bool,
+            prompt_templated: bool,
+        ) -> Option<u32> {
+            let mut st = self.st.lock().unwrap();
+            st.counted_with_special.push(!prompt_templated);
             if st.count_none {
                 return None;
             }
@@ -2756,6 +2820,201 @@ mod tests {
         assert!(matches!(res, Err(EngineError::NotLoaded)));
     }
 
+    /// A task's own flag decides whether ov-genai applies its template; a
+    /// task without one keeps the engine's setting.
+    #[test]
+    fn cb_skip_chat_template_follows_the_task_over_the_engine() {
+        for engine_pretemplated in [true, false] {
+            let st = Arc::new(Mutex::new(MockState::default()));
+            let mut e = mock_engine(&st);
+            e.prompt_pretemplated = engine_pretemplated;
+            for (i, flag) in [None, Some(false), Some(true)].into_iter().enumerate() {
+                let t = GenerationTask {
+                    prompt_pretemplated: flag,
+                    ..task(&format!("t{i}"), 4)
+                };
+                e.submit(t).unwrap();
+            }
+            assert_eq!(
+                st.lock().unwrap().skips,
+                vec![engine_pretemplated, false, true],
+                "engine setting: {engine_pretemplated}"
+            );
+        }
+    }
+
+    /// Scripted `LLMPipeline`: answers every generate with `result` and every
+    /// count with `count`, recording what it was asked.
+    #[derive(Default)]
+    struct MockLlmState {
+        templated: Vec<bool>,
+        counted_with_special: Vec<bool>,
+    }
+
+    struct MockLlm {
+        st: Arc<Mutex<MockLlmState>>,
+        generated_tokens: u32,
+        count: u32,
+    }
+
+    impl StatefulPipe for MockLlm {
+        fn generate(&self, _prompt: &str, cfg: &GenConfig) -> Result<GenResult, OvError> {
+            self.st.lock().unwrap().templated.push(cfg.prompt_templated);
+            Ok(GenResult {
+                text: "an answer".into(),
+                generated_tokens: self.generated_tokens,
+                // No reason reported: the counts decide (see stateful_finish).
+                finish: CbFinish::Unknown,
+                prompt_tokens: None,
+            })
+        }
+        fn count_tokens(&self, _text: &str, add_special_tokens: bool) -> Option<u32> {
+            self.st
+                .lock()
+                .unwrap()
+                .counted_with_special
+                .push(add_special_tokens);
+            Some(self.count)
+        }
+    }
+
+    fn mock_llm_engine(
+        st: &Arc<Mutex<MockLlmState>>,
+        generated_tokens: u32,
+        count: u32,
+    ) -> OvGenaiEngine {
+        OvGenaiEngine {
+            pipe: Box::new(MockLlm {
+                st: st.clone(),
+                generated_tokens,
+                count,
+            }),
+            speculative_k: 0,
+            prompt_lookup_ngram: 0,
+            prompt_pretemplated: true,
+            prompt_token_limit: 0,
+            pending: Vec::new(),
+            max_tokens_default: 256,
+            context_window: None,
+        }
+    }
+
+    fn final_chunk(e: &mut OvGenaiEngine, t: GenerationTask) -> Chunk {
+        e.submit(t).unwrap();
+        let mut out = e.step().unwrap();
+        assert_eq!(out.len(), 1);
+        out.remove(0).1
+    }
+
+    /// Whether the reply hit the token cap comes from the tokens ov-genai
+    /// generated, not from re-tokenizing the decoded text (which can merge
+    /// differently); the re-tokenized count stays the usage figure.
+    #[test]
+    fn llm_finish_at_the_cap_follows_the_generated_tokens() {
+        let st = Arc::new(Mutex::new(MockLlmState::default()));
+        let mut e = mock_llm_engine(&st, 8, 7);
+        let chunk = final_chunk(&mut e, task("t1", 8));
+        assert_eq!(chunk.finish_reason, Some(FinishReason::Length));
+        assert_eq!(chunk.n_tokens, Some(7));
+
+        // Short of the cap is a stop, whatever the re-tokenized count says.
+        let mut e = mock_llm_engine(&st, 5, 8);
+        let chunk = final_chunk(&mut e, task("t2", 8));
+        assert_eq!(chunk.finish_reason, Some(FinishReason::Stop));
+
+        // No generated count from the pipeline: the re-tokenized one decides.
+        let mut e = mock_llm_engine(&st, 0, 8);
+        let chunk = final_chunk(&mut e, task("t3", 8));
+        assert_eq!(chunk.finish_reason, Some(FinishReason::Length));
+    }
+
+    /// The LLM engine asks for a templated prompt to be encoded without
+    /// special tokens only when the task says the API templated it, and
+    /// counts the prompt the same way; generated text never gets them.
+    #[test]
+    fn llm_a_templated_prompt_is_encoded_and_counted_without_special_tokens() {
+        let st = Arc::new(Mutex::new(MockLlmState::default()));
+        let mut e = mock_llm_engine(&st, 3, 3);
+        for (i, flag) in [None, Some(false), Some(true)].into_iter().enumerate() {
+            let t = GenerationTask {
+                prompt_pretemplated: flag,
+                ..task(&format!("t{i}"), 8)
+            };
+            assert_eq!(final_chunk(&mut e, t).prompt_tokens, Some(3));
+        }
+        let st = st.lock().unwrap();
+        assert_eq!(st.templated, vec![false, false, true]);
+        // Per step: the prompt (counted before generate, for the window
+        // cap), then the generated text.
+        assert_eq!(
+            st.counted_with_special,
+            vec![true, false, true, false, false, false]
+        );
+    }
+
+    /// Skipping ov-genai's template and encoding without special tokens are
+    /// separate: a raw prompt the engine does not template (`/v1/completions`)
+    /// still gets its BOS, and a templated flag alone never skips the
+    /// template.
+    #[test]
+    fn prompt_templated_needs_the_template_skipped() {
+        for (skip, templated, want_skip, want_templated) in [
+            (false, false, false, false),
+            (false, true, false, false),
+            (true, false, true, false),
+            (true, true, true, true),
+        ] {
+            let cfg = build_gen_config(0, 0, skip, templated, 16, 0.0, &SamplingParams::default());
+            assert_eq!(
+                (cfg.skip_chat_template, cfg.prompt_templated),
+                (want_skip, want_templated),
+                "skip: {skip}, templated: {templated}"
+            );
+        }
+    }
+
+    /// A prompt the API's template rendered already carries the template's
+    /// BOS: it is encoded, and counted, without adding special tokens again.
+    /// Any other prompt keeps the pipeline's own encoding.
+    #[test]
+    fn cb_a_templated_prompt_is_encoded_without_special_tokens() {
+        let st = Arc::new(Mutex::new(MockState::default()));
+        let mut e = mock_engine(&st);
+        e.prompt_pretemplated = true;
+        for (i, flag) in [None, Some(false), Some(true)].into_iter().enumerate() {
+            let t = GenerationTask {
+                prompt_pretemplated: flag,
+                ..task(&format!("t{i}"), 4)
+            };
+            e.submit(t).unwrap();
+        }
+        let st = st.lock().unwrap();
+        assert_eq!(st.templated, vec![false, false, true]);
+        assert_eq!(st.counted_with_special, vec![true, true, false]);
+    }
+
+    /// ov-genai skips its own template exactly when the API rendered the
+    /// prompt (the config no longer depends on the request's thinking
+    /// switch); otherwise it wraps the raw text itself.
+    #[test]
+    fn skip_chat_template_follows_a_pretemplated_prompt() {
+        for pretemplated in [true, false] {
+            let cfg = build_gen_config(
+                0,
+                0,
+                pretemplated,
+                pretemplated,
+                16,
+                0.0,
+                &SamplingParams::default(),
+            );
+            assert_eq!(
+                cfg.skip_chat_template, pretemplated,
+                "pretemplated: {pretemplated}"
+            );
+        }
+    }
+
     #[test]
     fn tokenizer_irs_are_required() {
         let dir = tempfile::tempdir().unwrap();
@@ -2813,12 +3072,12 @@ mod tests {
 
     #[test]
     fn build_gen_config_skips_chat_template_when_pretemplated_even_with_thinking() {
+        // The config no longer takes the thinking switch: a pretemplated
+        // prompt skips ov-genai's apply whatever the request's thinking.
         let sampling = SamplingParams::default();
-        let cfg_think = build_gen_config(0, 0, true, 128, 0.0, true, &sampling);
-        assert!(cfg_think.skip_chat_template);
-        let cfg_nothink = build_gen_config(0, 0, true, 128, 0.0, false, &sampling);
-        assert!(cfg_nothink.skip_chat_template);
-        let cfg_raw = build_gen_config(0, 0, false, 128, 0.0, true, &sampling);
+        let cfg = build_gen_config(0, 0, true, true, 128, 0.0, &sampling);
+        assert!(cfg.skip_chat_template);
+        let cfg_raw = build_gen_config(0, 0, false, false, 128, 0.0, &sampling);
         assert!(!cfg_raw.skip_chat_template);
     }
 }

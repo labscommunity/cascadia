@@ -8,7 +8,7 @@
 //!
 //! * not templating at all — what upstream does, and what this test caught.
 //!   The engine relies on that flag whenever the API could not pre-render the
-//!   template, and for thinking-on requests; those got raw prompts.
+//!   template (no template file beside the model); those got raw prompts.
 //! * templating and then encoding with `add_special_tokens=true`, which
 //!   prepends a second BOS because the rendered template already carries one.
 //!   The output stays fluent, just quietly worse.
@@ -40,6 +40,7 @@ fn cfg(skip_chat_template: bool) -> GenConfig {
         num_assistant_tokens: 0,
         max_ngram_size: 0,
         skip_chat_template,
+        prompt_templated: false,
         top_p: 1.0,
         top_k: 0,
         frequency_penalty: 0.0,
@@ -173,7 +174,11 @@ fn llm_prompt_starting_with_the_bos_text_gets_one_bos() {
     eprintln!("bos text: {bos:?}");
     for prompt in BOS_PROMPTS {
         let with_bos = format!("{bos}{prompt}");
-        let count = (llm.count_tokens(&with_bos), llm.count_tokens(prompt));
+        // true: count as the tokenizer encodes plain text, the path a generate takes.
+        let count = (
+            llm.count_tokens(&with_bos, true),
+            llm.count_tokens(prompt, true),
+        );
         let a = llm.generate(&with_bos, &cfg(true)).expect("llm generate");
         let b = llm.generate(prompt, &cfg(true)).expect("llm generate");
         eprintln!("llm count (with bos, plain): {count:?}");
@@ -217,7 +222,11 @@ fn cb_prompt_starting_with_the_bos_text_gets_one_bos() {
     eprintln!("bos text: {bos:?}");
     for (i, prompt) in BOS_PROMPTS.into_iter().enumerate() {
         let with_bos = format!("{bos}{prompt}");
-        let count = (cb.count_tokens(&with_bos), cb.count_tokens(prompt));
+        // true: count as the tokenizer encodes plain text, the path a generate takes.
+        let count = (
+            cb.count_tokens(&with_bos, true),
+            cb.count_tokens(prompt, true),
+        );
         let a = cb_generate(&cb, 2 * i as u64, &with_bos, /*skip=*/ true);
         let b = cb_generate(&cb, 2 * i as u64 + 1, prompt, /*skip=*/ true);
         eprintln!("cb count (with bos, plain): {count:?}");
