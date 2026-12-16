@@ -22,6 +22,8 @@ Runs against a running Cascadia server (any engine) and checks what the README's
                              `completion_tokens_details` object can be there, empty)
   switch_kwargs_off          the same with `chat_template_kwargs.enable_thinking: false`
   switch_effort_none         the same with `reasoning: {effort: "none"}`
+                             (--mock: the mock has no chat template, so it always
+                             thinks; each switch must leave the reply unchanged)
   replayed_reasoning_accepted  a tool loop whose assistant turn carries its earlier
                              reasoning (as `reasoning_content`, then as `reasoning`)
                              is accepted and answered
@@ -36,8 +38,7 @@ Runs against a running Cascadia server (any engine) and checks what the README's
 For a real model, thinking-off replies must also have no think tags in `content`.
 With `--mock` (server started with `--engine mock`, which echoes the last user
 message word by word) every prompt is `<think> plan more </think> the answer`, so
-thinking-on replies carry reasoning and thinking-off replies keep the text as is,
-`<think>` included.
+every reply carries reasoning, also with a thinking-off switch.
 
 Usage:
   python3 scripts/reasoning-live-check.py BASE_URL [--model M] [--mock]
@@ -203,16 +204,18 @@ def check_stream_matches_nonstream(cl, state):
 def thinking_off(cl, extra):
     resp = cl.chat(extra)
     m = message(resp)
+    if cl.mock:
+        # The mock has no chat template, and a model without one always thinks,
+        # so the switch must leave the reply as it is with no switch.
+        base = cl.chat()
+        if (m, resp.get("usage")) != (message(base), base.get("usage")):
+            raise Fail(f"mock reply changed by the switch: {m} {resp.get('usage')}")
+        return
     if m.get("reasoning_content"):
         raise Fail(f"reasoning_content with thinking off: {m['reasoning_content'][:120]!r}")
     if "reasoning_tokens" in ((resp.get("usage") or {}).get("completion_tokens_details") or {}):
         raise Fail(f"reasoning_tokens with thinking off: {resp['usage']}")
-    content = m.get("content") or ""
-    if cl.mock:
-        if "<think>" not in content:
-            raise Fail(f"mock thinking-off text was changed: {content!r}")
-    else:
-        no_tags(content, "content")
+    no_tags(m.get("content") or "", "content")
 
 
 def check_replayed_reasoning(cl, state):

@@ -14,19 +14,35 @@ _SPEC.loader.exec_module(rlc)
 
 
 class FakeClient:
-    """Returns one fixed chat reply; `mock` keeps the `<think>` text check."""
+    """Returns one fixed chat reply, as a real (templated) model would."""
 
-    mock = True
+    mock = False
 
     def __init__(self, usage):
         self.usage = usage
 
     def chat(self, extra=None, messages=None):
-        content = "<think> plan more </think> the answer"
         return {
-            "choices": [{"message": {"role": "assistant", "content": content}}],
+            "choices": [{"message": {"role": "assistant", "content": "the answer"}}],
             "usage": self.usage,
         }
+
+
+class FakeMock:
+    """The mock engine: a split reply, `split_off` when a switch is sent."""
+
+    mock = True
+
+    def __init__(self, split_off):
+        self.split_off = split_off
+
+    def chat(self, extra=None, messages=None):
+        if extra and not self.split_off:
+            m, details = {"content": "<think> plan more </think> the answer"}, {}
+        else:
+            m, details = {"reasoning_content": " plan more ", "content": " the answer"}, {
+                "reasoning_tokens": 4}
+        return {"choices": [{"message": dict(m, role="assistant")}], "usage": usage(details)}
 
 
 def usage(details):
@@ -48,6 +64,17 @@ class ThinkingOff(unittest.TestCase):
     def test_rejects_reasoning_tokens(self):
         with self.assertRaises(rlc.Fail):
             rlc.thinking_off(FakeClient(usage({"reasoning_tokens": 3})), {})
+
+
+
+class ThinkingOffMock(unittest.TestCase):
+    # A model with no chat template always thinks, so a switch keeps the split.
+    def test_accepts_split_kept(self):
+        rlc.thinking_off(FakeMock(split_off=True), {"reasoning": {"effort": "none"}})
+
+    def test_rejects_split_stopped(self):
+        with self.assertRaises(rlc.Fail):
+            rlc.thinking_off(FakeMock(split_off=False), {"reasoning": {"effort": "none"}})
 
 
 if __name__ == "__main__":
