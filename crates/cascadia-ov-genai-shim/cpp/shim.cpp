@@ -1070,12 +1070,11 @@ int32_t cascadia_tokenizer_count_tokens(
     }
     try {
         if (tok->vlm) {
-            const auto& shape =
-                tok->tok
-                    .encode(
-                        std::string(text),
-                        ov::AnyMap{{"add_special_tokens", add_special_tokens != 0}})
-                    .input_ids.get_shape();
+            // Keep the encode result alive: get_shape() returns a reference into it.
+            const auto enc = tok->tok.encode(
+                std::string(text),
+                ov::AnyMap{{"add_special_tokens", add_special_tokens != 0}});
+            const auto& shape = enc.input_ids.get_shape();
             *out_count = shape.empty() ? 0 : static_cast<uint32_t>(shape.back());
         } else {
             *out_count = prompt_token_count(tok->tok, std::string(text), add_special_tokens != 0);
