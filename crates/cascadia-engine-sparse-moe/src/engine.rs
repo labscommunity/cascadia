@@ -7993,6 +7993,12 @@ impl<R: StagedRunner> PipelineEngine<R> {
         }
         // Indexed before the forward, cached by the runner right after the
         // prefill; a panic in between is handled by forgetting the index below.
+        // Where the prompt was already indexed (a repeat: `prefix_remember`
+        // reuses its key and moves it to MRU), so a cancel can undo the move.
+        let prompt_end_was_at = self
+            .prefix_index
+            .iter()
+            .position(|((owner, t), _)| *owner == task.tenant && t[..] == prompt_ids[..n_prefill]);
         let prompt_end_key = (use_cache
             && self.runner.save_prompt_end_prefix()
             && self.prefix_save_fits(&task.task_id, n_prefill))
@@ -8054,7 +8060,20 @@ impl<R: StagedRunner> PipelineEngine<R> {
                 warn!(task = %task.task_id, error = %msg, "single-stage forward failed after a cancel");
                 self.prefix_index_forget_all(&task.task_id, "single-stage forward failed");
             } else if let (Some(key), false) = (prompt_end_key, prompt_end_cached) {
-                self.prefix_index.retain(|(_, k)| *k != key);
+                match prompt_end_was_at {
+                    // This task minted the key: no state is behind it.
+                    None => self.prefix_index.retain(|(_, k)| *k != key),
+                    // A reused key still has a valid state in the runner's
+                    // slice cache, which did not move it to MRU: move the
+                    // index entry back to where it was.
+                    Some(i) => {
+                        if let Some(j) = self.prefix_index.iter().position(|(_, k)| *k == key) {
+                            let entry = self.prefix_index.remove(j);
+                            self.prefix_index
+                                .insert(i.min(self.prefix_index.len()), entry);
+                        }
+                    }
+                }
             }
             // Also when the forward failed after the cancel: the task ends as
             // cancelled, never as an error or a partial success.
@@ -12414,6 +12433,8 @@ mod tests {
         opts: HashOpts,
         /// Rank 0's downstream link, which `HashOpts::cut_link` closes.
         link: Option<(Arc<TokioMutex<ActivationClient>>, tokio::runtime::Handle)>,
+        /// Cancel this task once, inside the batched forward from this base.
+        cancel_at_base: Option<(usize, Arc<cascadia_engine::InflightCancel>, TaskId)>,
     }
 
     /// Where rank 0 closes its downstream link, once, so that the next frame
@@ -12466,6 +12487,7 @@ mod tests {
                 batches: Default::default(),
                 opts,
                 link: None,
+                cancel_at_base: None,
             }
         }
 
@@ -12519,6 +12541,14 @@ mod tests {
             if self.opts.panic_at_base == Some(base) {
                 self.opts.panic_at_base = None;
                 panic!("hash runner: injected forward panic at base {base}");
+            }
+            if self
+                .cancel_at_base
+                .as_ref()
+                .is_some_and(|(b, _, _)| *b == base)
+            {
+                let (_, h, id) = self.cancel_at_base.take().unwrap();
+                h.cancel(&id);
             }
             let mut out = Vec::with_capacity(hidden.len());
             for (r, h) in hidden.chunks(2).enumerate() {
@@ -13290,6 +13320,66 @@ mod tests {
     /// its prompt (5) and prompt+answer (8, at the cap), and its follow-up
     /// hits; that follow-up's prompt (8) is saved, its prompt+answer (11) not.
     /// The tokens equal a cache-off run.
+    /// A repeat of an indexed prompt reuses its prompt-end key. A cancel in
+    /// that repeat's prefill must not drop the key: the runner still holds
+    /// the state from the first turn, so a later follow-up still hits it, and
+    /// the index keeps the same keys as the runner's slice cache, in the same
+    /// LRU order.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn single_stage_cancel_keeps_a_reused_prompt_end_key() {
+        let r0 = HashRunner::new(3, QWEN_LIKE);
+        let (batches0, cache0) = (r0.batches.clone(), r0.cache.clone());
+        let mut e = PipelineEngine::new(
+            r0,
+            Some(hash_tokenizer()),
+            StageTransport {
+                upstream: None,
+                downstream: None,
+            },
+            tokio::runtime::Handle::current(),
+            0,
+            1,
+            Some(3),
+        );
+        let task = |id: &str, prompt: &str| {
+            let mut t = GenerationTask::new(id, prompt);
+            t.max_tokens = 4;
+            t.temperature = 0.0;
+            t
+        };
+        let first = "w1 w2 w3 w4 w5";
+        // Turn 1 completes and caches the prompt end and the prompt + answer.
+        e.submit(task("t0", first)).unwrap();
+        let out = e.step().unwrap();
+        let answer: Vec<i64> = out
+            .iter()
+            .filter(|(_, c)| !c.is_final)
+            .map(|(_, c)| c.token_id)
+            .collect();
+        assert_eq!(answer.len(), 4);
+        // Turn 2 repeats the prompt and is cancelled inside its prefill.
+        let h = e.inflight_cancel().unwrap();
+        e.runner.cancel_at_base = Some((0, h, "t1".into()));
+        e.submit(task("t1", first)).unwrap();
+        let out = e.step().unwrap();
+        assert!(is_empty_cancelled(&out[0].1), "{:?}", out[0].1);
+        // Turn 3 starts with the prompt, not the answer: it reuses turn 1's
+        // prompt-end state.
+        batches0.lock().unwrap().clear();
+        e.submit(task("t2", &rewritten_history(first, &answer)))
+            .unwrap();
+        let out = e.step().unwrap();
+        assert!(out.iter().all(|(_, c)| c.error.is_none()));
+        assert_eq!(
+            *batches0.lock().unwrap(),
+            vec![(5, 3)],
+            "turn 3 must reuse turn 1's prompt"
+        );
+        let index: Vec<u64> = e.prefix_index.iter().map(|(_, k)| *k).collect();
+        let slice: Vec<u64> = cache0.lock().unwrap().iter().map(|(k, _)| *k).collect();
+        assert_eq!(index, slice, "index vs slice cache, in LRU order");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn single_stage_prefix_cache_skips_saves_longer_than_the_cap() {
         let capped = HashOpts {
