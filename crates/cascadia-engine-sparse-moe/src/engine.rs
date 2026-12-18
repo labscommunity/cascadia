@@ -12433,7 +12433,8 @@ mod tests {
         opts: HashOpts,
         /// Rank 0's downstream link, which `HashOpts::cut_link` closes.
         link: Option<(Arc<TokioMutex<ActivationClient>>, tokio::runtime::Handle)>,
-        /// Cancel this task once, inside the batched forward from this base.
+        /// Cancel this task once, inside the batched forward from this base,
+        /// or inside the forward of the row at this position.
         cancel_at_base: Option<(usize, Arc<cascadia_engine::InflightCancel>, TaskId)>,
     }
 
@@ -12491,6 +12492,18 @@ mod tests {
             }
         }
 
+        /// Cancel the task of `cancel_at_base` once when `pos` is its base.
+        fn cancel_at(&mut self, pos: usize) {
+            if self
+                .cancel_at_base
+                .as_ref()
+                .is_some_and(|(b, _, _)| *b == pos)
+            {
+                let (_, h, id) = self.cancel_at_base.take().unwrap();
+                h.cancel(&id);
+            }
+        }
+
         /// Close rank 0's downstream link once when `at` is the cut point.
         fn cut_link_at(&mut self, at: fn(CutLink) -> Option<u64>, key: u64) {
             let Some((link, handle)) = &self.link else {
@@ -12530,6 +12543,7 @@ mod tests {
             _token: Option<u32>,
         ) -> Vec<f32> {
             assert_eq!(pos, self.pos, "row forwarded at the wrong position");
+            self.cancel_at(pos);
             for v in [hidden[0] as u64, hidden[1] as u64, pos as u64] {
                 self.acc = (self.acc ^ v).wrapping_mul(0x100000001b3);
             }
@@ -12538,17 +12552,11 @@ mod tests {
         }
         fn forward_layers_batch(&mut self, hidden: Vec<f32>, base: usize, rows: usize) -> Vec<f32> {
             self.batches.lock().unwrap().push((base, rows));
+            // Cancel first, so a test can panic after a cancel.
+            self.cancel_at(base);
             if self.opts.panic_at_base == Some(base) {
                 self.opts.panic_at_base = None;
                 panic!("hash runner: injected forward panic at base {base}");
-            }
-            if self
-                .cancel_at_base
-                .as_ref()
-                .is_some_and(|(b, _, _)| *b == base)
-            {
-                let (_, h, id) = self.cancel_at_base.take().unwrap();
-                h.cancel(&id);
             }
             let mut out = Vec::with_capacity(hidden.len());
             for (r, h) in hidden.chunks(2).enumerate() {
@@ -13408,6 +13416,140 @@ mod tests {
         assert_eq!(under.index_keys, vec![0, 1, 2], "P1, P1A1, P2; not P2A2");
         assert_eq!(under.rank_keys[0], under.index_keys, "slice cache vs index");
         assert_eq!(under.outputs, under_off.outputs);
+    }
+
+    /// A single-stage engine over `runner` with a prefix cache of `cap` slots.
+    fn single_hash_engine(runner: HashRunner, cap: usize) -> PipelineEngine<HashRunner> {
+        PipelineEngine::new(
+            runner,
+            Some(hash_tokenizer()),
+            StageTransport {
+                upstream: None,
+                downstream: None,
+            },
+            tokio::runtime::Handle::current(),
+            0,
+            1,
+            Some(cap),
+        )
+    }
+
+    /// Run one greedy task with 4 new tokens (and `stop`) on `e`. Returns its
+    /// token ids, or `None` when the task was cancelled.
+    fn hash_turn(
+        e: &mut PipelineEngine<HashRunner>,
+        id: &str,
+        prompt: &str,
+        stop: &[&str],
+    ) -> Option<Vec<i64>> {
+        let mut t = GenerationTask::new(id, prompt);
+        t.max_tokens = 4;
+        t.temperature = 0.0;
+        t.sampling.stop = stop.iter().map(|s| s.to_string()).collect();
+        e.submit(t).unwrap();
+        let out = e.step().unwrap();
+        assert!(out.iter().all(|(_, c)| c.error.is_none()), "{out:?}");
+        if is_empty_cancelled(&out[0].1) {
+            return None;
+        }
+        assert!(out.last().is_some_and(|(_, c)| c.is_final));
+        Some(
+            out.iter()
+                .filter(|(_, c)| !c.is_final)
+                .map(|(_, c)| c.token_id)
+                .collect(),
+        )
+    }
+
+    /// The token ids of `prompt` on a fresh engine with the cache off.
+    fn cold_hash_turn(prompt: &str) -> Vec<i64> {
+        let mut e = single_hash_engine(HashRunner::new(0, QWEN_LIKE), 0);
+        hash_turn(&mut e, "cold", prompt, &[]).unwrap()
+    }
+
+    /// The keys of the engine's index and of the runner's slice cache.
+    fn hash_keys(e: &PipelineEngine<HashRunner>, cache: &HashCache) -> (Vec<u64>, Vec<u64>) {
+        let index = e.prefix_index.iter().map(|(_, k)| *k).collect();
+        let slice = cache.lock().unwrap().iter().map(|(k, _)| *k).collect();
+        (index, slice)
+    }
+
+    /// A cancel in the prefill of a new prompt leaves no prompt-end key in the
+    /// index: the runner cached no state for it. A follow-up then prefills in
+    /// full and equals a cold run.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn single_stage_cancel_in_new_prompt_prefill_drops_its_key() {
+        let r0 = HashRunner::new(3, QWEN_LIKE);
+        let (batches0, cache0) = (r0.batches.clone(), r0.cache.clone());
+        let mut e = single_hash_engine(r0, 3);
+        let h = e.inflight_cancel().unwrap();
+        e.runner.cancel_at_base = Some((0, h, "t0".into()));
+        let first = "w1 w2 w3 w4 w5";
+        assert_eq!(hash_turn(&mut e, "t0", first, &[]), None);
+        assert_eq!(
+            hash_keys(&e, &cache0),
+            (vec![], vec![]),
+            "index vs slice cache after the cancel"
+        );
+        batches0.lock().unwrap().clear();
+        let next = format!("{first} w7 w8");
+        let out = hash_turn(&mut e, "t1", &next, &[]).unwrap();
+        assert_eq!(*batches0.lock().unwrap(), vec![(0, 7)], "full prefill");
+        assert_eq!(out, cold_hash_turn(&next));
+    }
+
+    /// A forward that panics after a cancel ends the task as cancelled and
+    /// clears the index: the prompt-end key it minted has no state behind it.
+    /// A retry prefills in full and equals a cold run.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn single_stage_forward_panic_after_a_cancel_clears_the_index() {
+        let opts = HashOpts {
+            panic_at_base: Some(5),
+            ..QWEN_LIKE
+        };
+        let r0 = HashRunner::new(3, opts);
+        let batches0 = r0.batches.clone();
+        let mut e = single_hash_engine(r0, 3);
+        let first = "w1 w2 w3 w4 w5";
+        let answer = hash_turn(&mut e, "t0", first, &[]).unwrap();
+        assert_eq!(e.prefix_index.len(), 2, "P1 and P1A1");
+        // The follow-up restores P1, then its batch from base 5 is cancelled
+        // and panics.
+        let h = e.inflight_cancel().unwrap();
+        e.runner.cancel_at_base = Some((5, h, "t1".into()));
+        let next = rewritten_history(first, &answer);
+        assert_eq!(hash_turn(&mut e, "t1", &next, &[]), None);
+        assert!(e.prefix_index.is_empty(), "the panic clears the index");
+        batches0.lock().unwrap().clear();
+        let out = hash_turn(&mut e, "t2", &next, &[]).unwrap();
+        assert_eq!(*batches0.lock().unwrap(), vec![(0, 8)], "full prefill");
+        assert_eq!(out, cold_hash_turn(&next));
+    }
+
+    /// A follow-up that restores a prompt-end state and is cancelled in its
+    /// decode keeps every key: the next turn with the same prompt restores
+    /// the same state, equals a cold run, and the index keeps the same keys
+    /// as the runner's slice cache, in the same LRU order.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn single_stage_cancel_in_decode_after_a_restore_keeps_the_keys() {
+        let r0 = HashRunner::new(3, QWEN_LIKE);
+        let (batches0, cache0) = (r0.batches.clone(), r0.cache.clone());
+        let mut e = single_hash_engine(r0, 3);
+        let first = "w1 w2 w3 w4 w5";
+        let answer = hash_turn(&mut e, "t0", first, &[]).unwrap();
+        let next = rewritten_history(first, &answer);
+        // The 8-token follow-up decodes at positions 8, 9 and 10.
+        let h = e.inflight_cancel().unwrap();
+        e.runner.cancel_at_base = Some((9, h, "t1".into()));
+        batches0.lock().unwrap().clear();
+        assert_eq!(hash_turn(&mut e, "t1", &next, &[]), None);
+        assert_eq!(*batches0.lock().unwrap(), vec![(5, 3)], "t1 restores P1");
+        batches0.lock().unwrap().clear();
+        let out = hash_turn(&mut e, "t2", &next, &[]).unwrap();
+        assert_eq!(*batches0.lock().unwrap(), vec![(5, 3)], "t2 restores P1");
+        assert_eq!(out, cold_hash_turn(&next));
+        let (index, slice) = hash_keys(&e, &cache0);
+        assert_eq!(index, slice, "index vs slice cache, in LRU order");
     }
 
     /// [`single_stage_prefix_cache_skips_saves_longer_than_the_cap`] across 2
