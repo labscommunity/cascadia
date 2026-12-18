@@ -321,7 +321,7 @@ pub trait StagedRunner: Send + 'static {
         self.generate_reason_timed_polled_from(prompt, 0, max_new, cfg, &mut |_| {}, should_stop)
     }
 
-    /// [`Self::generate_reason_timed_from`] that can end early (M18 D3): the
+    /// [`Self::generate_reason_timed_from`] that can end early: the
     /// body of every single-stage generate. `should_stop` gets the tokens
     /// generated so far and returns `true` to stop; the tokens so far are then
     /// returned (the `bool` is `false`).
