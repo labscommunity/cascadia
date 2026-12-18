@@ -17106,12 +17106,7 @@ level={{ effort_map[eff] }}";
     async fn live_streams_hold_only_open_streams() {
         let live = stream_shape::LiveStreams::default();
         let (_tx, rx) = tokio::sync::mpsc::channel(1);
-        let open = unit_text_stream(
-            TextStreamKind::Chat,
-            channel_chunks(rx),
-            &live,
-            "open",
-        );
+        let open = unit_text_stream(TextStreamKind::Chat, channel_chunks(rx), &live, "open");
         assert_eq!(live.len(), 1);
         assert!(!open.live.cancelled());
         live.cancel("open");

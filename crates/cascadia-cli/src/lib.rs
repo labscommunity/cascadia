@@ -7068,7 +7068,10 @@ mod generation_defaults_tests {
             r#"{"max_position_embeddings": 4096}"#,
         )
         .unwrap();
-        assert_eq!(ov_genai_builder(&w, true).unwrap().context_window, Some(4096));
+        assert_eq!(
+            ov_genai_builder(&w, true).unwrap().context_window,
+            Some(4096)
+        );
     }
 
     #[test]
