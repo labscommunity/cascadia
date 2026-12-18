@@ -12955,10 +12955,7 @@ level={{ effort_map[eff] }}";
         }
         drop(tx);
         let live = stream_shape::LiveStreams::default();
-        let engine = EngineChunks {
-            rx,
-            early: Arc::new(std::sync::OnceLock::new()),
-        };
+        let engine = channel_chunks(rx);
         let mut s = unit_tool_stream(engine, &live, id);
         s.legacy_functions = legacy;
         s.calls = tool_stream::ToolCallEmitter::new(legacy);
@@ -16754,6 +16751,20 @@ level={{ effort_map[eff] }}";
         }
     }
 
+    /// Engine chunks read from `rx` alone: no engine task behind them, so a
+    /// drop interrupts nothing.
+    fn channel_chunks(rx: tokio::sync::mpsc::Receiver<Chunk>) -> EngineChunks {
+        EngineChunks {
+            rx,
+            early: Arc::new(std::sync::OnceLock::new()),
+            runner: Arc::new(Runner::new(Box::new(MockBuilder::new()))),
+            task_id: "channel".into(),
+            ended: false,
+            stream_ended: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            forwarder: tokio::spawn(async {}),
+        }
+    }
+
     /// An engine channel that ends after `parts` with no final chunk, as
     /// when the engine's sender goes away without a cancel.
     fn ended_channel(id: &str, parts: &[&str]) -> EngineChunks {
@@ -16762,10 +16773,7 @@ level={{ effort_map[eff] }}";
             tx.try_send(Chunk::token(id, i as i64, *part)).unwrap();
         }
         drop(tx);
-        EngineChunks {
-            rx,
-            early: Arc::new(std::sync::OnceLock::new()),
-        }
+        channel_chunks(rx)
     }
 
     fn unit_meta(id: &str) -> stream_shape::StreamMeta {
@@ -16850,10 +16858,7 @@ level={{ effort_map[eff] }}";
         )
         .unwrap();
         drop(tx);
-        let chunks = EngineChunks {
-            rx,
-            early: Arc::new(std::sync::OnceLock::new()),
-        };
+        let chunks = channel_chunks(rx);
         let live = stream_shape::LiveStreams::default();
         let mut s = unit_tool_stream(chunks, &live, id);
         s.logprobs = stream_shape::LogprobQueue::new(Some(2));
@@ -16888,10 +16893,7 @@ level={{ effort_map[eff] }}";
         for chunk in chunks {
             tx.try_send(chunk).unwrap();
         }
-        EngineChunks {
-            rx,
-            early: Arc::new(std::sync::OnceLock::new()),
-        }
+        channel_chunks(rx)
     }
 
     /// The SSE body of a chat text stream (`tools` false) or a tools stream
@@ -17106,10 +17108,7 @@ level={{ effort_map[eff] }}";
         let (_tx, rx) = tokio::sync::mpsc::channel(1);
         let open = unit_text_stream(
             TextStreamKind::Chat,
-            EngineChunks {
-                rx,
-                early: Arc::new(std::sync::OnceLock::new()),
-            },
+            channel_chunks(rx),
             &live,
             "open",
         );
