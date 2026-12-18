@@ -7999,14 +7999,17 @@ impl<R: StagedRunner> PipelineEngine<R> {
             .expect("checked at the top of step_single_stage");
         // Polled before each prefill token (or around a batched prefill)
         // and each decode token. The stop check decodes the newest ids with
-        // the tokenizer and options of the per-token decode below, so its text
-        // is a substring of the streamed text.
+        // `decode_generated_prefix` and the same EOS ids and
+        // `preserve_special_delimiters` as the per-token decode below, so its
+        // text is a substring of the streamed text.
+        let stop_eos_ids = self.runner.eos_token_ids().to_vec();
+        let stop_preserve = self.runner.preserve_special_delimiters();
         let mut poll = crate::one_shot::OneShotPoll::new(
             &inflight,
             &task.sampling.stop,
             self.engine_stop_check,
             0,
-            |ids: &[u32]| tok.decode(ids, true).ok(),
+            move |ids: &[u32]| decode_generated_prefix(tok, ids, &stop_eos_ids, stop_preserve).ok(),
         );
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.runner.generate_reason_timed_polled_from(
@@ -9942,6 +9945,8 @@ mod tests {
         batched: bool,
         cancel_at: Option<(usize, Arc<cascadia_engine::InflightCancel>, TaskId)>,
         panic_at: Option<usize>,
+        /// What `preserve_special_delimiters` returns (qwen4 returns true).
+        preserve: bool,
     }
 
     /// Vocabulary of the script tokenizer: `w0`..`w9` are ids 0..9, `stop` 10.
@@ -9959,6 +9964,7 @@ mod tests {
                 batched: false,
                 cancel_at: None,
                 panic_at: None,
+                preserve: false,
             }
         }
 
@@ -10013,6 +10019,9 @@ mod tests {
         }
         fn supports_batched_prefill(&self) -> bool {
             self.batched
+        }
+        fn preserve_special_delimiters(&self) -> bool {
+            self.preserve
         }
         fn head_logits(&self, _hidden: &[f32]) -> Vec<f32> {
             let n = (self.last_pos + 1).saturating_sub(self.prompt_len);
@@ -10258,6 +10267,45 @@ mod tests {
         );
         assert!(logs.contains("task stopped at stop string"), "{logs}");
         assert!(logs.contains("tokens=3"), "{logs}");
+    }
+
+    /// The script tokenizer, but id 10 is `<tc>`, a special token (like
+    /// Qwen4's `<tool_call>`): a decode that skips specials drops it.
+    fn special_script_tokenizer() -> Tokenizer {
+        let json = r#"{"version":"1.0","truncation":null,"padding":null,
+            "added_tokens":[{"id":10,"content":"<tc>","single_word":false,
+                "lstrip":false,"rstrip":false,"normalized":false,"special":true}],
+            "normalizer":null,
+            "pre_tokenizer":{"type":"Whitespace"},
+            "post_processor":null,"decoder":null,
+            "model":{"type":"WordLevel",
+                "vocab":{"w0":0,"w1":1,"w2":2,"w3":3,"w4":4,"w5":5,"w6":6,"w7":7,
+                    "w8":8,"w9":9,"<tc>":10},"unk_token":"[UNK]"}}"#;
+        Tokenizer::from_bytes(json.as_bytes()).expect("special script tokenizer")
+    }
+
+    /// A runner that keeps special delimiters in its text (qwen4): the stop
+    /// check must decode with the same options, or it matches text that the
+    /// answer does not hold. Here the answer is `w0 <tc> w1 ...`; a decode
+    /// that skips `<tc>` sees `w0 w1` and ended the task on a false stop.
+    #[test]
+    fn pipeline_single_stage_stop_check_keeps_special_delimiters() {
+        let tok = special_script_tokenizer();
+        assert_eq!(tok.decode(&[0, 10, 1], true).unwrap(), "w0 w1");
+        assert_eq!(tok.decode(&[0, 10, 1], false).unwrap(), "w0 <tc> w1");
+        let mut r = ScriptRunner::new(4, vec![0, 10, 1, 2, 3, 4, 5, 6]);
+        r.preserve = true;
+        let (mut e, _rt) = script_engine_with(r, 1, tok);
+        e.submit(script_task("t1", 6, &["w0 w1"])).unwrap();
+        let out = e.step().unwrap();
+        let fin = &out.last().unwrap().1;
+        assert_eq!(
+            fin.finish_reason,
+            Some(FinishReason::Length),
+            "no stop in {:?}",
+            streamed_text(&out)
+        );
+        assert_eq!(streamed_text(&out), "w0 <tc> w1 w2 w3 w4");
     }
 
     /// A byte-level tokenizer: `x` is id 0; id 1 is the bytes of `是`, id 2
