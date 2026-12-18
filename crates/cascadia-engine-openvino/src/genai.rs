@@ -1759,6 +1759,7 @@ mod tests {
             &self,
             prompt: &str,
             cfg: &GenConfig,
+            _tail_tokens: usize,
             _poll: &mut (dyn FnMut(&str, usize) -> PollAction + Send),
         ) -> Result<GenResult, OvError> {
             self.generate(prompt, cfg)
