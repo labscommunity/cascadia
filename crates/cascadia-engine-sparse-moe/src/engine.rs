@@ -8035,7 +8035,15 @@ impl<R: StagedRunner> PipelineEngine<R> {
         if inflight.cancelled() {
             // Keep the prefix index and the runner's slice cache in lockstep,
             // as the failure path below does.
-            if outcome.is_err() {
+            if let Err(payload) = &outcome {
+                // The task is booked as cancelled, but log the failure with
+                // the task id, as the failure path below does.
+                let msg = payload
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+                    .unwrap_or_else(|| "forward panicked".to_string());
+                warn!(task = %task.task_id, error = %msg, "single-stage forward failed after a cancel");
                 self.prefix_index_forget_all(&task.task_id, "single-stage forward failed");
             } else if let (Some(key), false) = (prompt_end_key, prompt_end_cached) {
                 self.prefix_index.retain(|(_, k)| *k != key);
@@ -10247,6 +10255,25 @@ mod tests {
         e.submit(script_task("t2", 8, &[])).unwrap();
         let out = e.step().unwrap();
         assert!(out[0].1.error.is_some(), "{:?}", out[0].1);
+    }
+
+    /// A forward that panics after a cancel still ends as cancelled, but its
+    /// panic message is logged with the task id, not dropped.
+    #[test]
+    fn pipeline_single_stage_error_after_a_cancel_logs_the_panic() {
+        let (mut e, _rt) = script_engine(ScriptRunner::new(4, (0..10).collect()), 1);
+        let h = e.inflight_cancel().unwrap();
+        e.runner.cancel_at = Some((5, h.clone(), "t1".into()));
+        e.runner.panic_at = Some(5);
+        e.submit(script_task("t1", 8, &[])).unwrap();
+        let (out, logs) = capture_logs(|| e.step().unwrap());
+        assert!(is_empty_cancelled(&out[0].1), "{:?}", out[0].1);
+        let line = logs
+            .lines()
+            .find(|l| l.contains("script forward failed at 5"))
+            .unwrap_or_else(|| panic!("no panic message in {logs}"));
+        assert!(line.contains("WARN") && line.contains("t1"), "{line}");
+        assert!(logs.contains("task cancelled"), "{logs}");
     }
 
     #[test]
