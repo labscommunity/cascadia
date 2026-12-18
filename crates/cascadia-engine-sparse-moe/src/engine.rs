@@ -2530,7 +2530,11 @@ impl SparseMoEEngine {
         drop(poll);
         if inflight.cancelled() {
             // Also when generate failed after the cancel: the task ends as
-            // cancelled, never as an error or a partial success.
+            // cancelled, never as an error or a partial success. The polled
+            // runner returns Ok on a stop, so an Err is a real failure: log it.
+            if let Err((log, _)) = &generated {
+                warn!(task = %task.task_id, "{log} (after a cancel)");
+            }
             info!(
                 task = %task.task_id,
                 tokens = generated.as_ref().map_or(0, Vec::len),
@@ -4820,7 +4824,11 @@ impl OvMoeEngine {
             g
         });
         if inflight.cancelled() {
-            // Also when generate failed after the cancel.
+            // Also when generate failed after the cancel. The polled runner
+            // returns Ok on a stop, so an Err is a real failure: log it.
+            if let Err(e) = &generated {
+                warn!(task = %task.task_id, "MiniMax-M2 generate failed after a cancel: {e}");
+            }
             info!(
                 task = %task.task_id,
                 tokens = generated.as_ref().map_or(0, Vec::len),
