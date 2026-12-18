@@ -175,9 +175,16 @@ PYEOF
 py() { "$PY" -I -c "$PYH" "$@"; }
 
 # --- float math (awk) and the cancelled task's token checks ---
-calc() { awk "BEGIN { printf \"%.3f\", ($1) }"; }
+# calc puts its argument into the awk program, so it refuses all characters but numbers and operators.
+calc() {
+  [[ "$1" =~ ^[-0-9.\ +*/()\<\>?:]+$ ]] || { echo "calc: refused '$1'" >&2; return 1; }
+  awk "BEGIN { printf \"%.3f\", ($1) }"
+}
 fle() { awk -v a="$1" -v b="$2" 'BEGIN { exit !(a + 0 <= b + 0) }'; }
 field() { printf '%s\n' "$1" | sed -nE "s/.*[[:space:]]$2=([^[:space:]]+).*/\1/p" | head -1; }
+# numf line key: the field only when it is a plain number. The node log is client-writable
+# (POST /v1/cancel/{id} logs the raw id), so a value that is not a number counts as missing.
+numf() { local v; v=$(field "$1" "$2"); [[ "$v" =~ ^[0-9]+([.][0-9]+)?$ ]] && printf '%s\n' "$v"; }
 # t0_same a.json b.json -> 0 when the two answers have the same text and finish and the text is not
 # empty. Python judges both: the text may hold bytes (NUL, C1 controls) that a shell substitution
 # drops or a non-UTF-8 console (cp1252 on Windows) cannot print.
@@ -476,7 +483,7 @@ case_baseline() {
   sync_log; off=$OFF
   req Rrun "$URL" chat count 128 0 none "$SETTLE"
   line=""; [ "$NO_TASK_LOG" = 1 ] || line=$(wait_term "$off" 1 "$LOG_WAIT" | head -1)
-  tps=$(field "$line" tok_s)
+  tps=$(numf "$line" tok_s)
   if [ -n "$tps" ] && fle 0.01 "$tps"; then
     R=$tps; echo "baseline: R = $R tok/s (log: ${line#*INFO })"
   else
@@ -485,7 +492,7 @@ case_baseline() {
   fi
   if fle 0.01 "$PREFILL_S"; then
     # The rate above counts the prefill too; with --prefill-s, take the decode-only rate of the same request.
-    ct=$(field "$line" tokens); el=$(field "$line" elapsed_s)
+    ct=$(numf "$line" tokens); el=$(numf "$line" elapsed_s)
     [ -n "$ct" ] && [ -n "$el" ] || { ct=$(py get "$WORK/Rrun.json" completion_tokens); el=$(wget_ Rrun total); }
     if fle 0.5 "$(calc "${el:-0} - $PREFILL_S")"; then
       R=$(calc "${ct:-0} / (${el} - $PREFILL_S)"); echo "baseline: decode-only R = $R tok/s ($ct tokens / (${el}s - prefill ${PREFILL_S}s))"
@@ -685,7 +692,7 @@ case_prefill() { # INFO only: a hang-up during a long prompt's prefill
   CK_NONCE="$RANDOM-$d" req "$d" "$URL" chat long "$LONG_MAX" 0 none "$hang"
   if [ "$NO_TASK_LOG" = 1 ]; then echo "INFO $lab: curl exit $(wget_ "$d" rc); no task lines (--no-task-log)"; return; fi
   line=$(wait_term "$off" 1 "$(calc "$tp * 2 + $LOG_WAIT" | cut -d. -f1)" | head -1); k=$(kind_of "$line")
-  el=$(field "$line" elapsed_s)
+  el=$(numf "$line" elapsed_s)
   if [ -n "$el" ]; then
     echo "INFO $lab: curl exit $(wget_ "$d" rc); task line '$k' tokens=$(field "$line" tokens) elapsed_s=$el, $(calc "$el - $hang")s after the hang-up"
   else

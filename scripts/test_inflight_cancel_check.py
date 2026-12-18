@@ -87,6 +87,36 @@ class RateCount(unittest.TestCase):
         self.assertTrue(out[1].startswith("FAIL case 2: tokens ~ D*R"), out)
 
 
+@unittest.skipUnless(shutil.which("bash") and shutil.which("awk"), "needs bash and awk")
+class LogValues(unittest.TestCase):
+    """The node log is client-writable: POST /v1/cancel/{id} logs the raw id."""
+
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp(prefix="icc-log-"))
+
+    def tearDown(self):
+        shutil.rmtree(self.d)
+
+    def test_a_crafted_line_runs_no_command_and_gives_no_value(self):
+        pwned = self.d / "pwned"
+        line = ("2026-12-18T10:00:00Z  INFO cascadia_api: cancelled task=x "
+                f'tok_s=1+system("touch\\040{pwned}") tokens=2;system("touch\\040{pwned}") task done')
+        rc, out = sh('v=$(numf "$CK_LINE" tok_s); t=$(numf "$CK_LINE" tokens); '
+                     'echo "tok_s=[$v] tokens=[$t]"; calc "20 / $(field "$CK_LINE" tok_s)"',
+                     env={"CK_LINE": line})
+        print(out)
+        self.assertFalse(pwned.exists())
+        self.assertEqual(out.splitlines()[0], "tok_s=[] tokens=[]")
+        self.assertNotEqual(rc, 0)
+
+    def test_numeric_fields_and_calc_keep_working(self):
+        line = OV.format(n=177, at=172) + " tok_s=43.76"
+        rc, out = sh('echo "$(numf "$CK_LINE" tokens) $(numf "$CK_LINE" elapsed_s) '
+                     '$(numf "$CK_LINE" tok_s) $(calc "((20 / 43.76 > 3) ? 20 / 43.76 : 3) + 0.5")"',
+                     env={"CK_LINE": line})
+        self.assertEqual((rc, out), (0, "177 3.336 43.76 3.500"))
+
+
 # MiniMax-M2's synthetic T0 as the node streams it: control characters JSON-escaped, C1 controls
 # and Latin-1 letters as raw UTF-8 (serde_json escapes only < 0x20).
 T0_TEXT = "\u0000'''''\u001dH'\u0097e£êHH\u008eÔH\u008e<ù'\u001dó"
