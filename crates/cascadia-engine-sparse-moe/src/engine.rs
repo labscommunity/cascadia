@@ -13552,6 +13552,40 @@ mod tests {
         assert_eq!(index, slice, "index vs slice cache, in LRU order");
     }
 
+    /// A stop match at generated token k saves the prompt+answer state under
+    /// prompt + the k-1 forwarded tokens, the rows the runner holds. A
+    /// follow-up that appends the answer restores it from exactly there and
+    /// equals a cold run.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn single_stage_stop_match_saves_the_forwarded_prompt_and_answer() {
+        let glm_like = HashOpts {
+            prompt_end: false,
+            ..QWEN_LIKE
+        };
+        let r0 = HashRunner::new(3, glm_like);
+        let (batches0, cache0) = (r0.batches.clone(), r0.cache.clone());
+        let mut e = single_hash_engine(r0, 3);
+        let first = "w1 w2 w3 w4 w5";
+        let cold = cold_hash_turn(first);
+        // The decoded text joins words with a space, so " w<id>" first
+        // matches at the second generated token.
+        let stop = format!(" w{}", cold[1]);
+        let answer = hash_turn(&mut e, "t0", first, &[&stop]).unwrap();
+        assert_eq!(answer, cold[..2], "stopped at token 2");
+        let (index, slice) = hash_keys(&e, &cache0);
+        assert_eq!(index, vec![0], "only the prompt+answer state");
+        assert_eq!(slice, index);
+        batches0.lock().unwrap().clear();
+        let next = appended_history(first, &answer);
+        let out = hash_turn(&mut e, "t1", &next, &[]).unwrap();
+        assert_eq!(
+            *batches0.lock().unwrap(),
+            vec![(6, 3)],
+            "restores the prompt and the one forwarded answer token"
+        );
+        assert_eq!(out, cold_hash_turn(&next));
+    }
+
     /// [`single_stage_prefix_cache_skips_saves_longer_than_the_cap`] across 2
     /// ranks: a 9-token turn sends no `cache_prefix` (no key is handed out),
     /// then a new 5-token chat and its follow-up hit as usual. Keys: P=0,
