@@ -12436,6 +12436,8 @@ mod tests {
         /// Cancel this task once, inside the batched forward from this base,
         /// or inside the forward of the row at this position.
         cancel_at_base: Option<(usize, Arc<cascadia_engine::InflightCancel>, TaskId)>,
+        /// The `supports_batched_prefill` hook; false prefills per token.
+        batched: bool,
     }
 
     /// Where rank 0 closes its downstream link, once, so that the next frame
@@ -12489,6 +12491,7 @@ mod tests {
                 opts,
                 link: None,
                 cancel_at_base: None,
+                batched: true,
             }
         }
 
@@ -12565,7 +12568,7 @@ mod tests {
             out
         }
         fn supports_batched_prefill(&self) -> bool {
-            true
+            self.batched
         }
         fn head_logits(&self, hidden: &[f32]) -> Vec<f32> {
             let mut logits = vec![0.0; HASH_VOCAB];
@@ -13584,6 +13587,34 @@ mod tests {
             "restores the prompt and the one forwarded answer token"
         );
         assert_eq!(out, cold_hash_turn(&next));
+    }
+
+    /// A cancel in the middle of the prefill (per token, or inside a batch)
+    /// returns before `after_prefill`: the runner caches no state of the
+    /// partial prompt and the index keeps no key for it. The next request
+    /// that starts with the prompt has nothing to restore and equals a cold
+    /// run.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn single_stage_stop_in_prefill_caches_no_prompt_end_state() {
+        for batched in [false, true] {
+            let mut r0 = HashRunner::new(3, QWEN_LIKE);
+            r0.batched = batched;
+            let cache0 = r0.cache.clone();
+            let mut e = single_hash_engine(r0, 3);
+            // Cancel inside the forward of prompt row 2 of 5.
+            let h = e.inflight_cancel().unwrap();
+            e.runner.cancel_at_base = Some((2, h, "t0".into()));
+            let first = "w1 w2 w3 w4 w5";
+            assert_eq!(hash_turn(&mut e, "t0", first, &[]), None);
+            assert_eq!(
+                hash_keys(&e, &cache0),
+                (vec![], vec![]),
+                "batched {batched}: no prompt-end state"
+            );
+            let next = format!("{first} w7 w8");
+            let out = hash_turn(&mut e, "t1", &next, &[]).unwrap();
+            assert_eq!(out, cold_hash_turn(&next), "batched {batched}");
+        }
     }
 
     /// [`single_stage_prefix_cache_skips_saves_longer_than_the_cap`] across 2
