@@ -896,10 +896,18 @@ impl Engine for OvGenaiEngine {
             // cancelled, never as an error or a partial success.
             // No poll saw the signal (it came after the last one): nothing ran
             // past it.
+            // The shim does not poll again after a CANCEL, so the polls miss
+            // the tokens that ran past it (a threaded wrapper drains its
+            // queue). The generate's own count has them; it can be 0 when
+            // the perf metrics failed, so never take less than the polls saw.
+            let tokens = match &generated {
+                Ok(r) => polled_tokens.max(u64::from(r.generated_tokens)),
+                Err(_) => polled_tokens,
+            };
             info!(
                 task = %task.task_id,
-                tokens = polled_tokens,
-                tokens_at_signal = tokens_at_signal.unwrap_or(polled_tokens),
+                tokens,
+                tokens_at_signal = tokens_at_signal.unwrap_or(tokens),
                 elapsed_s = started.elapsed().as_secs_f64(),
                 "task cancelled"
             );
@@ -3062,6 +3070,10 @@ mod tests {
         cancel_before: Option<(usize, Arc<InflightCancel>, TaskId)>,
         /// After a CANCEL answer, return Err (as a native generate may).
         err_after_cancel: bool,
+        /// After a CANCEL answer, run this many more writes without a poll and
+        /// count them in `generated_tokens`, as the shim does when a threaded
+        /// wrapper drains queued tokens (it answers the latched CANCEL itself).
+        drain_after_cancel: usize,
         /// At piece i, fail the way the shim does after the poll panicked.
         poll_panic_at: Option<usize>,
         /// At piece i, pass this tail instead of the decode (a detokenizer
@@ -3130,7 +3142,7 @@ mod tests {
             poll: &mut (dyn FnMut(&str, usize) -> PollAction + Send),
         ) -> Result<GenResult, OvError> {
             let tail_override = self.st.lock().unwrap().tail_override.clone();
-            let (pieces, tokens, ends, cancel_before, err_after_cancel, poll_panic_at) = {
+            let (pieces, tokens, ends, cancel_before, err_after_cancel, poll_panic_at, drain) = {
                 let mut st = self.st.lock().unwrap();
                 // Per write: (text, n_tokens); per token: its text; per write:
                 // the token count after it.
@@ -3163,6 +3175,7 @@ mod tests {
                     st.cancel_before.clone(),
                     st.err_after_cancel,
                     st.poll_panic_at,
+                    st.drain_after_cancel,
                 )
             };
             let mut text = String::new();
@@ -3205,6 +3218,12 @@ mod tests {
                         .push((String::new(), 0, flush));
                     if action == PollAction::Cancel && err_after_cancel {
                         return Err(OvError::Native("mock: generate failed after cancel".into()));
+                    }
+                    if action == PollAction::Cancel {
+                        for (piece, n) in pieces.iter().skip(i + 1).take(drain) {
+                            text.push_str(piece);
+                            n_total += n;
+                        }
                     }
                     return Ok(GenResult {
                         text,
@@ -3407,13 +3426,16 @@ mod tests {
                 vec![" six".into()],
             ];
             s.cancel_before = Some((2, h.clone(), TaskId::from("t1")));
+            // The last write runs past the signal without a poll (a threaded
+            // wrapper drains it): only the generate's own count has it.
+            s.drain_after_cancel = 1;
         }
         e.submit(task("t1", 64)).unwrap();
         let (_, logs) = capture_logs(|| e.step().unwrap());
         let at = log_field(&logs, "task cancelled", "tokens_at_signal");
         let n = log_field(&logs, "task cancelled", "tokens");
         assert_eq!(at, Some(5), "{logs}");
-        assert_eq!(n, Some(5), "{logs}");
+        assert_eq!(n, Some(6), "the overrun is measured: {logs}");
         assert!(at <= n, "{logs}");
     }
 
