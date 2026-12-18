@@ -13325,12 +13325,6 @@ mod tests {
         );
     }
 
-    /// A runner with a key-length cap (qwen4: 65,536; 8 here) saves no state
-    /// whose key is longer. A 9-token chat saves nothing, so its follow-up
-    /// prefills in full and the index stays empty. A 5-token chat still saves
-    /// its prompt (5) and prompt+answer (8, at the cap), and its follow-up
-    /// hits; that follow-up's prompt (8) is saved, its prompt+answer (11) not.
-    /// The tokens equal a cache-off run.
     /// A repeat of an indexed prompt reuses its prompt-end key. A cancel in
     /// that repeat's prefill must not drop the key: the runner still holds
     /// the state from the first turn, so a later follow-up still hits it, and
@@ -13391,6 +13385,12 @@ mod tests {
         assert_eq!(index, slice, "index vs slice cache, in LRU order");
     }
 
+    /// A runner with a key-length cap (qwen4: 65,536; 8 here) saves no state
+    /// whose key is longer. A 9-token chat saves nothing, so its follow-up
+    /// prefills in full and the index stays empty. A 5-token chat still saves
+    /// its prompt (5) and prompt+answer (8, at the cap), and its follow-up
+    /// hits; that follow-up's prompt (8) is saved, its prompt+answer (11) not.
+    /// The tokens equal a cache-off run.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn single_stage_prefix_cache_skips_saves_longer_than_the_cap() {
         let capped = HashOpts {
