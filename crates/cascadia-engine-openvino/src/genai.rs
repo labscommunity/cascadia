@@ -902,7 +902,12 @@ impl Engine for OvGenaiEngine {
             // the perf metrics failed, so never take less than the polls saw.
             let tokens = match &generated {
                 Ok(r) => polled_tokens.max(u64::from(r.generated_tokens)),
-                Err(_) => polled_tokens,
+                Err(err) => {
+                    // Not dropped: a poll panic or a device error is a real
+                    // failure, even when the task is booked as cancelled.
+                    warn!(task = %task.task_id, error = %err, "generate failed after a cancel");
+                    polled_tokens
+                }
             };
             info!(
                 task = %task.task_id,
@@ -3642,9 +3647,18 @@ mod tests {
             s.err_after_cancel = true;
         }
         e.submit(task("t1", 64)).unwrap();
-        let out = e.step().unwrap();
+        let (out, logs) = capture_logs(|| e.step().unwrap());
         assert!(is_empty_cancelled(&out[0].1), "{:?}", out[0].1);
         assert!(!h.cancelled());
+        // The native error is not dropped: it is logged before the cancel.
+        let warn = logs
+            .lines()
+            .position(|l| l.contains("generate failed after a cancel"));
+        let info = logs.lines().position(|l| l.contains("task cancelled"));
+        assert!(warn.is_some() && warn < info, "{logs}");
+        let l = logs.lines().nth(warn.unwrap()).unwrap();
+        assert!(l.contains("WARN") && l.contains("task=t1"), "{logs}");
+        assert!(l.contains("mock: generate failed after cancel"), "{logs}");
     }
 
     #[test]
