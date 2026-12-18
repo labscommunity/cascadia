@@ -18140,18 +18140,19 @@ level={{ effort_map[eff] }}";
             .await;
             let payload = serde_json::json!({"model": "mock-model", "stream": stream,
                 "messages": [{"role": "user", "content": "hi"}]});
-            // On its own task, as a server runs it: without streaming the
-            // panic ends the request's task.
+            // On its own task, as a server runs it. The forwarder catches the
+            // panic: a stream ends with an error frame, a non-streamed
+            // request gets a 503.
             let request =
                 tokio::spawn(async move { post_text(app, "/v1/chat/completions", &payload).await });
-            match request.await {
-                Ok((status, body)) => {
-                    assert!(stream, "{model}: {body}");
-                    assert_eq!(status, StatusCode::OK, "{model}");
-                    assert!(body.contains("engine panicked"), "{model}: {body}");
-                }
-                Err(e) => assert!(!stream && e.is_panic(), "{model}: {e}"),
-            }
+            let (status, body) = request.await.expect("the request task does not panic");
+            let want = if stream {
+                StatusCode::OK
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            };
+            assert_eq!(status, want, "{model}: {body}");
+            assert!(body.contains("engine panicked"), "{model}: {body}");
             assert_released(&log).await;
             assert_eq!(outcome_samples(model, "error", 1).await, 1, "{model}");
             assert_eq!(outcome_samples(model, "cancelled", 0).await, 0, "{model}");
