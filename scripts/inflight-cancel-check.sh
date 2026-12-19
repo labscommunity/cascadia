@@ -15,8 +15,10 @@
 #   --ab URL             a second node (the base build, same model): adds case 6 and H6 (tok/s A/B)
 #                        and compares every stop case's content with it (H4)  (env CHECK_AB_URL)
 #   --only LIST / --skip LIST   comma list of: baseline stream nonstream stop cancel prefill h1 h2 h7 h8 ab h6
-#   --round-tokens K     tokens one engine round may add after a cancel (1; prompt-lookup: k;
-#                        ov-genai --draft-model: two rounds, 2*(k+1); ov-genai CB-adapter backend: 2)
+#   --round-tokens K     tokens one engine round may add after a cancel (1; sparse-moe prompt-lookup: k;
+#                        ov-genai --draft-model / --prompt-lookup: two rounds, 2*(num_assistant_tokens+1),
+#                        12 by default (prompt-lookup: num_assistant_tokens is 5, not the n-gram size);
+#                        ov-genai CB-adapter backend: 2)
 #   --eps S              latency allowance for the hang-up to reach the node, seconds (0.5)
 #   --n-tol PCT          tolerance on the cancelled task's token count vs D*R, percent (25); used only when
 #                        the engine's 'task cancelled' line lacks tokens_at_signal (else the overrun
