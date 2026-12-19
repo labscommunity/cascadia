@@ -180,6 +180,14 @@ class T0Compare(unittest.TestCase):
             sh(f'py parse "{self.d}/{n}.raw" 1 "{self.d}/{n}.json"')
         self.assertEqual(sh(f't0_same "{self.d}/g.json" "{self.d}/h.json"')[0], 0)
 
+    def test_parse_keeps_unicode_line_breaks_inside_a_frame(self):
+        # serde_json leaves U+0085 and U+2028 raw; str.splitlines() cut the frame in two (F22).
+        text = "a\u0085b\u2028c\u2029d\x1ce\x0bf\x0cg"
+        (self.d / "u.raw").write_bytes(sse(text).replace(b"\n", b"\r\n"))
+        sh(f'py parse "{self.d}/u.raw" 1 "{self.d}/u.json"')
+        r = json.loads((self.d / "u.json").read_text())
+        self.assertEqual((r["text"], r["frames"], r["done"]), (text, 2, True))
+
 
 if __name__ == "__main__":
     unittest.main()

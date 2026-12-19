@@ -109,7 +109,7 @@ elif cmd == "parse":
         u = j.get("usage")
         if u: r["completion_tokens"] = u.get("completion_tokens")
     if stream == "1":
-        for line in raw.splitlines():
+        for line in raw.split("\n"):  # not splitlines(): it also splits at U+0085, U+2028 in content
             if not line.startswith("data: "): continue
             d = line[6:].strip()
             if d == "[DONE]": r["done"] = True; continue
