@@ -2653,41 +2653,48 @@ fn build_choice(
     )
 }
 
-/// Closing delimiter every hybrid-reasoning template this stack serves uses
-/// (GLM-4.5+, Qwen3, R1-distill). Deliberately NOT a dialect registry: only
-/// one delimiter is in use today. Add a second the day a second one ships on
-/// real hardware, not before.
+/// Closing delimiters for hybrid-reasoning templates this stack serves:
+/// - `</think>` (GLM-4.5+, Qwen3/4, Nemotron-H, R1-distill)
+/// - `[/THINK]` (Mistral 5 / NemoChonk Tekken v15)
+/// - `<|eom|>` following `to=self<|message|>` (Meta Muse Glimmer 1.5)
 const THINK_CLOSE: &str = "</think>";
+const MISTRAL_THINK_CLOSE: &str = "[/THINK]";
+const MUSE_THINK_OPEN: &str = "to=self<|message|>";
+const MUSE_THINK_CLOSE: &str = "<|eom|>";
+
+/// Byte offset immediately past the first reasoning block's closing delimiter,
+/// if any supported reasoning delimiter has closed in `buf`.
+fn find_reasoning_close_end(buf: &str) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    if let Some(i) = buf.find(THINK_CLOSE) {
+        best = Some(i + THINK_CLOSE.len());
+    }
+    if let Some(i) = buf.find(MISTRAL_THINK_CLOSE) {
+        let end = i + MISTRAL_THINK_CLOSE.len();
+        best = Some(best.map_or(end, |b| b.min(end)));
+    }
+    if let Some(open) = buf.find(MUSE_THINK_OPEN) {
+        let after_open = open + MUSE_THINK_OPEN.len();
+        if let Some(rel) = buf[after_open..].find(MUSE_THINK_CLOSE) {
+            let end = after_open + rel + MUSE_THINK_CLOSE.len();
+            best = Some(best.map_or(end, |b| b.min(end)));
+        }
+    }
+    best
+}
 
 /// Restrict tool-call scanning to text after the model's private scratchpad,
-/// so a `<tool_call>` block drafted while reasoning isn't executed as a real
-/// call. Splits on the FIRST `</think>` — the answer itself may go on to
-/// mention the literal string again, and that must not re-open the scratchpad.
-///
-/// Armed by `enable_thinking` from the REQUEST, not by sniffing `buf`:
-/// tool-call markers are self-announcing, a reasoning delimiter is not, so
-/// arming is decided by the REQUEST. Sniffing the first `</think>` regardless
-/// of arming state is wrong in both directions — thinking-off has no
-/// scratchpad, so a real call whose own arguments happen to contain the
-/// literal `</think>` gets truncated and silently dropped (a regression this
-/// arming closes); thinking-on still cannot be fully unambiguous since the
-/// scratchpad and the delimiter both come from the model, but that is the
-/// pre-existing, narrower risk this function was written to bound.
-///
-/// A request truncated mid-reasoning has no `</think>` at all, so the whole
-/// buffer — scratchpad included — is still scanned and a drafted call can
-/// still fire. Closing that gap needs a request-armed reasoning/answer split,
-/// deferred to a follow-up along with the wiring that would use it.
+/// so a `<tool_call>`, `[TOOL_CALLS]`, or `<atem:function_calls>` block drafted
+/// while reasoning isn't executed as a real call.
 fn tool_call_scan_text(buf: &str, enable_thinking: bool) -> &str {
     if !enable_thinking {
         return buf;
     }
-    buf.find(THINK_CLOSE)
-        .map_or(buf, |idx| &buf[idx + THINK_CLOSE.len()..])
+    find_reasoning_close_end(buf).map_or(buf, |end| &buf[end..])
 }
 
 /// Opening marker of the `<tool_call>…</tool_call>` block dialects
-/// (Hermes/Qwen JSON, Qwen3 `<function=…>` XML, GLM arg-kv).
+/// (Hermes/Qwen JSON, Qwen3/Nemotron `<function=…>` XML, GLM arg-kv).
 const TOOL_CALL_OPEN: &str = "<tool_call>";
 
 /// Closing marker of a `<tool_call>` block.
@@ -2695,6 +2702,13 @@ const TOOL_CALL_CLOSE: &str = "</tool_call>";
 
 /// Llama-3.1's explicit whole-output tool-call marker.
 const PYTHON_TAG: &str = "<|python_tag|>";
+
+/// Mistral 5 / NemoChonk Tekken v15 tool-call marker.
+const MISTRAL_TOOL_CALLS: &str = "[TOOL_CALLS]";
+
+/// Meta Muse Glimmer 1.5 ATEM XML tool-call markers.
+const MUSE_ATEM_OPEN: &str = "<atem:function_calls>";
+const MUSE_ATEM_INVOKE: &str = "<atem:invoke";
 
 /// Incremental content/tool-call split for a streamed chat reply with tools
 /// active. Fed the same translated text the non-streaming path accumulates,
@@ -2725,6 +2739,8 @@ struct ToolStreamSplitter {
     scan_start: usize,
     /// Thinking on, no `</think>` yet: where the next search for it starts.
     think_from: Option<usize>,
+    /// Byte offset right after `to=self<|message|>` if seen while thinking.
+    muse_open_end: Option<usize>,
     /// First non-whitespace byte at/after `scan_start` (`buf.len()` while
     /// only whitespace has arrived). Advanced per feed, so a long leading
     /// whitespace run is scanned once, not on every feed.
@@ -2759,6 +2775,7 @@ impl ToolStreamSplitter {
             enable_thinking,
             scan_start: 0,
             think_from: enable_thinking.then_some(0),
+            muse_open_end: None,
             lead: 0,
             marker_at: std::cell::Cell::new(None),
             #[cfg(test)]
@@ -2801,24 +2818,56 @@ impl ToolStreamSplitter {
     fn push(&mut self, text: &str) {
         self.buf.push_str(text);
         if let Some(from) = self.think_from {
-            let found = self.buf[from..].find(THINK_CLOSE);
-            self.charge(found.map_or(self.buf.len() - from, |i| i + THINK_CLOSE.len()));
-            match found {
-                Some(i) => {
-                    self.scan_start = from + i + THINK_CLOSE.len();
+            let slice = &self.buf[from..];
+            let mut found_end: Option<usize> = None;
+            if let Some(i) = slice.find(THINK_CLOSE) {
+                found_end = Some(from + i + THINK_CLOSE.len());
+            }
+            if let Some(i) = slice.find(MISTRAL_THINK_CLOSE) {
+                let end = from + i + MISTRAL_THINK_CLOSE.len();
+                found_end = Some(found_end.map_or(end, |b| b.min(end)));
+            }
+            if self.muse_open_end.is_none() {
+                if let Some(i) = slice.find(MUSE_THINK_OPEN) {
+                    self.muse_open_end = Some(from + i + MUSE_THINK_OPEN.len());
+                }
+            }
+            if let Some(open_end) = self.muse_open_end {
+                let search_from = from.max(open_end);
+                if let Some(rel) = self.buf[search_from..].find(MUSE_THINK_CLOSE) {
+                    let end = search_from + rel + MUSE_THINK_CLOSE.len();
+                    found_end = Some(found_end.map_or(end, |b| b.min(end)));
+                }
+            }
+            let scanned = found_end
+                .map(|end| end.saturating_sub(from))
+                .unwrap_or(slice.len());
+            self.charge(scanned);
+            match found_end {
+                Some(end) => {
+                    self.scan_start = end;
                     self.think_from = None;
                     self.lead = self.scan_start;
                 }
-                // Only a tail that is a proper prefix of the delimiter can
-                // start one the next feed completes; it begins with an ASCII
-                // `<`, so it is a char boundary.
+                // Only a tail that is a proper prefix of a delimiter can
+                // start one the next feed completes.
                 None => {
-                    let tail = self.buf.len().saturating_sub(THINK_CLOSE.len() - 1);
+                    let max_delim = THINK_CLOSE
+                        .len()
+                        .max(MISTRAL_THINK_CLOSE.len())
+                        .max(MUSE_THINK_CLOSE.len())
+                        .max(MUSE_THINK_OPEN.len());
+                    let tail = self.buf.len().saturating_sub(max_delim - 1);
                     let next = (tail.max(from)..self.buf.len())
                         .find(|&k| {
-                            self.buf
-                                .get(k..)
-                                .is_some_and(|rest| THINK_CLOSE.starts_with(rest))
+                            self.buf.get(k..).is_some_and(|rest| {
+                                THINK_CLOSE.starts_with(rest)
+                                    || MISTRAL_THINK_CLOSE.starts_with(rest)
+                                    || (self.muse_open_end.is_some()
+                                        && MUSE_THINK_CLOSE.starts_with(rest))
+                                    || (self.muse_open_end.is_none()
+                                        && MUSE_THINK_OPEN.starts_with(rest))
+                            })
                         })
                         .unwrap_or(self.buf.len());
                     self.think_from = Some(next);
@@ -2861,14 +2910,29 @@ impl ToolStreamSplitter {
             return at;
         }
         let rest = &self.buf[from..];
-        let found = rest.find(TOOL_CALL_OPEN);
-        self.charge(found.map_or(rest.len(), |i| i + TOOL_CALL_OPEN.len()));
-        self.marker_at.set(found.map(|i| from + i));
-        from + found.unwrap_or_else(|| {
-            (1..TOOL_CALL_OPEN.len())
-                .rev()
-                .find(|&k| rest.ends_with(&TOOL_CALL_OPEN[..k]))
-                .map_or(rest.len(), |k| rest.len() - k)
+        let markers = [
+            TOOL_CALL_OPEN,
+            MISTRAL_TOOL_CALLS,
+            MUSE_ATEM_OPEN,
+            MUSE_ATEM_INVOKE,
+        ];
+        let found = markers
+            .iter()
+            .filter_map(|m| rest.find(m).map(|i| (i, m.len())))
+            .min_by_key(|&(i, _)| i);
+        self.charge(found.map_or(rest.len(), |(i, len)| i + len));
+        self.marker_at.set(found.map(|(i, _)| from + i));
+        from + found.map(|(i, _)| i).unwrap_or_else(|| {
+            markers
+                .iter()
+                .filter_map(|m| {
+                    (1..m.len())
+                        .rev()
+                        .find(|&k| rest.ends_with(&m[..k]))
+                        .map(|k| rest.len() - k)
+                })
+                .min()
+                .unwrap_or(rest.len())
         })
     }
 }
@@ -2878,8 +2942,8 @@ impl ToolStreamSplitter {
 /// malformed blocks skipped).
 pub fn parse_tool_calls(text: &str) -> Option<Vec<ToolCall>> {
     let mut calls = Vec::new();
-    if text.contains("<tool_call>") {
-        // Qwen/Hermes: each <tool_call>…</tool_call> block.
+    if text.contains(TOOL_CALL_OPEN) {
+        // Qwen/Hermes/Nemotron/GLM: each <tool_call>…</tool_call> block.
         let mut tags = CloseTags::default();
         let mut pos = 0;
         while let Some(start) = text.get(pos..).and_then(|rest| rest.find(TOOL_CALL_OPEN)) {
@@ -2890,6 +2954,15 @@ pub fn parse_tool_calls(text: &str) -> Option<Vec<ToolCall>> {
             calls.extend(block.call);
             pos = at + block.consumed;
         }
+    } else if text.contains(MISTRAL_TOOL_CALLS) {
+        // Mistral 5 / NemoChonk Tekken v15:
+        // `[TOOL_CALLS]name[ARGS]{...}` (optionally with `[CALL_ID]id`), or
+        // `[TOOL_CALLS][{"name": ..., "arguments": ...}]`.
+        calls.extend(parse_mistral_tool_calls(text));
+    } else if text.contains(MUSE_ATEM_OPEN) || text.contains(MUSE_ATEM_INVOKE) {
+        // Meta Muse Glimmer 1.5 ATEM XML:
+        // `<atem:function_calls><atem:invoke name="..."><atem:parameter name="...">...</atem:parameter></atem:invoke></atem:function_calls>`
+        calls.extend(parse_muse_atem_tool_calls(text));
     } else {
         // Llama-3.1: <|python_tag|> is an explicit tool-call marker. A BARE
         // whole-output JSON (no marker) is only treated as a call if it carries
@@ -3073,6 +3146,178 @@ fn call_from_value(v: &serde_json::Value) -> Option<ToolCall> {
         r#type: "function".to_string(),
         function: FunctionCall { name, arguments },
     })
+}
+
+/// Parse Mistral 5 / NemoChonk Tekken v15 tool calls:
+/// - `[TOOL_CALLS]name[ARGS]{...}` (with optional `[CALL_ID]id` before `[ARGS]`)
+/// - `[TOOL_CALLS][{"name": "...", "arguments": {...}}]` (JSON array fallback)
+fn parse_mistral_tool_calls(text: &str) -> Vec<ToolCall> {
+    let mut calls = Vec::new();
+    let mut pos = 0;
+    while let Some(rel) = text
+        .get(pos..)
+        .and_then(|rest| rest.find(MISTRAL_TOOL_CALLS))
+    {
+        let at = pos + rel + MISTRAL_TOOL_CALLS.len();
+        let after = match text.get(at..) {
+            Some(s) => s,
+            None => break,
+        };
+        let trimmed = after.trim_start();
+        let trim_off = after.len() - trimmed.len();
+        if trimmed.starts_with('[') || trimmed.starts_with('{') {
+            if let Some(len) = balanced_json_end(trimmed) {
+                let slice = &trimmed[..len];
+                if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(slice) {
+                    for v in &arr {
+                        if let Some(c) = call_from_value(v) {
+                            calls.push(c);
+                        }
+                    }
+                } else if let Ok(v) = serde_json::from_str::<serde_json::Value>(slice) {
+                    if let Some(c) = call_from_value(&v) {
+                        calls.push(c);
+                    }
+                }
+                pos = at + trim_off + len;
+                continue;
+            }
+        }
+        // Tekken v15 native form: `name([CALL_ID]id)?[ARGS]{...}`
+        let next_marker = after.find(MISTRAL_TOOL_CALLS).unwrap_or(after.len());
+        let segment = &after[..next_marker];
+        if let Some(args_pos) = segment.find("[ARGS]") {
+            let head = segment[..args_pos].trim();
+            let (name_raw, call_id) = match head.split_once("[CALL_ID]") {
+                Some((n, id)) => (n.trim(), Some(id.trim())),
+                None => (head, None),
+            };
+            let args_tail = segment[args_pos + "[ARGS]".len()..].trim_start();
+            if !name_raw.is_empty() {
+                let (args_str, consumed_args) = if let Some(len) = balanced_json_end(args_tail) {
+                    let s = args_tail[..len].trim();
+                    (
+                        if s.is_empty() {
+                            "{}".to_string()
+                        } else {
+                            s.to_string()
+                        },
+                        len,
+                    )
+                } else {
+                    ("{}".to_string(), args_tail.len())
+                };
+                let id = call_id
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("call_{}", Uuid::new_v4().simple()));
+                calls.push(ToolCall {
+                    id,
+                    r#type: "function".to_string(),
+                    function: FunctionCall {
+                        name: name_raw.to_string(),
+                        arguments: args_str,
+                    },
+                });
+                let args_offset = segment.len() - args_tail.len() + consumed_args;
+                pos = at + args_offset.min(next_marker);
+                continue;
+            }
+        }
+        pos = at + next_marker;
+    }
+    calls
+}
+
+/// Parse Meta Muse Glimmer 1.5 ATEM XML tool calls:
+/// `<atem:invoke name="FUNC"><atem:parameter name="K">V</atem:parameter>...</atem:invoke>`
+fn parse_muse_atem_tool_calls(text: &str) -> Vec<ToolCall> {
+    const INVOKE_CLOSE: &str = "</atem:invoke>";
+    const PARAM_OPEN: &str = "<atem:parameter";
+    const PARAM_CLOSE: &str = "</atem:parameter>";
+
+    fn extract_attr<'a>(tag_attrs: &'a str, attr: &str) -> Option<&'a str> {
+        let needle_dq = format!("{attr}=\"");
+        if let Some(s) = tag_attrs.find(&needle_dq) {
+            let rest = &tag_attrs[s + needle_dq.len()..];
+            let end = rest.find('"')?;
+            return Some(&rest[..end]);
+        }
+        let needle_sq = format!("{attr}='");
+        if let Some(s) = tag_attrs.find(&needle_sq) {
+            let rest = &tag_attrs[s + needle_sq.len()..];
+            let end = rest.find('\'')?;
+            return Some(&rest[..end]);
+        }
+        None
+    }
+
+    let mut calls = Vec::new();
+    let mut pos = 0;
+    while let Some(rel) = text.get(pos..).and_then(|rest| rest.find(MUSE_ATEM_INVOKE)) {
+        let start = pos + rel + MUSE_ATEM_INVOKE.len();
+        let after = match text.get(start..) {
+            Some(s) => s,
+            None => break,
+        };
+        let Some(tag_end) = after.find('>') else {
+            break;
+        };
+        let attrs = &after[..tag_end];
+        let body_start = start + tag_end + 1;
+        let body_rest = match text.get(body_start..) {
+            Some(s) => s,
+            None => break,
+        };
+        let Some(close_rel) = body_rest.find(INVOKE_CLOSE) else {
+            break;
+        };
+        let body = &body_rest[..close_rel];
+        pos = body_start + close_rel + INVOKE_CLOSE.len();
+
+        let Some(name) = extract_attr(attrs, "name")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let mut args = serde_json::Map::new();
+        let mut ppos = 0;
+        while let Some(prel) = body.get(ppos..).and_then(|r| r.find(PARAM_OPEN)) {
+            let pstart = ppos + prel + PARAM_OPEN.len();
+            let pafter = &body[pstart..];
+            let Some(ptag_end) = pafter.find('>') else {
+                break;
+            };
+            let pattrs = &pafter[..ptag_end];
+            let pval_start = pstart + ptag_end + 1;
+            let pval_rest = &body[pval_start..];
+            let Some(pclose_rel) = pval_rest.find(PARAM_CLOSE) else {
+                break;
+            };
+            let raw_val = pval_rest[..pclose_rel].trim();
+            ppos = pval_start + pclose_rel + PARAM_CLOSE.len();
+            if let Some(key) = extract_attr(pattrs, "name")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let value = serde_json::from_str::<serde_json::Value>(raw_val)
+                    .unwrap_or_else(|_| serde_json::Value::String(raw_val.to_string()));
+                args.insert(key.to_string(), value);
+            }
+        }
+        if let Ok(arguments) = serde_json::to_string(&serde_json::Value::Object(args)) {
+            calls.push(ToolCall {
+                id: format!("call_{}", Uuid::new_v4().simple()),
+                r#type: "function".to_string(),
+                function: FunctionCall {
+                    name: name.to_string(),
+                    arguments,
+                },
+            });
+        }
+    }
+    calls
 }
 
 /// Parse the Qwen3 `<function=NAME>…<parameter=K>V</parameter>…</function>` XML
@@ -18649,5 +18894,81 @@ level={{ effort_map[eff] }}";
             "the finished task's id was parked in the early-cancel set"
         );
         handle.end();
+    }
+
+    #[test]
+    fn nemochonk_tekken_v15_tool_calls_and_think_split() {
+        let raw = "[THINK]Drafting [TOOL_CALLS]fake[ARGS]{\"x\":1} inside scratchpad[/THINK]\
+                   [TOOL_CALLS]get_weather[CALL_ID]call_42[ARGS]{\"city\":\"Madrid\",\"unit\":\"c\"}\
+                   [TOOL_CALLS]get_time[ARGS]{\"tz\":\"CET\"}";
+        let scanned = tool_call_scan_text(raw, true);
+        let calls = parse_tool_calls(scanned).expect("expected Tekken v15 calls");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].id, "call_42");
+        assert_eq!(calls[0].function.name, "get_weather");
+        assert_eq!(
+            calls[0].function.arguments,
+            r#"{"city":"Madrid","unit":"c"}"#
+        );
+        assert_eq!(calls[1].function.name, "get_time");
+        assert_eq!(calls[1].function.arguments, r#"{"tz":"CET"}"#);
+
+        // JSON array fallback
+        let json_arr = r#"[TOOL_CALLS][{"name":"ping","arguments":{"host":"127.0.0.1"}}]"#;
+        let arr_calls = parse_tool_calls(json_arr).expect("expected JSON array call");
+        assert_eq!(arr_calls.len(), 1);
+        assert_eq!(arr_calls[0].function.name, "ping");
+
+        // Streaming splitter holds from [TOOL_CALLS] and ignores drafted call inside [THINK]
+        let mut splitter = ToolStreamSplitter::new(true);
+        let mut emitted = String::new();
+        for ch in raw.chars() {
+            emitted.push_str(splitter.feed(&ch.to_string()));
+        }
+        match splitter.finish("") {
+            ToolStreamEnd::ToolCalls { content, calls } => {
+                emitted.push_str(content);
+                assert_eq!(calls.len(), 2);
+                assert_eq!(calls[0].function.name, "get_weather");
+                assert!(emitted.contains("[/THINK]"));
+                assert!(!emitted.contains("[TOOL_CALLS]get_weather"));
+            }
+            ToolStreamEnd::Content(_) => panic!("expected tool calls"),
+        }
+    }
+
+    #[test]
+    fn muse_glimmer_atem_tool_calls_and_to_self_split() {
+        let raw = "<|start|>assistant to=self<|message|>thinking <atem:invoke name=\"bad\"></atem:invoke><|eom|>\
+                   Sure, checking now.<atem:function_calls>\
+                   <atem:invoke name=\"search\">\
+                   <atem:parameter name=\"q\">panther lake</atem:parameter>\
+                   <atem:parameter name=\"limit\">5</atem:parameter>\
+                   <atem:parameter name=\"exact\">true</atem:parameter>\
+                   </atem:invoke></atem:function_calls>";
+        let scanned = tool_call_scan_text(raw, true);
+        let calls = parse_tool_calls(scanned).expect("expected ATEM tool call");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].function.name, "search");
+        let parsed: serde_json::Value = serde_json::from_str(&calls[0].function.arguments).unwrap();
+        assert_eq!(parsed["q"], "panther lake");
+        assert_eq!(parsed["limit"], 5);
+        assert_eq!(parsed["exact"], true);
+
+        // Streaming splitter releases prose before <atem:function_calls> and holds the call
+        let mut splitter = ToolStreamSplitter::new(true);
+        let mut emitted = String::new();
+        for chunk in raw.as_bytes().chunks(7) {
+            emitted.push_str(splitter.feed(std::str::from_utf8(chunk).unwrap()));
+        }
+        match splitter.finish("") {
+            ToolStreamEnd::ToolCalls { content, calls } => {
+                emitted.push_str(content);
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0].function.name, "search");
+                assert!(emitted.ends_with("Sure, checking now."));
+            }
+            ToolStreamEnd::Content(_) => panic!("expected ATEM tool call"),
+        }
     }
 }

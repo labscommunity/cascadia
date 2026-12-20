@@ -486,8 +486,9 @@ fn model_may_be_recurrent(dir: &str) -> bool {
 /// or, without `layer_types`, a key that only hybrid and SSM models have (Nemotron-H, Zamba2, …)
 /// or a `full_attention_interval` above 1. None of these keys: no such layers.
 fn has_recurrent_layers(cfg: &serde_json::Value) -> bool {
-    const HYBRID_KEYS: [&str; 3] = [
+    const HYBRID_KEYS: [&str; 4] = [
         "hybrid_override_pattern",
+        "hybrid_layer_pattern",
         "layers_block_type",
         "hybrid_layer_ids",
     ];

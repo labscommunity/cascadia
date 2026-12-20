@@ -88,7 +88,12 @@ fn call_events(index: usize, call: ToolCall) -> Vec<CallEvent> {
 /// cannot tell, so it assumes one may come and keeps guarding against
 /// calls drafted while reasoning.
 pub(crate) fn model_thinks(template: Option<&str>, marker_dialect: bool) -> bool {
-    marker_dialect || template.is_none_or(|t| t.contains(crate::THINK_CLOSE))
+    marker_dialect
+        || template.is_none_or(|t| {
+            t.contains(crate::THINK_CLOSE)
+                || t.contains(crate::MISTRAL_THINK_CLOSE)
+                || t.contains(crate::MUSE_THINK_OPEN)
+        })
 }
 
 /// Whether the chat template switches reasoning with the request's
