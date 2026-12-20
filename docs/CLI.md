@@ -339,9 +339,10 @@ context window still ends an answer where the prompt plus the answer fill it
     contain no U+FFFD are checked in the engine; all others are still cut by
     the API once the answer is complete.
   - The engine's own stop check is off for models whose chat template frames
-    output with special tokens (Inkling's `<|content_thinking|>` style), since
-    there the engine's text is not the text the API matches. The API still
-    cuts at the stop, and a disconnect or `/v1/cancel/{task_id}` still ends the call.
+    output with special tokens (Inkling's `<|content_thinking|>` style, Muse
+    Glimmer's `<|start|>assistant to=self<|message|>`), since there the
+    engine's text is not the text the API matches. The API still cuts at the
+    stop, and a disconnect or `/v1/cancel/{task_id}` still ends the call.
   - A cancel during the prompt prefill of the glm and inkling sparse-moe
     models waits for the prefill to finish, because those models prefill the
     prompt as one batch.
