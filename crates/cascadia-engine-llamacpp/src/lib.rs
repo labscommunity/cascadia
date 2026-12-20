@@ -123,6 +123,23 @@ pub struct LlamaCppConfig {
     /// biggest decode lever when weights stream (each pass re-reads them).
     /// Needs a GGUF that carries nextn layers (e.g. Qwen3.8-27B).
     pub mtp: bool,
+    /// Optional draft model GGUF path (`--model-draft <PATH>`), e.g. a DFlash-2
+    /// or small drafter GGUF for speculative decoding.
+    pub draft_model: Option<PathBuf>,
+    /// Explicit speculative decoding type (`--spec-type <TYPE>`), e.g.
+    /// `draft`, `draft-mtp`, `draft-dflash2`, `ngram-mod`. Conflicts with `mtp: true`.
+    pub spec_type: Option<String>,
+    /// Maximum number of tokens drafted per step (`--spec-draft-n-max <N>`).
+    pub draft_max: Option<u32>,
+    /// Flash attention mode (`--flash-attn <auto|on|off>`).
+    pub flash_attn: Option<String>,
+    /// Quantized K cache type (`--cache-type-k <f16|q8_0|q4_0|...>`).
+    pub cache_type_k: Option<String>,
+    /// Quantized V cache type (`--cache-type-v <f16|q8_0|q4_0|...>`).
+    pub cache_type_v: Option<String>,
+    /// Directory for disk-backed KV slot cache save/restore (`--slot-save-path <DIR>`),
+    /// e.g. a dedicated high-endurance NVMe volume such as Phison aiDAPTIV+ `/mnt/aicache`.
+    pub slot_save_path: Option<PathBuf>,
     /// Extra raw args appended verbatim to the server command line.
     pub extra_args: Vec<String>,
     /// Health deadline per load attempt. `None` = auto: 60 s + 8 s per GiB
@@ -480,6 +497,63 @@ pub fn llama_spec_args(mtp: bool) -> Vec<String> {
     } else {
         Vec::new()
     }
+}
+
+/// Build typed speculative decoding, KV cache quantization, flash-attention,
+/// and disk KV slot-cache (`--slot-save-path`) arguments from [`LlamaCppConfig`].
+pub fn llama_tuning_args(cfg: &LlamaCppConfig) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some(ref st) = cfg
+        .spec_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        args.push("--spec-type".into());
+        args.push((*st).into());
+    } else if cfg.mtp {
+        args.extend(llama_spec_args(true));
+    }
+    if let Some(ref draft) = cfg.draft_model {
+        args.push("--model-draft".into());
+        args.push(draft.display().to_string());
+    }
+    if let Some(n) = cfg.draft_max {
+        args.push("--spec-draft-n-max".into());
+        args.push(n.to_string());
+    }
+    if let Some(ref fa) = cfg
+        .flash_attn
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        args.push("--flash-attn".into());
+        args.push((*fa).into());
+    }
+    if let Some(ref ctk) = cfg
+        .cache_type_k
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        args.push("--cache-type-k".into());
+        args.push((*ctk).into());
+    }
+    if let Some(ref ctv) = cfg
+        .cache_type_v
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        args.push("--cache-type-v".into());
+        args.push((*ctv).into());
+    }
+    if let Some(ref dir) = cfg.slot_save_path {
+        args.push("--slot-save-path".into());
+        args.push(dir.display().to_string());
+    }
+    args
 }
 
 /// Map a cascadia `--device` value to llama.cpp `--device` args + the ngl
@@ -875,7 +949,7 @@ impl SpawnedChild {
         {
             cmd.env("GGML_STREAM_EXPERT_CACHE_MB", mb);
         }
-        cmd.args(llama_spec_args(cfg.mtp));
+        cmd.args(llama_tuning_args(cfg));
         cmd.args(llama_host_layer_args(cfg.host_layers.as_deref()));
         for a in cfg.extra_args.iter().filter(|a| !a.is_empty()) {
             cmd.arg(a);
@@ -4083,10 +4157,49 @@ mod unix_tests {
             elastic_share: None,
             host_layers: None,
             mtp: false,
+            draft_model: None,
+            spec_type: None,
+            draft_max: None,
+            flash_attn: None,
+            cache_type_k: None,
+            cache_type_v: None,
+            slot_save_path: None,
             extra_args: vec![],
             load_timeout: Some(Duration::from_secs(1)),
             load_retries: retries,
         }
+    }
+
+    #[test]
+    fn llama_tuning_args_emits_spec_kv_and_slot_save_path() {
+        let mut cfg = cfg_for(PathBuf::from("/bin/llama-server"), 0);
+        cfg.spec_type = Some("draft-dflash2".into());
+        cfg.draft_model = Some(PathBuf::from("/models/draft.gguf"));
+        cfg.draft_max = Some(7);
+        cfg.flash_attn = Some("on".into());
+        cfg.cache_type_k = Some("q8_0".into());
+        cfg.cache_type_v = Some("q8_0".into());
+        cfg.slot_save_path = Some(PathBuf::from("/mnt/aicache/kv"));
+        let args = llama_tuning_args(&cfg);
+        assert_eq!(
+            args,
+            vec![
+                "--spec-type",
+                "draft-dflash2",
+                "--model-draft",
+                "/models/draft.gguf",
+                "--spec-draft-n-max",
+                "7",
+                "--flash-attn",
+                "on",
+                "--cache-type-k",
+                "q8_0",
+                "--cache-type-v",
+                "q8_0",
+                "--slot-save-path",
+                "/mnt/aicache/kv",
+            ]
+        );
     }
 
     #[tokio::test]
