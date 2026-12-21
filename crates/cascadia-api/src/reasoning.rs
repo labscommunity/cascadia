@@ -68,6 +68,9 @@ pub struct ReasoningSplit {
     /// A `<think>` in the answer opens another reasoning block (see
     /// [`Self::every_block`]).
     every_block: bool,
+    /// The open block is such a later one: the answer after it is not
+    /// trimmed (its text, a separator included, continues the answer).
+    later_block: bool,
 }
 
 impl ReasoningSplit {
@@ -88,6 +91,7 @@ impl ReasoningSplit {
             consumed_close: false,
             saw_open: state == State::Reasoning,
             every_block: false,
+            later_block: false,
         }
     }
 
@@ -158,7 +162,7 @@ impl ReasoningSplit {
                     if let Some(at) = buf.find(CLOSE) {
                         self.push_reasoning(&mut out, &buf[..at]);
                         self.consumed_close = true;
-                        self.trim_answer = true;
+                        self.trim_answer = !self.later_block;
                         self.state = State::Answer;
                         rest = buf[at + CLOSE.len()..].to_owned();
                     } else {
@@ -192,6 +196,7 @@ impl ReasoningSplit {
                         push(&mut out, Seg::Answer, buf[..at].to_owned());
                         self.state = State::Reasoning;
                         self.reasoning_text = false;
+                        self.later_block = true;
                         rest = buf[at + OPEN.len()..].to_owned();
                     } else {
                         // A `<think>` cut across feeds waits for the next one.

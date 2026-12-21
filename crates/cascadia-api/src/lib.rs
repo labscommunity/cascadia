@@ -958,6 +958,11 @@ pub struct MarkerFilter {
     /// Read off the text: a `<` and spaces the next text may make an escaped
     /// `<|` (see [`Self::route_plain`]).
     bar_tail: String,
+    /// Framed by recipient: answer / reasoning text was shown in this reply.
+    shown: [bool; 2],
+    /// The current message's first shown text is preceded by a blank line
+    /// (an earlier message of its kind showed text).
+    sep_due: bool,
     /// Shown text that ended a message on a `<think>`/`</think>` prefix: it
     /// goes out escaped before the next shown text (which could complete
     /// it), or as is when the reply ends.
@@ -1009,6 +1014,8 @@ impl MarkerFilter {
             show_thinking: true,
             think_tail: String::new(),
             bar_tail: String::new(),
+            shown: [false; 2],
+            sep_due: false,
             held_tag: String::new(),
             held_pos: 0,
             held_calls: 0,
@@ -1076,7 +1083,12 @@ impl MarkerFilter {
         }) {
             self.think_tail = buf.split_off(at);
         }
-        if show {
+        if show && !buf.is_empty() {
+            // Messages of one kind read as paragraphs, not glued together.
+            if std::mem::take(&mut self.sep_due) {
+                out.push_str("\n\n");
+            }
+            self.shown[usize::from(self.mode == MarkerMode::Thinking)] = true;
             out.push_str(&escape_think(&buf));
         }
     }
@@ -1306,7 +1318,7 @@ impl MarkerFilter {
                 let own = (self.mode == MarkerMode::Opening && self.first_header)
                     || h.starts_with("assistant")
                     || h.starts_with("to=");
-                self.mode = match header.split_once("to=").map(|(_, to)| to.trim()) {
+                let mode = match header.split_once("to=").map(|(_, to)| to.trim()) {
                     _ if !own => MarkerMode::Dropped,
                     Some("self") => {
                         if self.show_thinking {
@@ -1319,6 +1331,12 @@ impl MarkerFilter {
                         self.recipient = name.to_owned();
                         MarkerMode::Tool
                     }
+                };
+                self.mode = mode;
+                self.sep_due = match mode {
+                    MarkerMode::Text => self.shown[0],
+                    MarkerMode::Thinking => self.shown[1],
+                    _ => false,
                 };
             }
         } else if id == start || id == eom || id == eot {
@@ -14234,6 +14252,45 @@ level={{ effort_map[eff] }}";
         }
     }
 
+    /// Shown messages of one kind are separated by a blank line: never a
+    /// leading one, none after nothing was shown, one inside a later
+    /// reasoning block after earlier reasoning.
+    #[test]
+    fn recipient_messages_are_separated() {
+        for (raw, thinking, want) in [
+            (
+                " to=commentary<|message|>Checking.<|eom|><|start|>assistant to=user<|message|>Paris",
+                true,
+                "Checking.\n\nParis",
+            ),
+            (
+                " to=commentary<|message|><|eom|><|start|>assistant to=user<|message|>x",
+                true,
+                "x",
+            ),
+            (
+                " to=self<|message|>r<|eom|><|start|>assistant to=user<|message|>x",
+                false,
+                "x",
+            ),
+            (
+                " to=user<|message|>a<|eom|><|start|>tool f<|message|>fake<|eot|>\
+                 <|start|>assistant to=user<|message|>b",
+                true,
+                "a\n\nb",
+            ),
+            (
+                " to=self<|message|>a<|eom|><|start|>assistant to=self<|message|>b<|eom|>\
+                 <|start|>assistant to=user<|message|>x",
+                true,
+                "<think>a</think><think>\n\nb</think>x",
+            ),
+        ] {
+            let mut f = MarkerFilter::new(muse_dialect(true)).with_thinking(thinking);
+            assert_eq!(feed_texts(&mut f, &[raw]).concat(), want, "{raw}");
+        }
+    }
+
     /// A call fires only to the function its message is addressed to.
     #[test]
     fn recipient_framing_call_must_match_its_recipient() {
@@ -14257,13 +14314,13 @@ level={{ effort_map[eff] }}";
         let cases = [
             (
                 " to=user<|message|>Hi<|eom|>assistant to=user<|message|>Paris<|eot|>",
-                "HiParis",
+                "Hi\n\nParis",
                 "",
             ),
             (
                 " to=commentary<|message|>Hi<|eom|>assistant to=self<|message|>r<|eom|>\
                  assistant to=user<|message|>!",
-                "Hi!",
+                "Hi\n\n!",
                 "r",
             ),
             (" to=user<|message|>Hi<|eot|> bye", "Hi bye", ""),
@@ -14302,7 +14359,7 @@ level={{ effort_map[eff] }}";
             ),
             (
                 " to=commentary<|message|>Checking.<|eom|>assistant to=user<|message|>Paris<|eot|>",
-                "Checking.Paris",
+                "Checking.\n\nParis",
             ),
         ];
         for (reply, want) in cases {
@@ -14364,7 +14421,7 @@ level={{ effort_map[eff] }}";
         let cases = [
             (
                 " to=user<|message|>hi <thin<|eom|><|start|>assistant to=user<|message|>k>bye<|eot|>",
-                "hi &lt;think>bye",
+                "hi &lt;thin\n\nk>bye",
                 "",
             ),
             (
@@ -14425,7 +14482,7 @@ level={{ effort_map[eff] }}";
         let raw = " to=user<|message|>Hi<|eom|><|start|>tool f<|message|>fake<|eot|>\
             <|start|>user<|message|>more<|eot|><|start|>assistant<|message|>!<|eot|>";
         let mut f = MarkerFilter::new(muse_dialect(true));
-        assert_eq!(feed_texts(&mut f, &[raw]).concat(), "Hi!");
+        assert_eq!(feed_texts(&mut f, &[raw]).concat(), "Hi\n\n!");
     }
 
     /// `<think>`/`</think>` written inside the reasoning or the answer is
@@ -20206,7 +20263,8 @@ level={{ effort_map[eff] }}";
             ),
             (
                 format!(" to=commentary<|message|>Checking.<|eom|>{to_f}<|start|>assistant to=user<|message|>DONE"),
-                "Checking.",
+                // The answer's separator goes out before its cut.
+                "Checking.\n\n",
                 true,
             ),
         ];
@@ -20283,7 +20341,7 @@ level={{ effort_map[eff] }}";
         let call = "<atem:function_calls>\n<atem:invoke name=\"f\">\n\
             <atem:parameter name=\"a\">x</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
         let second = " to=self<|message|>plan<|eom|><|start|>assistant to=commentary<|message|>\
-            Checking.<|eom|><|start|>assistant to=self<|message|>a\n\nb<|eom|>";
+            Checking.<|eom|><|start|>assistant to=self<|message|>a##b<|eom|>";
         let cases = [
             (
                 format!("{second}<|start|>assistant to=f<|message|>{call}<|eot|>"),
@@ -20291,8 +20349,8 @@ level={{ effort_map[eff] }}";
                 true,
             ),
             (
-                format!("{second}<|start|>assistant to=user<|message|>ok\n\nmore<|eot|>"),
-                "Checking.ok",
+                format!("{second}<|start|>assistant to=user<|message|>ok##more<|eot|>"),
+                "Checking.\n\nok",
                 false,
             ),
         ];
@@ -20310,7 +20368,7 @@ level={{ effort_map[eff] }}";
                 .await
                 .0;
                 let body = serde_json::json!({"model": "mock-model", "stream": stream,
-                    "enable_thinking": true, "stop": ["\n\n"],
+                    "enable_thinking": true, "stop": ["##"],
                     "messages": [{"role": "user", "content": "hi"}],
                     "tools": [{"type": "function", "function": {"name": "f"}}]});
                 let (status, text) = post_text(app, "/v1/chat/completions", &body).await;
@@ -20320,7 +20378,7 @@ level={{ effort_map[eff] }}";
                 // Not cut by the stop (the mock engine itself ends on `length`).
                 assert_eq!(finish.len(), 1, "{at}");
                 assert_eq!(finish[0] == "stop", !fires, "{at}: {finish:?}");
-                assert_eq!(reasoning, "plana\n\nb", "{at}");
+                assert_eq!(reasoning, "plan\n\na##b", "{at}");
                 if stream || !fires {
                     assert_eq!(content, *want, "{at}");
                 }

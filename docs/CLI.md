@@ -329,7 +329,9 @@ context window still ends an answer where the prompt plus the answer fill it
   (in `content` as `<think>…</think>` under `--reasoning-format none`), and
   left out when the request turns thinking off. Every reasoning block of a
   reply goes there, not only the first, and `stop` strings skip all of them.
-  `to=user` and `to=commentary` messages are the answer. A tool call is only a
+  `to=user` and `to=commentary` messages are the answer. Shown messages of
+  one kind are separated by a blank line (`Checking.\n\nParis`, not
+  `Checking.Paris`). A tool call is only a
   message addressed to a function whose `<atem:invoke>` names that same
   function; text anywhere else is never read for calls. The model cannot turn
   its reasoning off: thinking off renders its lowest effort (`low`), no
