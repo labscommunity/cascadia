@@ -773,6 +773,12 @@ fn escape_think(text: &str) -> String {
         .replace(THINK_CLOSE, "&lt;/think>")
 }
 
+/// A held `<think>`/`</think>` prefix flushed at a message end: escaped, so
+/// the next message's text cannot complete it into a real tag.
+fn escape_held(tail: &str) -> String {
+    tail.replacen('<', "&lt;", 1)
+}
+
 /// `text` is, or may become, what is left of a header after `<|start|>`:
 /// `assistant to=RECIPIENT`, its role already in the prompt or not.
 fn may_be_recipient_header(text: &str) -> bool {
@@ -948,7 +954,7 @@ impl MarkerFilter {
         let tail = std::mem::take(&mut self.think_tail);
         match self.mode {
             MarkerMode::Thinking if self.show_thinking => {
-                out.push_str(&tail);
+                out.push_str(&escape_held(&tail));
                 out.push_str(THINK_CLOSE);
             }
             MarkerMode::Thinking | MarkerMode::Dropped => {}
@@ -961,10 +967,10 @@ impl MarkerFilter {
                 if !held.contains("to=") {
                     self.mode = MarkerMode::Text;
                     self.route_escaped(&held, out, true);
-                    out.push_str(&std::mem::take(&mut self.think_tail));
+                    out.push_str(&escape_held(&std::mem::take(&mut self.think_tail)));
                 }
             }
-            _ => out.push_str(&tail),
+            _ => out.push_str(&escape_held(&tail)),
         }
     }
 
@@ -13819,6 +13825,49 @@ level={{ effort_map[eff] }}";
             let calls = f.take_calls().unwrap();
             assert_eq!(calls.len(), usize::from(fires), "to={to}");
             assert_eq!(out, if fires { "" } else { body }, "to={to}");
+        }
+    }
+
+    /// A `<think>`/`</think>` prefix held at the end of one message is
+    /// escaped there, so the next message's text cannot complete it into a
+    /// real tag: no block opens or closes, streamed or not, however cut.
+    #[tokio::test]
+    async fn recipient_framing_tag_split_across_messages_stays_text() {
+        let cases = [
+            (
+                " to=user<|message|>hi <thin<|eom|><|start|>assistant to=user<|message|>k>bye<|eot|>",
+                "hi &lt;think>bye",
+                "",
+            ),
+            (
+                " to=self<|message|>plan</thi<|eom|><|start|>assistant to=user<|message|>nk>x<|eot|>",
+                "nk>x",
+                "plan&lt;/thi",
+            ),
+        ];
+        for (reply, want, want_reasoning) in cases {
+            for stream in [false, true] {
+                for at in (0..=reply.len()).filter(|&at| reply.is_char_boundary(at)) {
+                    let (a, b) = reply.split_at(at);
+                    let app = script_app_opts(
+                        &[a, b],
+                        ScriptOpts {
+                            marker_dialect: Some(muse_dialect(true)),
+                            ..ScriptOpts::default()
+                        },
+                    )
+                    .await
+                    .0;
+                    let (content, reasoning, _) = chat_content(app, stream, None).await;
+                    let ctx = format!("stream={stream} split at {at}: {reply}");
+                    assert_eq!(content, want, "{ctx}");
+                    assert_eq!(reasoning, want_reasoning, "{ctx}");
+                    assert!(
+                        !content.contains(THINK_OPEN) && !content.contains(THINK_CLOSE),
+                        "{ctx}"
+                    );
+                }
+            }
         }
     }
 
