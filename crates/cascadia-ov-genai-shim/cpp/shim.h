@@ -125,6 +125,9 @@ void cascadia_genconfig_set_rng_seed(cascadia_genconfig_t* cfg, uint64_t v);
 // answer with special tokens (a marker dialect: Inkling, Muse Glimmer): the
 // text of cascadia_pipeline_generate when it generates from encoded ids (an
 // API-rendered prompt) and every read of a CB handle.
+// Only real special ids carry marker text: the text of other ids comes back
+// with every "<|" written "< |" (as Muse Glimmer's template escapes message
+// text), so a marker the model spells with ordinary tokens stays plain text.
 void cascadia_genconfig_set_skip_special_tokens(cascadia_genconfig_t* cfg, int32_t skip);
 
 // ---- Generation -----------------------------------------------------------
