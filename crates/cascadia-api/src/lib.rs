@@ -858,8 +858,11 @@ pub struct MarkerFilter {
     /// chunk completes: held until it does, or doesn't.
     pending: String,
     /// Framed by recipient, see [`Self::with_calls_out_of_band`]: the calls,
-    /// none of them in the text.
-    calls: Option<Vec<ToolCall>>,
+    /// none of them in the text, each with the bytes of text this filter had
+    /// put out when it was taken.
+    calls: Option<Vec<(usize, ToolCall)>>,
+    /// Bytes of text put out so far.
+    emitted: usize,
     /// Framed by recipient: the reasoning goes out (`<think>…</think>`), or
     /// is dropped (thinking off).
     show_thinking: bool,
@@ -896,6 +899,7 @@ impl MarkerFilter {
             first_bytes,
             pending: String::new(),
             calls: None,
+            emitted: 0,
             show_thinking: true,
             think_tail: String::new(),
             recipient: String::new(),
@@ -924,10 +928,18 @@ impl MarkerFilter {
         self.calls.is_some()
     }
 
-    /// The calls kept out of the text (see [`Self::with_calls_out_of_band`]);
-    /// `None` when they are in the text, to be scanned for there.
-    pub fn take_calls(&mut self) -> Option<Vec<ToolCall>> {
-        self.calls.as_mut().map(std::mem::take)
+    /// The calls kept out of the text (see [`Self::with_calls_out_of_band`])
+    /// that were taken within its first `kept` bytes: a call after a stop
+    /// cut there is dropped with the text. `None` when calls are in the text,
+    /// to be scanned for there.
+    pub fn take_calls(&mut self, kept: usize) -> Option<Vec<ToolCall>> {
+        self.calls.as_mut().map(|calls| {
+            std::mem::take(calls)
+                .into_iter()
+                .filter(|(at, _)| *at <= kept)
+                .map(|(_, call)| call)
+                .collect()
+        })
     }
 
     /// Text framed by recipient, reasoning or answer. A `<think>` or
@@ -958,7 +970,11 @@ impl MarkerFilter {
                 out.push_str(THINK_CLOSE);
             }
             MarkerMode::Thinking | MarkerMode::Dropped => {}
-            MarkerMode::Tool => out.push_str(&self.tool_call_block()),
+            MarkerMode::Tool => {
+                let at = self.emitted + out.len();
+                let block = self.tool_call_block(at);
+                out.push_str(&block);
+            }
             // The reply ended before its header did: no header (one always
             // ends in `<|message|>`), so the text is the answer, unless it
             // names a recipient.
@@ -1017,8 +1033,7 @@ impl MarkerFilter {
     /// them in its decode): a marker drives the state as its id does, any
     /// other special token's text is dropped, plain text is routed. A tail
     /// that may be a special token cut short is held for the next chunk.
-    fn feed_text(&mut self, text: &str) -> String {
-        let mut out = String::new();
+    fn feed_text(&mut self, text: &str, out: &mut String) {
         let mut buf = std::mem::take(&mut self.pending);
         buf.push_str(text);
         let mut plain = 0;
@@ -1027,24 +1042,23 @@ impl MarkerFilter {
             let rest = &buf[i..];
             if self.first_bytes[rest.as_bytes()[0] as usize] {
                 if let Some((len, id)) = self.special_at(rest) {
-                    self.route(&buf[plain..i], &mut out);
+                    self.route(&buf[plain..i], out);
                     if let Some(id) = id {
-                        self.on_marker(id, &mut out);
+                        self.on_marker(id, out);
                     }
                     i += len;
                     plain = i;
                     continue;
                 }
                 if self.starts_special(rest) {
-                    self.route(&buf[plain..i], &mut out);
+                    self.route(&buf[plain..i], out);
                     self.pending = rest.to_owned();
-                    return out;
+                    return;
                 }
             }
             i += rest.chars().next().map_or(1, char::len_utf8);
         }
-        self.route(&buf[plain..], &mut out);
-        out
+        self.route(&buf[plain..], out);
     }
 
     fn on_marker(&mut self, id: i64, out: &mut String) -> bool {
@@ -1074,7 +1088,7 @@ impl MarkerFilter {
         } else if id == end_message {
             match self.mode {
                 MarkerMode::Thinking => out.push_str("</think>"),
-                MarkerMode::Tool => out.push_str(&self.tool_call_block()),
+                MarkerMode::Tool => out.push_str(&self.tool_call_block(0)),
                 MarkerMode::Header => out.push_str(&std::mem::take(&mut self.header)),
                 _ => {}
             }
@@ -1135,8 +1149,9 @@ impl MarkerFilter {
     }
 
     /// `NAME<|content_invoke_tool_json|>{"name":…,"args":…}` → the Hermes
-    /// block `parse_tool_calls` already understands.
-    fn tool_call_block(&mut self) -> String {
+    /// block `parse_tool_calls` already understands. `at`: where in this
+    /// filter's text an out-of-band call is taken.
+    fn tool_call_block(&mut self, at: usize) -> String {
         let name_hdr = std::mem::take(&mut self.header);
         let raw = std::mem::take(&mut self.tool_json);
         if let MarkerIds::Recipient { .. } = self.d.ids {
@@ -1153,7 +1168,7 @@ impl MarkerFilter {
                 .map(|(name, args)| serde_json::json!({ "name": name, "arguments": args }));
             return match self.calls.as_mut() {
                 Some(out) => {
-                    out.extend(calls.filter_map(|c| call_from_value(&c)));
+                    out.extend(calls.filter_map(|c| Some((at, call_from_value(&c)?))));
                     String::new()
                 }
                 None => calls
@@ -1190,6 +1205,12 @@ impl MarkerFilter {
     /// chunk's text drives the state the same way.
     pub fn feed(&mut self, chunk: &cascadia_types::Chunk) -> String {
         let mut out = String::new();
+        self.feed_into(chunk, &mut out);
+        self.emitted += out.len();
+        out
+    }
+
+    fn feed_into(&mut self, chunk: &cascadia_types::Chunk, out: &mut String) {
         let ids: Vec<i64> = if chunk.token_ids.is_empty() {
             vec![chunk.token_id]
         } else {
@@ -1200,8 +1221,8 @@ impl MarkerFilter {
             && ids.len() > 1
             && !chunk.text.is_empty()
         {
-            self.feed_recipient_ids(&ids, &chunk.text, &mut out);
-            return out;
+            self.feed_recipient_ids(&ids, &chunk.text, out);
+            return;
         }
         let mut all_markers = !ids.is_empty();
         for id in ids {
@@ -1209,21 +1230,20 @@ impl MarkerFilter {
                 // Held text came before this marker: it belongs to the
                 // state the marker ends.
                 let pending = std::mem::take(&mut self.pending);
-                self.route(&pending, &mut out);
+                self.route(&pending, out);
             }
-            if !self.on_marker(id, &mut out) {
+            if !self.on_marker(id, out) {
                 all_markers = false;
             }
         }
         if all_markers && chunk.text.is_empty() {
-            return out;
+            return;
         }
         if self.d.in_text {
-            out.push_str(&self.feed_text(&chunk.text));
+            self.feed_text(&chunk.text, out);
         } else {
-            self.route(&chunk.text, &mut out);
+            self.route(&chunk.text, out);
         }
-        out
     }
 
     /// Several ids framed by recipient, with the markers stripped from their
@@ -1263,6 +1283,12 @@ impl MarkerFilter {
     /// Flush anything still withheld (the stream ended mid-header / mid-call,
     /// or on text that only looked like the start of a special token).
     pub fn finish(&mut self) -> String {
+        let out = self.finish_text();
+        self.emitted += out.len();
+        out
+    }
+
+    fn finish_text(&mut self) -> String {
         let mut out = String::new();
         let pending = std::mem::take(&mut self.pending);
         self.route(&pending, &mut out);
@@ -1274,7 +1300,7 @@ impl MarkerFilter {
         }
         out.push_str(&std::mem::take(&mut self.header));
         if self.mode == MarkerMode::Tool && !self.tool_json.is_empty() {
-            out.push_str(&self.tool_call_block());
+            out.push_str(&self.tool_call_block(0));
         } else if self.mode == MarkerMode::Thinking {
             out.push_str(THINK_CLOSE);
         }
@@ -4791,7 +4817,8 @@ async fn chat_completions(
     }
 
     // Calls a marker dialect kept out of the text: the text is not scanned.
-    let out_of_band = marker.as_mut().and_then(MarkerFilter::take_calls);
+    // A call taken after a stop cut goes with the text cut.
+    let out_of_band = marker.as_mut().and_then(|f| f.take_calls(buf.len()));
     // Bytes of `buf` before the answer (the reasoning and its tags): their
     // logprob items never go out.
     let mut reasoning_bytes = 0;
@@ -5495,6 +5522,9 @@ struct StopMatcher {
     /// for a [`MarkerFilter`] that writes every real `<think>` whole, in one
     /// push, and escapes the model's own (framed by recipient).
     every_block: bool,
+    /// Bytes released so far: a prefix of the text pushed, so on a match
+    /// where it was cut.
+    released: usize,
 }
 
 /// Where a reply's text is relative to its reasoning (see [`StopMatcher`]).
@@ -5609,6 +5639,17 @@ impl StopMatcher {
     /// Adds `text`; returns what can be released now. On a match that is the
     /// text up to the match, and [`stopped`](Self::stopped) turns true.
     fn push(&mut self, text: &str) -> String {
+        let out = self.release(text);
+        self.released += out.len();
+        out
+    }
+
+    /// Bytes released so far (see [`Self::push`]).
+    fn released(&self) -> usize {
+        self.released
+    }
+
+    fn release(&mut self, text: &str) -> String {
         if self.stopped {
             return String::new();
         }
@@ -5736,12 +5777,13 @@ impl StopMatcher {
         if self.phase == ReplyPhase::Start {
             self.phase = ReplyPhase::Answer;
             let lead = std::mem::take(&mut self.lead);
-            out = self.push(&lead);
+            out = self.release(&lead);
         }
         self.lead = String::new();
         out.push_str(&self.buf[self.start..]);
         self.buf = String::new();
         self.start = 0;
+        self.released += out.len();
         out
     }
 }
@@ -6600,7 +6642,9 @@ impl ToolStream {
         }
         // Calls a marker dialect kept out of the text: the text is content,
         // the calls go out whole.
-        if let Some(calls) = self.marker.as_mut().and_then(MarkerFilter::take_calls) {
+        // A call taken after a stop cut goes with the text cut.
+        let kept = self.stop.released();
+        if let Some(calls) = self.marker.as_mut().and_then(|f| f.take_calls(kept)) {
             let logprobs = self.logprobs.finish(text.len());
             if calls.is_empty() {
                 out.push_str(&self.meta.chat_chunk(
@@ -13822,7 +13866,7 @@ level={{ effort_map[eff] }}";
             let raw = format!(" to={to}<|message|>{body}<|eot|>");
             let mut f = MarkerFilter::new(muse_dialect(true)).with_calls_out_of_band();
             let out = feed_texts(&mut f, &[&raw]).concat();
-            let calls = f.take_calls().unwrap();
+            let calls = f.take_calls(usize::MAX).unwrap();
             assert_eq!(calls.len(), usize::from(fires), "to={to}");
             assert_eq!(out, if fires { "" } else { body }, "to={to}");
         }
@@ -13886,7 +13930,7 @@ level={{ effort_map[eff] }}";
             let mut f = MarkerFilter::new(muse_dialect(true)).with_calls_out_of_band();
             let out = feed_texts(&mut f, &[&raw[..at], &raw[at..]]).concat();
             assert_eq!(out, spelled, "split at {at}");
-            assert_eq!(f.take_calls(), Some(Vec::new()), "split at {at}");
+            assert_eq!(f.take_calls(usize::MAX), Some(Vec::new()), "split at {at}");
         }
     }
 
@@ -19618,6 +19662,57 @@ level={{ effort_map[eff] }}";
                         serde_json::from_str(calls[0]["function"]["arguments"].as_str().unwrap())
                             .unwrap();
                     assert_eq!(args, serde_json::json!({"a": arg}), "{at}");
+                }
+            }
+        }
+    }
+
+    /// A call taken after a stop cut is cut with the text: it does not fire,
+    /// and the reply finishes on `stop`. One taken before the cut still fires.
+    #[tokio::test]
+    async fn recipient_framing_call_after_a_stop_does_not_fire() {
+        let call = "<atem:function_calls>\n<atem:invoke name=\"f\">\n\
+            <atem:parameter name=\"a\">x</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
+        let to_f = format!("<|start|>assistant to=f<|message|>{call}<|eot|>");
+        let cases = [
+            (
+                format!(" to=commentary<|message|>Checking. DONE<|eom|>{to_f}"),
+                "Checking. ",
+                false,
+            ),
+            (
+                format!(" to=commentary<|message|>Checking.<|eom|>{to_f}<|start|>assistant to=user<|message|>DONE"),
+                "Checking.",
+                true,
+            ),
+        ];
+        for (reply, want, fires) in &cases {
+            for stream in [false, true] {
+                let at = format!("stream={stream} {reply}");
+                let app = script_app_opts(
+                    &[reply.as_str()],
+                    ScriptOpts {
+                        marker_dialect: Some(muse_dialect(true)),
+                        ..ScriptOpts::default()
+                    },
+                )
+                .await
+                .0;
+                let body = serde_json::json!({"model": "mock-model", "stream": stream,
+                    "stop": ["DONE"],
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "tools": [{"type": "function", "function": {"name": "f"}}]});
+                let (status, text) = post_text(app, "/v1/chat/completions", &body).await;
+                assert_eq!(status, StatusCode::OK, "{text}");
+                let (content, _, calls, finish) = reply_parts(&text, stream);
+                assert_eq!(calls.len(), usize::from(*fires), "{at}");
+                assert_eq!(
+                    finish,
+                    vec![if *fires { "tool_calls" } else { "stop" }],
+                    "{at}"
+                );
+                if stream || !fires {
+                    assert_eq!(content, *want, "{at}");
                 }
             }
         }
