@@ -4204,7 +4204,7 @@ async fn chat_completions(
     // match or parsed as a tool call never go out.
     let mut logprobs = stream_shape::LogprobQueue::new(req.top_logprobs_sent());
     let stops = req.sampling_params(&state.generation_defaults).stop;
-    let mut stop = StopMatcher::new(&stops);
+    let mut stop = reply_stop_matcher(&state, &stops, opened);
     while let Some(chunk) = chunk_stream.next().await {
         // A failed task carries `error` on its final chunk. Without this
         // branch the empty text below would build a normal 200 with empty
@@ -4256,6 +4256,11 @@ async fn chat_completions(
             break;
         }
     }
+    // Ended without a final chunk (cancelled): what the marker filter holds
+    // goes out too (a second `finish` after a final one adds nothing).
+    if let Some(f) = marker.as_mut() {
+        buf.push_str(&stop.push(&f.finish()));
+    }
     drop(chunk_stream);
     buf.push_str(&stop.finish());
     state
@@ -4265,17 +4270,24 @@ async fn chat_completions(
 
     // Final guard on `stop`: the matcher above already ended the generation
     // at the earliest match; trimming the assembled text again keeps the
-    // OpenAI output contract whatever reached `buf`.
-    if !stops.is_empty() {
-        if let Some(cut) = stops
+    // OpenAI output contract whatever reached `buf`. A marker dialect's
+    // reasoning is skipped by rerunning the matcher's own rule.
+    let cut = if stops.is_empty() {
+        None
+    } else if state.marker_dialect.is_some() {
+        let mut m = reply_stop_matcher(&state, &stops, opened);
+        let kept = m.push(&buf);
+        m.stopped().then_some(kept.len())
+    } else {
+        stops
             .iter()
             .filter(|s| !s.is_empty())
             .filter_map(|s| buf.find(s.as_str()))
             .min()
-        {
-            buf.truncate(cut);
-            finish_reason = "stop";
-        }
+    };
+    if let Some(cut) = cut {
+        buf.truncate(cut);
+        finish_reason = "stop";
     }
 
     let tools_present = req.tools.as_ref().is_some_and(|t| !t.is_empty());
@@ -4552,6 +4564,11 @@ async fn completions(
             break;
         }
     }
+    // Ended without a final chunk (cancelled): what the marker filter holds
+    // goes out too (a second `finish` after a final one adds nothing).
+    if let Some(f) = marker.as_mut() {
+        buf.push_str(&stop.push(&f.finish()));
+    }
     drop(chunk_stream);
     buf.push_str(&stop.finish());
     state
@@ -4673,7 +4690,7 @@ async fn stream_completion(
     // scan the same way the non-streaming path does (see `tool_call_scan_text`).
     let enable_thinking = state.thinking_applies(task.enable_thinking);
     let reasoning_as_text = task.reasoning_as_text;
-    let stop = StopMatcher::new(&task.sampling.stop);
+    let stop = reply_stop_matcher(&state, &task.sampling.stop, opened);
     // Reasoning split, as on the non-streaming path: counted whenever the
     // reply may reason, sent as `reasoning_content` unless
     // `--reasoning-format none`.
@@ -4943,6 +4960,18 @@ async fn generate_in_window(
 /// to [`MAX_STOP_BYTES`]), so the work is linear: each stop is a KMP automaton
 /// fed byte by byte (O(stops) per byte, amortized), and the held tail is an
 /// offset into a buffer compacted as it is released, never rescanned.
+///
+/// A marker-dialect chat reply ([`Self::for_reply`]) matches stops in its
+/// answer only, never in the reasoning [`MarkerFilter`] writes as
+/// `<think>…</think>`: text of a reply that opens in reasoning (the rendered
+/// prompt ends inside `<think>`, or the reply starts with `<think>`) passes
+/// through untouched, unheld and unmatched, up to and including the first
+/// `</think>`; matching starts right after it. A reply that never closes its
+/// reasoning ignores its stop strings: `max_tokens` (or the model's own end)
+/// ends it. Only the leading reasoning block is exempt; a later `<think>` is
+/// answer text. A reply with no reasoning is matched from its first byte as
+/// before; only a start that is still a prefix of `<think>` waits for the
+/// next text to decide. Every other reply ([`Self::new`]) matches everything.
 #[derive(Debug, Default)]
 struct StopMatcher {
     stops: Vec<StopAutomaton>,
@@ -4950,6 +4979,36 @@ struct StopMatcher {
     buf: String,
     start: usize,
     stopped: bool,
+    phase: ReplyPhase,
+    /// [`ReplyPhase::Start`]: the reply so far, a proper prefix of `<think>`.
+    /// [`ReplyPhase::Reasoning`]: the last reasoning bytes (already released),
+    /// kept to find a `</think>` split across pushes.
+    lead: String,
+}
+
+/// Where a reply's text is relative to its reasoning (see [`StopMatcher`]).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum ReplyPhase {
+    /// Stops are matched: no reasoning, or it has closed.
+    #[default]
+    Answer,
+    /// Nothing decided yet: the reply so far may still become `<think>`.
+    Start,
+    /// Inside the leading reasoning: passed through until `</think>`.
+    Reasoning,
+}
+
+/// A chat reply's stop matcher. A marker-dialect model reasons even with
+/// thinking off and [`MarkerFilter`] writes that reasoning as
+/// `<think>…</think>`, so its stops match the answer only
+/// ([`StopMatcher::for_reply`]); every other reply matches all its text.
+/// `opened`: the prompt opened `<think>` (see `opens_think`).
+fn reply_stop_matcher(state: &AppState, stops: &[String], opened: bool) -> StopMatcher {
+    if state.marker_dialect.is_some() {
+        StopMatcher::for_reply(stops, opened)
+    } else {
+        StopMatcher::new(stops)
+    }
 }
 
 /// One stop string as a Knuth-Morris-Pratt automaton over its bytes.
@@ -5013,6 +5072,19 @@ impl StopMatcher {
         }
     }
 
+    /// For a chat reply: stops match only its answer (see the type docs).
+    /// `opens_in_reasoning`: the rendered prompt already opened the reasoning.
+    fn for_reply(stops: &[String], opens_in_reasoning: bool) -> Self {
+        Self {
+            phase: if opens_in_reasoning {
+                ReplyPhase::Reasoning
+            } else {
+                ReplyPhase::Start
+            },
+            ..Self::new(stops)
+        }
+    }
+
     fn is_active(&self) -> bool {
         !self.stops.is_empty()
     }
@@ -5032,6 +5104,52 @@ impl StopMatcher {
         if self.stops.is_empty() {
             return text.to_owned();
         }
+        match self.phase {
+            ReplyPhase::Answer => self.push_answer(text),
+            ReplyPhase::Start => {
+                self.lead.push_str(text);
+                if self.lead.starts_with(THINK_OPEN) {
+                    self.phase = ReplyPhase::Reasoning;
+                    let lead = std::mem::take(&mut self.lead);
+                    self.push_reasoning(&lead)
+                } else if THINK_OPEN.starts_with(self.lead.as_str()) {
+                    String::new()
+                } else {
+                    self.phase = ReplyPhase::Answer;
+                    let lead = std::mem::take(&mut self.lead);
+                    self.push_answer(&lead)
+                }
+            }
+            ReplyPhase::Reasoning => self.push_reasoning(text),
+        }
+    }
+
+    /// Reasoning text: released as is, never matched. At the first
+    /// `</think>` (also one split across pushes) the rest is the answer.
+    fn push_reasoning(&mut self, text: &str) -> String {
+        // `lead` holds fewer bytes than `</think>`, so a close found in it
+        // ends inside `text`.
+        let seen = self.lead.len();
+        self.lead.push_str(text);
+        if let Some(i) = self.lead.find(THINK_CLOSE) {
+            let end = i + THINK_CLOSE.len();
+            let mut out = self.lead[seen..end].to_owned();
+            let answer = self.lead[end..].to_owned();
+            self.lead = String::new();
+            self.phase = ReplyPhase::Answer;
+            out.push_str(&self.push_answer(&answer));
+            return out;
+        }
+        let mut keep = self.lead.len().saturating_sub(THINK_CLOSE.len() - 1);
+        while !self.lead.is_char_boundary(keep) {
+            keep -= 1;
+        }
+        self.lead.drain(..keep);
+        text.to_owned()
+    }
+
+    /// Answer text: matched against the stops, a possible stop start held.
+    fn push_answer(&mut self, text: &str) -> String {
         let base = self.buf.len();
         self.buf.push_str(text);
         for (j, &b) in text.as_bytes().iter().enumerate() {
@@ -5071,9 +5189,18 @@ impl StopMatcher {
         out
     }
 
-    /// Releases whatever is held (the generation ended without a match).
+    /// Releases whatever is held (the generation ended without a match). A
+    /// reply that ended on a prefix of `<think>` is answer text: it is matched
+    /// first, so a stop in it still cuts.
     fn finish(&mut self) -> String {
-        let out = self.buf[self.start..].to_owned();
+        let mut out = String::new();
+        if self.phase == ReplyPhase::Start {
+            self.phase = ReplyPhase::Answer;
+            let lead = std::mem::take(&mut self.lead);
+            out = self.push(&lead);
+        }
+        self.lead = String::new();
+        out.push_str(&self.buf[self.start..]);
         self.buf = String::new();
         self.start = 0;
         out
@@ -5448,7 +5575,13 @@ impl TextStream {
                 // is a failure, not a complete answer, and sends no usage.
                 StreamNext::Chunk(None) => {
                     self.phase = ToolStreamPhase::Done;
-                    let rest = self.stop.finish();
+                    // What the marker filter holds goes through the matcher
+                    // first (a stop there still cuts it).
+                    let mut rest = match self.marker.as_mut() {
+                        Some(f) => self.stop.push(&f.finish()),
+                        None => String::new(),
+                    };
+                    rest.push_str(&self.stop.finish());
                     let (reasoning, rest, consumed) = self.route(&rest, true);
                     let _ = self.logprobs.release(consumed.saturating_sub(rest.len()));
                     let logprobs = self.logprobs.finish(rest.len());
@@ -5742,7 +5875,11 @@ impl ToolStream {
                     // A call already streamed stays sent (it cannot be
                     // taken back); no more of it, or of any other, follows.
                     self.phase = ToolStreamPhase::Tail;
-                    let rest = self.stop.finish();
+                    let mut rest = match self.marker.as_mut() {
+                        Some(f) => self.stop.push(&f.finish()),
+                        None => String::new(),
+                    };
+                    rest.push_str(&self.stop.finish());
                     if self.live.cancelled() {
                         // The choice closes, so the usage so far is due.
                         self.finished = true;
@@ -18254,6 +18391,99 @@ level={{ effort_map[eff] }}";
         }
     }
 
+    /// The bug seen on Inkling: `stop: "5"` while it counts in its reasoning
+    /// ended the reply there, with no answer. A stop that only the reasoning
+    /// holds now leaves the reply whole, streamed and not.
+    #[tokio::test]
+    async fn a_stop_only_in_the_marker_reasoning_does_not_cut() {
+        for stream in [false, true] {
+            let (content, reasoning, finish) =
+                chat_content(inkling_app(true).await, stream, Some("simple")).await;
+            assert_eq!(
+                content, "The capital of France is Paris.",
+                "stream={stream}"
+            );
+            assert_eq!(
+                reasoning, "The user asks a simple factual question.",
+                "stream={stream}"
+            );
+            assert_eq!(finish, "length", "stream={stream}");
+        }
+    }
+
+    /// A marker-dialect stream cancelled (ended without a final chunk)
+    /// still sends what the marker filter held (`<|`, maybe a split special
+    /// token that never completed), with and without tools.
+    #[tokio::test]
+    async fn a_cancelled_marker_stream_flushes_the_held_text() {
+        for tools in [false, true] {
+            let (app, _, gate) = script_app_opts(
+                &[
+                    "<|message_model|><|content_thinking|>thinking <|",
+                    "never sent",
+                ],
+                ScriptOpts {
+                    gated: true,
+                    marker_dialect: Some(MarkerDialect {
+                        message_model: 200001,
+                        content_text: 200004,
+                        content_thinking: 200008,
+                        end_message: 200010,
+                        invoke_tool_json: 200049,
+                        specials: vec![],
+                        in_text: true,
+                    }),
+                    ..ScriptOpts::default()
+                },
+            )
+            .await;
+            let mut payload = serde_json::json!({"model": "mock-model", "stream": true,
+                "messages": [{"role": "user", "content": "hi"}]});
+            if tools {
+                payload["tools"] =
+                    serde_json::json!([{"type": "function", "function": {"name": "f"}}]);
+            }
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/chat/completions")
+                        .header("content-type", "application/json")
+                        .body(Body::from(payload.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let mut body = resp.into_body().into_data_stream();
+            let mut text = String::new();
+            while !text.contains("thinking ") {
+                let frame = tokio::time::timeout(Duration::from_secs(10), body.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                text.push_str(std::str::from_utf8(&frame).unwrap());
+            }
+            let id = sse_events_partial(&text)[0]["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            post_cancel(app.clone(), &id).await;
+            while let Some(frame) = body.next().await {
+                text.push_str(std::str::from_utf8(&frame.unwrap()).unwrap());
+            }
+            drop(body);
+            drop(gate);
+            let events = sse_events(&text);
+            assert_eq!(
+                streamed_reasoning(&events),
+                "thinking <|",
+                "tools={tools}: {text}"
+            );
+        }
+    }
+
     /// Without a dialect (every other model, Qwen's `<think>` included) the
     /// engine's text goes out byte for byte.
     #[tokio::test]
@@ -18278,6 +18508,96 @@ level={{ effort_map[eff] }}";
             let (content, _, _) = chat_content(app, stream, None).await;
             assert_eq!(content, qwen.concat(), "stream={stream}");
         }
+    }
+
+    fn reply_run(stops: &[&str], opens: bool, pieces: &[&str]) -> (Vec<String>, bool, String) {
+        let stops: Vec<String> = stops.iter().map(|s| (*s).to_owned()).collect();
+        let mut m = StopMatcher::for_reply(&stops, opens);
+        let out = pieces.iter().map(|p| m.push(p)).collect();
+        let stopped = m.stopped();
+        (out, stopped, m.finish())
+    }
+
+    #[test]
+    fn reply_stop_inside_think_is_ignored_and_the_answer_cut() {
+        let (out, stopped, rest) = reply_run(
+            &["5"],
+            false,
+            &["<think>1,2,3,4,5", " ok</think>1, 2, 3, 4, ", "5, 6"],
+        );
+        // Reasoning is released as it arrives, nothing held.
+        assert_eq!(out, ["<think>1,2,3,4,5", " ok</think>1, 2, 3, 4, ", ""]);
+        assert!(stopped);
+        assert_eq!(rest, "");
+    }
+
+    #[test]
+    fn reply_without_reasoning_matches_as_new_does() {
+        for (stops, pieces) in [
+            (
+                &["\nObservation:"][..],
+                &["Thought: x\nObs", "ervation: y", "z"][..],
+            ),
+            (&["5"], &["1, 2, 3, 4, ", "5, 6"]),
+            (&["ab", "b"], &["xa", "b", "c"]),
+            (&["zz"], &["no stop here", " at all"]),
+            (&["5"], &["  <think>5</think>"]),
+        ] {
+            let plain = stop_matcher_run(stops, pieces);
+            assert_eq!(
+                reply_run(stops, false, pieces),
+                plain,
+                "{stops:?} {pieces:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn reply_stop_split_across_pieces_right_after_think_close() {
+        let (out, stopped, _) = reply_run(
+            &["STOP"],
+            false,
+            &["<think>a STOP b</th", "ink>ST", "OP tail"],
+        );
+        assert_eq!(out, ["<think>a STOP b</th", "ink>", ""]);
+        assert!(stopped);
+        // The close itself split across three pieces.
+        let (out, stopped, _) = reply_run(&["5"], false, &["<think>5<", "/thi", "nk>4", "5"]);
+        assert_eq!(out.concat(), "<think>5</think>4");
+        assert!(stopped);
+    }
+
+    #[test]
+    fn reply_opened_by_the_prompt_starts_in_reasoning() {
+        let (out, stopped, _) = reply_run(&["5"], true, &["1,5", "</think>", "x5y"]);
+        assert_eq!(out, ["1,5", "</think>", "x"]);
+        assert!(stopped);
+    }
+
+    #[test]
+    fn reply_that_never_closes_its_reasoning_ignores_stops() {
+        let (out, stopped, rest) = reply_run(&["5"], false, &["<think>5 5", " 5"]);
+        assert_eq!(out, ["<think>5 5", " 5"]);
+        assert!(!stopped);
+        assert_eq!(rest, "");
+        let (out, stopped, _) = reply_run(&["5"], true, &["5 5"]);
+        assert_eq!(out, ["5 5"]);
+        assert!(!stopped);
+    }
+
+    #[test]
+    fn reply_start_that_may_become_think_waits_for_the_next_text() {
+        // `<` could open `<think>`: decided by the next piece, then matched.
+        let (out, stopped, _) = reply_run(&["5"], false, &["<", "b>5"]);
+        assert_eq!(out, ["", "<b>"]);
+        assert!(stopped);
+        // Ended while still undecided: it is answer text, matched at finish.
+        let (out, stopped, rest) = reply_run(&["h"], false, &["<t", "h"]);
+        assert_eq!(out, ["", ""]);
+        assert!(!stopped);
+        assert_eq!(rest, "<t");
+        let (_, _, rest) = reply_run(&["zz"], false, &["<thi"]);
+        assert_eq!(rest, "<thi");
     }
 
     /// Twenty filler parts after `head`: an engine that ran to its end would
