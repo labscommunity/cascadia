@@ -35,6 +35,14 @@ use tracing::{info, warn};
 /// one `--spec-k` is ignored.
 const MAX_SPECULATIVE_K: u32 = 100;
 
+/// A VLM-layout export (Qwen3.5/3.6 etc.): language model + separate
+/// embeddings IRs, no `openvino_model.xml`. ov-genai serves it through
+/// VLMPipeline, text-only.
+pub fn is_vlm_layout(model_dir: &std::path::Path) -> bool {
+    model_dir.join("openvino_language_model.xml").exists()
+        && !model_dir.join("openvino_model.xml").exists()
+}
+
 #[derive(Default)]
 pub struct OvGenaiBuilder {
     pub model_path: String,
@@ -310,8 +318,7 @@ impl Builder for OvGenaiBuilder {
         // LLMPipeline fails on it with "Port for tensor name input_ids
         // was not found". Served text-only.
         let model_dir = PathBuf::from(&self.model_path);
-        let is_vlm_layout = model_dir.join("openvino_language_model.xml").exists()
-            && !model_dir.join("openvino_model.xml").exists();
+        let is_vlm_layout = is_vlm_layout(&model_dir);
         if let Some(sched) = &self.continuous_batching {
             if is_vlm_layout {
                 return Err(EngineError::InvalidConfig(

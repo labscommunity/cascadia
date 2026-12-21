@@ -2149,9 +2149,7 @@ fn api_marker_dialect(
 /// not, so it is excluded. The API's template must also build, so every
 /// prompt is the API's own render by default.
 fn ovgenai_reads_marker_text(model: &str) -> bool {
-    !std::path::Path::new(model)
-        .join("openvino_language_model.xml")
-        .exists()
+    !cascadia_engine_openvino::genai::is_vlm_layout(std::path::Path::new(model))
         && ovgenai_prompt_pretemplated(model)
 }
 
@@ -7098,6 +7096,10 @@ mod generation_defaults_tests {
         assert!(!ov_genai_builder(&w).unwrap().keep_special_tokens);
         assert_eq!(api(&w), None);
         assert_eq!(api(&other), Some(false));
+        // Both IRs: a plain LM export (the engine's rule), served as an LLM.
+        std::fs::write(dir.path().join("openvino_model.xml"), "").unwrap();
+        assert!(ov_genai_builder(&w).unwrap().keep_special_tokens);
+        assert_eq!(api(&w), Some(true));
     }
 
     #[test]
