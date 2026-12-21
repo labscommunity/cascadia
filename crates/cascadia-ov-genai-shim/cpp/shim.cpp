@@ -783,6 +783,12 @@ int32_t cascadia_pipeline_generate(
                 enc = cb_request_inputs(tok, p, /*apply_chat_template=*/true,
                                         /*prompt_templated=*/false);
             }
+            if (!enc && cfg && !cfg->skip_special_tokens) {
+                // Special tokens kept: no reply may skip decode_ids, which is
+                // what lets the API trust marker text. Encode as the string
+                // overload would (special tokens added) and generate from ids.
+                enc = tok.encode(p);
+            }
             if (enc) {
                 // Already-rendered prompt: generate from its ids so BOS is not
                 // added twice, and decode the way the string overload does.
