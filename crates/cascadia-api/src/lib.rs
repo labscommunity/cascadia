@@ -811,12 +811,44 @@ fn recipient_header_len(held: &str, text: &str) -> usize {
 
 const ATEM_OPEN: &str = "<atem:function_calls>";
 
+/// Per function name, its parameters whose JSON schema type is `string`
+/// (alone or in a type list), from a request's `tools`.
+pub type StringParams = std::collections::HashMap<String, std::collections::HashSet<String>>;
+
+/// [`StringParams`] of a request's `tools`.
+fn string_params(tools: Option<&[Tool]>) -> StringParams {
+    let is_string = |schema: &serde_json::Value| match &schema["type"] {
+        serde_json::Value::String(t) => t == "string",
+        serde_json::Value::Array(ts) => ts.iter().any(|t| t == "string"),
+        _ => false,
+    };
+    tools
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|t| {
+            let name = t.function["name"].as_str()?;
+            let props = t.function["parameters"]["properties"].as_object()?;
+            let strings = props
+                .iter()
+                .filter(|(_, schema)| is_string(schema))
+                .map(|(k, _)| k.clone())
+                .collect();
+            Some((name.to_owned(), strings))
+        })
+        .collect()
+}
+
 /// Muse Glimmer's tool-call body, as its template's `render_atem` writes it →
-/// `(name, arguments)` per call. Values are raw text; one that parses as JSON
-/// is that JSON, anything else a string (the model's own `response_template`
-/// reads them so). `None` for anything the format does not produce, so a
-/// truncated or ambiguous call is never fired with wrong arguments.
-fn parse_atem_calls(body: &str) -> Option<Vec<(String, serde_json::Value)>> {
+/// `(name, arguments)` per call. Values are raw text, as the template writes
+/// strings and scalars ("spaces for string values are not stripped"): a
+/// parameter `strings` types as a string stays that text, any other is JSON
+/// when it parses as JSON, else a string. `None` for anything the format
+/// does not produce, so a truncated or ambiguous call is never fired with
+/// wrong arguments.
+fn parse_atem_calls(
+    body: &str,
+    strings: &StringParams,
+) -> Option<Vec<(String, serde_json::Value)>> {
     let attr = |s: &str| {
         s.replace("&lt;", "<")
             .replace("&gt;", ">")
@@ -828,17 +860,24 @@ fn parse_atem_calls(body: &str) -> Option<Vec<(String, serde_json::Value)>> {
     let mut calls = Vec::new();
     while let Some(r) = rest.strip_prefix("<atem:invoke name=\"") {
         let (name, r) = r.split_once("\">")?;
+        let name = attr(name);
+        let string_param = |key: &str| strings.get(&name).is_some_and(|p| p.contains(key));
         let mut args = serde_json::Map::new();
         let mut r = r.trim_start();
         while let Some(p) = r.strip_prefix("<atem:parameter name=\"") {
             let (key, p) = p.split_once("\">")?;
             let (raw, p) = p.split_once("</atem:parameter>")?;
-            let value = serde_json::from_str(raw).unwrap_or_else(|_| raw.into());
-            args.insert(attr(key), value);
+            let key = attr(key);
+            let value = if string_param(&key) {
+                raw.into()
+            } else {
+                serde_json::from_str(raw).unwrap_or_else(|_| raw.into())
+            };
+            args.insert(key, value);
             r = p.trim_start();
         }
         rest = r.strip_prefix("</atem:invoke>")?.trim_start();
-        calls.push((attr(name), args.into()));
+        calls.push((name, args.into()));
     }
     (rest == "</atem:function_calls>" && !calls.is_empty()).then_some(calls)
 }
@@ -880,6 +919,8 @@ pub struct MarkerFilter {
     warned_header: bool,
     /// Framed by recipient, in [`MarkerMode::Tool`]: the call's recipient.
     recipient: String,
+    /// Framed by recipient: the request's string parameters, kept as text.
+    string_params: StringParams,
 }
 
 impl MarkerFilter {
@@ -916,6 +957,7 @@ impl MarkerFilter {
             held_pos: 0,
             warned_header: false,
             recipient: String::new(),
+            string_params: StringParams::new(),
         }
     }
 
@@ -927,6 +969,13 @@ impl MarkerFilter {
         if let MarkerIds::Recipient { .. } = self.d.ids {
             self.calls = Some(Vec::new());
         }
+        self
+    }
+
+    /// Framed by recipient: a call's parameters typed as strings stay text
+    /// (see [`parse_atem_calls`]).
+    pub fn with_string_params(mut self, params: StringParams) -> Self {
+        self.string_params = params;
         self
     }
 
@@ -1221,8 +1270,8 @@ impl MarkerFilter {
             // Not a call the format produces (or one cut short), or one to
             // another function than the message's recipient: visible as is.
             let recipient = std::mem::take(&mut self.recipient);
-            let Some(calls) =
-                parse_atem_calls(&raw).filter(|c| c.iter().all(|(name, _)| *name == recipient))
+            let Some(calls) = parse_atem_calls(&raw, &self.string_params)
+                .filter(|c| c.iter().all(|(name, _)| *name == recipient))
             else {
                 return escape_think(&raw);
             };
@@ -3733,9 +3782,17 @@ fn tools_active(tool_choice: &Option<serde_json::Value>, tools_present: bool) ->
 /// A chat reply's [`MarkerFilter`]. `thinking`: the request's own thinking
 /// switch (a dialect framed by recipient drops the reasoning when off). With
 /// `tools_active`, the calls a dialect frames out of band are kept out of its
-/// text ([`MarkerFilter::take_calls`]).
-fn chat_marker(state: &AppState, thinking: bool, tools_active: bool) -> Option<MarkerFilter> {
-    let f = MarkerFilter::new(state.marker_dialect.clone()?).with_thinking(thinking);
+/// text ([`MarkerFilter::take_calls`]); `strings`: the request's string
+/// parameters ([`string_params`]).
+fn chat_marker(
+    state: &AppState,
+    thinking: bool,
+    tools_active: bool,
+    strings: StringParams,
+) -> Option<MarkerFilter> {
+    let f = MarkerFilter::new(state.marker_dialect.clone()?)
+        .with_thinking(thinking)
+        .with_string_params(strings);
     Some(if tools_active {
         f.with_calls_out_of_band()
     } else {
@@ -4751,6 +4808,7 @@ async fn chat_completions(
         let usage = StreamOptions::usage_mode(req.stream_options.as_ref());
         let tool_choice = req.tool_choice.clone();
         let tools_present = req.tools.as_ref().is_some_and(|t| !t.is_empty());
+        let strings = string_params(req.tools.as_deref());
         let logprobs = stream_shape::LogprobQueue::new(req.top_logprobs_sent());
         return stream_completion(
             state,
@@ -4762,6 +4820,7 @@ async fn chat_completions(
             usage,
             tool_choice,
             tools_present,
+            strings,
             req.legacy_functions,
             logprobs,
         )
@@ -4786,6 +4845,7 @@ async fn chat_completions(
         &state,
         enable_thinking,
         tools_active(&req.tool_choice, tools_present),
+        string_params(req.tools.as_deref()),
     );
     let mut buf = String::new();
     let mut completion_tokens: u32 = 0;
@@ -5280,6 +5340,7 @@ async fn stream_completion(
     usage: stream_shape::UsageMode,
     tool_choice: Option<serde_json::Value>,
     tools_present: bool,
+    strings: StringParams,
     legacy_functions: bool,
     logprobs: stream_shape::LogprobQueue,
 ) -> axum::response::Response {
@@ -5331,7 +5392,7 @@ async fn stream_completion(
         let tool_stream = ToolStream {
             chunks,
             keepalive: KeepAlive::new(state.sse_keepalive),
-            marker: chat_marker(&state, thinking_requested, true),
+            marker: chat_marker(&state, thinking_requested, true, strings),
             stop,
             // With the split out, built at the first answer text (see
             // `ToolStream::splitter`).
@@ -5395,7 +5456,7 @@ async fn stream_completion(
         keepalive: KeepAlive::new(state.sse_keepalive),
         kind: TextStreamKind::Chat,
         logprobs,
-        marker: chat_marker(&state, thinking_requested, false),
+        marker: chat_marker(&state, thinking_requested, false, strings),
         stop,
         split: Some(split),
         stats: state.stats.clone(),
@@ -13921,6 +13982,64 @@ level={{ effort_map[eff] }}";
             let out = feed_texts(&mut MarkerFilter::new(muse_dialect(true)), &[&raw]).concat();
             assert_eq!(out, body);
             assert!(parse_tool_calls(&out).is_none());
+        }
+    }
+
+    /// A parameter the tool's schema types as a string stays the model's
+    /// text, spaces and all; any other is JSON when it parses.
+    #[tokio::test]
+    async fn recipient_call_keeps_string_parameters_as_text() {
+        let tools: Vec<Tool> = serde_json::from_value(serde_json::json!([{
+            "type": "function",
+            "function": {"name": "f", "parameters": {"type": "object", "properties": {
+                "zip": {"type": "string"},
+                "note": {"type": ["string", "null"]},
+                "count": {"type": "integer"},
+                "tags": {"type": "array"}
+            }}}
+        }]))
+        .unwrap();
+        let param =
+            |k: &str, v: &str| format!("<atem:parameter name=\"{k}\">{v}</atem:parameter>\n");
+        let body = format!(
+            "<atem:function_calls>\n<atem:invoke name=\"f\">\n{}{}{}{}{}</atem:invoke>\n</atem:function_calls>",
+            param("zip", "12345"),
+            param("note", "  two spaces"),
+            param("count", "3"),
+            param("tags", "[\"a\"]"),
+            param("other", "7"),
+        );
+        let raw = format!(" to=f<|message|>{body}<|eot|>");
+        let mut f = MarkerFilter::new(muse_dialect(true))
+            .with_calls_out_of_band()
+            .with_string_params(string_params(Some(&tools)));
+        assert_eq!(feed_texts(&mut f, &[&raw]).concat(), "");
+        let calls = f.take_calls(usize::MAX).unwrap();
+        let args: Value = serde_json::from_str(&calls[0].function.arguments).unwrap();
+        assert_eq!(
+            args,
+            serde_json::json!({"zip": "12345", "note": "  two spaces", "count": 3,
+                "tags": ["a"], "other": 7})
+        );
+        // The request's own tools reach the filter, streamed and not.
+        for stream in [false, true] {
+            let app = script_app_opts(
+                &[raw.as_str()],
+                ScriptOpts {
+                    marker_dialect: Some(muse_dialect(true)),
+                    ..ScriptOpts::default()
+                },
+            )
+            .await
+            .0;
+            let req = serde_json::json!({"model": "mock-model", "stream": stream,
+                "messages": [{"role": "user", "content": "hi"}], "tools": tools});
+            let (status, text) = post_text(app, "/v1/chat/completions", &req).await;
+            assert_eq!(status, StatusCode::OK, "{text}");
+            let (_, _, calls, _) = reply_parts(&text, stream);
+            let got: Value =
+                serde_json::from_str(calls[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+            assert_eq!(got, args, "stream={stream}");
         }
     }
 
