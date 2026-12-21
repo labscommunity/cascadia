@@ -2348,6 +2348,13 @@ fn ov_genai_builder(args: &WorkerArgs) -> Result<OvGenaiBuilder> {
     // ov-genai to skip its own internal apply. No parseable template →
     // leave ov-genai's apply on as a safe fallback.
     b = b.with_prompt_pretemplated(ovgenai_prompt_pretemplated(&args.model));
+    // A marker dialect (the same load the API runs on this template) frames
+    // its answer with special tokens the API reads off the text, so the
+    // decode must keep them.
+    let template = ovgenai_chat_template(&args.model).template;
+    let dialect =
+        cascadia_api::MarkerDialect::load(std::path::Path::new(&args.model), template.as_deref());
+    b = b.with_keep_special_tokens(dialect.is_some());
     // Without --cb one generate() call makes the whole answer, so the
     // engine cuts its limit to what the prompt leaves of the window.
     let info = cascadia_api::read_model_generation_info(std::path::Path::new(&args.model));
@@ -7001,6 +7008,44 @@ mod generation_defaults_tests {
         .unwrap();
         assert_eq!(resolved(EngineKind::OvRuntime), 8192);
         assert_eq!(resolved(EngineKind::Qwen36Moe), 32_768);
+    }
+
+    /// ov-genai keeps special tokens in its text exactly when the model has a
+    /// marker dialect, which the API then reads off that text.
+    #[test]
+    fn ov_genai_builder_keeps_special_tokens_only_for_a_marker_dialect() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = worker(EngineKind::OvGenai, "CPU");
+        w.model = dir.path().to_str().unwrap().into();
+        assert!(!ov_genai_builder(&w).unwrap().keep_special_tokens);
+        let markers = [
+            "<|message_model|>",
+            "<|content_text|>",
+            "<|content_thinking|>",
+            "<|end_message|>",
+            "<|content_invoke_tool_json|>",
+        ];
+        let decoder: serde_json::Map<String, serde_json::Value> = markers
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                (
+                    (100 + i).to_string(),
+                    serde_json::json!({"content": m, "special": true}),
+                )
+            })
+            .collect();
+        std::fs::write(
+            dir.path().join("tokenizer_config.json"),
+            serde_json::json!({ "added_tokens_decoder": decoder }).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("chat_template.jinja"),
+            "{% for m in messages %}<|message_model|><|content_thinking|>{{ m.content }}{% endfor %}",
+        )
+        .unwrap();
+        assert!(ov_genai_builder(&w).unwrap().keep_special_tokens);
     }
 
     #[test]

@@ -220,6 +220,8 @@ struct cascadia_genconfig_t {
     // The prompt is the model's chat template already rendered, carrying the
     // template's own special tokens: encode it without adding them again.
     bool prompt_templated = false;
+    // cascadia_genconfig_set_skip_special_tokens (shim.h).
+    bool skip_special_tokens = true;
 };
 
 namespace {
@@ -461,6 +463,12 @@ uint32_t input_tokens(ov::genai::PerfMetrics& m) {
     }
 }
 
+// `tok`'s decode of `ids`: as before (no params) unless the request keeps
+// special tokens (cascadia_genconfig_set_skip_special_tokens(cfg, 0)).
+std::string decode_ids(ov::genai::Tokenizer& tok, const std::vector<int64_t>& ids, bool skip) {
+    if (skip) return tok.decode(ids);
+    return tok.decode(ids, ov::AnyMap{{"skip_special_tokens", false}});
+}
 }  // namespace
 
 extern "C" {
@@ -662,6 +670,9 @@ void cascadia_genconfig_set_presence_penalty(cascadia_genconfig_t* cfg, float v)
 void cascadia_genconfig_set_rng_seed(cascadia_genconfig_t* cfg, uint64_t v) {
     if (cfg) cfg->cfg.rng_seed = static_cast<size_t>(v);
 }
+void cascadia_genconfig_set_skip_special_tokens(cascadia_genconfig_t* cfg, int32_t skip) {
+    if (cfg) cfg->skip_special_tokens = skip != 0;
+}
 
 int32_t cascadia_pipeline_generate(
     cascadia_pipeline_t* handle, const char* prompt, const cascadia_genconfig_t* cfg,
@@ -717,7 +728,9 @@ int32_t cascadia_pipeline_generate(
                 // Already-rendered prompt: generate from its ids so BOS is not
                 // added twice, and decode the way the string overload does.
                 ov::genai::EncodedResults results = handle->pipe->generate(*enc, gen_cfg);
-                text = results.tokens.empty() ? std::string{} : tok.decode(results.tokens[0]);
+                text = results.tokens.empty()
+                           ? std::string{}
+                           : decode_ids(tok, results.tokens[0], !cfg || cfg->skip_special_tokens);
                 finish = first_finish_code(results.finish_reasons);
                 try {
                     generated = static_cast<uint32_t>(
@@ -787,6 +800,8 @@ struct cascadia_cb_handle_t {
     // it appears rather than looked for at the end.
     ov::genai::GenerationFinishReason finish_reason =
         ov::genai::GenerationFinishReason::NONE;
+    // The request's cascadia_genconfig_set_skip_special_tokens.
+    bool skip_special_tokens = true;
 };
 
 int32_t cascadia_cb_pipeline_create(
@@ -836,6 +851,7 @@ int32_t cascadia_cb_add_request(
     }
     try {
         auto h = std::make_unique<cascadia_cb_handle_t>();
+        h->skip_special_tokens = cfg->skip_special_tokens;
         // The request's config plus the model's stop tokens (see merge_genconfig).
         const auto eff_cfg = merge_genconfig(handle->pipe->get_config(), cfg);
         if (auto enc = cb_request_inputs(
@@ -944,7 +960,8 @@ int32_t cascadia_cb_handle_read(
         // Return the whole decode, not a delta. The caller diffs it against
         // what it has already emitted, which lets it notice a non-monotonic
         // re-decode instead of silently slicing at a stale offset.
-        std::string full = pipeline->tok->decode(handle->acc_ids);
+        std::string full =
+            decode_ids(*pipeline->tok, handle->acc_ids, handle->skip_special_tokens);
         if (full.size() > MAX_GENERATED_TEXT_BYTES) {
             set_last_error("cb decoded text exceeds MAX_GENERATED_TEXT_BYTES");
             return 1;
