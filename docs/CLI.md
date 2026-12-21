@@ -339,8 +339,11 @@ context window still ends an answer where the prompt plus the answer fill it
 - **Marker-dialect models on `--engine ov-genai`** (Muse Glimmer 1.5, and
   Inkling's `<|content_thinking|>` style): the engine keeps special tokens in
   the text so the API can read the markers. Only a real special token may
-  carry marker text, so a literal `<|` the model writes in a reply comes back
-  as `< |` (otherwise a model could spell a marker, and with it a tool call).
+  carry marker text (otherwise a model could spell a marker, and with it a
+  tool call): the engine writes a `<|` the model types as `< |` (one space
+  added after any `<` that spaces and `|` follow), and the API removes that
+  space again after reading the markers, so clients get the model's text
+  unchanged, `f <| x` included.
   Markers are read only where that holds: the model's chat template must build
   and the export must not be a VLM layout. Otherwise no marker is read and the
   reply's text, reasoning included, passes through as `content`.

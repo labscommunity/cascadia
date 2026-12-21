@@ -123,11 +123,12 @@ void cascadia_genconfig_set_rng_seed(cascadia_genconfig_t* cfg, uint64_t v);
 // generated ids skip special tokens. Default (never called, or skip != 0):
 // every decode is as before. skip == 0 keeps them, for a model that frames its
 // answer with special tokens (a marker dialect: Inkling, Muse Glimmer): the
-// text of cascadia_pipeline_generate when it generates from encoded ids (an
-// API-rendered prompt) and every read of a CB handle.
+// text of cascadia_pipeline_generate (generated from encoded ids whenever
+// special tokens are kept) and every read of a CB handle.
 // Only real special ids carry marker text: the text of other ids comes back
-// with every "<|" written "< |" (as Muse Glimmer's template escapes message
-// text), so a marker the model spells with ordinary tokens stays plain text.
+// with one space added after every "<" that spaces and a "|" follow ("<|" ->
+// "< |"), so a marker the model spells with ordinary tokens stays plain text.
+// The API removes that space again (reversible, invisible to clients).
 void cascadia_genconfig_set_skip_special_tokens(cascadia_genconfig_t* cfg, int32_t skip);
 
 // ---- Generation -----------------------------------------------------------

@@ -476,9 +476,10 @@ uint32_t input_tokens(ov::genai::PerfMetrics& m) {
 // special tokens (cascadia_genconfig_set_skip_special_tokens(cfg, 0)). Then
 // the ids are split at the special ones: each special id is decoded with its
 // text kept, and each run of other ids is decoded whole (a special token never
-// sits inside a multi-byte character) with every "<|" written "< |", as Muse
-// Glimmer's chat template escapes message text, so only real special tokens
-// may carry marker text and a marker the model spells is plain text.
+// sits inside a multi-byte character) with one space added after every "<"
+// that k >= 0 spaces and a "|" follow ("<|" -> "< |", "< |" -> "<  |"), so only
+// real special tokens may carry marker text and a marker the model spells is
+// plain text. The API undoes it (unescape_bars), so clients never see it.
 // Special: empty with special tokens skipped, not empty with them kept.
 bool is_special_id(ov::genai::Tokenizer& tok, int64_t id, SpecialIdCache& cache) {
     {
@@ -507,7 +508,10 @@ std::string decode_ids(ov::genai::Tokenizer& tok, const std::vector<int64_t>& id
         run.clear();
         for (size_t i = 0; i < text.size(); ++i) {
             out += text[i];
-            if (text[i] == '<' && i + 1 < text.size() && text[i + 1] == '|') out += ' ';
+            if (text[i] != '<') continue;
+            size_t j = i + 1;
+            while (j < text.size() && text[j] == ' ') ++j;
+            if (j < text.size() && text[j] == '|') out += ' ';
         }
     };
     for (const int64_t id : ids) {

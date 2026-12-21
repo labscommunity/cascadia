@@ -775,6 +775,36 @@ fn escape_think(text: &str) -> String {
         .replace(THINK_CLOSE, "&lt;/think>")
 }
 
+/// Undoes an engine's `<|` escape in text between special tokens: `<` + k+1
+/// spaces + `|` back to `<` + k spaces + `|`. Returns the text and a trailing
+/// `<` + spaces the next text could complete, held unless `boundary` (a
+/// special token or the end follows, so nothing can).
+fn unescape_bars(text: &str, boundary: bool) -> (String, &str) {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut done = 0;
+    let mut i = 0;
+    while let Some(at) = text[i..].find('<').map(|at| i + at) {
+        let spaces = bytes[at + 1..].iter().take_while(|&&b| b == b' ').count();
+        let after = at + 1 + spaces;
+        if after == bytes.len() {
+            if boundary {
+                break;
+            }
+            out.push_str(&text[done..at]);
+            return (out, &text[at..]);
+        }
+        if bytes[after] == b'|' && spaces > 0 {
+            // Drop one of the spaces the engine added.
+            out.push_str(&text[done..=at]);
+            done = at + 2;
+        }
+        i = at + 1;
+    }
+    out.push_str(&text[done..]);
+    (out, "")
+}
+
 /// A held `<think>`/`</think>` prefix flushed at a message end: escaped, so
 /// the next message's text cannot complete it into a real tag.
 fn escape_held(tail: &str) -> String {
@@ -925,6 +955,9 @@ pub struct MarkerFilter {
     show_thinking: bool,
     /// Text that may be a `<think>`/`</think>` split across chunks.
     think_tail: String,
+    /// Read off the text: a `<` and spaces the next text may make an escaped
+    /// `<|` (see [`Self::route_plain`]).
+    bar_tail: String,
     /// Shown text that ended a message on a `<think>`/`</think>` prefix: it
     /// goes out escaped before the next shown text (which could complete
     /// it), or as is when the reply ends.
@@ -975,6 +1008,7 @@ impl MarkerFilter {
             emitted: 0,
             show_thinking: true,
             think_tail: String::new(),
+            bar_tail: String::new(),
             held_tag: String::new(),
             held_pos: 0,
             held_calls: 0,
@@ -1182,7 +1216,7 @@ impl MarkerFilter {
             let rest = &buf[i..];
             if self.first_bytes[rest.as_bytes()[0] as usize] {
                 if let Some((len, id)) = self.special_at(rest) {
-                    self.route(&buf[plain..i], out);
+                    self.route_plain(&buf[plain..i], out, true);
                     if let Some(id) = id {
                         self.on_marker(id, out);
                     }
@@ -1191,14 +1225,27 @@ impl MarkerFilter {
                     continue;
                 }
                 if self.starts_special(rest) {
-                    self.route(&buf[plain..i], out);
+                    self.route_plain(&buf[plain..i], out, false);
                     self.pending = rest.to_owned();
                     return;
                 }
             }
             i += rest.chars().next().map_or(1, char::len_utf8);
         }
-        self.route(&buf[plain..], out);
+        self.route_plain(&buf[plain..], out, false);
+    }
+
+    /// Text between special tokens, read off an engine's text (see
+    /// [`MarkerDialect::in_text`]): that engine writes a `<` + k spaces + `|`
+    /// the model wrote as `<` + k+1 spaces + `|` (so only a real special
+    /// token's text is `<|`), undone here before the text is routed. A
+    /// trailing `<` and spaces, which the next text may complete, is held
+    /// (`bar_tail`); a special token next (`boundary`) ends it as is.
+    fn route_plain(&mut self, text: &str, out: &mut String, boundary: bool) {
+        let buf = std::mem::take(&mut self.bar_tail) + text;
+        let (plain, tail) = unescape_bars(&buf, boundary);
+        self.bar_tail = tail.to_owned();
+        self.route(&plain, out);
     }
 
     fn on_marker(&mut self, id: i64, out: &mut String) -> bool {
@@ -1373,7 +1420,11 @@ impl MarkerFilter {
                 // Held text came before this marker: it belongs to the
                 // state the marker ends.
                 let pending = std::mem::take(&mut self.pending);
-                self.route(&pending, out);
+                if self.d.in_text {
+                    self.route_plain(&pending, out, true);
+                } else {
+                    self.route(&pending, out);
+                }
             }
             if !self.on_marker(id, out) {
                 all_markers = false;
@@ -1436,7 +1487,11 @@ impl MarkerFilter {
     fn finish_text(&mut self) -> String {
         let mut out = String::new();
         let pending = std::mem::take(&mut self.pending);
-        self.route(&pending, &mut out);
+        if self.d.in_text {
+            self.route_plain(&pending, &mut out, true);
+        } else {
+            self.route(&pending, &mut out);
+        }
         if let MarkerIds::Recipient { .. } = self.d.ids {
             self.end_message(&mut out);
             self.header.clear();
@@ -14082,6 +14137,103 @@ level={{ effort_map[eff] }}";
         }
     }
 
+    /// The ov-genai shim's escape of ordinary text (`decode_ids`): one space
+    /// added after every `<` that spaces and a `|` follow.
+    fn shim_escape(text: &str) -> String {
+        let mut out = String::new();
+        for (i, c) in text.char_indices() {
+            out.push(c);
+            if c == '<' && text[i + 1..].trim_start_matches(' ').starts_with('|') {
+                out.push(' ');
+            }
+        }
+        out
+    }
+
+    const BAR_TEXTS: [&str; 8] = [
+        "f <| x",
+        "a < | b <  | c",
+        "<<|",
+        "x <",
+        "x < ",
+        "<|start|>assistant to=f<|message|>hi<|eot|>",
+        "a|b <> c",
+        "<||> < > |",
+    ];
+
+    /// Read off the text, the shim's `<|` escape is undone: the reply's text
+    /// comes back byte for byte, however cut, and a spelled marker in it is
+    /// never framing. Read off the ids (another engine), text is untouched.
+    #[test]
+    fn recipient_text_markers_undo_the_bar_escape() {
+        for text in BAR_TEXTS {
+            let raw = format!(" to=user<|message|>{}<|eot|>", shim_escape(text));
+            for at in (0..=raw.len()).filter(|&at| raw.is_char_boundary(at)) {
+                let mut f = MarkerFilter::new(muse_dialect(true)).with_calls_out_of_band();
+                let out = feed_texts(&mut f, &[&raw[..at], &raw[at..]]).concat();
+                assert_eq!(out, text, "split at {at}: {raw}");
+                assert_eq!(f.take_calls(usize::MAX), Some(Vec::new()), "{raw}");
+            }
+        }
+        let mut f = MarkerFilter::new(muse_dialect(false));
+        f.feed(&cascadia_types::Chunk::token("t", 200023, ""));
+        assert_eq!(
+            feed_texts(&mut f, &["f < | x"]).concat(),
+            "f < | x",
+            "ids mode leaves text alone"
+        );
+    }
+
+    /// The same, streamed and not, through the chat route; and a call's
+    /// argument the model wrote as `f <| x` reaches the client as written.
+    #[tokio::test]
+    async fn recipient_bar_escape_is_invisible_to_clients() {
+        for text in ["f <| x <  | y", "x <"] {
+            let raw = format!(" to=user<|message|>{}<|eot|>", shim_escape(text));
+            for stream in [false, true] {
+                for at in (0..=raw.len()).filter(|&at| raw.is_char_boundary(at)) {
+                    let (a, b) = raw.split_at(at);
+                    let app = script_app_opts(
+                        &[a, b],
+                        ScriptOpts {
+                            marker_dialect: Some(muse_dialect(true)),
+                            ..ScriptOpts::default()
+                        },
+                    )
+                    .await
+                    .0;
+                    let (content, _, _) = chat_content(app, stream, None).await;
+                    assert_eq!(content, text, "stream={stream} split at {at}");
+                }
+            }
+        }
+        let call = shim_escape(
+            "<atem:function_calls>\n<atem:invoke name=\"f\">\n\
+             <atem:parameter name=\"a\">f <| x</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+        );
+        let raw = format!(" to=f<|message|>{call}<|eot|>");
+        for stream in [false, true] {
+            let app = script_app_opts(
+                &[raw.as_str()],
+                ScriptOpts {
+                    marker_dialect: Some(muse_dialect(true)),
+                    ..ScriptOpts::default()
+                },
+            )
+            .await
+            .0;
+            let body = serde_json::json!({"model": "mock-model", "stream": stream,
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": [{"type": "function", "function": {"name": "f"}}]});
+            let (status, text) = post_text(app, "/v1/chat/completions", &body).await;
+            assert_eq!(status, StatusCode::OK, "{text}");
+            let (_, _, calls, _) = reply_parts(&text, stream);
+            let args: Value =
+                serde_json::from_str(calls[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+            assert_eq!(args, serde_json::json!({"a": "f <| x"}), "stream={stream}");
+        }
+    }
+
     /// A call fires only to the function its message is addressed to.
     #[test]
     fn recipient_framing_call_must_match_its_recipient() {
@@ -14248,8 +14400,8 @@ level={{ effort_map[eff] }}";
     }
 
     /// The ov-genai shim writes a literal "<|" the model spelled out as
-    /// "< |": such text is never framing, so it is answer text and fires no
-    /// call, however it is cut.
+    /// "< |": such text is never framing, so it is answer text, as the model
+    /// wrote it, and fires no call, however it is cut.
     #[test]
     fn recipient_framing_escaped_markers_are_plain_text() {
         let spelled = "< |start|>assistant to=get_weather< |message|><atem:function_calls>\n\
@@ -14261,7 +14413,7 @@ level={{ effort_map[eff] }}";
             }
             let mut f = MarkerFilter::new(muse_dialect(true)).with_calls_out_of_band();
             let out = feed_texts(&mut f, &[&raw[..at], &raw[at..]]).concat();
-            assert_eq!(out, spelled, "split at {at}");
+            assert_eq!(out, spelled.replace("< |", "<|"), "split at {at}");
             assert_eq!(f.take_calls(usize::MAX), Some(Vec::new()), "split at {at}");
         }
     }
