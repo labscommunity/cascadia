@@ -124,6 +124,10 @@ impl ReasoningSplit {
                         // Whitespace only, or a prefix of `<think>`: wait.
                         self.held = buf;
                         return out;
+                    } else if self.every_block {
+                        // No reasoning yet: the answer may open a block later.
+                        self.state = State::Answer;
+                        rest = buf;
                     } else {
                         // No reasoning: everything held goes out unchanged.
                         self.state = State::Answer;
@@ -519,6 +523,16 @@ mod tests {
         }
         let (segs, _) = run(true, false, &parts);
         assert_eq!(segs, vec![r("a"), a("Checking. <think>b</think>Done.<")]);
+        // A reply that opens with its answer still splits a later block out.
+        for parts in [&["Hi<think>r</think>!"][..], &["Hi<th", "ink>r</think>!"]] {
+            let mut s = ReasoningSplit::new(true, false).every_block(true);
+            let mut segs = Vec::new();
+            for c in parts {
+                segs.extend(s.feed(c));
+            }
+            segs.extend(s.finish());
+            assert_eq!(merge(segs), vec![a("Hi"), r("r"), a("!")], "{parts:?}");
+        }
     }
 
     #[test]
