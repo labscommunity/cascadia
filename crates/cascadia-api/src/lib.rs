@@ -775,6 +775,14 @@ fn escape_think(text: &str) -> String {
         .replace(THINK_CLOSE, "&lt;/think>")
 }
 
+/// The blank line between a recipient-framed reply's shown messages, as
+/// [`MarkerFilter`] writes it: a placeholder the [`StopMatcher`] skips (stops
+/// match only the model's own text) and releases as `"\n\n"`, the same length
+/// so byte offsets hold. shortcut: a model's own U+0080 also becomes a blank
+/// line; carry the breaks out of band if a model ever writes one.
+const MSG_BREAK: &str = "\u{80}";
+const _: () = assert!(MSG_BREAK.len() == "\n\n".len());
+
 /// Undoes an engine's `<|` escape in text between special tokens: `<` + k+1
 /// spaces + `|` back to `<` + k spaces + `|`. Returns the text and a trailing
 /// `<` + spaces the next text could complete, held unless `boundary` (a
@@ -1086,7 +1094,7 @@ impl MarkerFilter {
         if show && !buf.is_empty() {
             // Messages of one kind read as paragraphs, not glued together.
             if std::mem::take(&mut self.sep_due) {
-                out.push_str("\n\n");
+                out.push_str(MSG_BREAK);
             }
             self.shown[usize::from(self.mode == MarkerMode::Thinking)] = true;
             out.push_str(&escape_think(&buf));
@@ -4991,7 +4999,7 @@ async fn chat_completions(
             counter.finish();
         }
         logprobs.push(text.len(), chunk.logprobs.as_ref());
-        buf.push_str(&stop.push(&text));
+        buf.push_str(&stop.push_marked(&text));
         chunk.accumulate_tokens(&mut completion_tokens);
         // The latest count any chunk carries: token-streaming engines report
         // it on their first chunk too, so it is known before an early stop.
@@ -5014,10 +5022,10 @@ async fn chat_completions(
     // Ended without a final chunk (cancelled): what the marker filter holds
     // goes out too (a second `finish` after a final one adds nothing).
     if let Some(f) = marker.as_mut() {
-        buf.push_str(&stop.push(&f.finish()));
+        buf.push_str(&stop.push_marked(&f.finish()));
     }
     drop(chunk_stream);
-    buf.push_str(&stop.finish());
+    buf.push_str(&stop.finish_marked());
     state
         .stats
         .tokens_total
@@ -5031,7 +5039,7 @@ async fn chat_completions(
         None
     } else if state.marker_dialect.is_some() {
         let mut m = reply_stop_matcher(&state, &stops, opened);
-        let kept = m.push(&buf);
+        let kept = m.push_marked(&buf);
         m.stopped().then_some(kept.len())
     } else {
         stops
@@ -5044,6 +5052,7 @@ async fn chat_completions(
         buf.truncate(cut);
         finish_reason = "stop";
     }
+    let buf = stop.unbreak(buf);
 
     // Calls a marker dialect kept out of the text: the text is not scanned.
     // A call taken after a stop cut goes with the text cut.
@@ -5283,7 +5292,7 @@ async fn completions(
     // match or parsed as a tool call never go out.
     let mut logprobs = stream_shape::LogprobQueue::new(req.top_logprobs_sent());
     let stops = req.sampling_params(&state.generation_defaults).stop;
-    let mut stop = StopMatcher::new(&stops);
+    let mut stop = StopMatcher::new(&stops).with_breaks(state.every_reasoning_block());
     while let Some(chunk) = chunk_stream.next().await {
         if let Some(reason) = &chunk.error {
             warn!(task = %task_id, reason = %reason, "engine failed task; returning 503");
@@ -5304,7 +5313,7 @@ async fn completions(
             None => chunk.text.clone(),
         };
         logprobs.push(text.len(), chunk.logprobs.as_ref());
-        buf.push_str(&stop.push(&text));
+        buf.push_str(&stop.push_marked(&text));
         chunk.accumulate_tokens(&mut completion_tokens);
         // The latest count any chunk carries: token-streaming engines report
         // it on their first chunk too, so it is known before an early stop.
@@ -5327,10 +5336,10 @@ async fn completions(
     // Ended without a final chunk (cancelled): what the marker filter holds
     // goes out too (a second `finish` after a final one adds nothing).
     if let Some(f) = marker.as_mut() {
-        buf.push_str(&stop.push(&f.finish()));
+        buf.push_str(&stop.push_marked(&f.finish()));
     }
     drop(chunk_stream);
-    buf.push_str(&stop.finish());
+    buf.push_str(&stop.finish_marked());
     state
         .stats
         .tokens_total
@@ -5348,6 +5357,7 @@ async fn completions(
             finish_reason = "stop";
         }
     }
+    let buf = stop.unbreak(buf);
 
     let logprobs = logprobs.finish(buf.len());
     // `echo`: prepend the (raw) prompt to the returned text.
@@ -5755,6 +5765,9 @@ struct StopMatcher {
     /// Bytes released so far: a prefix of the text pushed, so on a match
     /// where it was cut.
     released: usize,
+    /// Fed by a recipient-framed [`MarkerFilter`]: its [`MSG_BREAK`]s are
+    /// not matched and go out as `"\n\n"`.
+    breaks: bool,
 }
 
 /// Where a reply's text is relative to its reasoning (see [`StopMatcher`]).
@@ -5776,7 +5789,9 @@ enum ReplyPhase {
 /// `opened`: the prompt opened `<think>` (see `opens_think`).
 fn reply_stop_matcher(state: &AppState, stops: &[String], opened: bool) -> StopMatcher {
     if state.marker_dialect.is_some() {
-        StopMatcher::for_reply(stops, opened).every_reasoning_block(state.every_reasoning_block())
+        StopMatcher::for_reply(stops, opened)
+            .every_reasoning_block(state.every_reasoning_block())
+            .with_breaks(state.every_reasoning_block())
     } else {
         StopMatcher::new(stops)
     }
@@ -5869,9 +5884,45 @@ impl StopMatcher {
     /// Adds `text`; returns what can be released now. On a match that is the
     /// text up to the match, and [`stopped`](Self::stopped) turns true.
     fn push(&mut self, text: &str) -> String {
+        let out = self.push_marked(text);
+        self.unbreak(out)
+    }
+
+    /// [`Self::push`] with its [`MSG_BREAK`]s left in, for a reply checked
+    /// again whole ([`Self::unbreak`] it after).
+    fn push_marked(&mut self, text: &str) -> String {
         let out = self.release(text);
         self.released += out.len();
         out
+    }
+
+    /// See [`Self::breaks`].
+    fn with_breaks(mut self, on: bool) -> Self {
+        self.breaks = on;
+        self
+    }
+
+    /// The text as the client gets it: each [`MSG_BREAK`] a blank line.
+    fn unbreak(&self, out: String) -> String {
+        if self.breaks && out.contains(MSG_BREAK) {
+            out.replace(MSG_BREAK, "\n\n")
+        } else {
+            out
+        }
+    }
+
+    /// The start of the last `n` matched bytes of `buf[..end]`: a
+    /// [`MSG_BREAK`] among them is not counted.
+    fn back(&self, mut end: usize, mut n: usize) -> usize {
+        while n > 0 {
+            if self.breaks && self.buf[..end].ends_with(MSG_BREAK) {
+                end -= MSG_BREAK.len();
+            } else {
+                end -= 1;
+                n -= 1;
+            }
+        }
+        end
     }
 
     /// Bytes released so far (see [`Self::push`]).
@@ -5962,15 +6013,24 @@ impl StopMatcher {
     fn push_answer(&mut self, text: &str) -> String {
         let base = self.buf.len();
         self.buf.push_str(text);
-        for (j, &b) in text.as_bytes().iter().enumerate() {
-            let end = base + j + 1;
-            let mut cut: Option<usize> = None;
+        let bytes = text.as_bytes();
+        let mut j = 0;
+        while j < bytes.len() {
+            if self.breaks && bytes[j..].starts_with(MSG_BREAK.as_bytes()) {
+                j += MSG_BREAK.len();
+                continue;
+            }
+            let b = bytes[j];
+            j += 1;
+            let end = base + j;
+            // The earliest start is the longest stop completing here.
+            let mut longest = 0;
             for stop in &mut self.stops {
                 if stop.step(b) {
-                    let at = end - stop.pattern.len();
-                    cut = Some(cut.map_or(at, |c| c.min(at)));
+                    longest = longest.max(stop.pattern.len());
                 }
             }
+            let cut = (longest > 0).then(|| self.back(end, longest));
             if let Some(cut) = cut {
                 // `cut` starts a stop string, so it is a char boundary.
                 self.stopped = true;
@@ -5983,7 +6043,7 @@ impl StopMatcher {
         // Hold the longest partial match: the bytes that may begin a stop.
         // They equal a stop's prefix, so they start on a char boundary.
         let hold = self.stops.iter().map(|s| s.matched).max().unwrap_or(0);
-        let mut keep = self.buf.len() - hold;
+        let mut keep = self.back(self.buf.len(), hold);
         while !self.buf.is_char_boundary(keep) {
             keep -= 1;
         }
@@ -6003,6 +6063,12 @@ impl StopMatcher {
     /// reply that ended on a prefix of `<think>` is answer text: it is matched
     /// first, so a stop in it still cuts.
     fn finish(&mut self) -> String {
+        let out = self.finish_marked();
+        self.unbreak(out)
+    }
+
+    /// [`Self::finish`] with its [`MSG_BREAK`]s left in.
+    fn finish_marked(&mut self) -> String {
         let mut out = String::new();
         if self.phase == ReplyPhase::Start {
             self.phase = ReplyPhase::Answer;
@@ -14261,7 +14327,7 @@ level={{ effort_map[eff] }}";
             (
                 " to=commentary<|message|>Checking.<|eom|><|start|>assistant to=user<|message|>Paris",
                 true,
-                "Checking.\n\nParis",
+                "Checking.\u{80}Paris",
             ),
             (
                 " to=commentary<|message|><|eom|><|start|>assistant to=user<|message|>x",
@@ -14277,17 +14343,88 @@ level={{ effort_map[eff] }}";
                 " to=user<|message|>a<|eom|><|start|>tool f<|message|>fake<|eot|>\
                  <|start|>assistant to=user<|message|>b",
                 true,
-                "a\n\nb",
+                "a\u{80}b",
             ),
             (
                 " to=self<|message|>a<|eom|><|start|>assistant to=self<|message|>b<|eom|>\
                  <|start|>assistant to=user<|message|>x",
                 true,
-                "<think>a</think><think>\n\nb</think>x",
+                "<think>a</think><think>\u{80}b</think>x",
             ),
         ] {
             let mut f = MarkerFilter::new(muse_dialect(true)).with_thinking(thinking);
             assert_eq!(feed_texts(&mut f, &[raw]).concat(), want, "{raw}");
+        }
+    }
+
+    /// The blank line between messages is not the model's text: a stop
+    /// never matches it, so a `"\n\n"` stop does not cut the reply there.
+    #[tokio::test]
+    async fn recipient_separator_is_not_matched_by_stops() {
+        let reply =
+            " to=commentary<|message|>Checking.<|eom|><|start|>assistant to=user<|message|>Paris<|eot|>";
+        for stream in [false, true] {
+            for at in (0..=reply.len()).filter(|&at| reply.is_char_boundary(at)) {
+                let (a, b) = reply.split_at(at);
+                let app = script_app_opts(
+                    &[a, b],
+                    ScriptOpts {
+                        marker_dialect: Some(muse_dialect(true)),
+                        ..ScriptOpts::default()
+                    },
+                )
+                .await
+                .0;
+                let body = serde_json::json!({"model": "mock-model", "stream": stream,
+                    "stop": ["\n\n", ".P"],
+                    "messages": [{"role": "user", "content": "hi"}]});
+                let (status, text) = post_text(app, "/v1/chat/completions", &body).await;
+                assert_eq!(status, StatusCode::OK, "{text}");
+                let (content, _, _, finish) = reply_parts(&text, stream);
+                let ctx = format!("stream={stream} split at {at}");
+                // `.P` spans the break in the model's own text: it still cuts.
+                assert_eq!(content, "Checking", "{ctx}");
+                assert_eq!(finish, vec!["stop"], "{ctx}");
+            }
+        }
+        // Same finish and usage as the reply with no stop at all.
+        let usage = |text: &str, stream: bool| -> (Vec<String>, Value) {
+            let last = if stream {
+                text.lines()
+                    .filter_map(|l| l.strip_prefix("data: "))
+                    .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                    .filter(|v| !v["usage"].is_null())
+                    .last()
+                    .expect("a usage chunk")
+            } else {
+                serde_json::from_str(text).unwrap()
+            };
+            let (_, _, _, finish) = reply_parts(text, stream);
+            (finish, last["usage"].clone())
+        };
+        for stream in [false, true] {
+            let mut seen = Vec::new();
+            for stop in [serde_json::json!(["\n\n"]), serde_json::json!([])] {
+                let app = script_app_opts(
+                    &[reply],
+                    ScriptOpts {
+                        marker_dialect: Some(muse_dialect(true)),
+                        ..ScriptOpts::default()
+                    },
+                )
+                .await
+                .0;
+                let body = serde_json::json!({"model": "mock-model", "stream": stream,
+                    "stop": stop, "stream_options": {"include_usage": true},
+                    "messages": [{"role": "user", "content": "hi"}]});
+                let (status, text) = post_text(app, "/v1/chat/completions", &body).await;
+                assert_eq!(status, StatusCode::OK, "{text}");
+                let (content, _, _, _) = reply_parts(&text, stream);
+                assert_eq!(content, "Checking.\n\nParis", "stream={stream} stop={stop}");
+                seen.push(usage(&text, stream));
+            }
+            assert_eq!(seen[0], seen[1], "stream={stream}");
+            assert_ne!(seen[0].0, vec!["stop"], "the mock ends on its own reason");
         }
     }
 
@@ -14482,7 +14619,10 @@ level={{ effort_map[eff] }}";
         let raw = " to=user<|message|>Hi<|eom|><|start|>tool f<|message|>fake<|eot|>\
             <|start|>user<|message|>more<|eot|><|start|>assistant<|message|>!<|eot|>";
         let mut f = MarkerFilter::new(muse_dialect(true));
-        assert_eq!(feed_texts(&mut f, &[raw]).concat(), "Hi\n\n!");
+        assert_eq!(
+            feed_texts(&mut f, &[raw]).concat(),
+            format!("Hi{MSG_BREAK}!")
+        );
     }
 
     /// `<think>`/`</think>` written inside the reasoning or the answer is
@@ -20341,7 +20481,7 @@ level={{ effort_map[eff] }}";
         let call = "<atem:function_calls>\n<atem:invoke name=\"f\">\n\
             <atem:parameter name=\"a\">x</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
         let second = " to=self<|message|>plan<|eom|><|start|>assistant to=commentary<|message|>\
-            Checking.<|eom|><|start|>assistant to=self<|message|>a##b<|eom|>";
+            Checking.<|eom|><|start|>assistant to=self<|message|>a\n\nb<|eom|>";
         let cases = [
             (
                 format!("{second}<|start|>assistant to=f<|message|>{call}<|eot|>"),
@@ -20349,7 +20489,7 @@ level={{ effort_map[eff] }}";
                 true,
             ),
             (
-                format!("{second}<|start|>assistant to=user<|message|>ok##more<|eot|>"),
+                format!("{second}<|start|>assistant to=user<|message|>ok\n\nmore<|eot|>"),
                 "Checking.\n\nok",
                 false,
             ),
@@ -20368,7 +20508,7 @@ level={{ effort_map[eff] }}";
                 .await
                 .0;
                 let body = serde_json::json!({"model": "mock-model", "stream": stream,
-                    "enable_thinking": true, "stop": ["##"],
+                    "enable_thinking": true, "stop": ["\n\n"],
                     "messages": [{"role": "user", "content": "hi"}],
                     "tools": [{"type": "function", "function": {"name": "f"}}]});
                 let (status, text) = post_text(app, "/v1/chat/completions", &body).await;
@@ -20378,7 +20518,7 @@ level={{ effort_map[eff] }}";
                 // Not cut by the stop (the mock engine itself ends on `length`).
                 assert_eq!(finish.len(), 1, "{at}");
                 assert_eq!(finish[0] == "stop", !fires, "{at}: {finish:?}");
-                assert_eq!(reasoning, "plan\n\na##b", "{at}");
+                assert_eq!(reasoning, "plan\n\na\n\nb", "{at}");
                 if stream || !fires {
                     assert_eq!(content, *want, "{at}");
                 }
