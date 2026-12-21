@@ -65,6 +65,9 @@ pub struct ReasoningSplit {
     /// A reasoning block was entered: the prompt opened `<think>`, or the
     /// reply did.
     saw_open: bool,
+    /// A `<think>` in the answer opens another reasoning block (see
+    /// [`Self::every_block`]).
+    every_block: bool,
 }
 
 impl ReasoningSplit {
@@ -84,7 +87,17 @@ impl ReasoningSplit {
             trim_answer: false,
             consumed_close: false,
             saw_open: state == State::Reasoning,
+            every_block: false,
         }
+    }
+
+    /// Every `<think>…</think>` block is reasoning, not only the leading one:
+    /// for text in which only a marker filter writes the tags (Muse Glimmer's
+    /// framing by recipient, which escapes the model's own), so a reply that
+    /// reasons again after its answer began keeps that reasoning out of it.
+    pub fn every_block(mut self, on: bool) -> Self {
+        self.every_block = on;
+        self
     }
 
     /// Route one chunk of generated text.
@@ -166,8 +179,24 @@ impl ReasoningSplit {
                         self.trim_answer = false;
                         rest = trimmed.to_owned();
                     }
-                    push(&mut out, Seg::Answer, rest);
-                    return out;
+                    if !self.every_block {
+                        push(&mut out, Seg::Answer, rest);
+                        return out;
+                    }
+                    let buf = std::mem::take(&mut self.held) + &rest;
+                    if let Some(at) = buf.find(OPEN) {
+                        push(&mut out, Seg::Answer, buf[..at].to_owned());
+                        self.state = State::Reasoning;
+                        self.reasoning_text = false;
+                        rest = buf[at + OPEN.len()..].to_owned();
+                    } else {
+                        // A `<think>` cut across feeds waits for the next one.
+                        let keep = partial_suffix(&buf, OPEN);
+                        let (text, tail) = buf.split_at(buf.len() - keep);
+                        push(&mut out, Seg::Answer, text.to_owned());
+                        self.held = tail.to_owned();
+                        return out;
+                    }
                 }
             }
         }
@@ -182,7 +211,9 @@ impl ReasoningSplit {
         match self.state {
             State::Undecided => push(&mut out, Seg::Answer, held),
             State::Reasoning => self.push_reasoning(&mut out, &held),
-            State::Off | State::Answer => {}
+            // A partial `<think>` held by `every_block` is answer text.
+            State::Answer => push(&mut out, Seg::Answer, held),
+            State::Off => {}
         }
         out
     }
@@ -297,6 +328,12 @@ impl ReasoningCounter {
             self.reasoning += f64::from(carried);
         }
         join(segs)
+    }
+
+    /// See [`ReasoningSplit::every_block`].
+    pub fn every_block(mut self, on: bool) -> Self {
+        self.split = self.split.every_block(on);
+        self
     }
 
     /// The split is on (thinking on): reasoning is separated and counted.
@@ -459,6 +496,29 @@ mod tests {
 
     fn a(s: &str) -> Seg {
         Seg::Answer(s.into())
+    }
+
+    /// `every_block`: a `<think>` after the answer began opens reasoning
+    /// again, also cut across feeds; off, it is answer text as before.
+    #[test]
+    fn every_block_routes_a_later_think_to_reasoning() {
+        let parts = ["<think>a</think>Checking. <th", "ink>b</think>Done.", "<"];
+        for at in 0..parts.len() {
+            let mut s = ReasoningSplit::new(true, false).every_block(true);
+            let mut segs = Vec::new();
+            for c in &parts[..at] {
+                segs.extend(s.feed(c));
+            }
+            segs.extend(s.feed(&parts[at..].concat()));
+            segs.extend(s.finish());
+            assert_eq!(
+                merge(segs),
+                vec![r("a"), a("Checking. "), r("b"), a("Done.<")],
+                "at {at}"
+            );
+        }
+        let (segs, _) = run(true, false, &parts);
+        assert_eq!(segs, vec![r("a"), a("Checking. <think>b</think>Done.<")]);
     }
 
     #[test]
