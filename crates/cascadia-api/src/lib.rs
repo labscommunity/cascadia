@@ -868,6 +868,12 @@ pub struct MarkerFilter {
     show_thinking: bool,
     /// Text that may be a `<think>`/`</think>` split across chunks.
     think_tail: String,
+    /// Shown text that ended a message on a `<think>`/`</think>` prefix: it
+    /// goes out escaped before the next shown text (which could complete
+    /// it), or as is when the reply ends.
+    held_tag: String,
+    /// Where in the output being built [`Self::held_tag`] belongs.
+    held_pos: usize,
     /// Framed by recipient, in [`MarkerMode::Tool`]: the call's recipient.
     recipient: String,
 }
@@ -902,6 +908,8 @@ impl MarkerFilter {
             emitted: 0,
             show_thinking: true,
             think_tail: String::new(),
+            held_tag: String::new(),
+            held_pos: 0,
             recipient: String::new(),
         }
     }
@@ -983,10 +991,47 @@ impl MarkerFilter {
                 if !held.contains("to=") {
                     self.mode = MarkerMode::Text;
                     self.route_escaped(&held, out, true);
-                    out.push_str(&escape_held(&std::mem::take(&mut self.think_tail)));
+                    self.hold_tag(out);
                 }
             }
-            _ => out.push_str(&escape_held(&tail)),
+            _ => {
+                self.think_tail = tail;
+                self.hold_tag(out);
+            }
+        }
+    }
+
+    /// Holds the shown message's `think_tail` (see [`Self::held_tag`]) at
+    /// the end of `out`.
+    fn hold_tag(&mut self, out: &mut String) {
+        let tail = std::mem::take(&mut self.think_tail);
+        if tail.is_empty() {
+            return;
+        }
+        self.settle_held(out, false);
+        // An earlier prefix nothing was shown after: this tail follows it.
+        self.held_tag = escape_held(&std::mem::take(&mut self.held_tag)) + &tail;
+        self.held_pos = out.len();
+    }
+
+    /// The held prefix goes out: escaped where shown text followed it in
+    /// `out`, as is when the reply ended (`last`) with nothing after it.
+    fn settle_held(&mut self, out: &mut String, last: bool) {
+        if self.held_tag.is_empty() {
+            return;
+        }
+        if out.len() > self.held_pos {
+            let held = escape_held(&std::mem::take(&mut self.held_tag));
+            out.insert_str(self.held_pos, &held);
+            // Calls taken after it are that much further into the text.
+            let from = self.emitted + self.held_pos;
+            for (at, _) in self.calls.iter_mut().flatten() {
+                if *at >= from {
+                    *at += held.len();
+                }
+            }
+        } else if last {
+            out.push_str(&std::mem::take(&mut self.held_tag));
         }
     }
 
@@ -1205,7 +1250,9 @@ impl MarkerFilter {
     /// chunk's text drives the state the same way.
     pub fn feed(&mut self, chunk: &cascadia_types::Chunk) -> String {
         let mut out = String::new();
+        self.held_pos = 0;
         self.feed_into(chunk, &mut out);
+        self.settle_held(&mut out, false);
         self.emitted += out.len();
         out
     }
@@ -1283,7 +1330,9 @@ impl MarkerFilter {
     /// Flush anything still withheld (the stream ended mid-header / mid-call,
     /// or on text that only looked like the start of a special token).
     pub fn finish(&mut self) -> String {
-        let out = self.finish_text();
+        self.held_pos = 0;
+        let mut out = self.finish_text();
+        self.settle_held(&mut out, true);
         self.emitted += out.len();
         out
     }
@@ -13869,6 +13918,35 @@ level={{ effort_map[eff] }}";
             let calls = f.take_calls(usize::MAX).unwrap();
             assert_eq!(calls.len(), usize::from(fires), "to={to}");
             assert_eq!(out, if fires { "" } else { body }, "to={to}");
+        }
+    }
+
+    /// A reply that ends on a `<think>`/`</think>` prefix shows it as is:
+    /// only a following message could complete it into a tag.
+    #[tokio::test]
+    async fn recipient_framing_tag_prefix_at_the_end_stays_as_is() {
+        for tail in ["x <", "x <thin", "x </thi"] {
+            for end in ["", "<|eot|>", "<|eom|>"] {
+                let reply = format!(" to=user<|message|>{tail}{end}");
+                for stream in [false, true] {
+                    for at in (0..=reply.len()).filter(|&at| reply.is_char_boundary(at)) {
+                        let (a, b) = reply.split_at(at);
+                        let app = script_app_opts(
+                            &[a, b],
+                            ScriptOpts {
+                                marker_dialect: Some(muse_dialect(true)),
+                                ..ScriptOpts::default()
+                            },
+                        )
+                        .await
+                        .0;
+                        let (content, reasoning, _) = chat_content(app, stream, None).await;
+                        let ctx = format!("stream={stream} split at {at}: {reply}");
+                        assert_eq!(content, tail, "{ctx}");
+                        assert_eq!(reasoning, "", "{ctx}");
+                    }
+                }
+            }
         }
     }
 
