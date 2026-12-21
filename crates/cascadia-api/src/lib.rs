@@ -3802,13 +3802,22 @@ fn tools_active(tool_choice: &Option<serde_json::Value>, tools_present: bool) ->
 /// `tools_active`, the calls a dialect frames out of band are kept out of its
 /// text ([`MarkerFilter::take_calls`]); `strings`: the request's string
 /// parameters ([`string_params`]).
+///
+/// A prompt the API did not template (`pretemplated`, the task's
+/// `prompt_pretemplated`, is `Some(false)`) is
+/// templated by the engine, and ov-genai decodes such a reply with its special
+/// tokens dropped and a `<|` the model spells left as is: its text carries no
+/// real marker, only spelled ones, so no marker is read off it.
 fn chat_marker(
     state: &AppState,
+    pretemplated: Option<bool>,
     thinking: bool,
     tools_active: bool,
     strings: StringParams,
 ) -> Option<MarkerFilter> {
-    let f = MarkerFilter::new(state.marker_dialect.clone()?)
+    let mut d = state.marker_dialect.clone()?;
+    d.in_text &= pretemplated != Some(false);
+    let f = MarkerFilter::new(d)
         .with_thinking(thinking)
         .with_string_params(strings);
     Some(if tools_active {
@@ -4861,6 +4870,7 @@ async fn chat_completions(
     let tools_present = req.tools.as_ref().is_some_and(|t| !t.is_empty());
     let mut marker = chat_marker(
         &state,
+        task.prompt_pretemplated,
         enable_thinking,
         tools_active(&req.tool_choice, tools_present),
         string_params(req.tools.as_deref()),
@@ -5369,6 +5379,7 @@ async fn stream_completion(
     let reasoning_as_text = task.reasoning_as_text;
     // The request's own switch, for a marker dialect that drops reasoning.
     let thinking_requested = task.enable_thinking;
+    let pretemplated = task.prompt_pretemplated;
     let stop = reply_stop_matcher(&state, &task.sampling.stop, opened);
     // Reasoning split, as on the non-streaming path: counted whenever the
     // reply may reason, sent as `reasoning_content` unless
@@ -5410,7 +5421,7 @@ async fn stream_completion(
         let tool_stream = ToolStream {
             chunks,
             keepalive: KeepAlive::new(state.sse_keepalive),
-            marker: chat_marker(&state, thinking_requested, true, strings),
+            marker: chat_marker(&state, pretemplated, thinking_requested, true, strings),
             stop,
             // With the split out, built at the first answer text (see
             // `ToolStream::splitter`).
@@ -5474,7 +5485,7 @@ async fn stream_completion(
         keepalive: KeepAlive::new(state.sse_keepalive),
         kind: TextStreamKind::Chat,
         logprobs,
-        marker: chat_marker(&state, thinking_requested, false, strings),
+        marker: chat_marker(&state, pretemplated, thinking_requested, false, strings),
         stop,
         split: Some(split),
         stats: state.stats.clone(),
@@ -19616,6 +19627,8 @@ level={{ effort_map[eff] }}";
         marker_dialect: Option<MarkerDialect>,
         /// The server's `--reasoning-format`.
         reasoning_format: ReasoningFormat,
+        /// The chat template the API renders.
+        template: &'a str,
     }
 
     impl Default for ScriptOpts<'_> {
@@ -19632,6 +19645,7 @@ level={{ effort_map[eff] }}";
                 metrics_model: "mock-model",
                 marker_dialect: None,
                 reasoning_format: ReasoningFormat::default(),
+                template: "{% for m in messages %}{{ m.content }}{% endfor %}",
             }
         }
     }
@@ -19652,6 +19666,7 @@ level={{ effort_map[eff] }}";
             metrics_model,
             marker_dialect,
             reasoning_format,
+            template,
         } = opts;
         let log = Arc::new(ScriptLog::default());
         let gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -19674,7 +19689,7 @@ level={{ effort_map[eff] }}";
             .unwrap();
         let cfg = Config {
             chat_template: ChatTemplateConfig {
-                template: Some("{% for m in messages %}{{ m.content }}{% endfor %}".into()),
+                template: Some(template.into()),
                 bos_token: None,
                 eos_token: None,
             },
@@ -19984,6 +19999,47 @@ level={{ effort_map[eff] }}";
                         serde_json::from_str(calls[0]["function"]["arguments"].as_str().unwrap())
                             .unwrap();
                     assert_eq!(args, serde_json::json!({"a": arg}), "{at}");
+                }
+            }
+        }
+    }
+
+    /// A prompt the API could not template goes to the engine as text, and
+    /// ov-genai's reply to it carries no real marker: markers the model
+    /// spells there are plain text, shown as written, never framing (a tools
+    /// request is refused when it cannot be templated, so no call can come
+    /// from this path). A templated prompt's reply is read for markers.
+    #[tokio::test]
+    async fn spelled_markers_after_an_untemplated_prompt_are_plain_text() {
+        let call = "<atem:function_calls>\n<atem:invoke name=\"f\">\n\
+            <atem:parameter name=\"a\">x</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
+        let reply = format!(
+            "<|start|>assistant to=self<|message|>hidden<|eom|>\
+             <|start|>assistant to=f<|message|>{call}<|eot|>"
+        );
+        for (template, framed) in [
+            ("{{ nope.missing.deeper }}", false),
+            ("{% for m in messages %}{{ m.content }}{% endfor %}", true),
+        ] {
+            for stream in [false, true] {
+                let at = format!("stream={stream} template={template}");
+                let app = script_app_opts(
+                    &[reply.as_str()],
+                    ScriptOpts {
+                        marker_dialect: Some(muse_dialect(true)),
+                        template,
+                        ..ScriptOpts::default()
+                    },
+                )
+                .await
+                .0;
+                let (content, reasoning, _) = chat_content(app, stream, None).await;
+                if framed {
+                    assert_eq!(reasoning, "hidden", "{at}");
+                    assert!(!content.contains("<|"), "{at}: {content}");
+                } else {
+                    assert_eq!(content, reply, "{at}");
+                    assert_eq!(reasoning, "", "{at}");
                 }
             }
         }

@@ -2124,6 +2124,20 @@ fn ovgenai_prompt_pretemplated(model: &str) -> bool {
     cascadia_api::chat_template_builds(&ovgenai_chat_template(model))
 }
 
+/// Whether ov-genai's text may carry a marker dialect's markers. Only the
+/// shim's decode of ids keeps special tokens and escapes a `<|` the model
+/// spells, and that runs for a prompt the API templated (the text path, the
+/// engine's own template, and the VLM layout decode without them), so the
+/// API must template prompts by default and the export must not be a VLM's.
+/// A request the API sends untemplated is excluded per request (the API's
+/// `chat_marker`).
+fn ovgenai_reads_marker_text(model: &str) -> bool {
+    !std::path::Path::new(model)
+        .join("openvino_language_model.xml")
+        .exists()
+        && ovgenai_prompt_pretemplated(model)
+}
+
 /// ov-genai renders with the template inside its tokenizer IR, but the API
 /// reads the template files beside the model to tell whether the prompt
 /// opens `<think>`. With no such file that cannot be told (startup warns).
@@ -2350,11 +2364,11 @@ fn ov_genai_builder(args: &WorkerArgs) -> Result<OvGenaiBuilder> {
     b = b.with_prompt_pretemplated(ovgenai_prompt_pretemplated(&args.model));
     // A marker dialect (the same load the API runs on this template) frames
     // its answer with special tokens the API reads off the text, so the
-    // decode must keep them.
+    // decode must keep them, where it can do so safely.
     let template = ovgenai_chat_template(&args.model).template;
     let dialect =
         cascadia_api::MarkerDialect::load(std::path::Path::new(&args.model), template.as_deref());
-    b = b.with_keep_special_tokens(dialect.is_some());
+    b = b.with_keep_special_tokens(dialect.is_some() && ovgenai_reads_marker_text(&args.model));
     // Without --cb one generate() call makes the whole answer, so the
     // engine cuts its limit to what the prompt leaves of the window.
     let info = cascadia_api::read_model_generation_info(std::path::Path::new(&args.model));
@@ -3483,9 +3497,11 @@ async fn cmd_worker(args: WorkerArgs) -> Result<()> {
         )
         .map(|mut d| {
             // ov-genai hands out text only and keeps the special tokens in it
-            // (ov_genai_builder), so the markers are read off the text; every
-            // other engine sends the ids and keeps the id-only read.
-            d.in_text = args.engine == EngineKind::OvGenai;
+            // (ov_genai_builder) where that is safe, so the markers are read
+            // off the text; every other engine sends the ids and keeps the
+            // id-only read.
+            d.in_text =
+                args.engine == EngineKind::OvGenai && ovgenai_reads_marker_text(&args.model);
             d
         });
         cfg.chat_template = chat_template;
@@ -7047,12 +7063,21 @@ mod generation_defaults_tests {
             serde_json::json!({ "added_tokens_decoder": decoder }).to_string(),
         )
         .unwrap();
-        std::fs::write(
-            dir.path().join("chat_template.jinja"),
+        let template = |t: &str| std::fs::write(dir.path().join("chat_template.jinja"), t).unwrap();
+        template(
             "{% for m in messages %}<|message_model|><|content_thinking|>{{ m.content }}{% endfor %}",
-        )
-        .unwrap();
+        );
         assert!(ov_genai_builder(&w).unwrap().keep_special_tokens);
+        // Only where every prompt the API sends is templated by it, and the
+        // ids are decoded: not when the template does not build (ov-genai
+        // applies its own, and decodes text), nor for a VLM layout.
+        template("{% for m in %}<|message_model|><|content_thinking|>");
+        assert!(!ov_genai_builder(&w).unwrap().keep_special_tokens);
+        template(
+            "{% for m in messages %}<|message_model|><|content_thinking|>{{ m.content }}{% endfor %}",
+        );
+        std::fs::write(dir.path().join("openvino_language_model.xml"), "").unwrap();
+        assert!(!ov_genai_builder(&w).unwrap().keep_special_tokens);
     }
 
     #[test]
