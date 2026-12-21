@@ -199,8 +199,8 @@ to f32 rounding.
 ## OpenVINO Status
 
 Cascadia pins the latest stable OpenVINO GenAI release (`2026.5.1.0`,
-published `2026-11-30`), which predates upstream `openvino.genai` PR `#5139`
-(`qwen4_moe`, merged `2026-12-03`). Once Intel publishes a stable OpenVINO
+published `2026-12-10`), which does not include upstream `openvino.genai` PR
+`#5139` (`qwen4_moe`, merged to `master` `2026-12-03`). Once Intel publishes a stable OpenVINO
 GenAI release including `qwen4_moe`, `--engine ov-genai` already auto-detects
 VLM-layout exports (`openvino_language_model.xml` -> `VLMPipeline`) and reads
 `text_config.max_position_embeddings`. Note that `OpenVINO/Qwen4-35B-A3B-int4-ov`
