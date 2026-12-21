@@ -514,13 +514,14 @@ impl Default for Config {
 /// its decode instead ([`Self::in_text`]): [`MarkerFilter`] then reads the same
 /// markers off the text (the marker strings, also split across chunks) and
 /// drops the text of every other special token, as a stripped decode would.
+///
+/// Muse Glimmer frames by recipient instead ([`MarkerIds::Recipient`]):
+/// `<|start|>assistant to=self<|message|>…<|eom|>` is its reasoning, `to=user`
+/// and `to=commentary` are visible text, any other recipient is a tool call.
+/// The prompt ends with `<|start|>assistant`, so a reply begins inside a header.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MarkerDialect {
-    pub message_model: i64,
-    pub content_text: i64,
-    pub content_thinking: i64,
-    pub end_message: i64,
-    pub invoke_tool_json: i64,
+    pub ids: MarkerIds,
     /// The text of every other special token (`special: true` in
     /// `added_tokens_decoder`), dropped where it appears in chunk text.
     pub specials: Vec<String>,
@@ -532,7 +533,65 @@ pub struct MarkerDialect {
     pub in_text: bool,
 }
 
-/// The marker strings of a [`MarkerDialect`], in its field order.
+/// The marker token ids of each framing a [`MarkerDialect`] can translate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarkerIds {
+    Inkling {
+        message_model: i64,
+        content_text: i64,
+        content_thinking: i64,
+        end_message: i64,
+        invoke_tool_json: i64,
+    },
+    Recipient {
+        start: i64,
+        message: i64,
+        eom: i64,
+        eot: i64,
+    },
+}
+
+impl MarkerIds {
+    /// Every marker's text and id.
+    fn table(&self) -> Vec<(&'static str, i64)> {
+        match *self {
+            Self::Inkling {
+                message_model,
+                content_text,
+                content_thinking,
+                end_message,
+                invoke_tool_json,
+            } => MARKER_TEXTS
+                .into_iter()
+                .zip([
+                    message_model,
+                    content_text,
+                    content_thinking,
+                    end_message,
+                    invoke_tool_json,
+                ])
+                .collect(),
+            Self::Recipient {
+                start,
+                message,
+                eom,
+                eot,
+            } => RECIPIENT_MARKER_TEXTS
+                .into_iter()
+                .zip([start, message, eom, eot])
+                .collect(),
+        }
+    }
+}
+
+/// The marker strings of [`MarkerIds::Recipient`], in its field order.
+const RECIPIENT_MARKER_TEXTS: [&str; 4] = ["<|start|>", "<|message|>", "<|eom|>", "<|eot|>"];
+
+/// What a chat template that frames by recipient writes for past reasoning.
+/// No other served template contains it.
+const RECIPIENT_FRAMING: &str = "<|start|>assistant to=self<|message|>";
+
+/// The marker strings of [`MarkerIds::Inkling`], in its field order.
 const MARKER_TEXTS: [&str; 5] = [
     "<|message_model|>",
     "<|content_text|>",
@@ -544,9 +603,14 @@ const MARKER_TEXTS: [&str; 5] = [
 impl MarkerDialect {
     /// Read the marker ids from `<tok_dir>/tokenizer_config.json`
     /// (`added_tokens_decoder`) when `template` frames its output with
-    /// `<|content_thinking|>`; `None` for every other template.
+    /// `<|content_thinking|>`, or from `<tok_dir>/tokenizer.json` when it
+    /// frames by recipient; `None` for every other template.
     pub fn load(tok_dir: &std::path::Path, template: Option<&str>) -> Option<Self> {
-        if !template?.contains("<|content_thinking|>") {
+        let template = template?;
+        if !template.contains("<|content_thinking|>") {
+            if template.contains(RECIPIENT_FRAMING) {
+                return Self::load_recipient(tok_dir);
+            }
             // This template does not frame its output with special tokens;
             // there is nothing to translate. Silent None is correct here.
             return None;
@@ -603,11 +667,13 @@ impl MarkerDialect {
         specials.sort();
         specials.dedup();
         let d = Self {
-            message_model: need(MARKER_TEXTS[0])?,
-            content_text: need(MARKER_TEXTS[1])?,
-            content_thinking: need(MARKER_TEXTS[2])?,
-            end_message: need(MARKER_TEXTS[3])?,
-            invoke_tool_json: need(MARKER_TEXTS[4])?,
+            ids: MarkerIds::Inkling {
+                message_model: need(MARKER_TEXTS[0])?,
+                content_text: need(MARKER_TEXTS[1])?,
+                content_thinking: need(MARKER_TEXTS[2])?,
+                end_message: need(MARKER_TEXTS[3])?,
+                invoke_tool_json: need(MARKER_TEXTS[4])?,
+            },
             specials,
             in_text: false,
         };
@@ -617,18 +683,137 @@ impl MarkerDialect {
         );
         Some(d)
     }
+
+    /// [`MarkerIds::Recipient`] from `tokenizer.json`: these exports' own
+    /// `tokenizer_config.json` lists the special tokens without their ids.
+    fn load_recipient(tok_dir: &std::path::Path) -> Option<Self> {
+        #[derive(Deserialize)]
+        struct Tokenizer {
+            added_tokens: Vec<AddedToken>,
+        }
+        #[derive(Deserialize)]
+        struct AddedToken {
+            id: i64,
+            content: String,
+            #[serde(default)]
+            special: bool,
+        }
+        let path = tok_dir.join("tokenizer.json");
+        let tokens = std::fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Tokenizer>(&b).ok())
+            .map(|t| t.added_tokens)
+            .unwrap_or_default();
+        let ids: Vec<i64> = RECIPIENT_MARKER_TEXTS
+            .iter()
+            .filter_map(|t| tokens.iter().find(|tok| tok.content == *t))
+            .map(|tok| tok.id)
+            .collect();
+        let Ok([start, message, eom, eot]) = <[i64; 4]>::try_from(ids) else {
+            warn!(
+                path = %path.display(),
+                "chat template frames output by recipient but tokenizer.json does not give the ids of all its marker tokens; marker translation disabled (reasoning may be merged into the answer)"
+            );
+            return None;
+        };
+        let ids = MarkerIds::Recipient {
+            start,
+            message,
+            eom,
+            eot,
+        };
+        info!(
+            ?ids,
+            "chat template frames output by recipient; translating markers"
+        );
+        Some(Self {
+            ids,
+            specials: tokens
+                .into_iter()
+                .filter(|t| t.special && !RECIPIENT_MARKER_TEXTS.contains(&t.content.as_str()))
+                .map(|t| t.content)
+                .collect(),
+            in_text: false,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MarkerMode {
     Idle,
+    /// The start of a reply framed by recipient: the rest of the header the
+    /// prompt opened, until its text can no longer be one (an unframed reply).
+    Opening,
     /// After `<|message_model|>`: text until the content-type marker (a tool
-    /// call's name lives here).
+    /// call's name lives here). After `<|start|>`: role and recipient.
     Header,
     Thinking,
     Text,
-    /// After `<|content_invoke_tool_json|>`: the call's JSON until `<|end_message|>`.
+    /// After `<|content_invoke_tool_json|>`: the call's JSON until
+    /// `<|end_message|>`. Framed by recipient: the call's `<atem:…>` block.
     Tool,
+}
+
+/// `text` is, or may become, what is left of a header after `<|start|>`:
+/// `assistant to=RECIPIENT`, its role already in the prompt or not.
+fn may_be_recipient_header(text: &str) -> bool {
+    let text = text.trim_start();
+    let to = text.strip_prefix("assistant").unwrap_or(text).trim_start();
+    "assistant".starts_with(text) || "to=".starts_with(to) || to.starts_with("to=")
+}
+
+/// Bytes of `text` that finish the header begun by `held`, where the marker
+/// between header and body was stripped: `to=userHello` is `user` + `Hello`.
+fn recipient_header_len(held: &str, text: &str) -> usize {
+    let all = format!("{held}{text}");
+    let Some(at) = all.find("to=").map(|i| i + "to=".len()) else {
+        return text.len();
+    };
+    let to = &all[at..];
+    let name = to
+        .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')))
+        .unwrap_or(to.len());
+    let body = &to[name..];
+    let is_call = !body.is_empty() && (body.starts_with(ATEM_OPEN) || ATEM_OPEN.starts_with(body));
+    let len = ["self", "user", "commentary"]
+        .iter()
+        .find(|w| !is_call && to.starts_with(**w))
+        .map_or(name, |w| w.len());
+    (at + len).saturating_sub(held.len())
+}
+
+const ATEM_OPEN: &str = "<atem:function_calls>";
+
+/// Muse Glimmer's tool-call body, as its template's `render_atem` writes it →
+/// `(name, arguments)` per call. Values are raw text; one that parses as JSON
+/// is that JSON, anything else a string (the model's own `response_template`
+/// reads them so). `None` for anything the format does not produce, so a
+/// truncated or ambiguous call is never fired with wrong arguments.
+fn parse_atem_calls(body: &str) -> Option<Vec<(String, serde_json::Value)>> {
+    let attr = |s: &str| {
+        s.replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&amp;", "&")
+    };
+    let mut rest = body.trim().strip_prefix(ATEM_OPEN)?.trim_start();
+    let mut calls = Vec::new();
+    while let Some(r) = rest.strip_prefix("<atem:invoke name=\"") {
+        let (name, r) = r.split_once("\">")?;
+        let mut args = serde_json::Map::new();
+        let mut r = r.trim_start();
+        while let Some(p) = r.strip_prefix("<atem:parameter name=\"") {
+            let (key, p) = p.split_once("\">")?;
+            let (raw, p) = p.split_once("</atem:parameter>")?;
+            let value = serde_json::from_str(raw).unwrap_or_else(|_| raw.into());
+            args.insert(attr(key), value);
+            r = p.trim_start();
+        }
+        rest = r.strip_prefix("</atem:invoke>")?.trim_start();
+        calls.push((attr(name), args.into()));
+    }
+    (rest == "</atem:function_calls>" && !calls.is_empty()).then_some(calls)
 }
 
 /// Per-response translator for a [`MarkerDialect`]: feed every engine chunk,
@@ -651,17 +836,11 @@ pub struct MarkerFilter {
 
 impl MarkerFilter {
     pub fn new(d: MarkerDialect) -> Self {
-        let ids = [
-            d.message_model,
-            d.content_text,
-            d.content_thinking,
-            d.end_message,
-            d.invoke_tool_json,
-        ];
-        let texts: Vec<(String, Option<i64>)> = MARKER_TEXTS
-            .iter()
-            .zip(ids)
-            .map(|(t, id)| ((*t).to_owned(), Some(id)))
+        let texts: Vec<(String, Option<i64>)> = d
+            .ids
+            .table()
+            .into_iter()
+            .map(|(t, id)| (t.to_owned(), Some(id)))
             .chain(d.specials.iter().map(|t| (t.clone(), None)))
             .filter(|(t, _)| !t.is_empty())
             .collect();
@@ -669,9 +848,13 @@ impl MarkerFilter {
         for (t, _) in &texts {
             first_bytes[t.as_bytes()[0] as usize] = true;
         }
+        let mode = match d.ids {
+            MarkerIds::Inkling { .. } => MarkerMode::Idle,
+            MarkerIds::Recipient { .. } => MarkerMode::Opening,
+        };
         Self {
             d,
-            mode: MarkerMode::Idle,
+            mode,
             header: String::new(),
             tool_json: String::new(),
             texts,
@@ -684,6 +867,13 @@ impl MarkerFilter {
     fn route(&mut self, text: &str, out: &mut String) {
         match self.mode {
             MarkerMode::Header => self.header.push_str(text),
+            MarkerMode::Opening => {
+                self.header.push_str(text);
+                if !may_be_recipient_header(&self.header) {
+                    out.push_str(&std::mem::take(&mut self.header));
+                    self.mode = MarkerMode::Text;
+                }
+            }
             MarkerMode::Tool => self.tool_json.push_str(text),
             _ => out.push_str(text),
         }
@@ -741,21 +931,30 @@ impl MarkerFilter {
     }
 
     fn on_marker(&mut self, id: i64, out: &mut String) -> bool {
-        let d = &self.d;
-        if id == d.message_model {
+        let MarkerIds::Inkling {
+            message_model,
+            content_text,
+            content_thinking,
+            end_message,
+            invoke_tool_json,
+        } = self.d.ids
+        else {
+            return self.on_recipient_marker(id, out);
+        };
+        if id == message_model {
             self.mode = MarkerMode::Header;
             self.header.clear();
-        } else if id == d.content_thinking {
+        } else if id == content_thinking {
             out.push_str("<think>");
             self.mode = MarkerMode::Thinking;
-        } else if id == d.content_text {
+        } else if id == content_text {
             // Header text before a text body is not a name; keep it.
             out.push_str(&std::mem::take(&mut self.header));
             self.mode = MarkerMode::Text;
-        } else if id == d.invoke_tool_json {
+        } else if id == invoke_tool_json {
             self.mode = MarkerMode::Tool;
             self.tool_json.clear();
-        } else if id == d.end_message {
+        } else if id == end_message {
             match self.mode {
                 MarkerMode::Thinking => out.push_str("</think>"),
                 MarkerMode::Tool => out.push_str(&self.tool_call_block()),
@@ -769,11 +968,64 @@ impl MarkerFilter {
         true
     }
 
+    /// [`Self::on_marker`] for [`MarkerIds::Recipient`].
+    fn on_recipient_marker(&mut self, id: i64, out: &mut String) -> bool {
+        let MarkerIds::Recipient {
+            start,
+            message,
+            eom,
+            eot,
+        } = self.d.ids
+        else {
+            return false;
+        };
+        if id == message {
+            if matches!(self.mode, MarkerMode::Header | MarkerMode::Opening) {
+                let header = std::mem::take(&mut self.header);
+                self.mode = match header.split_once("to=").map(|(_, to)| to.trim()) {
+                    Some("self") => {
+                        out.push_str("<think>");
+                        MarkerMode::Thinking
+                    }
+                    None | Some("user" | "commentary") => MarkerMode::Text,
+                    Some(_) => MarkerMode::Tool,
+                };
+            }
+        } else if id == start || id == eom || id == eot {
+            match self.mode {
+                MarkerMode::Thinking => out.push_str("</think>"),
+                MarkerMode::Tool => out.push_str(&self.tool_call_block()),
+                _ => {}
+            }
+            self.header.clear();
+            self.mode = if id == start {
+                MarkerMode::Header
+            } else {
+                MarkerMode::Idle
+            };
+        } else {
+            return false;
+        }
+        true
+    }
+
     /// `NAME<|content_invoke_tool_json|>{"name":…,"args":…}` → the Hermes
     /// block `parse_tool_calls` already understands.
     fn tool_call_block(&mut self) -> String {
         let name_hdr = std::mem::take(&mut self.header);
         let raw = std::mem::take(&mut self.tool_json);
+        if let MarkerIds::Recipient { .. } = self.d.ids {
+            // Not a call the format produces (or one cut short): visible as is.
+            return parse_atem_calls(&raw).map_or(raw, |calls| {
+                calls
+                    .into_iter()
+                    .map(|(name, args)| {
+                        let call = serde_json::json!({ "name": name, "arguments": args });
+                        format!("<tool_call>{call}</tool_call>")
+                    })
+                    .collect()
+            });
+        }
         let name_hdr = name_hdr.trim();
         let body = match serde_json::from_str::<serde_json::Value>(raw.trim()) {
             Ok(v) => {
@@ -808,6 +1060,14 @@ impl MarkerFilter {
         } else {
             chunk.token_ids.clone()
         };
+        if matches!(self.d.ids, MarkerIds::Recipient { .. })
+            && !self.d.in_text
+            && ids.len() > 1
+            && !chunk.text.is_empty()
+        {
+            self.feed_recipient_ids(&ids, &chunk.text, &mut out);
+            return out;
+        }
         let mut all_markers = !ids.is_empty();
         for id in ids {
             if self.is_marker(id) {
@@ -831,16 +1091,38 @@ impl MarkerFilter {
         out
     }
 
+    /// Several ids framed by recipient, with the markers stripped from their
+    /// joined `text`: header text is told from body text by its own shape, as
+    /// routing it all by the last state would put headers in the answer.
+    fn feed_recipient_ids(&mut self, ids: &[i64], text: &str, out: &mut String) {
+        let mut rest = text;
+        let mut unrouted = false;
+        for (i, &id) in ids.iter().enumerate() {
+            if !self.is_marker(id) {
+                unrouted = true;
+                continue;
+            }
+            if std::mem::take(&mut unrouted) {
+                let len = if ids[i..].iter().all(|&id| self.is_marker(id)) {
+                    rest.len()
+                } else if matches!(self.mode, MarkerMode::Header | MarkerMode::Opening) {
+                    recipient_header_len(&self.header, rest)
+                } else {
+                    rest.find("assistant to=")
+                        .or_else(|| rest.rfind("assistant"))
+                        .unwrap_or(rest.len())
+                };
+                let (before, after) = rest.split_at(len);
+                self.route(before, out);
+                rest = after;
+            }
+            self.on_marker(id, out);
+        }
+        self.route(rest, out);
+    }
+
     fn is_marker(&self, id: i64) -> bool {
-        let d = &self.d;
-        [
-            d.message_model,
-            d.content_text,
-            d.content_thinking,
-            d.end_message,
-            d.invoke_tool_json,
-        ]
-        .contains(&id)
+        self.d.ids.table().iter().any(|(_, m)| *m == id)
     }
 
     /// Flush anything still withheld (the stream ended mid-header / mid-call,
@@ -849,7 +1131,10 @@ impl MarkerFilter {
         let mut out = String::new();
         let pending = std::mem::take(&mut self.pending);
         self.route(&pending, &mut out);
-        out.push_str(&std::mem::take(&mut self.header));
+        let header = std::mem::take(&mut self.header);
+        if let MarkerIds::Inkling { .. } = self.d.ids {
+            out.push_str(&header);
+        }
         if self.mode == MarkerMode::Tool && !self.tool_json.is_empty() {
             out.push_str(&self.tool_call_block());
         } else if self.mode == MarkerMode::Thinking {
@@ -2615,10 +2900,24 @@ fn render_chat_context(
     let tmpl = env
         .get_template("chat")
         .map_err(|e| PromptRenderError::Failed(format!("template lookup: {e}")))?;
+    let by_recipient = tmpl.source().contains(RECIPIENT_FRAMING);
     let messages_value: Vec<Value> = messages
         .iter()
         .map(|m| {
             let mut obj = serde_json::json!({ "role": m.role, "content": m.content });
+            if by_recipient && m.role == "assistant" {
+                // A past reply's `<think>` block goes back to the private
+                // message it came from, not into the visible one.
+                if let Some((reasoning, answer)) = m
+                    .content
+                    .trim_start()
+                    .strip_prefix(THINK_OPEN)
+                    .and_then(|c| c.split_once(THINK_CLOSE))
+                {
+                    obj["reasoning_content"] = serde_json::json!(reasoning);
+                    obj["content"] = serde_json::json!(answer);
+                }
+            }
             if let Some(tc) = &m.tool_calls {
                 // HF chat templates (Qwen3 etc.) iterate `tool_call.arguments | items`,
                 // expecting a JSON object; OpenAI ships `arguments` as a string. Parse it for
@@ -2931,6 +3230,12 @@ pub(crate) fn opens_think(
     }
 }
 
+/// The template frames by recipient (see [`MarkerIds::Recipient`]).
+fn frames_by_recipient(env: &minijinja::Environment<'static>) -> bool {
+    env.get_template("chat")
+        .is_ok_and(|t| t.source().contains(RECIPIENT_FRAMING))
+}
+
 fn render_or_fallback(
     env: Option<&minijinja::Environment<'static>>,
     messages: &[ChatMessage],
@@ -3005,6 +3310,21 @@ fn render_or_fallback_templated(
             let m = m.to_ascii_lowercase();
             m.contains("reasoning effort") || m.contains("reasoning_effort")
         })
+    };
+    // Muse Glimmer takes low/medium/high/xhigh only and cannot switch its
+    // reasoning off: thinking off is its smallest effort, and no effort given
+    // is the template's own default rather than the mapped word.
+    let effort = if !frames_by_recipient(env) {
+        effort
+    } else if !enable_thinking {
+        EffortArgs {
+            mapped: Some("low"),
+            ..Default::default()
+        }
+    } else if effort.template_words && matches!(effort.raw, None | Some("none")) {
+        EffortArgs::default()
+    } else {
+        effort
     };
     let EffortArgs {
         mapped,
@@ -12780,11 +13100,13 @@ level={{ effort_map[eff] }}";
     fn marker_filter_translates_thinking_text_and_tool_calls() {
         use cascadia_types::Chunk;
         let d = MarkerDialect {
-            message_model: 200001,
-            content_text: 200004,
-            content_thinking: 200008,
-            end_message: 200010,
-            invoke_tool_json: 200049,
+            ids: MarkerIds::Inkling {
+                message_model: 200001,
+                content_text: 200004,
+                content_thinking: 200008,
+                end_message: 200010,
+                invoke_tool_json: 200049,
+            },
             specials: Vec::new(),
             in_text: false,
         };
@@ -12845,11 +13167,13 @@ level={{ effort_map[eff] }}";
     /// special tokens an ov-genai decode that keeps them can carry.
     fn inkling_dialect() -> MarkerDialect {
         MarkerDialect {
-            message_model: 200001,
-            content_text: 200004,
-            content_thinking: 200008,
-            end_message: 200010,
-            invoke_tool_json: 200049,
+            ids: MarkerIds::Inkling {
+                message_model: 200001,
+                content_text: 200004,
+                content_thinking: 200008,
+                end_message: 200010,
+                invoke_tool_json: 200049,
+            },
             specials: vec![
                 "<|content_model_end_sampling|>".into(),
                 "<|endoftext|>".into(),
@@ -13032,11 +13356,304 @@ level={{ effort_map[eff] }}";
         }});
         std::fs::write(dir.path().join("tokenizer_config.json"), cfg.to_string()).unwrap();
         let d = MarkerDialect::load(dir.path(), Some("<|content_thinking|>")).unwrap();
-        assert_eq!(d.content_thinking, 200008);
+        assert!(matches!(
+            d.ids,
+            MarkerIds::Inkling {
+                content_thinking: 200008,
+                ..
+            }
+        ));
         assert_eq!(
             d.specials,
             ["<|content_model_end_sampling|>", "<|endoftext|>"]
         );
+    }
+
+    /// Muse Glimmer 1.5's chat template for ov-genai (Apache-2.0, see
+    /// THIRD_PARTY_NOTICES.md), byte for byte.
+    const MUSE_TEMPLATE: &str = include_str!("testdata/muse-glimmer-1.5-30b.chat_template.jinja");
+
+    fn muse_dialect(in_text: bool) -> MarkerDialect {
+        MarkerDialect {
+            ids: MarkerIds::Recipient {
+                start: 200022,
+                message: 200023,
+                eom: 200007,
+                eot: 200008,
+            },
+            specials: vec!["<|end_of_text|>".into()],
+            in_text,
+        }
+    }
+
+    /// A reply as the model writes it after a prompt ending in
+    /// `<|start|>assistant`.
+    const MUSE_RAW: &str = " to=self<|message|>The user asks. Easy.<|eom|><|start|>assistant \
+        to=user<|message|>Paris, to=be precise.<|eot|><|end_of_text|>";
+    const MUSE_OUT: &str = "<think>The user asks. Easy.</think>Paris, to=be precise.";
+
+    /// Read off the text, split at every byte: the same reply, with neither a
+    /// marker nor header text in it.
+    #[test]
+    fn recipient_framing_is_read_off_the_text() {
+        for at in 0..=MUSE_RAW.len() {
+            let out = feed_texts(
+                &mut MarkerFilter::new(muse_dialect(true)),
+                &[&MUSE_RAW[..at], &MUSE_RAW[at..]],
+            );
+            assert_eq!(out.concat(), MUSE_OUT, "split at {at}");
+        }
+        // Streamed: the reasoning opens at once, headers give nothing.
+        let out = feed_texts(
+            &mut MarkerFilter::new(muse_dialect(true)),
+            &[
+                " to=",
+                "self<|message|>The",
+                "<|eom|><|start|>assist",
+                "ant to=user",
+            ],
+        );
+        assert_eq!(out, ["", "<think>The", "</think>", "", ""]);
+    }
+
+    /// Read off the ids, markers stripped from the text, with any number of
+    /// tokens per chunk.
+    #[test]
+    fn recipient_framing_is_read_off_the_ids() {
+        use cascadia_types::Chunk;
+        let call = "<atem:function_calls>\n<atem:invoke name=\"user_info\">\n</atem:invoke>\n\
+            </atem:function_calls>";
+        let toks: Vec<(i64, &str)> = vec![
+            (1, " to="),
+            (2, "self"),
+            (200023, ""),
+            (3, "The user"),
+            (4, " asks."),
+            (200007, ""),
+            (200022, ""),
+            (5, "assistant"),
+            (1, " to="),
+            (6, "user"),
+            (7, "_info"),
+            (200023, ""),
+            (8, call),
+            (200007, ""),
+            (200022, ""),
+            (5, "assistant"),
+            (1, " to="),
+            (6, "user"),
+            (200023, ""),
+            (9, "Paris"),
+            (10, " it is."),
+            (200008, ""),
+        ];
+        for size in 1..=toks.len() {
+            let mut f = MarkerFilter::new(muse_dialect(false));
+            let mut out = String::new();
+            for group in toks.chunks(size) {
+                let text: String = group.iter().map(|t| t.1).collect();
+                let ids = group.iter().map(|t| t.0).collect();
+                out.push_str(&f.feed(&Chunk::token("t", group[0].0, text).with_token_ids(ids)));
+            }
+            out.push_str(&f.finish());
+            assert_eq!(
+                out,
+                "<think>The user asks.</think>\
+                 <tool_call>{\"arguments\":{},\"name\":\"user_info\"}</tool_call>Paris it is.",
+                "{size} tokens per chunk"
+            );
+        }
+    }
+
+    /// The token limit hit anywhere: reasoning is closed, a header is dropped.
+    /// A reply with no framing at all still comes out whole.
+    #[test]
+    fn recipient_framing_cut_short() {
+        for (raw, want) in [
+            (" to=se", ""),
+            (" to=self<|message|>The us", "<think>The us</think>"),
+            (
+                " to=self<|message|>Easy.<|eom|><|start|>assistant to=us",
+                "<think>Easy.</think>",
+            ),
+            (" to=user<|message|>Par", "Par"),
+            ("Together, they", "Together, they"),
+        ] {
+            let mut f = MarkerFilter::new(muse_dialect(true));
+            assert_eq!(feed_texts(&mut f, &[raw]).concat(), want, "{raw}");
+        }
+    }
+
+    /// A tool call the template itself renders comes back as the same call; a
+    /// body its format does not produce stays visible and is not a call.
+    #[test]
+    fn recipient_framing_tool_calls() {
+        let args = serde_json::json!({
+            "city": "Saint-Denis & <b>\"R\"</b>\nline 2 ", "days": 3, "metric": true,
+            "none": null, "opts": {"a": [1, "x"]}, "q\"<k>": "v",
+        });
+        let mut m = msg("assistant", "Checking.");
+        m.tool_calls = Some(vec![ToolCall {
+            id: "c1".into(),
+            r#type: "function".into(),
+            function: FunctionCall {
+                name: "get_weather".into(),
+                arguments: args.to_string(),
+            },
+        }]);
+        let env = build_chat_env(MUSE_TEMPLATE).unwrap();
+        let history = [msg("user", "hi"), m];
+        let prompt = render_with_chat_env(&env, &history, "", "", true, None, None).unwrap();
+        let at = prompt
+            .find("<|start|>assistant to=commentary<|message|>Checking.")
+            .unwrap();
+        let reply = prompt[at..].strip_prefix("<|start|>assistant").unwrap();
+        let reply = reply.strip_suffix("<|start|>assistant").unwrap();
+        let out = feed_texts(&mut MarkerFilter::new(muse_dialect(true)), &[reply]).concat();
+        assert!(out.starts_with("Checking.<tool_call>"), "{out}");
+        let calls = parse_tool_calls(&out).unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].function.name, "get_weather");
+        let got: Value = serde_json::from_str(&calls[0].function.arguments).unwrap();
+        assert_eq!(got, args);
+
+        // Cut short, and a value that holds the closing tag itself.
+        for body in [
+            "<atem:function_calls>\n<atem:invoke name=\"f\">\n<atem:parameter name=\"a\">x",
+            "<atem:function_calls>\n<atem:invoke name=\"f\">\n<atem:parameter name=\"a\">x\
+             </atem:parameter> y</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+        ] {
+            let raw = format!(" to=f<|message|>{body}");
+            let out = feed_texts(&mut MarkerFilter::new(muse_dialect(true)), &[&raw]).concat();
+            assert_eq!(out, body);
+            assert!(parse_tool_calls(&out).is_none());
+        }
+    }
+
+    /// Loaded for Muse Glimmer's template with its ids from tokenizer.json,
+    /// for no other template, and not when a marker is missing.
+    #[test]
+    fn recipient_dialect_loads_for_its_own_template_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tokenizer.json");
+        let tok = |id: i64, c: &str| serde_json::json!({"id": id, "content": c, "special": true});
+        let mut tokens = vec![
+            tok(200001, "<|end_of_text|>"),
+            tok(200007, "<|eom|>"),
+            tok(200008, "<|eot|>"),
+            tok(200022, "<|start|>"),
+            tok(200023, "<|message|>"),
+        ];
+        let write = |t: &[Value]| {
+            std::fs::write(&path, serde_json::json!({"added_tokens": t}).to_string()).unwrap()
+        };
+        write(&tokens);
+        assert_eq!(
+            MarkerDialect::load(dir.path(), Some(MUSE_TEMPLATE)),
+            Some(muse_dialect(false))
+        );
+        let harmony = "<|start|>assistant<|channel|>analysis<|message|>{{ m }}<|end|>";
+        for other in [QWEN3_TEMPLATE, harmony] {
+            assert_eq!(MarkerDialect::load(dir.path(), Some(other)), None);
+        }
+        tokens.pop();
+        write(&tokens);
+        assert_eq!(MarkerDialect::load(dir.path(), Some(MUSE_TEMPLATE)), None);
+    }
+
+    /// The prompt Muse Glimmer gets for a request, derived as
+    /// `chat_completions` derives it.
+    fn muse_prompt(fields: Value) -> Result<String, PromptRenderError> {
+        let mut body = serde_json::json!({
+            "model": "x", "messages": [{"role": "user", "content": "hi"}]});
+        body.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        let mut req: ChatCompletionRequest = serde_json::from_value(body).unwrap();
+        let env = build_chat_env(MUSE_TEMPLATE).unwrap();
+        assert!(frames_by_recipient(&env));
+        render_or_fallback(
+            Some(&env),
+            &req.messages,
+            "",
+            "",
+            req.effective_enable_thinking(),
+            EffortArgs {
+                mapped: Some(req.effective_reasoning_effort()),
+                raw: req.requested_effort(),
+                explicit_thinking: req.thinking_switch().is_some(),
+                template_words: template_speaks_effort_words(&env, "", ""),
+                preserve_thinking: req.preserve_thinking(),
+                template_default_thinking: req.thinking_switch().is_none(),
+            },
+            req.tools.as_deref(),
+        )
+    }
+
+    /// Muse Glimmer cannot stop reasoning: thinking off is its lowest effort
+    /// (8), thinking on the caller's word or the template's default (512).
+    #[test]
+    fn muse_thinking_switch_maps_to_its_efforts() {
+        for (fields, strength) in [
+            (serde_json::json!({"enable_thinking": false}), 8),
+            (
+                serde_json::json!({"enable_thinking": false, "reasoning_effort": "high"}),
+                8,
+            ),
+            (
+                serde_json::json!({"chat_template_kwargs": {"enable_thinking": false}}),
+                8,
+            ),
+            (serde_json::json!({"reasoning_effort": "none"}), 8),
+            (serde_json::json!({}), 512),
+            (
+                serde_json::json!({"enable_thinking": true, "reasoning_effort": "none"}),
+                512,
+            ),
+            (serde_json::json!({"reasoning_effort": "low"}), 8),
+            (serde_json::json!({"reasoning_effort": "medium"}), 32),
+            (serde_json::json!({"reasoning_effort": "high"}), 256),
+            (serde_json::json!({"reasoning_effort": "max"}), 512),
+        ] {
+            let prompt = muse_prompt(fields.clone()).unwrap_or_else(|e| panic!("{fields}: {e}"));
+            assert!(
+                prompt.contains(&format!("Reasoning strength: {strength}.")),
+                "{fields}: {prompt}"
+            );
+            assert!(prompt.ends_with("<|start|>assistant"), "{fields}");
+        }
+        // As on every template: a word it does not take is the caller's 400.
+        assert!(matches!(
+            muse_prompt(serde_json::json!({"reasoning_effort": "bogus"})),
+            Err(PromptRenderError::Rejected(_))
+        ));
+    }
+
+    /// Reasoning sent back, as the reply's `<think>` block or as
+    /// `reasoning_content`, is rendered as the private message it was.
+    #[test]
+    fn muse_history_keeps_reasoning_private() {
+        for turn in [
+            serde_json::json!({"role": "assistant", "content": "<think>Easy.</think>Paris."}),
+            serde_json::json!({"role": "assistant", "content": "Paris.",
+                "reasoning_content": "Easy."}),
+        ] {
+            let prompt = muse_prompt(serde_json::json!({"messages": [
+                {"role": "user", "content": "Capital?"},
+                turn,
+                {"role": "user", "content": "Sure?"},
+            ]}))
+            .unwrap();
+            assert!(
+                prompt.ends_with(
+                    "<|start|>user<|message|>Capital?<|eot|>\
+                     <|start|>assistant to=self<|message|>Easy.<|eom|>\
+                     <|start|>assistant to=user<|message|>Paris.<|eot|>\
+                     <|start|>user<|message|>Sure?<|eot|><|start|>assistant"
+                ),
+                "{prompt}"
+            );
+        }
     }
 
     #[test]
@@ -18341,11 +18958,13 @@ level={{ effort_map[eff] }}";
             ScriptOpts {
                 final_text: INKLING_FINAL,
                 marker_dialect: dialect.then(|| MarkerDialect {
-                    message_model: 200001,
-                    content_text: 200004,
-                    content_thinking: 200008,
-                    end_message: 200010,
-                    invoke_tool_json: 200049,
+                    ids: MarkerIds::Inkling {
+                        message_model: 200001,
+                        content_text: 200004,
+                        content_thinking: 200008,
+                        end_message: 200010,
+                        invoke_tool_json: 200049,
+                    },
                     specials: vec!["<|content_model_end_sampling|>".into()],
                     in_text: true,
                 }),
@@ -18373,6 +18992,42 @@ level={{ effort_map[eff] }}";
                 "stream={stream}"
             );
             assert_eq!(finish, "length", "stream={stream}");
+        }
+    }
+
+    /// Muse Glimmer over a text-only engine, streamed and not: the reasoning
+    /// reaches `reasoning_content`, the answer `content`.
+    #[tokio::test]
+    async fn recipient_framing_from_a_text_engine_becomes_think_tags() {
+        for stream in [false, true] {
+            let app = script_app_opts(
+                &[
+                    " to=self<|mess",
+                    "age|>Easy.<|eom|><|start|>assistant",
+                    " to=user<|message|>Par",
+                ],
+                ScriptOpts {
+                    final_text: "is.<|eot|>",
+                    marker_dialect: Some(MarkerDialect {
+                        ids: MarkerIds::Recipient {
+                            start: 200022,
+                            message: 200023,
+                            eom: 200007,
+                            eot: 200008,
+                        },
+                        specials: Vec::new(),
+                        in_text: true,
+                    }),
+                    ..ScriptOpts::default()
+                },
+            )
+            .await
+            .0;
+            let (content, reasoning, _) = chat_content(app, stream, None).await;
+            // The split puts the reasoning in `reasoning_content`; no framing
+            // text reaches either field.
+            assert_eq!(content, "Paris.", "stream={stream}");
+            assert_eq!(reasoning, "Easy.", "stream={stream}");
         }
     }
 
@@ -18425,11 +19080,13 @@ level={{ effort_map[eff] }}";
                 ScriptOpts {
                     gated: true,
                     marker_dialect: Some(MarkerDialect {
-                        message_model: 200001,
-                        content_text: 200004,
-                        content_thinking: 200008,
-                        end_message: 200010,
-                        invoke_tool_json: 200049,
+                        ids: MarkerIds::Inkling {
+                            message_model: 200001,
+                            content_text: 200004,
+                            content_thinking: 200008,
+                            end_message: 200010,
+                            invoke_tool_json: 200049,
+                        },
                         specials: vec![],
                         in_text: true,
                     }),
@@ -21707,11 +22364,13 @@ level={{ effort_map[eff] }}";
     #[test]
     fn marker_filter_thinking_splits_into_reasoning_and_answer() {
         let d = MarkerDialect {
-            message_model: 200001,
-            content_text: 200004,
-            content_thinking: 200008,
-            end_message: 200010,
-            invoke_tool_json: 200049,
+            ids: MarkerIds::Inkling {
+                message_model: 200001,
+                content_text: 200004,
+                content_thinking: 200008,
+                end_message: 200010,
+                invoke_tool_json: 200049,
+            },
             specials: Vec::new(),
             in_text: false,
         };
