@@ -713,15 +713,17 @@ impl MarkerDialect {
             .and_then(|b| serde_json::from_slice::<Tokenizer>(&b).ok())
             .map(|t| t.added_tokens)
             .unwrap_or_default();
+        // Only a special token's text is marker text (the engine keeps no
+        // other in its decode, and escapes text that spells one).
         let ids: Vec<i64> = RECIPIENT_MARKER_TEXTS
             .iter()
-            .filter_map(|t| tokens.iter().find(|tok| tok.content == *t))
+            .filter_map(|t| tokens.iter().find(|tok| tok.content == *t && tok.special))
             .map(|tok| tok.id)
             .collect();
         let Ok([start, message, eom, eot]) = <[i64; 4]>::try_from(ids) else {
             warn!(
                 path = %path.display(),
-                "chat template frames output by recipient but tokenizer.json does not give the ids of all its marker tokens; marker translation disabled (reasoning may be merged into the answer)"
+                "chat template frames output by recipient but tokenizer.json does not give all its marker tokens as special tokens with ids; marker translation disabled (reasoning may be merged into the answer)"
             );
             return None;
         };
@@ -874,6 +876,8 @@ pub struct MarkerFilter {
     held_tag: String,
     /// Where in the output being built [`Self::held_tag`] belongs.
     held_pos: usize,
+    /// A header was dropped at a message end (logged once per reply).
+    warned_header: bool,
     /// Framed by recipient, in [`MarkerMode::Tool`]: the call's recipient.
     recipient: String,
 }
@@ -910,6 +914,7 @@ impl MarkerFilter {
             think_tail: String::new(),
             held_tag: String::new(),
             held_pos: 0,
+            warned_header: false,
             recipient: String::new(),
         }
     }
@@ -992,6 +997,13 @@ impl MarkerFilter {
                     self.mode = MarkerMode::Text;
                     self.route_escaped(&held, out, true);
                     self.hold_tag(out);
+                } else if !std::mem::replace(&mut self.warned_header, true) {
+                    // Header text with no `<|message|>` after it: the markers
+                    // never reached the text, so the reply may come out empty.
+                    warn!(
+                        bytes = held.len(),
+                        "Muse Glimmer reply ended inside a message header; header text dropped (marker tokens may not reach the engine's text)"
+                    );
                 }
             }
             _ => {
@@ -14117,6 +14129,11 @@ level={{ effort_map[eff] }}";
         for other in [QWEN3_TEMPLATE, harmony] {
             assert_eq!(MarkerDialect::load(dir.path(), Some(other)), None);
         }
+        // A marker that is not a special token: its text could be plain text.
+        let mut plain = tokens.clone();
+        plain[4]["special"] = false.into();
+        write(&plain);
+        assert_eq!(MarkerDialect::load(dir.path(), Some(MUSE_TEMPLATE)), None);
         tokens.pop();
         write(&tokens);
         assert_eq!(MarkerDialect::load(dir.path(), Some(MUSE_TEMPLATE)), None);
