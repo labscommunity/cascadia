@@ -915,6 +915,8 @@ pub struct MarkerFilter {
     held_tag: String,
     /// Where in the output being built [`Self::held_tag`] belongs.
     held_pos: usize,
+    /// Calls taken before [`Self::held_tag`] was held.
+    held_calls: usize,
     /// A header was dropped at a message end (logged once per reply).
     warned_header: bool,
     /// Framed by recipient, in [`MarkerMode::Tool`]: the call's recipient.
@@ -955,6 +957,7 @@ impl MarkerFilter {
             think_tail: String::new(),
             held_tag: String::new(),
             held_pos: 0,
+            held_calls: 0,
             warned_header: false,
             recipient: String::new(),
             string_params: StringParams::new(),
@@ -1073,6 +1076,7 @@ impl MarkerFilter {
         // An earlier prefix nothing was shown after: this tail follows it.
         self.held_tag = escape_held(&std::mem::take(&mut self.held_tag)) + &tail;
         self.held_pos = out.len();
+        self.held_calls = self.calls.as_ref().map_or(0, Vec::len);
     }
 
     /// The held prefix goes out: escaped where shown text followed it in
@@ -1081,18 +1085,19 @@ impl MarkerFilter {
         if self.held_tag.is_empty() {
             return;
         }
-        if out.len() > self.held_pos {
-            let held = escape_held(&std::mem::take(&mut self.held_tag));
-            out.insert_str(self.held_pos, &held);
-            // Calls taken after it are that much further into the text.
-            let from = self.emitted + self.held_pos;
-            for (at, _) in self.calls.iter_mut().flatten() {
-                if *at >= from {
-                    *at += held.len();
-                }
-            }
+        let held = if out.len() > self.held_pos {
+            escape_held(&std::mem::take(&mut self.held_tag))
         } else if last {
-            out.push_str(&std::mem::take(&mut self.held_tag));
+            std::mem::take(&mut self.held_tag)
+        } else {
+            return;
+        };
+        out.insert_str(self.held_pos, &held);
+        // Calls taken after it are that much further into the text.
+        if let Some(calls) = self.calls.as_mut() {
+            for (at, _) in calls.iter_mut().skip(self.held_calls) {
+                *at += held.len();
+            }
         }
     }
 
@@ -19976,6 +19981,38 @@ level={{ effort_map[eff] }}";
                     assert_eq!(content, *want, "{at}");
                 }
             }
+        }
+    }
+
+    /// A call after a held `<` that a stop cuts at does not fire, also when
+    /// the `<` goes out only as the reply ends.
+    #[tokio::test]
+    async fn recipient_framing_call_after_a_held_prefix_and_a_stop_does_not_fire() {
+        let call = "<atem:function_calls>\n<atem:invoke name=\"f\">\n\
+            <atem:parameter name=\"a\">x</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
+        let reply = format!(
+            " to=commentary<|message|>ok <<|eom|><|start|>assistant to=f<|message|>{call}<|eot|>"
+        );
+        for stream in [false, true] {
+            let app = script_app_opts(
+                &[reply.as_str()],
+                ScriptOpts {
+                    marker_dialect: Some(muse_dialect(true)),
+                    ..ScriptOpts::default()
+                },
+            )
+            .await
+            .0;
+            let body = serde_json::json!({"model": "mock-model", "stream": stream,
+                "stop": ["<"],
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": [{"type": "function", "function": {"name": "f"}}]});
+            let (status, text) = post_text(app, "/v1/chat/completions", &body).await;
+            assert_eq!(status, StatusCode::OK, "{text}");
+            let (content, _, calls, finish) = reply_parts(&text, stream);
+            assert_eq!(calls.len(), 0, "stream={stream}: {calls:?}");
+            assert_eq!(finish, vec!["stop"], "stream={stream}");
+            assert_eq!(content, "ok ", "stream={stream}");
         }
     }
 
