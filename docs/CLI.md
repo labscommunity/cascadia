@@ -349,6 +349,13 @@ context window still ends an answer where the prompt plus the answer fill it
   Markers are read only where that holds: the model's chat template must build
   and the export must not be a VLM layout. Otherwise no marker is read and the
   reply's text, reasoning included, passes through as `content`.
+- **Muse Glimmer 1.5 on `--engine sycl-llama`**: the `llama-server` this
+  release ships cannot load its GGUF (`unknown pre-tokenizer type:
+  'inkling2'`; llama.cpp added that tokenizer on 2026-11-14). Pass a newer
+  build with `--llama-bin` (without the weight-streaming patch, so no
+  `--elastic`). There `llama-server` reads the framing itself, so two rules
+  above do not hold: a `stop` string also matches inside the reasoning, and
+  thinking off still generates the reasoning (only the reply omits it).
 - **`temperature` / `top_p`**: `--default-temperature` / `--default-top-p`,
   else the model's `generation_config.json` (root, then `tokenizer/`;
   `do_sample` is not applied), else `1`. A file value outside the OpenAI range
