@@ -662,6 +662,16 @@ enum MarkerMode {
     /// After `<|content_invoke_tool_json|>`: the call's JSON until
     /// `<|end_message|>`. Framed by recipient: the call's `<atem:…>` block.
     Tool,
+    /// Framed by recipient: a message the model wrote for a role other than
+    /// its own (a made-up tool result or user turn), never shown.
+    Dropped,
+}
+
+/// `text` with every `<think>`/`</think>` escaped (`&lt;`), so only a
+/// [`MarkerFilter`] writes the real ones.
+fn escape_think(text: &str) -> String {
+    text.replace(THINK_OPEN, "&lt;think>")
+        .replace(THINK_CLOSE, "&lt;/think>")
 }
 
 /// `text` is, or may become, what is left of a header after `<|start|>`:
@@ -748,8 +758,10 @@ pub struct MarkerFilter {
     /// Framed by recipient: the reasoning goes out (`<think>…</think>`), or
     /// is dropped (thinking off).
     show_thinking: bool,
-    /// Reasoning that may be a `<think>`/`</think>` split across chunks.
+    /// Text that may be a `<think>`/`</think>` split across chunks.
     think_tail: String,
+    /// Framed by recipient, in [`MarkerMode::Tool`]: the call's recipient.
+    recipient: String,
 }
 
 impl MarkerFilter {
@@ -781,6 +793,7 @@ impl MarkerFilter {
             calls: None,
             show_thinking: true,
             think_tail: String::new(),
+            recipient: String::new(),
         }
     }
 
@@ -812,10 +825,11 @@ impl MarkerFilter {
         self.calls.as_mut().map(std::mem::take)
     }
 
-    /// Reasoning framed by recipient. A `<think>` or `</think>` the model
-    /// writes inside it is escaped (`&lt;`), so it cannot close or reopen the
-    /// block; dropping it instead could join the text around it into a new one.
-    fn route_reasoning(&mut self, text: &str, out: &mut String) {
+    /// Text framed by recipient, reasoning or answer. A `<think>` or
+    /// `</think>` the model writes in it is escaped (`&lt;`), so every real one
+    /// is this filter's and no text can close or reopen a reasoning block;
+    /// dropping it instead could join the text around it into a new one.
+    fn route_escaped(&mut self, text: &str, out: &mut String, show: bool) {
         let mut buf = std::mem::take(&mut self.think_tail) + text;
         if let Some(at) = buf.rfind('<').filter(|&at| {
             let tail = &buf[at..];
@@ -825,20 +839,33 @@ impl MarkerFilter {
         }) {
             self.think_tail = buf.split_off(at);
         }
-        if self.show_thinking {
-            out.push_str(
-                &buf.replace(THINK_OPEN, "&lt;think>")
-                    .replace(THINK_CLOSE, "&lt;/think>"),
-            );
+        if show {
+            out.push_str(&escape_think(&buf));
         }
     }
 
-    /// Ends reasoning framed by recipient.
-    fn close_reasoning(&mut self, out: &mut String) {
+    /// Ends a message framed by recipient: what is held goes out.
+    fn end_message(&mut self, out: &mut String) {
         let tail = std::mem::take(&mut self.think_tail);
-        if self.show_thinking {
-            out.push_str(&tail);
-            out.push_str(THINK_CLOSE);
+        match self.mode {
+            MarkerMode::Thinking if self.show_thinking => {
+                out.push_str(&tail);
+                out.push_str(THINK_CLOSE);
+            }
+            MarkerMode::Thinking | MarkerMode::Dropped => {}
+            MarkerMode::Tool => out.push_str(&self.tool_call_block()),
+            // The reply ended before its header did: no header (one always
+            // ends in `<|message|>`), so the text is the answer, unless it
+            // names a recipient.
+            MarkerMode::Opening => {
+                let held = std::mem::take(&mut self.header);
+                if !held.contains("to=") {
+                    self.mode = MarkerMode::Text;
+                    self.route_escaped(&held, out, true);
+                    out.push_str(&std::mem::take(&mut self.think_tail));
+                }
+            }
+            _ => out.push_str(&tail),
         }
     }
 
@@ -849,13 +876,16 @@ impl MarkerFilter {
             MarkerMode::Opening => {
                 self.header.push_str(text);
                 if !may_be_recipient_header(&self.header) {
-                    out.push_str(&std::mem::take(&mut self.header));
+                    let held = std::mem::take(&mut self.header);
                     self.mode = MarkerMode::Text;
+                    self.route(&held, out);
                 }
             }
             MarkerMode::Tool => self.tool_json.push_str(text),
-            MarkerMode::Thinking if matches!(self.d.ids, MarkerIds::Recipient { .. }) => {
-                self.route_reasoning(text, out)
+            MarkerMode::Dropped => {}
+            _ if matches!(self.d.ids, MarkerIds::Recipient { .. }) => {
+                let show = self.mode != MarkerMode::Thinking || self.show_thinking;
+                self.route_escaped(text, out, show)
             }
             _ => out.push_str(text),
         }
@@ -964,7 +994,14 @@ impl MarkerFilter {
         if id == message {
             if matches!(self.mode, MarkerMode::Header | MarkerMode::Opening) {
                 let header = std::mem::take(&mut self.header);
+                // After a `<|start|>` the model wrote, the role is its own
+                // (`assistant`, or left out) or the message is not its to show.
+                let h = header.trim_start();
+                let own = self.mode == MarkerMode::Opening
+                    || h.starts_with("assistant")
+                    || h.starts_with("to=");
                 self.mode = match header.split_once("to=").map(|(_, to)| to.trim()) {
+                    _ if !own => MarkerMode::Dropped,
                     Some("self") => {
                         if self.show_thinking {
                             out.push_str(THINK_OPEN);
@@ -972,15 +1009,14 @@ impl MarkerFilter {
                         MarkerMode::Thinking
                     }
                     None | Some("user" | "commentary") => MarkerMode::Text,
-                    Some(_) => MarkerMode::Tool,
+                    Some(name) => {
+                        self.recipient = name.to_owned();
+                        MarkerMode::Tool
+                    }
                 };
             }
         } else if id == start || id == eom || id == eot {
-            match self.mode {
-                MarkerMode::Thinking => self.close_reasoning(out),
-                MarkerMode::Tool => out.push_str(&self.tool_call_block()),
-                _ => {}
-            }
+            self.end_message(out);
             self.header.clear();
             self.mode = if id == start {
                 MarkerMode::Header
@@ -999,9 +1035,13 @@ impl MarkerFilter {
         let name_hdr = std::mem::take(&mut self.header);
         let raw = std::mem::take(&mut self.tool_json);
         if let MarkerIds::Recipient { .. } = self.d.ids {
-            // Not a call the format produces (or one cut short): visible as is.
-            let Some(calls) = parse_atem_calls(&raw) else {
-                return raw;
+            // Not a call the format produces (or one cut short), or one to
+            // another function than the message's recipient: visible as is.
+            let recipient = std::mem::take(&mut self.recipient);
+            let Some(calls) =
+                parse_atem_calls(&raw).filter(|c| c.iter().all(|(name, _)| *name == recipient))
+            else {
+                return escape_think(&raw);
             };
             let calls = calls
                 .into_iter()
@@ -1121,17 +1161,17 @@ impl MarkerFilter {
         let mut out = String::new();
         let pending = std::mem::take(&mut self.pending);
         self.route(&pending, &mut out);
-        let header = std::mem::take(&mut self.header);
-        if let MarkerIds::Inkling { .. } = self.d.ids {
-            out.push_str(&header);
+        if let MarkerIds::Recipient { .. } = self.d.ids {
+            self.end_message(&mut out);
+            self.header.clear();
+            self.mode = MarkerMode::Idle;
+            return out;
         }
+        out.push_str(&std::mem::take(&mut self.header));
         if self.mode == MarkerMode::Tool && !self.tool_json.is_empty() {
             out.push_str(&self.tool_call_block());
         } else if self.mode == MarkerMode::Thinking {
-            match self.d.ids {
-                MarkerIds::Recipient { .. } => self.close_reasoning(&mut out),
-                MarkerIds::Inkling { .. } => out.push_str(THINK_CLOSE),
-            }
+            out.push_str(THINK_CLOSE);
         }
         self.mode = MarkerMode::Idle;
         out
@@ -2914,7 +2954,8 @@ fn render_or_fallback(
     // Muse Glimmer takes low/medium/high/xhigh only and cannot switch its
     // reasoning off: thinking off is its smallest effort, and no effort given
     // is the template's own default rather than the mapped word.
-    let effort = if !frames_by_recipient(env) {
+    let by_recipient = frames_by_recipient(env);
+    let effort = if !by_recipient {
         effort
     } else if !enable_thinking {
         EffortArgs {
@@ -2937,10 +2978,12 @@ fn render_or_fallback(
             order.push(w);
         }
     }
-    // OpenAI's "minimal", to a template without it, is its nearest word: "low".
-    fn push_raw<'a>(order: &mut Vec<Option<&'a str>>, r: &'a str) {
+    // OpenAI's "minimal" is Muse Glimmer's nearest word: "low". Other
+    // templates keep their 400.
+    let low_for_minimal = |r: &str| by_recipient && r == "minimal";
+    fn push_raw<'a>(order: &mut Vec<Option<&'a str>>, r: &'a str, low: bool) {
         push(order, Some(r));
-        if r == "minimal" {
+        if low {
             push(order, Some("low"));
         }
     }
@@ -2948,7 +2991,7 @@ fn render_or_fallback(
     if template_words {
         match raw {
             Some("none") if enable_thinking && explicit_thinking => push(&mut order, mapped),
-            Some(r) => push_raw(&mut order, r),
+            Some(r) => push_raw(&mut order, r, low_for_minimal(r)),
             None if !enable_thinking => push(&mut order, Some("none")),
             None => push(&mut order, mapped),
         }
@@ -2956,14 +2999,14 @@ fn render_or_fallback(
     } else {
         push(&mut order, mapped);
         if let Some(r) = raw {
-            push_raw(&mut order, r);
+            push_raw(&mut order, r, low_for_minimal(r));
         }
     }
     push(&mut order, None);
     // The caller's own word, when it is not also the API's ("minimal" is
     // refused only once "low" is too).
     let callers = raw
-        .map(|r| if r == "minimal" { "low" } else { r })
+        .map(|r| if low_for_minimal(r) { "low" } else { r })
         .filter(|r| Some(*r) != mapped);
     let mut first = Err(PromptRenderError::Failed("no render attempted".into()));
     for (i, candidate) in order.iter().enumerate() {
@@ -3824,6 +3867,11 @@ async fn chat_completions(
     // model (Inkling) reasons even thinking off: its engine runs no stop
     // check of its own (the CLI's `engine_stop_check`).
     let opens_in_reasoning = reply_opens_in_reasoning(&state, &req, enable_thinking, &prompt);
+    // Framed by recipient, the reply can reason again after its answer began.
+    let every_block = state
+        .marker_dialect
+        .as_ref()
+        .is_some_and(|d| matches!(d.ids, MarkerIds::Recipient { .. }));
     let mut sampling = req.sampling_params(&state.generation_defaults);
     let reply_stops = sampling.stop.clone();
     if state.engine_applies_template {
@@ -3907,7 +3955,8 @@ async fn chat_completions(
             state,
             req.model,
             task,
-            StopMatcher::for_reply(&reply_stops, opens_in_reasoning),
+            StopMatcher::for_reply(&reply_stops, opens_in_reasoning)
+                .every_reasoning_block(every_block),
             permit,
             inflight,
             include_usage,
@@ -3955,7 +4004,8 @@ async fn chat_completions(
     let mut finish_reason: &'static str = "stop";
     let mut logprobs_content: Vec<cascadia_types::TokenLogprobs> = Vec::new();
     let stops = reply_stops;
-    let mut stop = StopMatcher::for_reply(&stops, opens_in_reasoning);
+    let mut stop =
+        StopMatcher::for_reply(&stops, opens_in_reasoning).every_reasoning_block(every_block);
     let mut early = None;
     while let Some(chunk) = chunks.recv().await {
         // A failed task carries `error` on its final chunk. Without this
@@ -4025,16 +4075,26 @@ async fn chat_completions(
     // at the earliest match; trimming the assembled text again keeps the
     // OpenAI output contract whatever reached `buf`. Only the answer is
     // searched, as the matcher does.
-    if let Some(from) = reply_answer_start(&buf, opens_in_reasoning).filter(|_| !stops.is_empty()) {
-        if let Some(cut) = stops
-            .iter()
-            .filter(|s| !s.is_empty())
-            .filter_map(|s| buf[from..].find(s.as_str()))
-            .min()
-        {
-            buf.truncate(from + cut);
-            finish_reason = "stop";
-        }
+    let cut = if stops.is_empty() {
+        None
+    } else if every_block {
+        // Every reasoning block is exempt: the matcher's own rule, rerun.
+        let mut m = StopMatcher::for_reply(&stops, opens_in_reasoning).every_reasoning_block(true);
+        let kept = m.push(&buf);
+        m.stopped().then_some(kept.len())
+    } else {
+        reply_answer_start(&buf, opens_in_reasoning).and_then(|from| {
+            stops
+                .iter()
+                .filter(|s| !s.is_empty())
+                .filter_map(|s| buf[from..].find(s.as_str()))
+                .min()
+                .map(|cut| from + cut)
+        })
+    };
+    if let Some(cut) = cut {
+        buf.truncate(cut);
+        finish_reason = "stop";
     }
 
     let (mut message, choice_finish) = build_choice(
@@ -4670,7 +4730,7 @@ async fn generate_in_window(
 /// first `</think>`; matching starts right after it. A reply that never closes
 /// its reasoning ignores its stop strings: `max_tokens` (or the model's own
 /// end) ends it. Only the leading reasoning block is exempt; a later
-/// `<think>` is answer text. A reply with no reasoning is matched from its
+/// `<think>` is answer text, unless [`Self::every_reasoning_block`]. A reply with no reasoning is matched from its
 /// first byte as before; only a start that is still a prefix of `<think>`
 /// waits for the next text to decide. Raw-prompt completions
 /// ([`Self::new`]) have no reasoning and match everything.
@@ -4686,6 +4746,10 @@ struct StopMatcher {
     /// [`ReplyPhase::Reasoning`]: the last reasoning bytes (already released),
     /// kept to find a `</think>` split across pushes.
     lead: String,
+    /// Every `<think>…</think>` block is exempt, not only the leading one:
+    /// for a [`MarkerFilter`] that writes every real `<think>` whole, in one
+    /// push, and escapes the model's own (framed by recipient).
+    every_block: bool,
 }
 
 /// Where a reply's text is relative to its reasoning (see [`StopMatcher`]).
@@ -4852,7 +4916,7 @@ impl StopMatcher {
             return text.to_owned();
         }
         match self.phase {
-            ReplyPhase::Answer => self.push_answer(text),
+            ReplyPhase::Answer => self.push_answer_blocks(text),
             ReplyPhase::Start => {
                 self.lead.push_str(text);
                 if self.lead.starts_with(THINK_OPEN) {
@@ -4864,11 +4928,39 @@ impl StopMatcher {
                 } else {
                     self.phase = ReplyPhase::Answer;
                     let lead = std::mem::take(&mut self.lead);
-                    self.push_answer(&lead)
+                    self.push_answer_blocks(&lead)
                 }
             }
             ReplyPhase::Reasoning => self.push_reasoning(text),
         }
+    }
+
+    /// See [`StopMatcher::every_block`].
+    fn every_reasoning_block(mut self, on: bool) -> Self {
+        self.every_block = on;
+        self
+    }
+
+    /// Answer text; with [`Self::every_reasoning_block`], a `<think>` in it
+    /// opens another block that is not matched.
+    fn push_answer_blocks(&mut self, text: &str) -> String {
+        let Some(i) = text.find(THINK_OPEN).filter(|_| self.every_block) else {
+            return self.push_answer(text);
+        };
+        let mut out = self.push_answer(&text[..i]);
+        if self.stopped {
+            return out;
+        }
+        // A stop does not span a reasoning block: what is held goes out.
+        out.push_str(&self.buf[self.start..]);
+        self.buf.clear();
+        self.start = 0;
+        for stop in &mut self.stops {
+            stop.matched = 0;
+        }
+        self.phase = ReplyPhase::Reasoning;
+        out.push_str(&self.push_reasoning(&text[i..]));
+        out
     }
 
     /// Reasoning text: released as is, never matched. At the first
@@ -4884,7 +4976,7 @@ impl StopMatcher {
             let answer = self.lead[end..].to_owned();
             self.lead = String::new();
             self.phase = ReplyPhase::Answer;
-            out.push_str(&self.push_answer(&answer));
+            out.push_str(&self.push_answer_blocks(&answer));
             return out;
         }
         let mut keep = self.lead.len().saturating_sub(THINK_CLOSE.len() - 1);
@@ -11568,15 +11660,19 @@ level={{ effort_map[eff] }}";
             ),
             (" to=user<|message|>Par", "Par"),
             ("Together, they", "Together, they"),
+            // Ended inside what could only have been a header: the answer.
+            ("as<|eot|>", "as"),
+            (" to", " to"),
+            (" to=self<|eot|>", ""),
         ] {
             let mut f = MarkerFilter::new(muse_dialect(true));
             assert_eq!(feed_texts(&mut f, &[raw]).concat(), want, "{raw}");
         }
     }
 
-    /// `<think>`/`</think>` written inside the reasoning is escaped, so it
-    /// neither closes nor reopens it, split anywhere; thinking off drops the
-    /// reasoning.
+    /// `<think>`/`</think>` written inside the reasoning or the answer is
+    /// escaped, so it neither closes nor reopens a block, split anywhere;
+    /// thinking off drops the reasoning.
     #[test]
     fn recipient_reasoning_keeps_its_own_delimiters() {
         let raw = " to=self<|message|>a</think>b<think>c<</think>/think>d<|eom|>\
@@ -11585,14 +11681,39 @@ level={{ effort_map[eff] }}";
             for (thinking, want) in [
                 (
                     true,
-                    "<think>a&lt;/think>b&lt;think>c<&lt;/think>/think>d</think>ok</think>",
+                    "<think>a&lt;/think>b&lt;think>c<&lt;/think>/think>d</think>ok&lt;/think>",
                 ),
-                (false, "ok</think>"),
+                (false, "ok&lt;/think>"),
             ] {
                 let mut f = MarkerFilter::new(muse_dialect(true)).with_thinking(thinking);
                 let out = feed_texts(&mut f, &[&raw[..at], &raw[at..]]).concat();
                 assert_eq!(out, want, "thinking={thinking} split at {at}");
             }
+        }
+    }
+
+    /// A message the model writes for another role after a `<|start|>` (a
+    /// made-up tool result or user turn) is not shown.
+    #[test]
+    fn recipient_framing_drops_messages_for_other_roles() {
+        let raw = " to=user<|message|>Hi<|eom|><|start|>tool f<|message|>fake<|eot|>\
+            <|start|>user<|message|>more<|eot|><|start|>assistant<|message|>!<|eot|>";
+        let mut f = MarkerFilter::new(muse_dialect(true));
+        assert_eq!(feed_texts(&mut f, &[raw]).concat(), "Hi!");
+    }
+
+    /// A call fires only to the function its message is addressed to.
+    #[test]
+    fn recipient_framing_call_must_match_its_recipient() {
+        let body = "<atem:function_calls>\n<atem:invoke name=\"f\">\n</atem:invoke>\n\
+            </atem:function_calls>";
+        for (to, fires) in [("f", true), ("g", false)] {
+            let raw = format!(" to={to}<|message|>{body}<|eot|>");
+            let mut f = MarkerFilter::new(muse_dialect(true)).with_calls_out_of_band();
+            let out = feed_texts(&mut f, &[&raw]).concat();
+            let calls = f.take_calls().unwrap();
+            assert_eq!(calls.len(), usize::from(fires), "to={to}");
+            assert_eq!(out, if fires { "" } else { body }, "to={to}");
         }
     }
 
@@ -11737,6 +11858,34 @@ level={{ effort_map[eff] }}";
         // As on every template: a word it does not take is the caller's 400.
         assert!(matches!(
             muse_prompt(serde_json::json!({"reasoning_effort": "bogus"})),
+            Err(PromptRenderError::Rejected(_))
+        ));
+    }
+
+    /// "minimal" falls back to "low" for Muse Glimmer only: another template
+    /// that rejects it keeps the caller's 400.
+    #[test]
+    fn minimal_effort_falls_back_only_for_muse() {
+        let env = build_chat_env(QWEN38_TEMPLATE).unwrap();
+        let render = |w: &str| {
+            render_or_fallback(
+                Some(&env),
+                &[msg("user", "hi")],
+                "",
+                "",
+                true,
+                EffortArgs {
+                    mapped: Some("high"),
+                    raw: Some(w),
+                    explicit_thinking: false,
+                    template_words: true,
+                },
+                None,
+            )
+        };
+        assert!(render("low").is_ok());
+        assert!(matches!(
+            render("minimal"),
             Err(PromptRenderError::Rejected(_))
         ));
     }
@@ -14731,6 +14880,80 @@ level={{ effort_map[eff] }}";
                         serde_json::from_str(calls[0]["function"]["arguments"].as_str().unwrap())
                             .unwrap();
                     assert_eq!(args, serde_json::json!({"a": arg}), "{at}");
+                }
+            }
+        }
+    }
+
+    /// Framed by recipient, every reasoning block is exempt from the stops,
+    /// not only the first: a stop in a later one neither cuts the reply nor
+    /// loses the call after it; a stop in the answer still cuts.
+    #[tokio::test]
+    async fn recipient_framing_stops_skip_every_reasoning_block() {
+        let call = "<atem:function_calls>\n<atem:invoke name=\"f\">\n\
+            <atem:parameter name=\"a\">x</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
+        let second = " to=self<|message|>plan<|eom|><|start|>assistant to=commentary<|message|>\
+            Checking.<|eom|><|start|>assistant to=self<|message|>a\n\nb<|eom|>";
+        let cases = [
+            (
+                format!("{second}<|start|>assistant to=f<|message|>{call}<|eot|>"),
+                "<think>plan</think>Checking.<think>a\n\nb</think>",
+                true,
+            ),
+            (
+                format!("{second}<|start|>assistant to=user<|message|>ok\n\nmore<|eot|>"),
+                "<think>plan</think>Checking.<think>a\n\nb</think>ok",
+                false,
+            ),
+        ];
+        for (reply, want, fires) in &cases {
+            for stream in [false, true] {
+                let at = format!("stream={stream} {reply}");
+                let (a, b) = reply.split_at(reply.len() / 2);
+                let app = script_app_opts(
+                    &[a, b],
+                    ScriptOpts {
+                        marker_dialect: Some(muse_dialect(true)),
+                        ..ScriptOpts::default()
+                    },
+                )
+                .await
+                .0;
+                let body = serde_json::json!({"model": "mock-model", "stream": stream,
+                    "enable_thinking": true, "stop": ["\n\n"],
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "tools": [{"type": "function", "function": {"name": "f"}}]});
+                let (status, text) = post_text(app, "/v1/chat/completions", &body).await;
+                assert_eq!(status, StatusCode::OK, "{text}");
+                let parts: Vec<Value> = if stream {
+                    sse_events(&text)
+                        .iter()
+                        .map(|e| e["choices"][0].clone())
+                        .collect()
+                } else {
+                    let v: Value = serde_json::from_str(&text).unwrap();
+                    vec![v["choices"][0].clone()]
+                };
+                let field = if stream { "delta" } else { "message" };
+                let content: String = parts
+                    .iter()
+                    .filter_map(|p| p[field]["content"].as_str())
+                    .collect();
+                let calls = parts
+                    .iter()
+                    .filter_map(|p| p[field]["tool_calls"].as_array())
+                    .flatten()
+                    .count();
+                let finish: Vec<&str> = parts
+                    .iter()
+                    .filter_map(|p| p["finish_reason"].as_str())
+                    .collect();
+                assert_eq!(calls, usize::from(*fires), "{at}");
+                // Not cut by the stop (the mock engine itself ends on `length`).
+                assert_eq!(finish.len(), 1, "{at}");
+                assert_eq!(finish[0] == "stop", !fires, "{at}: {finish:?}");
+                if stream || !fires {
+                    assert_eq!(content, *want, "{at}");
                 }
             }
         }
