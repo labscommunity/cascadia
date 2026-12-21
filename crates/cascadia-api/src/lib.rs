@@ -5915,7 +5915,10 @@ impl StopMatcher {
     /// [`MSG_BREAK`] among them is not counted.
     fn back(&self, mut end: usize, mut n: usize) -> usize {
         while n > 0 {
-            if self.breaks && self.buf[..end].ends_with(MSG_BREAK) {
+            // Bytes, not `str`: stepping one byte back can land inside a
+            // multi-byte character of the stop. MSG_BREAK's lead byte 0xC2
+            // never occurs inside another character, so this finds only breaks.
+            if self.breaks && self.buf.as_bytes()[..end].ends_with(MSG_BREAK.as_bytes()) {
                 end -= MSG_BREAK.len();
             } else {
                 end -= 1;
@@ -14354,6 +14357,47 @@ level={{ effort_map[eff] }}";
         ] {
             let mut f = MarkerFilter::new(muse_dialect(true)).with_thinking(thinking);
             assert_eq!(feed_texts(&mut f, &[raw]).concat(), want, "{raw}");
+        }
+    }
+
+    /// A stop with multi-byte characters, partly or fully matched next to a
+    /// message break, neither panics nor cuts inside a character.
+    #[tokio::test]
+    async fn recipient_stop_with_multibyte_characters_does_not_panic() {
+        let reply = " to=commentary<|message|>Ça é<|eom|><|start|>assistant to=user<|message|>élan café<|eot|>";
+        // Partial matches only: held over multi-byte bytes, then released.
+        // "éé" spans the break in the model's own text, so it cuts there.
+        let cases = [
+            (
+                serde_json::json!(["é€", "élan!", "café!"]),
+                "Ça é\n\nélan café",
+                "length",
+            ),
+            (serde_json::json!(["éé"]), "Ça ", "stop"),
+        ];
+        for stream in [false, true] {
+            for at in (0..=reply.len()).filter(|&at| reply.is_char_boundary(at)) {
+                for (stop, want, finish) in &cases {
+                    let (a, b) = reply.split_at(at);
+                    let app = script_app_opts(
+                        &[a, b],
+                        ScriptOpts {
+                            marker_dialect: Some(muse_dialect(true)),
+                            ..ScriptOpts::default()
+                        },
+                    )
+                    .await
+                    .0;
+                    let body = serde_json::json!({"model": "mock-model", "stream": stream,
+                        "stop": stop, "messages": [{"role": "user", "content": "hi"}]});
+                    let (status, text) = post_text(app, "/v1/chat/completions", &body).await;
+                    assert_eq!(status, StatusCode::OK, "{text}");
+                    let (content, _, _, fin) = reply_parts(&text, stream);
+                    let ctx = format!("stream={stream} split at {at} stop={stop}");
+                    assert_eq!(content, *want, "{ctx}");
+                    assert_eq!(fin, vec![finish.to_string()], "{ctx}");
+                }
+            }
         }
     }
 
