@@ -1202,6 +1202,7 @@ impl MarkerFilter {
                 let show = self.mode != MarkerMode::Thinking || self.show_thinking;
                 self.route_escaped(text, out, show)
             }
+            MarkerMode::Thinking if !self.show_thinking => {}
             _ => out.push_str(text),
         }
     }
@@ -1283,7 +1284,10 @@ impl MarkerFilter {
             self.mode = MarkerMode::Header;
             self.header.clear();
         } else if id == content_thinking {
-            out.push_str("<think>");
+            // Thinking off: the block (tags and text) is dropped.
+            if self.show_thinking {
+                out.push_str(THINK_OPEN);
+            }
             self.mode = MarkerMode::Thinking;
         } else if id == content_text {
             // Header text before a text body is not a name; keep it.
@@ -1294,7 +1298,7 @@ impl MarkerFilter {
             self.tool_json.clear();
         } else if id == end_message {
             match self.mode {
-                MarkerMode::Thinking => out.push_str("</think>"),
+                MarkerMode::Thinking if self.show_thinking => out.push_str(THINK_CLOSE),
                 MarkerMode::Tool => out.push_str(&self.tool_call_block(0)),
                 MarkerMode::Header => out.push_str(&std::mem::take(&mut self.header)),
                 _ => {}
@@ -1527,7 +1531,7 @@ impl MarkerFilter {
         out.push_str(&std::mem::take(&mut self.header));
         if self.mode == MarkerMode::Tool && !self.tool_json.is_empty() {
             out.push_str(&self.tool_call_block(0));
-        } else if self.mode == MarkerMode::Thinking {
+        } else if self.mode == MarkerMode::Thinking && self.show_thinking {
             out.push_str(THINK_CLOSE);
         }
         self.mode = MarkerMode::Idle;
@@ -13813,6 +13817,44 @@ level={{ effort_map[eff] }}";
     const INKLING_OUT: &str = "<think>The user asks a simple factual question. No \
         extra.</think>The capital of France is Paris.";
 
+    /// Thinking off: Inkling's thinking block (tags and text) is dropped,
+    /// read off the text at every split or off the ids, closed or cut off
+    /// by the end; the answer and a call after it are kept.
+    #[test]
+    fn inkling_thinking_off_drops_the_thinking_block() {
+        let answer = "The capital of France is Paris.";
+        for at in (0..=INKLING_RAW.len()).filter(|&at| INKLING_RAW.is_char_boundary(at)) {
+            let mut f = MarkerFilter::new(inkling_dialect()).with_thinking(false);
+            let out = feed_texts(&mut f, &[&INKLING_RAW[..at], &INKLING_RAW[at..]]).concat();
+            assert_eq!(out, answer, "split at {at}");
+        }
+        let unclosed = "<|message_model|><|content_thinking|>The user asks";
+        let mut f = MarkerFilter::new(inkling_dialect()).with_thinking(false);
+        assert_eq!(feed_texts(&mut f, &[unclosed]).concat(), "", "cut off");
+        let tok = |id: i64, text: &str| cascadia_types::Chunk::token(String::from("t"), id, text);
+        let ids = [
+            tok(200001, ""),
+            tok(200008, ""),
+            tok(7, "The user asks"),
+            tok(200010, ""),
+            tok(200001, ""),
+            tok(9, "get_weather"),
+            tok(200049, ""),
+            tok(13, "{\"name\":\"get_weather\","),
+            tok(14, "\"args\":{\"city\":\"Paris\"}}"),
+            tok(200010, ""),
+        ];
+        let mut d = inkling_dialect();
+        d.in_text = false;
+        let mut f = MarkerFilter::new(d).with_thinking(false);
+        let mut out: String = ids.iter().map(|c| f.feed(c)).collect();
+        out.push_str(&f.finish());
+        assert_eq!(
+            out,
+            "<tool_call>{\"arguments\":{\"city\":\"Paris\"},\"name\":\"get_weather\"}</tool_call>"
+        );
+    }
+
     /// Text chunks as the ov-genai engine sends them (token id 0, the
     /// framing as text): every piece's translation, then the finish.
     fn feed_texts(f: &mut MarkerFilter, pieces: &[&str]) -> Vec<String> {
@@ -20606,6 +20648,39 @@ level={{ effort_map[eff] }}";
                 "stream={stream}"
             );
             assert_eq!(finish, "length", "stream={stream}");
+        }
+    }
+
+    /// Inkling with thinking turned off (`enable_thinking: false`): no
+    /// `reasoning_content`, the answer in `content`, streamed or not; with
+    /// thinking on the reasoning is kept.
+    #[tokio::test]
+    async fn inkling_thinking_off_sends_no_reasoning() {
+        let (a, b) = INKLING_RAW.split_at(INKLING_RAW.len() / 2);
+        for (thinking, want) in [
+            (false, ""),
+            (true, "The user asks a simple factual question. No extra."),
+        ] {
+            for stream in [false, true] {
+                let app = script_app_opts(
+                    &[a, b],
+                    ScriptOpts {
+                        marker_dialect: Some(inkling_dialect()),
+                        ..ScriptOpts::default()
+                    },
+                )
+                .await
+                .0;
+                let body = serde_json::json!({"model": "mock-model", "stream": stream,
+                    "chat_template_kwargs": {"enable_thinking": thinking},
+                    "messages": [{"role": "user", "content": "hi"}]});
+                let (status, text) = post_text(app, "/v1/chat/completions", &body).await;
+                assert_eq!(status, StatusCode::OK, "{text}");
+                let (content, reasoning, _, _) = reply_parts(&text, stream);
+                let at = format!("thinking={thinking} stream={stream}");
+                assert_eq!(reasoning, want, "{at}");
+                assert_eq!(content, "The capital of France is Paris.", "{at}");
+            }
         }
     }
 
