@@ -818,14 +818,25 @@ pub type StringParams = std::collections::HashMap<String, std::collections::Hash
 
 /// [`StringParams`] of a request's `tools`.
 fn string_params(tools: Option<&[Tool]>) -> StringParams {
-    // `Some(nullable)` for a string parameter.
-    let string_type = |schema: &serde_json::Value| match &schema["type"] {
-        serde_json::Value::String(t) => (t == "string").then_some(false),
-        serde_json::Value::Array(ts) => ts
+    // The schema's own types, and each `anyOf`/`oneOf` branch's (Pydantic
+    // writes Optional[str] as `anyOf: [{type: string}, {type: null}]`).
+    fn types(schema: &serde_json::Value) -> Vec<&str> {
+        let own = match &schema["type"] {
+            serde_json::Value::String(t) => vec![t.as_str()],
+            serde_json::Value::Array(ts) => ts.iter().filter_map(|t| t.as_str()).collect(),
+            _ => Vec::new(),
+        };
+        let branches = ["anyOf", "oneOf"]
             .iter()
-            .any(|t| t == "string")
-            .then(|| ts.iter().any(|t| t == "null")),
-        _ => None,
+            .filter_map(|k| schema[*k].as_array())
+            .flatten()
+            .flat_map(types);
+        own.into_iter().chain(branches).collect()
+    }
+    // `Some(nullable)` for a string parameter.
+    let string_type = |schema: &serde_json::Value| {
+        let ts = types(schema);
+        ts.contains(&"string").then(|| ts.contains(&"null"))
     };
     tools
         .unwrap_or_default()
@@ -14015,6 +14026,8 @@ level={{ effort_map[eff] }}";
                 "note": {"type": ["string", "null"]},
                 "gone": {"type": ["string", "null"]},
                 "label": {"type": "string"},
+                "maybe": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                "either": {"oneOf": [{"type": "string"}, {"type": "null"}]},
                 "count": {"type": "integer"},
                 "tags": {"type": "array"}
             }}}
@@ -14023,11 +14036,13 @@ level={{ effort_map[eff] }}";
         let param =
             |k: &str, v: &str| format!("<atem:parameter name=\"{k}\">{v}</atem:parameter>\n");
         let body = format!(
-            "<atem:function_calls>\n<atem:invoke name=\"f\">\n{}{}{}{}{}{}{}</atem:invoke>\n</atem:function_calls>",
+            "<atem:function_calls>\n<atem:invoke name=\"f\">\n{}{}{}{}{}{}{}{}{}</atem:invoke>\n</atem:function_calls>",
             param("zip", "12345"),
             param("note", "  two spaces"),
             param("gone", "null"),
             param("label", "null"),
+            param("maybe", "12345"),
+            param("either", "null"),
             param("count", "3"),
             param("tags", "[\"a\"]"),
             param("other", "7"),
@@ -14042,7 +14057,7 @@ level={{ effort_map[eff] }}";
         assert_eq!(
             args,
             serde_json::json!({"zip": "12345", "note": "  two spaces", "gone": null,
-                "label": "null", "count": 3,
+                "label": "null", "maybe": "12345", "either": null, "count": 3,
                 "tags": ["a"], "other": 7})
         );
         // The request's own tools reach the filter, streamed and not.
