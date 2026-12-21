@@ -129,5 +129,21 @@ class Sha256Sidecar(unittest.TestCase):
         self.assertIn("no published", why)
 
 
+class ExtractStripped(unittest.TestCase):
+    def test_dest_whose_parent_does_not_exist_yet(self):
+        # INSTALL.md's `--dest $HOME/openvino/<ver>` on a fresh machine: no $HOME/openvino yet.
+        import tempfile
+        import zipfile
+        with tempfile.TemporaryDirectory() as d:
+            archive = os.path.join(d, "sdk.zip")
+            with zipfile.ZipFile(archive, "w") as z:
+                z.writestr("openvino_genai_x/runtime/version.txt", "2026.5.1")
+            dest = os.path.join(d, "openvino", "2026.5.1.0")
+            ov_sdk._extract_stripped(archive, dest)
+            with open(os.path.join(dest, "runtime", "version.txt")) as f:
+                self.assertEqual(f.read(), "2026.5.1")
+            self.assertEqual(os.listdir(os.path.join(d, "openvino")), ["2026.5.1.0"])
+
+
 if __name__ == "__main__":
     unittest.main()
