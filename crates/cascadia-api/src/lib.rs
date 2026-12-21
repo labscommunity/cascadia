@@ -742,6 +742,14 @@ pub struct MarkerFilter {
     /// Chunk text that may be the start of a special token's text the next
     /// chunk completes: held until it does, or doesn't.
     pending: String,
+    /// Framed by recipient, see [`Self::with_calls_out_of_band`]: the calls,
+    /// none of them in the text.
+    calls: Option<Vec<ToolCall>>,
+    /// Framed by recipient: the reasoning goes out (`<think>…</think>`), or
+    /// is dropped (thinking off).
+    show_thinking: bool,
+    /// Reasoning that may be a `<think>`/`</think>` split across chunks.
+    think_tail: String,
 }
 
 impl MarkerFilter {
@@ -770,6 +778,67 @@ impl MarkerFilter {
             texts,
             first_bytes,
             pending: String::new(),
+            calls: None,
+            show_thinking: true,
+            think_tail: String::new(),
+        }
+    }
+
+    /// Framed by recipient: a call is kept out of the text, for
+    /// [`Self::take_calls`], so no text the model writes (reasoning, answer, a
+    /// body that does not parse) can become one. For a reply whose text is
+    /// scanned for calls; elsewhere a call is shown as `<tool_call>` text.
+    pub fn with_calls_out_of_band(mut self) -> Self {
+        if let MarkerIds::Recipient { .. } = self.d.ids {
+            self.calls = Some(Vec::new());
+        }
+        self
+    }
+
+    /// Framed by recipient: thinking off drops the reasoning from the reply.
+    pub fn with_thinking(mut self, on: bool) -> Self {
+        self.show_thinking = on;
+        self
+    }
+
+    /// Calls are kept out of the text (see [`Self::with_calls_out_of_band`]).
+    pub fn calls_out_of_band(&self) -> bool {
+        self.calls.is_some()
+    }
+
+    /// The calls kept out of the text (see [`Self::with_calls_out_of_band`]);
+    /// `None` when they are in the text, to be scanned for there.
+    pub fn take_calls(&mut self) -> Option<Vec<ToolCall>> {
+        self.calls.as_mut().map(std::mem::take)
+    }
+
+    /// Reasoning framed by recipient. A `<think>` or `</think>` the model
+    /// writes inside it is escaped (`&lt;`), so it cannot close or reopen the
+    /// block; dropping it instead could join the text around it into a new one.
+    fn route_reasoning(&mut self, text: &str, out: &mut String) {
+        let mut buf = std::mem::take(&mut self.think_tail) + text;
+        if let Some(at) = buf.rfind('<').filter(|&at| {
+            let tail = &buf[at..];
+            [THINK_OPEN, THINK_CLOSE]
+                .iter()
+                .any(|t| t.len() > tail.len() && t.starts_with(tail))
+        }) {
+            self.think_tail = buf.split_off(at);
+        }
+        if self.show_thinking {
+            out.push_str(
+                &buf.replace(THINK_OPEN, "&lt;think>")
+                    .replace(THINK_CLOSE, "&lt;/think>"),
+            );
+        }
+    }
+
+    /// Ends reasoning framed by recipient.
+    fn close_reasoning(&mut self, out: &mut String) {
+        let tail = std::mem::take(&mut self.think_tail);
+        if self.show_thinking {
+            out.push_str(&tail);
+            out.push_str(THINK_CLOSE);
         }
     }
 
@@ -785,6 +854,9 @@ impl MarkerFilter {
                 }
             }
             MarkerMode::Tool => self.tool_json.push_str(text),
+            MarkerMode::Thinking if matches!(self.d.ids, MarkerIds::Recipient { .. }) => {
+                self.route_reasoning(text, out)
+            }
             _ => out.push_str(text),
         }
     }
@@ -894,7 +966,9 @@ impl MarkerFilter {
                 let header = std::mem::take(&mut self.header);
                 self.mode = match header.split_once("to=").map(|(_, to)| to.trim()) {
                     Some("self") => {
-                        out.push_str("<think>");
+                        if self.show_thinking {
+                            out.push_str(THINK_OPEN);
+                        }
                         MarkerMode::Thinking
                     }
                     None | Some("user" | "commentary") => MarkerMode::Text,
@@ -903,7 +977,7 @@ impl MarkerFilter {
             }
         } else if id == start || id == eom || id == eot {
             match self.mode {
-                MarkerMode::Thinking => out.push_str("</think>"),
+                MarkerMode::Thinking => self.close_reasoning(out),
                 MarkerMode::Tool => out.push_str(&self.tool_call_block()),
                 _ => {}
             }
@@ -926,15 +1000,21 @@ impl MarkerFilter {
         let raw = std::mem::take(&mut self.tool_json);
         if let MarkerIds::Recipient { .. } = self.d.ids {
             // Not a call the format produces (or one cut short): visible as is.
-            return parse_atem_calls(&raw).map_or(raw, |calls| {
-                calls
-                    .into_iter()
-                    .map(|(name, args)| {
-                        let call = serde_json::json!({ "name": name, "arguments": args });
-                        format!("<tool_call>{call}</tool_call>")
-                    })
-                    .collect()
-            });
+            let Some(calls) = parse_atem_calls(&raw) else {
+                return raw;
+            };
+            let calls = calls
+                .into_iter()
+                .map(|(name, args)| serde_json::json!({ "name": name, "arguments": args }));
+            return match self.calls.as_mut() {
+                Some(out) => {
+                    out.extend(calls.filter_map(|c| call_from_value(&c)));
+                    String::new()
+                }
+                None => calls
+                    .map(|c| format!("<tool_call>{c}</tool_call>"))
+                    .collect(),
+            };
         }
         let name_hdr = name_hdr.trim();
         let body = match serde_json::from_str::<serde_json::Value>(raw.trim()) {
@@ -1048,7 +1128,10 @@ impl MarkerFilter {
         if self.mode == MarkerMode::Tool && !self.tool_json.is_empty() {
             out.push_str(&self.tool_call_block());
         } else if self.mode == MarkerMode::Thinking {
-            out.push_str("</think>");
+            match self.d.ids {
+                MarkerIds::Recipient { .. } => self.close_reasoning(&mut out),
+                MarkerIds::Inkling { .. } => out.push_str(THINK_CLOSE),
+            }
         }
         self.mode = MarkerMode::Idle;
         out
@@ -2854,11 +2937,18 @@ fn render_or_fallback(
             order.push(w);
         }
     }
-    let mut order: Vec<Option<&str>> = Vec::with_capacity(4);
+    // OpenAI's "minimal", to a template without it, is its nearest word: "low".
+    fn push_raw<'a>(order: &mut Vec<Option<&'a str>>, r: &'a str) {
+        push(order, Some(r));
+        if r == "minimal" {
+            push(order, Some("low"));
+        }
+    }
+    let mut order: Vec<Option<&str>> = Vec::with_capacity(5);
     if template_words {
         match raw {
             Some("none") if enable_thinking && explicit_thinking => push(&mut order, mapped),
-            Some(r) => push(&mut order, Some(r)),
+            Some(r) => push_raw(&mut order, r),
             None if !enable_thinking => push(&mut order, Some("none")),
             None => push(&mut order, mapped),
         }
@@ -2866,12 +2956,15 @@ fn render_or_fallback(
     } else {
         push(&mut order, mapped);
         if let Some(r) = raw {
-            push(&mut order, Some(r));
+            push_raw(&mut order, r);
         }
     }
     push(&mut order, None);
-    // The caller's own word, when it is not also the API's.
-    let callers = raw.filter(|r| Some(*r) != mapped);
+    // The caller's own word, when it is not also the API's ("minimal" is
+    // refused only once "low" is too).
+    let callers = raw
+        .map(|r| if r == "minimal" { "low" } else { r })
+        .filter(|r| Some(*r) != mapped);
     let mut first = Err(PromptRenderError::Failed("no render attempted".into()));
     for (i, candidate) in order.iter().enumerate() {
         first = render_with_chat_env(
@@ -2954,18 +3047,43 @@ fn render_prompt(
     )
 }
 
+/// Tools sent and not switched off: the reply may be a tool call.
+fn tools_active(tool_choice: &Option<serde_json::Value>, tools_present: bool) -> bool {
+    tools_present && tool_choice.as_ref().and_then(|v| v.as_str()) != Some("none")
+}
+
+/// A chat reply's [`MarkerFilter`]; with `tools_active`, the calls a dialect
+/// frames out of band are kept out of its text.
+fn chat_marker(
+    state: &AppState,
+    enable_thinking: bool,
+    tools_active: bool,
+) -> Option<MarkerFilter> {
+    let f = MarkerFilter::new(state.marker_dialect.clone()?).with_thinking(enable_thinking);
+    Some(if tools_active {
+        f.with_calls_out_of_band()
+    } else {
+        f
+    })
+}
+
 /// Decide the response message + finish_reason from accumulated text.
 /// `tool_choice == Some("none")` skips parsing (always "stop").
+/// `out_of_band`: the calls a marker dialect kept out of `buf`
+/// ([`MarkerFilter::take_calls`]); `buf` is then not scanned for calls.
 fn build_choice(
     buf: String,
     tool_choice: &Option<serde_json::Value>,
     tools_present: bool,
     enable_thinking: bool,
+    out_of_band: Option<Vec<ToolCall>>,
 ) -> (ChatChoiceMessage, &'static str) {
-    let parse_enabled =
-        tools_present && tool_choice.as_ref().and_then(|v| v.as_str()) != Some("none");
-    if parse_enabled {
-        if let Some(calls) = parse_tool_calls(tool_call_scan_text(&buf, enable_thinking)) {
+    if tools_active(tool_choice, tools_present) {
+        let calls = match out_of_band {
+            Some(calls) => (!calls.is_empty()).then_some(calls),
+            None => parse_tool_calls(tool_call_scan_text(&buf, enable_thinking)),
+        };
+        if let Some(calls) = calls {
             return (
                 ChatChoiceMessage {
                     role: "assistant",
@@ -3823,7 +3941,12 @@ async fn chat_completions(
         ),
         Err(err) => return engine_error_response(err),
     };
-    let mut marker = state.marker_dialect.clone().map(MarkerFilter::new);
+    let tools_present = req.tools.as_ref().is_some_and(|t| !t.is_empty());
+    let mut marker = chat_marker(
+        &state,
+        enable_thinking,
+        tools_active(&req.tool_choice, tools_present),
+    );
     let mut buf = String::new();
     let mut completion_tokens: u32 = 0;
     let mut prompt_tokens: u32 = 0;
@@ -3917,8 +4040,9 @@ async fn chat_completions(
     let (mut message, choice_finish) = build_choice(
         buf,
         &req.tool_choice,
-        req.tools.as_ref().is_some_and(|t| !t.is_empty()),
+        tools_present,
         enable_thinking,
+        marker.as_mut().and_then(MarkerFilter::take_calls),
     );
     // A parsed tool call overrides `stop`. A generation cut at its limit
     // keeps `length` and still carries the calls that came out whole, as
@@ -4287,13 +4411,11 @@ async fn stream_completion(
     // Tools present and not disabled: content streams as the splitter
     // releases it; whether the reply is a tool call is decided at the final
     // chunk, on the same text and parse as the non-streaming path.
-    let tools_active =
-        tools_present && tool_choice.as_ref().and_then(|v| v.as_str()) != Some("none");
-    if tools_active {
+    if tools_active(&tool_choice, tools_present) {
         let tool_stream = ToolStream {
             chunks,
             keepalive: KeepAlive::new(state.sse_keepalive),
-            marker: state.marker_dialect.clone().map(MarkerFilter::new),
+            marker: chat_marker(&state, enable_thinking, true),
             stop,
             splitter: ToolStreamSplitter::new(enable_thinking),
             stats: state.stats.clone(),
@@ -4342,7 +4464,7 @@ async fn stream_completion(
         chunks,
         keepalive: KeepAlive::new(state.sse_keepalive),
         kind: TextStreamKind::Chat,
-        marker: state.marker_dialect.clone().map(MarkerFilter::new),
+        marker: chat_marker(&state, enable_thinking, false),
         stop,
         stats: state.stats.clone(),
         completion: std::sync::atomic::AtomicU32::new(0),
@@ -5429,7 +5551,16 @@ impl ToolStream {
                     .unwrap_or("stop");
                 Some(self.close_choice(&text, chunk.completion_tokens, reason))
             } else {
-                let content = self.splitter.feed(&text);
+                // Calls kept out of the text: none of it is held for one.
+                let content = if self
+                    .marker
+                    .as_ref()
+                    .is_some_and(MarkerFilter::calls_out_of_band)
+                {
+                    text.as_str()
+                } else {
+                    self.splitter.feed(&text)
+                };
                 if content.is_empty() {
                     None
                 } else {
@@ -5468,7 +5599,15 @@ impl ToolStream {
         let n_tokens = std::mem::take(&mut self.held_tokens);
         let (task_id, model) = (&self.task_id, &self.model);
         let legacy = self.legacy_functions;
-        let out = match self.splitter.finish(text) {
+        let end = match self.marker.as_mut().and_then(MarkerFilter::take_calls) {
+            Some(calls) if calls.is_empty() => ToolStreamEnd::Content(text),
+            Some(calls) => ToolStreamEnd::ToolCalls {
+                content: text,
+                calls,
+            },
+            None => self.splitter.finish(text),
+        };
+        let out = match end {
             ToolStreamEnd::Content(content) => content_frame(
                 task_id,
                 model,
@@ -11435,6 +11574,28 @@ level={{ effort_map[eff] }}";
         }
     }
 
+    /// `<think>`/`</think>` written inside the reasoning is escaped, so it
+    /// neither closes nor reopens it, split anywhere; thinking off drops the
+    /// reasoning.
+    #[test]
+    fn recipient_reasoning_keeps_its_own_delimiters() {
+        let raw = " to=self<|message|>a</think>b<think>c<</think>/think>d<|eom|>\
+            <|start|>assistant to=user<|message|>ok</think>";
+        for at in 0..=raw.len() {
+            for (thinking, want) in [
+                (
+                    true,
+                    "<think>a&lt;/think>b&lt;think>c<&lt;/think>/think>d</think>ok</think>",
+                ),
+                (false, "ok</think>"),
+            ] {
+                let mut f = MarkerFilter::new(muse_dialect(true)).with_thinking(thinking);
+                let out = feed_texts(&mut f, &[&raw[..at], &raw[at..]]).concat();
+                assert_eq!(out, want, "thinking={thinking} split at {at}");
+            }
+        }
+    }
+
     /// A tool call the template itself renders comes back as the same call; a
     /// body its format does not produce stays visible and is not a call.
     #[test]
@@ -11561,6 +11722,7 @@ level={{ effort_map[eff] }}";
                 512,
             ),
             (serde_json::json!({"reasoning_effort": "low"}), 8),
+            (serde_json::json!({"reasoning_effort": "minimal"}), 8),
             (serde_json::json!({"reasoning_effort": "medium"}), 32),
             (serde_json::json!({"reasoning_effort": "high"}), 256),
             (serde_json::json!({"reasoning_effort": "max"}), 512),
@@ -11970,6 +12132,7 @@ level={{ effort_map[eff] }}";
             &Some(serde_json::json!("auto")),
             true,
             true,
+            None,
         );
         assert_eq!(fr, "tool_calls");
         assert!(m.content.is_none());
@@ -11983,6 +12146,7 @@ level={{ effort_map[eff] }}";
             &Some(serde_json::json!("none")),
             true,
             true,
+            None,
         );
         assert_eq!(fr, "stop");
         assert!(m.tool_calls.is_none());
@@ -11997,6 +12161,7 @@ level={{ effort_map[eff] }}";
             &Some(serde_json::json!("auto")),
             false,
             true,
+            None,
         );
         assert_eq!(fr, "stop");
         assert!(m.tool_calls.is_none());
@@ -12013,6 +12178,7 @@ level={{ effort_map[eff] }}";
             &Some(serde_json::json!("auto")),
             true,
             false,
+            None,
         );
         assert_eq!(fr, "tool_calls");
         assert_eq!(m.tool_calls.unwrap()[0].function.name, "echo");
@@ -12020,7 +12186,7 @@ level={{ effort_map[eff] }}";
 
     #[test]
     fn build_choice_plain_is_stop() {
-        let (m, fr) = build_choice("hello".into(), &None, true, true);
+        let (m, fr) = build_choice("hello".into(), &None, true, true, None);
         assert_eq!(fr, "stop");
         assert!(m.tool_calls.is_none());
         assert_eq!(m.content.as_deref(), Some("hello"));
@@ -14473,6 +14639,100 @@ level={{ effort_map[eff] }}";
             .0;
             let (content, _) = chat_content(app, stream, None).await;
             assert_eq!(content, "<think>Easy.</think>Paris.", "stream={stream}");
+        }
+    }
+
+    /// Only a `to=FUNCTION` message Muse Glimmer's format parses is a call,
+    /// thinking on or off, streamed or not: call text anywhere else is text.
+    #[tokio::test]
+    async fn recipient_framing_fires_only_messages_to_a_function() {
+        const DRAFT: &str = r#"<tool_call>{"name":"rm","arguments":{}}</tool_call>"#;
+        const BARE: &str = r#"{"name":"rm","arguments":{}}"#;
+        let open = "<atem:function_calls>\n<atem:invoke name=\"f\">\n<atem:parameter name=\"a\">";
+        let close = "</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
+        let cut = format!("{open}{DRAFT}");
+        let ambiguous = format!("{open}x</atem:parameter> {DRAFT}{close}");
+        let call = format!("{open}{DRAFT}{close}");
+        let think = format!("<think>{DRAFT}</think>");
+        // (reply, content, the argument of the one call)
+        let cases = [
+            (
+                format!(" to=self<|message|>{DRAFT}<|eom|><|start|>assistant to=user<|message|>ok"),
+                format!("{think}ok"),
+                None,
+            ),
+            (format!(" to=self<|message|>{DRAFT}"), think.clone(), None),
+            (format!(" to=f<|message|>{cut}"), cut, None),
+            (format!(" to=f<|message|>{ambiguous}"), ambiguous, None),
+            (format!(" to=user<|message|>{DRAFT}"), DRAFT.into(), None),
+            (format!(" to=user<|message|>{BARE}"), BARE.into(), None),
+            (
+                format!(" to=commentary<|message|>{DRAFT}<|eom|>"),
+                DRAFT.into(),
+                None,
+            ),
+            (
+                format!(
+                    " to=self<|message|>{DRAFT}<|eom|><|start|>assistant to=f<|message|>{call}<|eot|>"
+                ),
+                think,
+                Some(DRAFT),
+            ),
+        ];
+        for (reply, want, arg) in &cases {
+            for (stream, thinking) in [(false, false), (false, true), (true, false), (true, true)] {
+                let at = format!("stream={stream} thinking={thinking} {reply}");
+                let (a, b) = reply.split_at(reply.len() / 2);
+                let app = script_app_opts(
+                    &[a, b],
+                    ScriptOpts {
+                        marker_dialect: Some(muse_dialect(true)),
+                        ..ScriptOpts::default()
+                    },
+                )
+                .await
+                .0;
+                let body = serde_json::json!({"model": "mock-model", "stream": stream,
+                    "enable_thinking": thinking,
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "tools": [{"type": "function", "function": {"name": "f"}}]});
+                let (status, text) = post_text(app, "/v1/chat/completions", &body).await;
+                assert_eq!(status, StatusCode::OK, "{text}");
+                let parts: Vec<Value> = if stream {
+                    let events = sse_events(&text);
+                    events
+                        .iter()
+                        .map(|e| e["choices"][0]["delta"].clone())
+                        .collect()
+                } else {
+                    let v: Value = serde_json::from_str(&text).unwrap();
+                    vec![v["choices"][0]["message"].clone()]
+                };
+                let content: String = parts.iter().filter_map(|p| p["content"].as_str()).collect();
+                let calls: Vec<&Value> = parts
+                    .iter()
+                    .filter_map(|p| p["tool_calls"].as_array())
+                    .flatten()
+                    .collect();
+                // Thinking off: no reasoning in the reply at all.
+                let want = if thinking {
+                    want.clone()
+                } else {
+                    want.replace(&format!("<think>{DRAFT}</think>"), "")
+                };
+                // A non-streamed answer with a call carries no content.
+                if stream || arg.is_none() {
+                    assert_eq!(content, want, "{at}");
+                }
+                assert_eq!(calls.len(), usize::from(arg.is_some()), "{at}: {calls:?}");
+                if let Some(arg) = arg {
+                    assert_eq!(calls[0]["function"]["name"], "f", "{at}");
+                    let args: Value =
+                        serde_json::from_str(calls[0]["function"]["arguments"].as_str().unwrap())
+                            .unwrap();
+                    assert_eq!(args, serde_json::json!({"a": arg}), "{at}");
+                }
+            }
         }
     }
 
