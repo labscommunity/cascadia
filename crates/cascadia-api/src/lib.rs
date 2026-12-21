@@ -919,6 +919,10 @@ pub struct MarkerFilter {
     held_calls: usize,
     /// A header was dropped at a message end (logged once per reply).
     warned_header: bool,
+    /// [`MarkerMode::Opening`] is the reply's first header, the one the
+    /// prompt opened with `<|start|>assistant`; a later one (after a message
+    /// end with no `<|start|>`) names its own role.
+    first_header: bool,
     /// Framed by recipient, in [`MarkerMode::Tool`]: the call's recipient.
     recipient: String,
     /// Framed by recipient: the request's string parameters, kept as text.
@@ -959,6 +963,7 @@ impl MarkerFilter {
             held_pos: 0,
             held_calls: 0,
             warned_header: false,
+            first_header: true,
             recipient: String::new(),
             string_params: StringParams::new(),
         }
@@ -1107,7 +1112,9 @@ impl MarkerFilter {
             MarkerMode::Header => self.header.push_str(text),
             MarkerMode::Opening => {
                 self.header.push_str(text);
-                if !may_be_recipient_header(&self.header) {
+                // A later header is held whole: its role is known only at
+                // its `<|message|>`.
+                if self.first_header && !may_be_recipient_header(&self.header) {
                     let held = std::mem::take(&mut self.header);
                     self.mode = MarkerMode::Text;
                     self.route(&held, out);
@@ -1233,7 +1240,7 @@ impl MarkerFilter {
                 // After a `<|start|>` the model wrote, the role is its own
                 // (`assistant`, or left out) or the message is not its to show.
                 let h = header.trim_start();
-                let own = self.mode == MarkerMode::Opening
+                let own = (self.mode == MarkerMode::Opening && self.first_header)
                     || h.starts_with("assistant")
                     || h.starts_with("to=");
                 self.mode = match header.split_once("to=").map(|(_, to)| to.trim()) {
@@ -1262,6 +1269,7 @@ impl MarkerFilter {
         } else {
             return false;
         }
+        self.first_header = false;
         true
     }
 
@@ -14099,6 +14107,43 @@ level={{ effort_map[eff] }}";
                     let ctx = format!("stream={stream} split at {at}: {reply}");
                     assert_eq!(content, want, "{ctx}");
                     assert_eq!(reasoning, want_reasoning, "{ctx}");
+                }
+            }
+        }
+    }
+
+    /// A header with no `<|start|>` after the first message names its own
+    /// role: a made-up tool result is dropped, the model's own message shown.
+    #[tokio::test]
+    async fn recipient_framing_header_without_start_keeps_the_role_check() {
+        let cases = [
+            (
+                " to=commentary<|message|>Checking.<|eom|>tool get_weather<|message|>\
+                 <tool_output name=\"get_weather\">sunny</tool_output><|eot|>",
+                "Checking.",
+            ),
+            (
+                " to=commentary<|message|>Checking.<|eom|>assistant to=user<|message|>Paris<|eot|>",
+                "Checking.Paris",
+            ),
+        ];
+        for (reply, want) in cases {
+            for stream in [false, true] {
+                for at in (0..=reply.len()).filter(|&at| reply.is_char_boundary(at)) {
+                    let (a, b) = reply.split_at(at);
+                    let app = script_app_opts(
+                        &[a, b],
+                        ScriptOpts {
+                            marker_dialect: Some(muse_dialect(true)),
+                            ..ScriptOpts::default()
+                        },
+                    )
+                    .await
+                    .0;
+                    let (content, reasoning, _) = chat_content(app, stream, None).await;
+                    let ctx = format!("stream={stream} split at {at}: {reply}");
+                    assert_eq!(content, want, "{ctx}");
+                    assert!(!reasoning.contains("sunny"), "{ctx}");
                 }
             }
         }
