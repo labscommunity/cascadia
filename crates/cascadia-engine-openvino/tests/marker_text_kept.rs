@@ -14,13 +14,13 @@
 //!     --features openvino --test marker_text_kept -- --nocapture
 //!
 //! CASCADIA_MARKER_DEVICE picks the device (default CPU). Skips when the model
-//! is unset. Not checked here: the `<|` escape of ordinary text, since no
-//! generation setting makes a reply spell `<|` reliably.
+//! is unset. The `<|` escape of ordinary text is checked on a raw prompt the
+//! model completes with F#'s backward pipe (`<|`).
 #![cfg(feature = "openvino")]
 
 use cascadia_ov_genai_shim::{GenConfig, LlmPipeline, PluginConfig};
 
-fn cfg(skip_chat_template: bool) -> GenConfig {
+fn cfg(skip_chat_template: bool, keep_special_tokens: bool) -> GenConfig {
     GenConfig {
         max_new_tokens: 64,
         do_sample: false,
@@ -34,7 +34,7 @@ fn cfg(skip_chat_template: bool) -> GenConfig {
         frequency_penalty: 0.0,
         presence_penalty: 0.0,
         seed: None,
-        keep_special_tokens: true,
+        keep_special_tokens,
     }
 }
 
@@ -48,7 +48,7 @@ fn kept_special_tokens_reach_untemplated_prompts() {
     let llm = LlmPipeline::new(&model, &device, &PluginConfig::new()).expect("llm pipeline");
 
     let templated = llm
-        .generate("What is the capital of France?", &cfg(false))
+        .generate("What is the capital of France?", &cfg(false, true))
         .expect("engine-templated generate")
         .text;
     eprintln!("engine-templated: {templated:?}");
@@ -58,9 +58,55 @@ fn kept_special_tokens_reach_untemplated_prompts() {
     );
 
     let raw = llm
-        .generate("The capital of France is", &cfg(true))
+        .generate("The capital of France is", &cfg(true, true))
         .expect("raw generate")
         .text;
     eprintln!("raw: {raw:?}");
     assert!(!raw.is_empty(), "the raw prompt generated nothing");
+}
+
+/// A `<|` that opens a special token's text (`<|name|>`), not ordinary text.
+fn opens_special(rest: &str) -> bool {
+    let name = &rest[2..];
+    let end = name
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(name.len());
+    end > 0 && name[end..].starts_with("|>")
+}
+
+/// With special tokens kept, a `<|` the model writes as text comes back as
+/// `< |` (so it cannot pass for a marker); with them skipped, as written.
+#[test]
+fn kept_special_tokens_escape_a_spelled_bar() {
+    let Ok(model) = std::env::var("CASCADIA_MARKER_MODEL") else {
+        eprintln!("CASCADIA_MARKER_MODEL not set; skipping");
+        return;
+    };
+    let device = std::env::var("CASCADIA_MARKER_DEVICE").unwrap_or_else(|_| "CPU".into());
+    let llm = LlmPipeline::new(&model, &device, &PluginConfig::new()).expect("llm pipeline");
+    let prompt = "In F#, `x |> f` pipes x forward into f. The backward pipe operator \
+                  is written `<|`, so the same call reads `f";
+
+    let kept = llm.generate(prompt, &cfg(true, true)).expect("kept").text;
+    eprintln!("kept: {kept:?}");
+    assert!(
+        kept.contains("< |"),
+        "no escaped backward pipe in the kept reply: {kept:?}"
+    );
+    for (at, _) in kept.match_indices("<|") {
+        assert!(
+            opens_special(&kept[at..]),
+            "a bare `<|` at {at} in the kept reply: {kept:?}"
+        );
+    }
+
+    let skipped = llm
+        .generate(prompt, &cfg(true, false))
+        .expect("skipped")
+        .text;
+    eprintln!("skipped: {skipped:?}");
+    assert!(
+        skipped.contains("<|"),
+        "the skipped reply has no backward pipe: {skipped:?}"
+    );
 }
