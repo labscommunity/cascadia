@@ -775,6 +775,13 @@ int32_t cascadia_pipeline_generate(
                 enc = encode_templated(tok, p);
             } else if (!engine_templates(gen_cfg, tok)) {
                 enc = encode_bos_rendered(tok, p);
+            } else if (cfg && !cfg->skip_special_tokens) {
+                // Special tokens kept: render the engine's own template here (as
+                // the --cb path does) and generate from its ids, so this reply is
+                // decoded by decode_ids like every other kept one; the string
+                // overload would decode it with them dropped.
+                enc = cb_request_inputs(tok, p, /*apply_chat_template=*/true,
+                                        /*prompt_templated=*/false);
             }
             if (enc) {
                 // Already-rendered prompt: generate from its ids so BOS is not

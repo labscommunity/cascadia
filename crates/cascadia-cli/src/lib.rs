@@ -2124,13 +2124,30 @@ fn ovgenai_prompt_pretemplated(model: &str) -> bool {
     cascadia_api::chat_template_builds(&ovgenai_chat_template(model))
 }
 
-/// Whether ov-genai's text may carry a marker dialect's markers. Only the
-/// shim's decode of ids keeps special tokens and escapes a `<|` the model
-/// spells, and that runs for a prompt the API templated (the text path, the
-/// engine's own template, and the VLM layout decode without them), so the
-/// API must template prompts by default and the export must not be a VLM's.
-/// A request the API sends untemplated is excluded per request (the API's
-/// `chat_marker`).
+/// The API's marker dialect for this model and engine. ov-genai hands out
+/// text only and keeps the special tokens in it (`ov_genai_builder`) where
+/// that is safe, so the markers are read off the text; where it is not, its
+/// text carries none, and with no dialect the reply passes through as text
+/// rather than being read for framing it lacks. Every other engine sends
+/// the ids and keeps the id-only read.
+fn api_marker_dialect(
+    args: &WorkerArgs,
+    template: Option<&str>,
+) -> Option<cascadia_api::MarkerDialect> {
+    let d = cascadia_api::MarkerDialect::load(std::path::Path::new(&args.model), template)?;
+    if args.engine != EngineKind::OvGenai {
+        return Some(d);
+    }
+    ovgenai_reads_marker_text(&args.model)
+        .then_some(cascadia_api::MarkerDialect { in_text: true, ..d })
+}
+
+/// Whether ov-genai's text may carry a marker dialect's markers: only text
+/// the shim's `decode_ids` made (special tokens kept, a `<|` the model spells
+/// escaped). With special tokens kept every LLM and `--cb` reply is decoded
+/// so, a prompt the engine templates included; the VLM layout's decode is
+/// not, so it is excluded. The API's template must also build, so every
+/// prompt is the API's own render by default.
 fn ovgenai_reads_marker_text(model: &str) -> bool {
     !std::path::Path::new(model)
         .join("openvino_language_model.xml")
@@ -3491,19 +3508,7 @@ async fn cmd_worker(args: WorkerArgs) -> Result<()> {
         let mut cfg = cascadia_api::Config::default();
         // Special-token message framing (Inkling): translated back into the
         // textual delimiters the API's response side understands.
-        cfg.marker_dialect = cascadia_api::MarkerDialect::load(
-            std::path::Path::new(&args.model),
-            chat_template.template.as_deref(),
-        )
-        .map(|mut d| {
-            // ov-genai hands out text only and keeps the special tokens in it
-            // (ov_genai_builder) where that is safe, so the markers are read
-            // off the text; every other engine sends the ids and keeps the
-            // id-only read.
-            d.in_text =
-                args.engine == EngineKind::OvGenai && ovgenai_reads_marker_text(&args.model);
-            d
-        });
+        cfg.marker_dialect = api_marker_dialect(&args, chat_template.template.as_deref());
         cfg.chat_template = chat_template;
         cfg.decisions = decisions;
         if let Some(p) =
@@ -7067,17 +7072,32 @@ mod generation_defaults_tests {
         template(
             "{% for m in messages %}<|message_model|><|content_thinking|>{{ m.content }}{% endfor %}",
         );
+        // The API reads the markers off the text exactly where the engine
+        // keeps them; where it does not, the API reads none (no dialect), so
+        // the text passes through instead of being read for missing framing.
+        // Another engine sends ids: the dialect stays, read off the ids.
+        let api = |w: &WorkerArgs| {
+            let t = ovgenai_chat_template(&w.model).template;
+            api_marker_dialect(w, t.as_deref()).map(|d| d.in_text)
+        };
+        let mut other = w.clone();
+        other.engine = EngineKind::Mock;
         assert!(ov_genai_builder(&w).unwrap().keep_special_tokens);
+        assert_eq!(api(&w), Some(true));
         // Only where every prompt the API sends is templated by it, and the
-        // ids are decoded: not when the template does not build (ov-genai
-        // applies its own, and decodes text), nor for a VLM layout.
+        // ids are decoded: not when the template does not build, nor for a
+        // VLM layout.
         template("{% for m in %}<|message_model|><|content_thinking|>");
         assert!(!ov_genai_builder(&w).unwrap().keep_special_tokens);
+        assert_eq!(api(&w), None);
+        assert_eq!(api(&other), Some(false));
         template(
             "{% for m in messages %}<|message_model|><|content_thinking|>{{ m.content }}{% endfor %}",
         );
         std::fs::write(dir.path().join("openvino_language_model.xml"), "").unwrap();
         assert!(!ov_genai_builder(&w).unwrap().keep_special_tokens);
+        assert_eq!(api(&w), None);
+        assert_eq!(api(&other), Some(false));
     }
 
     #[test]

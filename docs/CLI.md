@@ -342,9 +342,8 @@ context window still ends an answer where the prompt plus the answer fill it
   carry marker text, so a literal `<|` the model writes in a reply comes back
   as `< |` (otherwise a model could spell a marker, and with it a tool call).
   Markers are read only where that holds: the model's chat template must build
-  so the API templates the prompt, the export must not be a VLM layout, and a
-  request the API could not template (sent as plain text for ov-genai's own
-  template) is not read for markers; there the reasoning stays in `content`.
+  and the export must not be a VLM layout. Otherwise no marker is read and the
+  reply's text, reasoning included, passes through as `content`.
 - **`temperature` / `top_p`**: `--default-temperature` / `--default-top-p`,
   else the model's `generation_config.json` (root, then `tokenizer/`;
   `do_sample` is not applied), else `1`. A file value outside the OpenAI range
