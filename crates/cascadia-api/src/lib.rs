@@ -5422,9 +5422,10 @@ async fn stream_text_completion(
         keepalive: KeepAlive::new(state.sse_keepalive),
         kind: TextStreamKind::Completion { echo: echo_prefix },
         logprobs,
-        // The raw-prompt endpoint streams the engine's text as is.
-        marker: None,
-        stop: StopMatcher::new(&stop),
+        // As the non-streamed completion: a marker dialect's framing is
+        // read, so both give the same text.
+        marker: state.marker_dialect.clone().map(MarkerFilter::new),
+        stop: StopMatcher::new(&stop).with_breaks(state.every_reasoning_block()),
         split: None,
         stats: state.stats.clone(),
         completion: std::sync::atomic::AtomicU32::new(0),
@@ -19369,6 +19370,53 @@ level={{ effort_map[eff] }}";
             .as_str()
             .unwrap()
             .starts_with("alpha bravo"));
+    }
+
+    /// `/v1/completions` gives the same text streamed and not, at every
+    /// split: a marker dialect's framing read (no marker text, the `<|`
+    /// escape undone), a model without one untouched.
+    #[tokio::test]
+    async fn completions_stream_reads_markers_like_the_whole_reply() {
+        let muse =
+            " to=user<|message|>a f < | x<|eom|><|start|>assistant to=user<|message|>b<|eot|>";
+        let inkling = "<|message_model|><|content_thinking|>r<|end_message|>\
+            <|message_model|><|content_text|>f < | x<|end_message|><|content_model_end_sampling|>";
+        let cases = [
+            (Some(muse_dialect(true)), muse, "a f <| x\n\nb"),
+            (Some(inkling_dialect()), inkling, "<think>r</think>f <| x"),
+            (None, "plain f < | x", "plain f < | x"),
+        ];
+        for (dialect, raw, want) in cases {
+            for at in (0..=raw.len()).filter(|&at| raw.is_char_boundary(at)) {
+                let (a, b) = raw.split_at(at);
+                let mut texts = Vec::new();
+                for stream in [false, true] {
+                    let app = script_app_opts(
+                        &[a, b],
+                        ScriptOpts {
+                            marker_dialect: dialect.clone(),
+                            ..ScriptOpts::default()
+                        },
+                    )
+                    .await
+                    .0;
+                    let body = serde_json::json!({"model": "mock-model", "prompt": "hi",
+                        "stream": stream});
+                    let (status, text) = post_text(app, "/v1/completions", &body).await;
+                    assert_eq!(status, StatusCode::OK, "{text}");
+                    texts.push(if stream {
+                        sse_events(&text)
+                            .iter()
+                            .filter_map(|e| e["choices"][0]["text"].as_str().map(str::to_owned))
+                            .collect::<String>()
+                    } else {
+                        let v: Value = serde_json::from_str(&text).unwrap();
+                        v["choices"][0]["text"].as_str().unwrap().to_owned()
+                    });
+                }
+                assert_eq!(texts, [want, want], "split at {at}: {raw}");
+            }
+        }
     }
 
     // --- Logprobs on the wire ----------------------------------------------
