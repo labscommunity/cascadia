@@ -141,6 +141,7 @@ read the formulas and the wire format through Kev's Apache-2.0
 
 **Implementation:** Rust re-implementation. No TypeSafe source files have
 been copied into the cascadia tree.
+
 ## Muse Glimmer 1.5 chat template (Apache-2.0)
 
 **Repository:** <https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B>, file

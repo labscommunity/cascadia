@@ -323,6 +323,20 @@ context window still ends an answer where the prompt plus the answer fill it
     `finish_reason="length"` and one it ends at a `stop` match books `stop`;
     neither counts as a cancel. A `stop` match inside the very chunk that
     fills the window answers `stop` but books `length`.
+- **Muse Glimmer 1.5** (its chat template frames each message as
+  `<|start|>assistant to=RECIPIENT<|message|>…`): the API reads the framing
+  and drops it. `to=self` messages are the reasoning: in `reasoning_content`
+  (in `content` as `<think>…</think>` under `--reasoning-format none`), and
+  left out when the request turns thinking off. Every reasoning block of a
+  reply goes there, not only the first, and `stop` strings skip all of them.
+  `to=user` and `to=commentary` messages are the answer. A tool call is only a
+  message addressed to a function whose `<atem:invoke>` names that same
+  function; text anywhere else is never read for calls. The model cannot turn
+  its reasoning off: thinking off renders its lowest effort (`low`), no
+  effort renders its own default (`xhigh`), and `reasoning_effort: "minimal"`
+  renders `low`. With `--engine ov-genai` the engine keeps special tokens in
+  the text for such a model, so a literal `<|` the model writes in a reply
+  comes back as `< |`.
 - **`temperature` / `top_p`**: `--default-temperature` / `--default-top-p`,
   else the model's `generation_config.json` (root, then `tokenizer/`;
   `do_sample` is not applied), else `1`. A file value outside the OpenAI range
