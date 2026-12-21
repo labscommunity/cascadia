@@ -812,15 +812,20 @@ fn recipient_header_len(held: &str, text: &str) -> usize {
 const ATEM_OPEN: &str = "<atem:function_calls>";
 
 /// Per function name, its parameters whose JSON schema type is `string`
-/// (alone or in a type list), from a request's `tools`.
-pub type StringParams = std::collections::HashMap<String, std::collections::HashSet<String>>;
+/// (alone or in a type list), from a request's `tools`, each with whether
+/// the list also allows `null`.
+pub type StringParams = std::collections::HashMap<String, std::collections::HashMap<String, bool>>;
 
 /// [`StringParams`] of a request's `tools`.
 fn string_params(tools: Option<&[Tool]>) -> StringParams {
-    let is_string = |schema: &serde_json::Value| match &schema["type"] {
-        serde_json::Value::String(t) => t == "string",
-        serde_json::Value::Array(ts) => ts.iter().any(|t| t == "string"),
-        _ => false,
+    // `Some(nullable)` for a string parameter.
+    let string_type = |schema: &serde_json::Value| match &schema["type"] {
+        serde_json::Value::String(t) => (t == "string").then_some(false),
+        serde_json::Value::Array(ts) => ts
+            .iter()
+            .any(|t| t == "string")
+            .then(|| ts.iter().any(|t| t == "null")),
+        _ => None,
     };
     tools
         .unwrap_or_default()
@@ -830,8 +835,7 @@ fn string_params(tools: Option<&[Tool]>) -> StringParams {
             let props = t.function["parameters"]["properties"].as_object()?;
             let strings = props
                 .iter()
-                .filter(|(_, schema)| is_string(schema))
-                .map(|(k, _)| k.clone())
+                .filter_map(|(k, schema)| Some((k.clone(), string_type(schema)?)))
                 .collect();
             Some((name.to_owned(), strings))
         })
@@ -861,17 +865,18 @@ fn parse_atem_calls(
     while let Some(r) = rest.strip_prefix("<atem:invoke name=\"") {
         let (name, r) = r.split_once("\">")?;
         let name = attr(name);
-        let string_param = |key: &str| strings.get(&name).is_some_and(|p| p.contains(key));
+        let string_param = |key: &str| strings.get(&name).and_then(|p| p.get(key).copied());
         let mut args = serde_json::Map::new();
         let mut r = r.trim_start();
         while let Some(p) = r.strip_prefix("<atem:parameter name=\"") {
             let (key, p) = p.split_once("\">")?;
             let (raw, p) = p.split_once("</atem:parameter>")?;
             let key = attr(key);
-            let value = if string_param(&key) {
-                raw.into()
-            } else {
-                serde_json::from_str(raw).unwrap_or_else(|_| raw.into())
+            let value = match string_param(&key) {
+                // The template writes a None as `null`.
+                Some(true) if raw == "null" => serde_json::Value::Null,
+                Some(_) => raw.into(),
+                None => serde_json::from_str(raw).unwrap_or_else(|_| raw.into()),
             };
             args.insert(key, value);
             r = p.trim_start();
@@ -13999,7 +14004,8 @@ level={{ effort_map[eff] }}";
     }
 
     /// A parameter the tool's schema types as a string stays the model's
-    /// text, spaces and all; any other is JSON when it parses.
+    /// text, spaces and all, except `null` where the type also allows null
+    /// (the template writes a None so); any other is JSON when it parses.
     #[tokio::test]
     async fn recipient_call_keeps_string_parameters_as_text() {
         let tools: Vec<Tool> = serde_json::from_value(serde_json::json!([{
@@ -14007,6 +14013,8 @@ level={{ effort_map[eff] }}";
             "function": {"name": "f", "parameters": {"type": "object", "properties": {
                 "zip": {"type": "string"},
                 "note": {"type": ["string", "null"]},
+                "gone": {"type": ["string", "null"]},
+                "label": {"type": "string"},
                 "count": {"type": "integer"},
                 "tags": {"type": "array"}
             }}}
@@ -14015,9 +14023,11 @@ level={{ effort_map[eff] }}";
         let param =
             |k: &str, v: &str| format!("<atem:parameter name=\"{k}\">{v}</atem:parameter>\n");
         let body = format!(
-            "<atem:function_calls>\n<atem:invoke name=\"f\">\n{}{}{}{}{}</atem:invoke>\n</atem:function_calls>",
+            "<atem:function_calls>\n<atem:invoke name=\"f\">\n{}{}{}{}{}{}{}</atem:invoke>\n</atem:function_calls>",
             param("zip", "12345"),
             param("note", "  two spaces"),
+            param("gone", "null"),
+            param("label", "null"),
             param("count", "3"),
             param("tags", "[\"a\"]"),
             param("other", "7"),
@@ -14031,7 +14041,8 @@ level={{ effort_map[eff] }}";
         let args: Value = serde_json::from_str(&calls[0].function.arguments).unwrap();
         assert_eq!(
             args,
-            serde_json::json!({"zip": "12345", "note": "  two spaces", "count": 3,
+            serde_json::json!({"zip": "12345", "note": "  two spaces", "gone": null,
+                "label": "null", "count": 3,
                 "tags": ["a"], "other": 7})
         );
         // The request's own tools reach the filter, streamed and not.
