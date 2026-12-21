@@ -334,9 +334,13 @@ context window still ends an answer where the prompt plus the answer fill it
   function; text anywhere else is never read for calls. The model cannot turn
   its reasoning off: thinking off renders its lowest effort (`low`), no
   effort renders its own default (`xhigh`), and `reasoning_effort: "minimal"`
-  renders `low`. With `--engine ov-genai` the engine keeps special tokens in
-  the text for such a model, so a literal `<|` the model writes in a reply
-  comes back as `< |`.
+  renders `low`. A call's parameter that the request's tool schema types as
+  a string is passed as the model wrote it, spaces included.
+- **Marker-dialect models on `--engine ov-genai`** (Muse Glimmer 1.5, and
+  Inkling's `<|content_thinking|>` style): the engine keeps special tokens in
+  the text so the API can read the markers. Only a real special token may
+  carry marker text, so a literal `<|` the model writes in a reply comes back
+  as `< |` (otherwise a model could spell a marker, and with it a tool call).
 - **`temperature` / `top_p`**: `--default-temperature` / `--default-top-p`,
   else the model's `generation_config.json` (root, then `tokenizer/`;
   `do_sample` is not applied), else `1`. A file value outside the OpenAI range
