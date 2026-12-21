@@ -511,9 +511,9 @@ impl Default for Config {
 /// keeps a single dialect.
 ///
 /// An engine that hands out text only (ov-genai) keeps the special tokens in
-/// its decode instead: [`MarkerFilter`] then reads the same markers off the
-/// text (the marker strings, also split across chunks) and drops the text of
-/// every other special token, as a stripped decode would.
+/// its decode instead ([`Self::in_text`]): [`MarkerFilter`] then reads the same
+/// markers off the text (the marker strings, also split across chunks) and
+/// drops the text of every other special token, as a stripped decode would.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MarkerDialect {
     pub message_model: i64,
@@ -524,6 +524,12 @@ pub struct MarkerDialect {
     /// The text of every other special token (`special: true` in
     /// `added_tokens_decoder`), dropped where it appears in chunk text.
     pub specials: Vec<String>,
+    /// The engine keeps special tokens in its text, so the markers are read
+    /// off the text. Off (the default from [`Self::load`]), only ids are read
+    /// and text passes as is: an engine that strips special tokens can only
+    /// carry `<|…|>` text the model wrote as ordinary tokens. The CLI sets it
+    /// for ov-genai.
+    pub in_text: bool,
 }
 
 /// The marker strings of a [`MarkerDialect`], in its field order.
@@ -603,6 +609,7 @@ impl MarkerDialect {
             end_message: need(MARKER_TEXTS[3])?,
             invoke_tool_json: need(MARKER_TEXTS[4])?,
             specials,
+            in_text: false,
         };
         info!(
             ?d,
@@ -792,8 +799,8 @@ impl MarkerFilter {
     /// Translate one chunk. Marker ids (empty text after special-token
     /// stripping) drive the state; other text is routed by the current state.
     /// A chunk carrying several ids (spec-decode) routes its text by the state
-    /// after all of them. Marker text in the chunk's text drives the state the
-    /// same way (see [`MarkerDialect`]).
+    /// after all of them. With [`MarkerDialect::in_text`], marker text in the
+    /// chunk's text drives the state the same way.
     pub fn feed(&mut self, chunk: &cascadia_types::Chunk) -> String {
         let mut out = String::new();
         let ids: Vec<i64> = if chunk.token_ids.is_empty() {
@@ -803,6 +810,12 @@ impl MarkerFilter {
         };
         let mut all_markers = !ids.is_empty();
         for id in ids {
+            if self.is_marker(id) {
+                // Held text came before this marker: it belongs to the
+                // state the marker ends.
+                let pending = std::mem::take(&mut self.pending);
+                self.route(&pending, &mut out);
+            }
             if !self.on_marker(id, &mut out) {
                 all_markers = false;
             }
@@ -810,8 +823,24 @@ impl MarkerFilter {
         if all_markers && chunk.text.is_empty() {
             return out;
         }
-        out.push_str(&self.feed_text(&chunk.text));
+        if self.d.in_text {
+            out.push_str(&self.feed_text(&chunk.text));
+        } else {
+            self.route(&chunk.text, &mut out);
+        }
         out
+    }
+
+    fn is_marker(&self, id: i64) -> bool {
+        let d = &self.d;
+        [
+            d.message_model,
+            d.content_text,
+            d.content_thinking,
+            d.end_message,
+            d.invoke_tool_json,
+        ]
+        .contains(&id)
     }
 
     /// Flush anything still withheld (the stream ended mid-header / mid-call,
@@ -12620,6 +12649,7 @@ level={{ effort_map[eff] }}";
             end_message: 200010,
             invoke_tool_json: 200049,
             specials: Vec::new(),
+            in_text: false,
         };
         let tok = |id: i64, text: &str| {
             let mut c = Chunk::token(String::from("t"), id, text.to_string());
@@ -12688,6 +12718,7 @@ level={{ effort_map[eff] }}";
                 "<|endoftext|>".into(),
                 "<|message_user|>".into(),
             ],
+            in_text: true,
         }
     }
 
@@ -12794,6 +12825,55 @@ level={{ effort_map[eff] }}";
         assert_eq!(
             parse_tool_calls(&all).unwrap()[0].function.name,
             "get_weather"
+        );
+    }
+
+    /// Id path: text held as a possible marker start, then an id-only
+    /// marker chunk: the held text stays in the state the marker ends.
+    #[test]
+    fn marker_filter_flushes_held_text_before_an_id_marker() {
+        use cascadia_types::Chunk;
+        let mut f = MarkerFilter::new(inkling_dialect());
+        let mut out = String::new();
+        for c in [
+            Chunk::token("t", 200001, ""),
+            Chunk::token("t", 200008, ""),
+            Chunk::token("t", 7, "so x <"),
+            Chunk::token("t", 200010, ""),
+            Chunk::token("t", 200001, ""),
+            Chunk::token("t", 200004, ""),
+            Chunk::token("t", 9, "The answer"),
+        ] {
+            out.push_str(&f.feed(&c));
+        }
+        out.push_str(&f.finish());
+        assert_eq!(out, "<think>so x <</think>The answer");
+    }
+
+    /// An id-sending engine (special tokens stripped, `in_text` off): `<|…|>`
+    /// text is what the model wrote and passes unchanged; only ids frame.
+    #[test]
+    fn marker_filter_without_in_text_reads_ids_only() {
+        use cascadia_types::Chunk;
+        let d = MarkerDialect {
+            in_text: false,
+            ..inkling_dialect()
+        };
+        let mut f = MarkerFilter::new(d);
+        let mut out = String::new();
+        for c in [
+            Chunk::token("t", 200001, ""),
+            Chunk::token("t", 200008, ""),
+            Chunk::token("t", 7, "a <|end_message|> b <|endoftext|> <"),
+            Chunk::token("t", 200010, ""),
+            Chunk::token("t", 9, "<|content_text|>x"),
+        ] {
+            out.push_str(&f.feed(&c));
+        }
+        out.push_str(&f.finish());
+        assert_eq!(
+            out,
+            "<think>a <|end_message|> b <|endoftext|> <</think><|content_text|>x"
         );
     }
 
@@ -18067,7 +18147,12 @@ level={{ effort_map[eff] }}";
 
     /// The content an answer carries: the message's, or every content
     /// delta's of a stream, with the finish reason.
-    async fn chat_content(app: Router, stream: bool, stop: Option<&str>) -> (String, String) {
+    /// The reply's content, reasoning_content and finish reason.
+    async fn chat_content(
+        app: Router,
+        stream: bool,
+        stop: Option<&str>,
+    ) -> (String, String, String) {
         let mut body = serde_json::json!({"model": "mock-model",
             "messages": [{"role": "user", "content": "What is the capital of France?"}],
             "stream": stream});
@@ -18081,6 +18166,10 @@ level={{ effort_map[eff] }}";
             let choice = &v["choices"][0];
             return (
                 choice["message"]["content"].as_str().unwrap().to_owned(),
+                choice["message"]["reasoning_content"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
                 choice["finish_reason"].as_str().unwrap().to_owned(),
             );
         }
@@ -18089,12 +18178,13 @@ level={{ effort_map[eff] }}";
             .iter()
             .filter_map(|e| e["choices"][0]["delta"]["content"].as_str())
             .collect();
+        let reasoning = streamed_reasoning(&events);
         let finish = events
             .iter()
             .find_map(|e| e["choices"][0]["finish_reason"].as_str())
             .unwrap_or_else(|| panic!("no finish: {text}"))
             .to_owned();
-        (content, finish)
+        (content, reasoning, finish)
     }
 
     /// The parts an ov-genai engine that keeps special tokens sends for
@@ -18120,6 +18210,7 @@ level={{ effort_map[eff] }}";
                     end_message: 200010,
                     invoke_tool_json: 200049,
                     specials: vec!["<|content_model_end_sampling|>".into()],
+                    in_text: true,
                 }),
                 ..ScriptOpts::default()
             },
@@ -18128,16 +18219,20 @@ level={{ effort_map[eff] }}";
         .0
     }
 
-    /// Inkling over a text-only engine: streamed and not, the answer is
-    /// `<think>reasoning</think>answer`, not the reasoning glued to it.
+    /// Inkling over a text-only engine: streamed and not, the reasoning
+    /// reaches `reasoning_content` and the answer `content`, not the
+    /// reasoning glued to it.
     #[tokio::test]
     async fn marker_text_from_a_text_engine_becomes_think_tags() {
         for stream in [false, true] {
-            let (content, finish) = chat_content(inkling_app(true).await, stream, None).await;
+            let (content, reasoning, finish) =
+                chat_content(inkling_app(true).await, stream, None).await;
             assert_eq!(
-                content,
-                "<think>The user asks a simple factual question.</think>The capital of France \
-                 is Paris.",
+                content, "The capital of France is Paris.",
+                "stream={stream}"
+            );
+            assert_eq!(
+                reasoning, "The user asks a simple factual question.",
                 "stream={stream}"
             );
             assert_eq!(finish, "length", "stream={stream}");
@@ -18148,12 +18243,11 @@ level={{ effort_map[eff] }}";
     #[tokio::test]
     async fn a_stop_in_the_answer_cuts_the_translated_text() {
         for stream in [false, true] {
-            let (content, finish) =
+            let (content, reasoning, finish) =
                 chat_content(inkling_app(true).await, stream, Some("Paris")).await;
+            assert_eq!(content, "The capital of France is ", "stream={stream}");
             assert_eq!(
-                content,
-                "<think>The user asks a simple factual question.</think>The capital of France \
-                 is ",
+                reasoning, "The user asks a simple factual question.",
                 "stream={stream}"
             );
             assert_eq!(finish, "stop", "stream={stream}");
@@ -18166,7 +18260,7 @@ level={{ effort_map[eff] }}";
     async fn without_a_dialect_the_text_is_unchanged() {
         let raw = format!("{}{INKLING_FINAL}", INKLING_PARTS.concat());
         for stream in [false, true] {
-            let (content, _) = chat_content(inkling_app(false).await, stream, None).await;
+            let (content, _, _) = chat_content(inkling_app(false).await, stream, None).await;
             assert_eq!(content, raw, "stream={stream}");
         }
         let qwen = ["<think>\nplan", "</think>\n\nThe capital", " is Paris."];
@@ -18181,7 +18275,7 @@ level={{ effort_map[eff] }}";
             )
             .await
             .0;
-            let (content, _) = chat_content(app, stream, None).await;
+            let (content, _, _) = chat_content(app, stream, None).await;
             assert_eq!(content, qwen.concat(), "stream={stream}");
         }
     }
@@ -21298,6 +21392,8 @@ level={{ effort_map[eff] }}";
             content_thinking: 200008,
             end_message: 200010,
             invoke_tool_json: 200049,
+            specials: Vec::new(),
+            in_text: false,
         };
         let tok = |id: i64, text: &str| {
             let mut c = Chunk::token(String::from("t"), id, text.to_string());

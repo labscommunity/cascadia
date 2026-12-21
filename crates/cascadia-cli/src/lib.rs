@@ -3480,7 +3480,14 @@ async fn cmd_worker(args: WorkerArgs) -> Result<()> {
         cfg.marker_dialect = cascadia_api::MarkerDialect::load(
             std::path::Path::new(&args.model),
             chat_template.template.as_deref(),
-        );
+        )
+        .map(|mut d| {
+            // ov-genai hands out text only and keeps the special tokens in it
+            // (ov_genai_builder), so the markers are read off the text; every
+            // other engine sends the ids and keeps the id-only read.
+            d.in_text = args.engine == EngineKind::OvGenai;
+            d
+        });
         cfg.chat_template = chat_template;
         cfg.decisions = decisions;
         if let Some(p) =
