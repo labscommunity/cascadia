@@ -479,23 +479,26 @@ uint32_t input_tokens(ov::genai::PerfMetrics& m) {
 // sits inside a multi-byte character) with every "<|" written "< |", as Muse
 // Glimmer's chat template escapes message text, so only real special tokens
 // may carry marker text and a marker the model spells is plain text.
+// Special: empty with special tokens skipped, not empty with them kept.
+bool is_special_id(ov::genai::Tokenizer& tok, int64_t id, SpecialIdCache& cache) {
+    {
+        std::lock_guard<std::mutex> lock(cache.mu);
+        auto it = cache.special.find(id);
+        if (it != cache.special.end()) return it->second;
+    }
+    const std::vector<int64_t> one{id};
+    const ov::AnyMap keep{{"skip_special_tokens", false}};
+    const bool special = tok.decode(one).empty() && !tok.decode(one, keep).empty();
+    std::lock_guard<std::mutex> lock(cache.mu);
+    cache.special[id] = special;
+    return special;
+}
+
 std::string decode_ids(ov::genai::Tokenizer& tok, const std::vector<int64_t>& ids, bool skip,
                        SpecialIdCache& cache) {
     if (skip) return tok.decode(ids);
     const ov::AnyMap keep{{"skip_special_tokens", false}};
-    // Special: empty with special tokens skipped, not empty with them kept.
-    auto is_special = [&](int64_t id) {
-        {
-            std::lock_guard<std::mutex> lock(cache.mu);
-            auto it = cache.special.find(id);
-            if (it != cache.special.end()) return it->second;
-        }
-        const std::vector<int64_t> one{id};
-        const bool special = tok.decode(one).empty() && !tok.decode(one, keep).empty();
-        std::lock_guard<std::mutex> lock(cache.mu);
-        cache.special[id] = special;
-        return special;
-    };
+    auto is_special = [&](int64_t id) { return is_special_id(tok, id, cache); };
     std::string out;
     std::vector<int64_t> run;
     auto flush_run = [&] {
@@ -838,7 +841,8 @@ struct cascadia_cb_pipeline_t {
 
 struct cascadia_cb_handle_t {
     ov::genai::GenerationHandle handle;
-    // Accumulated token ids. The whole sequence is re-decoded on every read
+    // Accumulated token ids. The whole sequence (with special tokens kept:
+    // all of it after the last special id, see kept_text) is re-decoded on every read
     // (decoding only the delta ids would split multi-byte codepoints whose
     // tokens land in different reads) and the FULL decode is returned; the
     // caller owns the emitted-prefix bookkeeping. Tracking it here as a byte
@@ -853,6 +857,13 @@ struct cascadia_cb_handle_t {
         ov::genai::GenerationFinishReason::NONE;
     // The request's cascadia_genconfig_set_skip_special_tokens.
     bool skip_special_tokens = true;
+    // Special tokens kept: decode_ids splits at special ids, so the text of
+    // acc_ids up to and including the last special id never changes. It is
+    // decoded once (`kept_text` of the first `kept_ids` ids); `scanned`: ids
+    // already checked for a special one.
+    std::string kept_text;
+    size_t kept_ids = 0;
+    size_t scanned = 0;
 };
 
 int32_t cascadia_cb_pipeline_create(
@@ -1011,9 +1022,24 @@ int32_t cascadia_cb_handle_read(
         // Return the whole decode, not a delta. The caller diffs it against
         // what it has already emitted, which lets it notice a non-monotonic
         // re-decode instead of silently slicing at a stale offset.
-        std::string full =
-            decode_ids(*pipeline->tok, handle->acc_ids, handle->skip_special_tokens,
-                       pipeline->special_ids);
+        std::string full;
+        if (handle->skip_special_tokens) {
+            full = decode_ids(*pipeline->tok, handle->acc_ids, true, pipeline->special_ids);
+        } else {
+            const auto& ids = handle->acc_ids;
+            size_t last = handle->kept_ids;
+            for (size_t i = handle->scanned; i < ids.size(); ++i) {
+                if (is_special_id(*pipeline->tok, ids[i], pipeline->special_ids)) last = i + 1;
+            }
+            handle->scanned = ids.size();
+            if (last > handle->kept_ids) {
+                const std::vector<int64_t> done(ids.begin() + handle->kept_ids, ids.begin() + last);
+                handle->kept_text += decode_ids(*pipeline->tok, done, false, pipeline->special_ids);
+                handle->kept_ids = last;
+            }
+            const std::vector<int64_t> tail(ids.begin() + handle->kept_ids, ids.end());
+            full = handle->kept_text + decode_ids(*pipeline->tok, tail, false, pipeline->special_ids);
+        }
         if (full.size() > MAX_GENERATED_TEXT_BYTES) {
             set_last_error("cb decoded text exceeds MAX_GENERATED_TEXT_BYTES");
             return 1;
