@@ -1049,6 +1049,12 @@ impl MarkerFilter {
             }
             MarkerMode::Tool => self.tool_json.push_str(text),
             MarkerMode::Dropped => {}
+            // Between messages: a header whose `<|start|>` the model left
+            // out, held as the reply's first one is.
+            MarkerMode::Idle if matches!(self.d.ids, MarkerIds::Recipient { .. }) => {
+                self.mode = MarkerMode::Opening;
+                self.route(text, out);
+            }
             _ if matches!(self.d.ids, MarkerIds::Recipient { .. }) => {
                 let show = self.mode != MarkerMode::Thinking || self.show_thinking;
                 self.route_escaped(text, out, show)
@@ -13918,6 +13924,47 @@ level={{ effort_map[eff] }}";
             let calls = f.take_calls(usize::MAX).unwrap();
             assert_eq!(calls.len(), usize::from(fires), "to={to}");
             assert_eq!(out, if fires { "" } else { body }, "to={to}");
+        }
+    }
+
+    /// A header after a message's end with no `<|start|>` before it is still
+    /// a header: none of it is shown, and its message is routed by it. Text
+    /// that cannot be a header is shown as before.
+    #[tokio::test]
+    async fn recipient_framing_header_without_start_is_not_shown() {
+        let cases = [
+            (
+                " to=user<|message|>Hi<|eom|>assistant to=user<|message|>Paris<|eot|>",
+                "HiParis",
+                "",
+            ),
+            (
+                " to=commentary<|message|>Hi<|eom|>assistant to=self<|message|>r<|eom|>\
+                 assistant to=user<|message|>!",
+                "Hi!",
+                "r",
+            ),
+            (" to=user<|message|>Hi<|eot|> bye", "Hi bye", ""),
+        ];
+        for (reply, want, want_reasoning) in cases {
+            for stream in [false, true] {
+                for at in (0..=reply.len()).filter(|&at| reply.is_char_boundary(at)) {
+                    let (a, b) = reply.split_at(at);
+                    let app = script_app_opts(
+                        &[a, b],
+                        ScriptOpts {
+                            marker_dialect: Some(muse_dialect(true)),
+                            ..ScriptOpts::default()
+                        },
+                    )
+                    .await
+                    .0;
+                    let (content, reasoning, _) = chat_content(app, stream, None).await;
+                    let ctx = format!("stream={stream} split at {at}: {reply}");
+                    assert_eq!(content, want, "{ctx}");
+                    assert_eq!(reasoning, want_reasoning, "{ctx}");
+                }
+            }
         }
     }
 
