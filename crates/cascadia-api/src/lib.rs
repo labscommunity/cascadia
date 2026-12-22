@@ -4325,7 +4325,10 @@ async fn stream_completion(
             marker: state.marker_dialect.clone().map(MarkerFilter::new),
             stop,
             splitter: ToolStreamSplitter::new(enable_thinking, state.format_dialect),
-            calls: tool_stream::ToolCallEmitter::new(legacy_functions),
+            calls: tool_stream::ToolCallEmitter::for_dialect(
+                legacy_functions,
+                state.format_dialect,
+            ),
             logprobs,
             stats: state.stats.clone(),
             completion: std::sync::atomic::AtomicU32::new(0),

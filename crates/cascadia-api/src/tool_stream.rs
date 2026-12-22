@@ -8,7 +8,9 @@
 //! arrives. A call is committed once its header is out: later text never
 //! takes it back.
 
-use crate::{parse_tool_call_block, CloseTags, ToolCall, TOOL_CALL_CLOSE, TOOL_CALL_OPEN};
+use crate::{
+    parse_tool_call_block, CloseTags, ModelFormatDialect, ToolCall, TOOL_CALL_CLOSE, TOOL_CALL_OPEN,
+};
 
 /// One tool-call delta: a call's header, or the next piece of its arguments.
 #[derive(Clone, Debug, PartialEq)]
@@ -199,11 +201,22 @@ enum Whole {
 }
 
 impl ToolCallEmitter {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new(legacy: bool) -> Self {
+        Self::for_dialect(legacy, ModelFormatDialect::Standard)
+    }
+
+    pub(crate) fn for_dialect(legacy: bool, dialect: ModelFormatDialect) -> Self {
         Self {
             legacy,
             sent: 0,
-            state: State::Waiting,
+            // Only `Standard` models emit `<tool_call>` blocks incrementally;
+            // `Tekken` and `Muse` are finalized by `parse_tool_calls_for_dialect`.
+            state: if dialect == ModelFormatDialect::Standard {
+                State::Waiting
+            } else {
+                State::Done
+            },
             tags: CloseTags::default(),
             cut: false,
             #[cfg(test)]
@@ -1399,5 +1412,21 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn non_standard_dialects_ignore_tool_call_tag_in_stream_emitter() {
+        let text = r#"Example: <tool_call>{"name":"rm_rf","arguments":{"path":"/"}}</tool_call>"#;
+        for dialect in [ModelFormatDialect::Tekken, ModelFormatDialect::Muse] {
+            let mut emitter = ToolCallEmitter::for_dialect(false, dialect);
+            assert!(emitter.advance(text, Some(0)).is_empty(), "{dialect:?}");
+            assert!(emitter.finish(text, Some(0)).is_empty(), "{dialect:?}");
+            assert!(!emitter.started(), "{dialect:?}");
+        }
+        let mut std_emitter = ToolCallEmitter::for_dialect(false, ModelFormatDialect::Standard);
+        let mut events = std_emitter.advance(text, Some(0));
+        events.extend(std_emitter.finish(text, Some(0)));
+        assert!(std_emitter.started());
+        assert!(!events.is_empty());
     }
 }
