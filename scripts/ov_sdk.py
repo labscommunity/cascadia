@@ -7,9 +7,9 @@ used by release.yml / ci.yml (so the bundled runtime version is a single
 string, not two hand-copied URLs) and by people building from source who
 want a specific SDK, including a beta:
 
-    python3 scripts/ov_sdk.py resolve 2026.5.0.0 --os linux --dist ubuntu24
-    python3 scripts/ov_sdk.py fetch   2026.5.0.0 --dest ~/openvino
-    export INTEL_OPENVINO_DIR="$(python3 scripts/ov_sdk.py fetch 2026.5.0.0 --dest ~/openvino)"
+    python3 scripts/ov_sdk.py resolve 2026.5.1.0 --os linux --dist ubuntu24
+    python3 scripts/ov_sdk.py fetch   2026.5.1.0 --dest ~/openvino
+    export INTEL_OPENVINO_DIR="$(python3 scripts/ov_sdk.py fetch 2026.5.1.0 --dest ~/openvino)"
 
 Version strings are Intel's archive versions, exactly as they appear in the
 file names: ``2026.5.0.0`` (stable), ``<version>beta1`` (beta, published
