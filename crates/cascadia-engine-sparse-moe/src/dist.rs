@@ -414,7 +414,14 @@ async fn send_forward_kind(
     let tensor = hidden_to_tensor(hidden_f32, hidden_shape);
     let mut guard = cli.lock().await;
     guard.send_raw(&header).await?;
-    guard.send(&tensor).await?;
+    match kind {
+        FrameKind::ForwardNoSample | FrameKind::ForwardPrefill => {
+            guard.send_prefill_hidden(&tensor).await?;
+        }
+        _ => {
+            guard.send(&tensor).await?;
+        }
+    }
     Ok(())
 }
 
@@ -1281,7 +1288,14 @@ async fn send_forward_batch_kind(
     let tensor = hidden_to_tensor(hidden_f32, hidden_shape);
     let mut guard = cli.lock().await;
     guard.send_raw(&header).await?;
-    guard.send(&tensor).await?;
+    match kind {
+        FrameKind::ForwardBatchPrefill | FrameKind::ForwardBatchPrefillNoSample => {
+            guard.send_prefill_hidden(&tensor).await?;
+        }
+        _ => {
+            guard.send(&tensor).await?;
+        }
+    }
     Ok(())
 }
 
@@ -1412,7 +1426,7 @@ pub async fn send_stream_open(
     let tensor = hidden_to_tensor(hidden_f32, [1, rows, h]);
     let mut guard = cli.lock().await;
     guard.send_raw(&header).await?;
-    guard.send(&tensor).await?;
+    guard.send_prefill_hidden(&tensor).await?;
     Ok(())
 }
 
@@ -1476,7 +1490,7 @@ pub async fn send_stream_feed(
     let tensor = hidden_to_tensor(hidden_f32, [1, rows, h]);
     let mut guard = cli.lock().await;
     guard.send_raw(&header).await?;
-    guard.send(&tensor).await?;
+    guard.send_prefill_hidden(&tensor).await?;
     Ok(())
 }
 
@@ -2362,6 +2376,129 @@ mod expert_frame_tests {
         // An F32 tensor where ids are expected is a framing error, not a silent reinterpretation.
         let f = hidden_to_tensor(&[1.0, 2.0], [1, 2, 1]);
         assert!(tensor_to_ids(&f).is_err());
+    }
+
+    #[test]
+    fn prefill_frames_compress_when_enabled_while_verify_and_decode_stay_raw() {
+        use cascadia_transport::{
+            set_activation_compression, ActivationCompression, HAD128_BLOCK,
+            HAD128_INT4_BLOCK_BYTES,
+        };
+
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                set_activation_compression(None);
+            }
+        }
+
+        let _guard = Guard;
+        set_activation_compression(Some(ActivationCompression::Int4RotHad128));
+
+        let rows = 64u32;
+        let h = 256u32;
+        let hidden: Vec<f32> = (0..(rows * h) as usize)
+            .map(|i| (((i % 73) as f32) - 36.0) * 0.05)
+            .collect();
+        let raw_bytes = hidden.len() * 4;
+        let want_compressed_bytes = (h as usize * 4)
+            + (rows as usize - 1) * (h as usize / HAD128_BLOCK) * HAD128_INT4_BLOCK_BYTES;
+        let cfg = SamplingConfig::default();
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            // 1. ForwardBatchPrefill compresses over an injected (off-host) link.
+            let (near, far) = tokio::io::duplex(1 << 20);
+            let cli = Mutex::new(ActivationClient::from_stream(Box::new(near)));
+            let srv = Mutex::new(ActivationServer::from_stream(Box::new(far)));
+            send_forward_batch_prefill(&cli, 0, rows, &cfg, &hidden, [1, rows, h])
+                .await
+                .unwrap();
+            let kind = recv_kind_server(&srv).await.unwrap().unwrap();
+            assert_eq!(kind, FrameKind::ForwardBatchPrefill);
+            let mut sg = srv.lock().await;
+            let _hdr = sg.recv_raw(8 + SAMPLING_WIRE_BYTES).await.unwrap();
+            let (t, stats) = sg.recv().await.unwrap();
+            assert_eq!(stats.bytes, 20 + want_compressed_bytes);
+            assert!(stats.bytes < raw_bytes / 4);
+            assert_eq!(t.dtype, DType::F32);
+            assert_eq!(t.shape, [1, rows, h]);
+            assert_eq!(
+                &t.data[..h as usize * 4],
+                &hidden_to_tensor(&hidden, [1, rows, h]).data[..h as usize * 4]
+            );
+            drop(sg);
+
+            // 2. ForwardBatch (spec-verify) stays raw bit-exact.
+            let (near, far) = tokio::io::duplex(1 << 20);
+            let cli = Mutex::new(ActivationClient::from_stream(Box::new(near)));
+            let srv = Mutex::new(ActivationServer::from_stream(Box::new(far)));
+            send_forward_batch(&cli, 0, rows, &cfg, &hidden, [1, rows, h])
+                .await
+                .unwrap();
+            assert_eq!(
+                recv_kind_server(&srv).await.unwrap(),
+                Some(FrameKind::ForwardBatch)
+            );
+            let mut sg = srv.lock().await;
+            let _hdr = sg.recv_raw(8 + SAMPLING_WIRE_BYTES).await.unwrap();
+            let (t, stats) = sg.recv().await.unwrap();
+            assert_eq!(stats.bytes, 20 + raw_bytes);
+            assert_eq!(t.data, hidden_to_tensor(&hidden, [1, rows, h]).data);
+            drop(sg);
+
+            // 3. StreamOpen compresses.
+            let (near, far) = tokio::io::duplex(1 << 20);
+            let cli = Mutex::new(ActivationClient::from_stream(Box::new(near)));
+            let srv = Mutex::new(ActivationServer::from_stream(Box::new(far)));
+            send_stream_open(&cli, 1, 0, &cfg, &hidden, rows, h)
+                .await
+                .unwrap();
+            assert_eq!(
+                recv_kind_server(&srv).await.unwrap(),
+                Some(FrameKind::StreamOpen)
+            );
+            let mut sg = srv.lock().await;
+            let _hdr = sg.recv_raw(12 + SAMPLING_WIRE_BYTES).await.unwrap();
+            let (_, stats) = sg.recv().await.unwrap();
+            assert_eq!(stats.bytes, 20 + want_compressed_bytes);
+            drop(sg);
+
+            // 4. StreamFeed compresses.
+            let (near, far) = tokio::io::duplex(1 << 20);
+            let cli = Mutex::new(ActivationClient::from_stream(Box::new(near)));
+            let srv = Mutex::new(ActivationServer::from_stream(Box::new(far)));
+            send_stream_feed(&cli, 1, 0, STREAM_FEED_OPEN, &cfg, &hidden, rows, h)
+                .await
+                .unwrap();
+            assert_eq!(
+                recv_kind_server(&srv).await.unwrap(),
+                Some(FrameKind::StreamFeed)
+            );
+            let mut sg = srv.lock().await;
+            let _hdr = sg.recv_raw(16 + SAMPLING_WIRE_BYTES).await.unwrap();
+            let (_, stats) = sg.recv().await.unwrap();
+            assert_eq!(stats.bytes, 20 + want_compressed_bytes);
+            drop(sg);
+
+            // 5. StreamDecode stays raw bit-exact.
+            let (near, far) = tokio::io::duplex(1 << 20);
+            let cli = Mutex::new(ActivationClient::from_stream(Box::new(near)));
+            let srv = Mutex::new(ActivationServer::from_stream(Box::new(far)));
+            let slot_rows: Vec<(u32, u32)> = (0..rows).map(|i| (i, 0)).collect();
+            send_stream_decode(&cli, 1, &slot_rows, &hidden, h)
+                .await
+                .unwrap();
+            assert_eq!(
+                recv_kind_server(&srv).await.unwrap(),
+                Some(FrameKind::StreamDecode)
+            );
+            let mut sg = srv.lock().await;
+            let _hdr = sg.recv_raw(8 + rows as usize * 8).await.unwrap();
+            let (t, stats) = sg.recv().await.unwrap();
+            assert_eq!(stats.bytes, 20 + raw_bytes);
+            assert_eq!(t.data, hidden_to_tensor(&hidden, [1, rows, h]).data);
+        });
     }
 }
 

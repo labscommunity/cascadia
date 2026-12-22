@@ -38,7 +38,7 @@ use tracing::{info, warn};
 mod activation_codec;
 pub use activation_codec::{
     activation_compression, set_activation_compression, ActivationCompression, HAD128_BLOCK,
-    HAD128_BLOCK_BYTES, MIN_PREFILL_SEQ_LEN,
+    HAD128_BLOCK_BYTES, HAD128_INT4_BLOCK_BYTES, MIN_PREFILL_SEQ_LEN,
 };
 
 /// Tune an inter-rank pipeline socket: TCP_NODELAY (activations are latency-
@@ -724,10 +724,10 @@ pub async fn send_tensor<W: AsyncWrite + Unpin>(
     send_tensor_within(sock, tensor, send_idle_timeout(), false).await
 }
 
-/// Send an inter-stage hidden-state tensor, applying opt-in prefill-only `int8_rot_had128`
-/// compression when `activation_compression() == Int8RotHad128` and the tensor is an eligible
-/// prefill hidden state (`[1, S >= 64, H % 128 == 0]`, `F16` or `F32`). Decode (`S = 1`) and
-/// ineligible tensors travel raw without touching env/codec state.
+/// Send an inter-stage hidden-state tensor, applying opt-in prefill-only `int8_rot_had128` or
+/// `int4_rot_had128` compression when `activation_compression()` is enabled and the tensor is an
+/// eligible prefill hidden state (`[1, S >= 64, H % 128 == 0]`, `F16` or `F32`). Decode (`S = 1`)
+/// and ineligible tensors travel raw without touching env/codec state.
 ///
 /// Only call this for hidden-state activations — never for KV frames, logits, or control tensors.
 pub async fn send_prefill_hidden<W: AsyncWrite + Unpin>(
@@ -747,16 +747,25 @@ async fn send_tensor_within<W: AsyncWrite + Unpin>(
     // Check shape/dtype eligibility BEFORE reading compression mode so decode (S=1) and
     // non-prefill sends skip immediately without touching env/atomics.
     let encoded: Option<(u32, Vec<u8>)> = if allow_prefill_compression
-        && activation_codec::expected_compressed_lengths(tensor.dtype, tensor.shape).is_some()
-        && activation_compression() == ActivationCompression::Int8RotHad128
+        && activation_codec::is_eligible_shape_dtype(tensor.dtype, tensor.shape)
     {
-        let dtype = tensor.dtype;
-        let shape = tensor.shape;
-        let raw = tensor.data.clone();
-        tokio::task::spawn_blocking(move || activation_codec::try_encode(dtype, shape, &raw))
+        let mode = activation_compression();
+        if mode != ActivationCompression::Raw
+            && activation_codec::expected_compressed_lengths_for(mode, tensor.dtype, tensor.shape)
+                .is_some()
+        {
+            let dtype = tensor.dtype;
+            let shape = tensor.shape;
+            let raw = tensor.data.clone();
+            tokio::task::spawn_blocking(move || {
+                activation_codec::try_encode_with_mode(mode, dtype, shape, &raw)
+            })
             .await
             .ok()
             .flatten()
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -963,10 +972,10 @@ async fn decode_header_and_recv_body<R: AsyncRead + Unpin>(
         shape: [d0, d1, d2],
         dtype_code,
     };
-    let compressed_dtype = activation_codec::decoded_dtype_for_wire_code(dtype_code);
-    let dtype = if let Some(target_dtype) = compressed_dtype {
+    let compressed_spec = activation_codec::decoded_spec_for_wire_code(dtype_code);
+    let dtype = if let Some((target_dtype, mode)) = compressed_spec {
         let Some((expected_wire_len, _raw_len)) =
-            activation_codec::expected_compressed_lengths(target_dtype, [d0, d1, d2])
+            activation_codec::expected_compressed_lengths_for(mode, target_dtype, [d0, d1, d2])
         else {
             return Err(malformed());
         };
@@ -1011,12 +1020,14 @@ async fn decode_header_and_recv_body<R: AsyncRead + Unpin>(
         .with_label_values(&["tensor"])
         .inc_by((HEADER_SIZE + payload_len as usize) as u64);
 
-    let data = if let Some(target_dtype) = compressed_dtype {
+    let data = if let Some((target_dtype, mode)) = compressed_spec {
         let shape = [d0, d1, d2];
-        tokio::task::spawn_blocking(move || activation_codec::decode(target_dtype, shape, &data))
-            .await
-            .map_err(|_| malformed())?
-            .ok_or_else(malformed)?
+        tokio::task::spawn_blocking(move || {
+            activation_codec::decode_with_mode(mode, target_dtype, shape, &data)
+        })
+        .await
+        .map_err(|_| malformed())?
+        .ok_or_else(malformed)?
     } else {
         data
     };
@@ -2422,8 +2433,8 @@ impl ActivationClient {
         res
     }
 
-    /// Send an inter-stage hidden-state activation, opting into prefill-only `int8_rot_had128`
-    /// compression when enabled (`CASCADIA_ACTIVATION_COMPRESSION=int8_rot_had128`) and the
+    /// Send an inter-stage hidden-state activation, opting into prefill-only `int8_rot_had128` or
+    /// `int4_rot_had128` compression when enabled (`CASCADIA_ACTIVATION_COMPRESSION`) and the
     /// target is off-host; Unix-socket and loopback targets always get the raw frame (same as
     /// [`send`](Self::send)). An injected link has no target address, so it counts as off-host.
     /// Never use for KV frames, logits, or control tensors.

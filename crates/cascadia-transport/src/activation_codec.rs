@@ -1,9 +1,9 @@
-//! Prefill-only inter-stage pipeline activation compression (`int8_rot_had128`).
+//! Prefill-only inter-stage pipeline activation compression (`int8_rot_had128`, `int4_rot_had128`).
 //!
 //! Block-128 deterministic Rademacher sign flip + normalized Fast Walsh-Hadamard Transform
-//! (FWHT, AVX2 on x86_64 with bit-identical portable scalar fallback) + symmetric INT8 with
-//! per-128-block FP16 scale. Position 0 (BOS / attention sink) travels verbatim to guarantee zero
-//! sink perturbation.
+//! (FWHT, AVX2 on x86_64 with bit-identical portable scalar fallback) + symmetric INT8 or INT4
+//! with per-128-block FP16 scale. Position 0 (BOS / attention sink) travels verbatim to guarantee
+//! zero sink perturbation.
 //!
 //! Zero external crate dependencies: pure-Rust IEEE-754 `f32 <-> f16` conversions match the wire
 //! format cleanly across all targets.
@@ -13,15 +13,18 @@ use std::sync::OnceLock;
 
 use crate::{DType, MAX_TENSOR_BYTES};
 
-/// Block width for per-block Rademacher + FWHT rotation and INT8 scaling.
+/// Block width for per-block Rademacher + FWHT rotation and quantization scaling.
 pub const HAD128_BLOCK: usize = 128;
-/// Encoded bytes per 128-element block: 2-byte FP16 scale + 128 signed INT8 values.
+/// Encoded bytes per 128-element INT8 block: 2-byte FP16 scale + 128 signed INT8 values.
 pub const HAD128_BLOCK_BYTES: usize = 2 + HAD128_BLOCK;
+/// Encoded bytes per 128-element INT4 block: 2-byte FP16 scale + 64 packed nibble bytes
+/// (two symmetric signed INT4 values in `[-7, 7]` per byte).
+pub const HAD128_INT4_BLOCK_BYTES: usize = 2 + HAD128_BLOCK / 2;
 /// Minimum sequence length (`dim1`) for prefill activation compression; decode (`S=1`) and short
 /// prompts stay raw unconditionally.
 pub const MIN_PREFILL_SEQ_LEN: u32 = 64;
 
-/// Wire-only `dtype_code` values for `int8_rot_had128`-compressed tensors. An older peer's
+/// Wire-only `dtype_code` values for compressed activation tensors. An older peer's
 /// `DType::from_code` maps unknown codes to `F32` and rejects the frame on `payload_len != raw_len`
 /// (`TransportError::MalformedFrame`).
 ///
@@ -31,6 +34,9 @@ pub const MIN_PREFILL_SEQ_LEN: u32 = 64;
 /// in the changed format and misdecode it silently.
 pub(crate) const WIRE_DTYPE_F16_INT8_ROT_HAD128: u32 = 16;
 pub(crate) const WIRE_DTYPE_F32_INT8_ROT_HAD128: u32 = 17;
+/// Wire-only `dtype_code` values for `int4_rot_had128`-compressed tensors.
+pub(crate) const WIRE_DTYPE_F16_INT4_ROT_HAD128: u32 = 18;
+pub(crate) const WIRE_DTYPE_F32_INT4_ROT_HAD128: u32 = 19;
 
 /// Minimum FP16 scale clamp (`~1e-6`, representable as finite positive normal/subnormal in FP16).
 const SCALE_MIN: f32 = 1.0e-6;
@@ -44,6 +50,7 @@ pub enum ActivationCompression {
     #[default]
     Raw = 0,
     Int8RotHad128 = 1,
+    Int4RotHad128 = 2,
 }
 
 impl ActivationCompression {
@@ -51,12 +58,32 @@ impl ActivationCompression {
         match s.trim().to_ascii_lowercase().as_str() {
             "raw" | "none" | "off" => Some(Self::Raw),
             "int8_rot_had128" => Some(Self::Int8RotHad128),
+            "int4_rot_had128" => Some(Self::Int4RotHad128),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn block_bytes(self) -> Option<usize> {
+        match self {
+            Self::Raw => None,
+            Self::Int8RotHad128 => Some(HAD128_BLOCK_BYTES),
+            Self::Int4RotHad128 => Some(HAD128_INT4_BLOCK_BYTES),
+        }
+    }
+
+    fn wire_code(self, dtype: DType) -> Option<u32> {
+        match (self, dtype) {
+            (Self::Int8RotHad128, DType::F16) => Some(WIRE_DTYPE_F16_INT8_ROT_HAD128),
+            (Self::Int8RotHad128, DType::F32) => Some(WIRE_DTYPE_F32_INT8_ROT_HAD128),
+            (Self::Int4RotHad128, DType::F16) => Some(WIRE_DTYPE_F16_INT4_ROT_HAD128),
+            (Self::Int4RotHad128, DType::F32) => Some(WIRE_DTYPE_F32_INT4_ROT_HAD128),
             _ => None,
         }
     }
 }
 
-/// Process-wide config override (0 = unset -> check cached env -> default Raw; 1 = Raw; 2 = Int8RotHad128).
+/// Process-wide config override (0 = unset -> check cached env -> default Raw; 1 = Raw;
+/// 2 = Int8RotHad128; 3 = Int4RotHad128).
 static ACTIVATION_COMPRESSION_OVERRIDE: AtomicU8 = AtomicU8::new(0);
 /// Cached parse of `CASCADIA_ACTIVATION_COMPRESSION` so hot send paths never call `std::env::var`.
 static ACTIVATION_COMPRESSION_ENV: OnceLock<ActivationCompression> = OnceLock::new();
@@ -69,6 +96,7 @@ pub fn set_activation_compression(mode: Option<ActivationCompression>) {
         None => 0,
         Some(ActivationCompression::Raw) => 1,
         Some(ActivationCompression::Int8RotHad128) => 2,
+        Some(ActivationCompression::Int4RotHad128) => 3,
     };
     ACTIVATION_COMPRESSION_OVERRIDE.store(v, Ordering::Relaxed);
 }
@@ -79,6 +107,7 @@ pub fn activation_compression() -> ActivationCompression {
     match ACTIVATION_COMPRESSION_OVERRIDE.load(Ordering::Relaxed) {
         1 => ActivationCompression::Raw,
         2 => ActivationCompression::Int8RotHad128,
+        3 => ActivationCompression::Int4RotHad128,
         _ => *ACTIVATION_COMPRESSION_ENV.get_or_init(|| {
             match std::env::var("CASCADIA_ACTIVATION_COMPRESSION") {
                 Ok(v) => match ActivationCompression::parse(&v) {
@@ -95,11 +124,24 @@ pub fn activation_compression() -> ActivationCompression {
                         );
                         ActivationCompression::Int8RotHad128
                     }
+                    Some(ActivationCompression::Int4RotHad128) => {
+                        tracing::info!(
+                            mode = "int4_rot_had128",
+                            wire_dtype_codes = "18,19",
+                            in_host_links = "raw",
+                            "CASCADIA_ACTIVATION_COMPRESSION: inter-stage prefill hidden states \
+                             are lossily compressed; every downstream rank must run a build that \
+                             decodes wire dtype codes 18/19 (an older peer drops the link with \
+                             MalformedFrame); loopback/UDS links stay raw; changing this needs a \
+                             process restart"
+                        );
+                        ActivationCompression::Int4RotHad128
+                    }
                     Some(m) => m,
                     None => {
                         tracing::warn!(
                             value = %v,
-                            "unrecognized CASCADIA_ACTIVATION_COMPRESSION; expected `raw` or `int8_rot_had128`"
+                            "unrecognized CASCADIA_ACTIVATION_COMPRESSION; expected `raw`, `int8_rot_had128`, or `int4_rot_had128`"
                         );
                         ActivationCompression::Raw
                     }
@@ -110,33 +152,54 @@ pub fn activation_compression() -> ActivationCompression {
     }
 }
 
-/// Returns the target `DType` if `wire_dtype_code` is a compressed `int8_rot_had128` frame.
-pub(crate) fn decoded_dtype_for_wire_code(wire_dtype_code: u32) -> Option<DType> {
+/// Returns the target `DType` and compression mode if `wire_dtype_code` is a compressed frame.
+pub(crate) fn decoded_spec_for_wire_code(
+    wire_dtype_code: u32,
+) -> Option<(DType, ActivationCompression)> {
     match wire_dtype_code {
-        WIRE_DTYPE_F16_INT8_ROT_HAD128 => Some(DType::F16),
-        WIRE_DTYPE_F32_INT8_ROT_HAD128 => Some(DType::F32),
+        WIRE_DTYPE_F16_INT8_ROT_HAD128 => Some((DType::F16, ActivationCompression::Int8RotHad128)),
+        WIRE_DTYPE_F32_INT8_ROT_HAD128 => Some((DType::F32, ActivationCompression::Int8RotHad128)),
+        WIRE_DTYPE_F16_INT4_ROT_HAD128 => Some((DType::F16, ActivationCompression::Int4RotHad128)),
+        WIRE_DTYPE_F32_INT4_ROT_HAD128 => Some((DType::F32, ActivationCompression::Int4RotHad128)),
         _ => None,
     }
 }
 
+/// Returns the target `DType` if `wire_dtype_code` is a compressed activation frame.
+#[cfg(test)]
+pub(crate) fn decoded_dtype_for_wire_code(wire_dtype_code: u32) -> Option<DType> {
+    decoded_spec_for_wire_code(wire_dtype_code).map(|(dt, _)| dt)
+}
+
+/// Fast pre-check for shape/dtype eligibility before reading compression mode atomics.
+#[inline]
+pub(crate) fn is_eligible_shape_dtype(dtype: DType, shape: [u32; 3]) -> bool {
+    matches!(dtype, DType::F16 | DType::F32)
+        && shape[0] == 1
+        && shape[1] >= MIN_PREFILL_SEQ_LEN
+        && shape[2] >= HAD128_BLOCK as u32
+        && shape[2] % (HAD128_BLOCK as u32) == 0
+}
+
 /// Exact expected wire payload length and decoded raw byte length for a compressed `[d0, d1, d2]`
-/// tensor. Returns `None` if the shape is ineligible, overflows, or exceeds `MAX_TENSOR_BYTES`.
-pub(crate) fn expected_compressed_lengths(dtype: DType, shape: [u32; 3]) -> Option<(usize, usize)> {
+/// tensor under `mode`. Returns `None` if `mode` is `Raw`, the shape is ineligible, overflows, or
+/// exceeds `MAX_TENSOR_BYTES`.
+pub(crate) fn expected_compressed_lengths_for(
+    mode: ActivationCompression,
+    dtype: DType,
+    shape: [u32; 3],
+) -> Option<(usize, usize)> {
+    let block_bytes = mode.block_bytes()?;
     let elem_bytes = match dtype {
         DType::F16 => 2usize,
         DType::F32 => 4usize,
         _ => return None,
     };
-    let [d0, d1, d2] = shape;
-    if d0 != 1
-        || d1 < MIN_PREFILL_SEQ_LEN
-        || d2 < HAD128_BLOCK as u32
-        || d2 % (HAD128_BLOCK as u32) != 0
-    {
+    if !is_eligible_shape_dtype(dtype, shape) {
         return None;
     }
-    let s = d1 as usize;
-    let h = d2 as usize;
+    let s = shape[1] as usize;
+    let h = shape[2] as usize;
     let raw_len = s.checked_mul(h)?.checked_mul(elem_bytes)?;
     if raw_len > MAX_TENSOR_BYTES {
         return None;
@@ -145,7 +208,7 @@ pub(crate) fn expected_compressed_lengths(dtype: DType, shape: [u32; 3]) -> Opti
     let blocks_per_tok = h / HAD128_BLOCK;
     let quant_bytes = (s - 1)
         .checked_mul(blocks_per_tok)?
-        .checked_mul(HAD128_BLOCK_BYTES)?;
+        .checked_mul(block_bytes)?;
     let wire_len = pos0_bytes.checked_add(quant_bytes)?;
     if wire_len >= raw_len || wire_len > MAX_TENSOR_BYTES {
         return None;
@@ -153,16 +216,22 @@ pub(crate) fn expected_compressed_lengths(dtype: DType, shape: [u32; 3]) -> Opti
     Some((wire_len, raw_len))
 }
 
-/// Encodes an eligible prefill `[1, S >= 64, H % 128 == 0]` F16/F32 tensor with `int8_rot_had128`,
-/// returning `(wire_dtype_code, encoded_bytes)`. Returns `None` when ineligible, non-finite, or
-/// when compression does not strictly shrink the payload.
-pub(crate) fn try_encode(dtype: DType, shape: [u32; 3], raw: &[u8]) -> Option<(u32, Vec<u8>)> {
-    let wire_code = match dtype {
-        DType::F16 => WIRE_DTYPE_F16_INT8_ROT_HAD128,
-        DType::F32 => WIRE_DTYPE_F32_INT8_ROT_HAD128,
-        _ => return None,
-    };
-    let (wire_len, raw_len) = expected_compressed_lengths(dtype, shape)?;
+#[inline(always)]
+fn sign_extend_i4(nibble: u8) -> i8 {
+    ((nibble << 4) as i8) >> 4
+}
+
+/// Encodes an eligible prefill `[1, S >= 64, H % 128 == 0]` F16/F32 tensor with `mode`,
+/// returning `(wire_dtype_code, encoded_bytes)`. Returns `None` when `mode` is `Raw`, ineligible,
+/// non-finite, or when compression does not strictly shrink the payload.
+pub(crate) fn try_encode_with_mode(
+    mode: ActivationCompression,
+    dtype: DType,
+    shape: [u32; 3],
+    raw: &[u8],
+) -> Option<(u32, Vec<u8>)> {
+    let wire_code = mode.wire_code(dtype)?;
+    let (wire_len, raw_len) = expected_compressed_lengths_for(mode, dtype, shape)?;
     if raw.len() != raw_len {
         return None;
     }
@@ -175,6 +244,12 @@ pub(crate) fn try_encode(dtype: DType, shape: [u32; 3], raw: &[u8]) -> Option<(u
     let mut out = Vec::with_capacity(wire_len);
     // Row 0 (BOS / attention sink on chunk 0) travels verbatim.
     out.extend_from_slice(&raw[..tok_bytes]);
+
+    let q_max = match mode {
+        ActivationCompression::Int8RotHad128 => 127.0f32,
+        ActivationCompression::Int4RotHad128 => 7.0f32,
+        ActivationCompression::Raw => return None,
+    };
 
     let mut block_buf = [0.0f32; HAD128_BLOCK];
     for t in 1..s {
@@ -195,7 +270,7 @@ pub(crate) fn try_encode(dtype: DType, shape: [u32; 3], raw: &[u8]) -> Option<(u
                     max_abs = a;
                 }
             }
-            let scale_raw = (max_abs / 127.0).max(SCALE_MIN);
+            let scale_raw = (max_abs / q_max).max(SCALE_MIN);
             let scale_f16 = f32_to_f16_bits(scale_raw);
             let scale_eff = f16_bits_to_f32(scale_f16);
             if !scale_eff.is_finite() || scale_eff <= 0.0 {
@@ -203,9 +278,21 @@ pub(crate) fn try_encode(dtype: DType, shape: [u32; 3], raw: &[u8]) -> Option<(u
             }
             let inv_scale = 1.0f32 / scale_eff;
             out.extend_from_slice(&scale_f16.to_le_bytes());
-            for &v in &block_buf {
-                let q = (v * inv_scale).round().clamp(-127.0, 127.0) as i8;
-                out.push(q as u8);
+            match mode {
+                ActivationCompression::Int8RotHad128 => {
+                    for &v in &block_buf {
+                        let q = (v * inv_scale).round().clamp(-127.0, 127.0) as i8;
+                        out.push(q as u8);
+                    }
+                }
+                ActivationCompression::Int4RotHad128 => {
+                    for pair in block_buf.chunks_exact(2) {
+                        let q0 = (pair[0] * inv_scale).round().clamp(-7.0, 7.0) as i8;
+                        let q1 = (pair[1] * inv_scale).round().clamp(-7.0, 7.0) as i8;
+                        out.push(((q0 as u8) & 0x0f) | (((q1 as u8) & 0x0f) << 4));
+                    }
+                }
+                ActivationCompression::Raw => return None,
             }
         }
     }
@@ -213,10 +300,21 @@ pub(crate) fn try_encode(dtype: DType, shape: [u32; 3], raw: &[u8]) -> Option<(u
     Some((wire_code, out))
 }
 
-/// Decodes a validated `int8_rot_had128` payload back to `dtype` raw bytes of exact length
-/// `raw_len`. Caller must have validated `wire.len() == expected_wire_len`.
-pub(crate) fn decode(dtype: DType, shape: [u32; 3], wire: &[u8]) -> Option<Vec<u8>> {
-    let (wire_len, raw_len) = expected_compressed_lengths(dtype, shape)?;
+/// Encodes an eligible prefill `[1, S >= 64, H % 128 == 0]` F16/F32 tensor with `int8_rot_had128`.
+#[cfg(test)]
+pub(crate) fn try_encode(dtype: DType, shape: [u32; 3], raw: &[u8]) -> Option<(u32, Vec<u8>)> {
+    try_encode_with_mode(ActivationCompression::Int8RotHad128, dtype, shape, raw)
+}
+
+/// Decodes a validated compressed payload back to `dtype` raw bytes of exact length `raw_len`.
+/// Caller must have validated `wire.len() == expected_wire_len`.
+pub(crate) fn decode_with_mode(
+    mode: ActivationCompression,
+    dtype: DType,
+    shape: [u32; 3],
+    wire: &[u8],
+) -> Option<Vec<u8>> {
+    let (wire_len, raw_len) = expected_compressed_lengths_for(mode, dtype, shape)?;
     if wire.len() != wire_len {
         return None;
     }
@@ -240,10 +338,24 @@ pub(crate) fn decode(dtype: DType, shape: [u32; 3], wire: &[u8]) -> Option<Vec<u
             if !scale.is_finite() || scale <= 0.0 {
                 return None;
             }
-            let q_slice = &wire[off..off + HAD128_BLOCK];
-            off += HAD128_BLOCK;
-            for (dst, &qb) in block_buf.iter_mut().zip(q_slice.iter()) {
-                *dst = (qb as i8 as f32) * scale;
+            match mode {
+                ActivationCompression::Int8RotHad128 => {
+                    let q_slice = &wire[off..off + HAD128_BLOCK];
+                    off += HAD128_BLOCK;
+                    for (dst, &qb) in block_buf.iter_mut().zip(q_slice.iter()) {
+                        *dst = (qb as i8 as f32) * scale;
+                    }
+                }
+                ActivationCompression::Int4RotHad128 => {
+                    let q_bytes = HAD128_BLOCK / 2;
+                    let q_slice = &wire[off..off + q_bytes];
+                    off += q_bytes;
+                    for (i, &byte) in q_slice.iter().enumerate() {
+                        block_buf[2 * i] = (sign_extend_i4(byte & 0x0f) as f32) * scale;
+                        block_buf[2 * i + 1] = (sign_extend_i4(byte >> 4) as f32) * scale;
+                    }
+                }
+                ActivationCompression::Raw => return None,
             }
             fwht128_inplace(&mut block_buf);
             apply_rademacher_signs(&mut block_buf, b as u64);
@@ -253,6 +365,12 @@ pub(crate) fn decode(dtype: DType, shape: [u32; 3], wire: &[u8]) -> Option<Vec<u
     debug_assert_eq!(off, wire.len());
     debug_assert_eq!(out.len(), raw_len);
     Some(out)
+}
+
+/// Decodes a validated `int8_rot_had128` payload back to `dtype` raw bytes of exact length `raw_len`.
+#[cfg(test)]
+pub(crate) fn decode(dtype: DType, shape: [u32; 3], wire: &[u8]) -> Option<Vec<u8>> {
+    decode_with_mode(ActivationCompression::Int8RotHad128, dtype, shape, wire)
 }
 
 #[inline]
@@ -703,5 +821,241 @@ mod tests {
         let nan_off = 128 * 2 + 4;
         with_nan[nan_off..nan_off + 2].copy_from_slice(&0x7e00u16.to_le_bytes());
         assert!(try_encode(DType::F16, [1, 64, 128], &with_nan).is_none());
+    }
+
+    fn gaussian_values(n: usize, seed: u64) -> Vec<f32> {
+        let mut s = seed;
+        let mut next_u01 = || {
+            s = splitmix64(s);
+            let v = ((s >> 40) as f64) / ((1u64 << 24) as f64);
+            v.clamp(1e-7, 1.0 - 1e-7)
+        };
+        let mut out = Vec::with_capacity(n);
+        while out.len() < n {
+            let u1 = next_u01();
+            let u2 = next_u01();
+            let r = (-2.0 * u1.ln()).sqrt();
+            let theta = 2.0 * std::f64::consts::PI * u2;
+            out.push((r * theta.cos()) as f32);
+            if out.len() < n {
+                out.push((r * theta.sin()) as f32);
+            }
+        }
+        out
+    }
+
+    fn nmse_f64(dtype: DType, raw: &[u8], restored: &[u8], start_byte: usize) -> f64 {
+        let mut num = 0.0f64;
+        let mut den = 0.0f64;
+        match dtype {
+            DType::F16 => {
+                for (a, b) in raw[start_byte..]
+                    .chunks_exact(2)
+                    .zip(restored[start_byte..].chunks_exact(2))
+                {
+                    let x = f16_bits_to_f32(u16::from_le_bytes([a[0], a[1]])) as f64;
+                    let y = f16_bits_to_f32(u16::from_le_bytes([b[0], b[1]])) as f64;
+                    num += (x - y) * (x - y);
+                    den += x * x;
+                }
+            }
+            DType::F32 => {
+                for (a, b) in raw[start_byte..]
+                    .chunks_exact(4)
+                    .zip(restored[start_byte..].chunks_exact(4))
+                {
+                    let x = f32::from_le_bytes([a[0], a[1], a[2], a[3]]) as f64;
+                    let y = f32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64;
+                    num += (x - y) * (x - y);
+                    den += x * x;
+                }
+            }
+            _ => unreachable!(),
+        }
+        num / den
+    }
+
+    #[test]
+    fn int4_rot_had128_parse_and_wire_codes_are_additive() {
+        assert_eq!(
+            ActivationCompression::parse("int4_rot_had128"),
+            Some(ActivationCompression::Int4RotHad128)
+        );
+        assert_eq!(
+            ActivationCompression::parse("  INT4_ROT_HAD128 "),
+            Some(ActivationCompression::Int4RotHad128)
+        );
+        assert_eq!(
+            ActivationCompression::parse("int8_rot_had128"),
+            Some(ActivationCompression::Int8RotHad128)
+        );
+        assert_eq!(
+            ActivationCompression::parse("raw"),
+            Some(ActivationCompression::Raw)
+        );
+        assert_eq!(ActivationCompression::default(), ActivationCompression::Raw);
+        assert_eq!(
+            decoded_spec_for_wire_code(WIRE_DTYPE_F16_INT8_ROT_HAD128),
+            Some((DType::F16, ActivationCompression::Int8RotHad128))
+        );
+        assert_eq!(
+            decoded_spec_for_wire_code(WIRE_DTYPE_F32_INT8_ROT_HAD128),
+            Some((DType::F32, ActivationCompression::Int8RotHad128))
+        );
+        assert_eq!(
+            decoded_spec_for_wire_code(WIRE_DTYPE_F16_INT4_ROT_HAD128),
+            Some((DType::F16, ActivationCompression::Int4RotHad128))
+        );
+        assert_eq!(
+            decoded_spec_for_wire_code(WIRE_DTYPE_F32_INT4_ROT_HAD128),
+            Some((DType::F32, ActivationCompression::Int4RotHad128))
+        );
+        assert_eq!(WIRE_DTYPE_F16_INT4_ROT_HAD128, 18);
+        assert_eq!(WIRE_DTYPE_F32_INT4_ROT_HAD128, 19);
+        assert_eq!(HAD128_INT4_BLOCK_BYTES, 66);
+        assert_eq!(decoded_spec_for_wire_code(20), None);
+    }
+
+    #[test]
+    fn int4_and_int8_roundtrip_h7168_gaussian_with_outliers_and_s1_bypass() {
+        let h = 7168u32;
+        // S=1 decode must always stay raw for both codecs.
+        let s1_vals = gaussian_values(h as usize, 99);
+        for dtype in [DType::F16, DType::F32] {
+            let s1_raw = encode_raw(dtype, &s1_vals);
+            assert!(try_encode_with_mode(
+                ActivationCompression::Int4RotHad128,
+                dtype,
+                [1, 1, h],
+                &s1_raw
+            )
+            .is_none());
+            assert!(try_encode_with_mode(
+                ActivationCompression::Int8RotHad128,
+                dtype,
+                [1, 1, h],
+                &s1_raw
+            )
+            .is_none());
+        }
+
+        let s = 64u32;
+        let mut vals = gaussian_values((s * h) as usize, 2026_1222);
+        // Attention-sink spike at BOS token 0 (must survive bit-exact).
+        vals[17] = 16_384.0;
+        // Heavy activation outliers in later tokens (spread smoothly by Rademacher + FWHT).
+        vals[7 * h as usize + 5] = 256.0;
+        vals[31 * h as usize + 129] = -192.0;
+
+        let blocks_per_tok = (h as usize) / HAD128_BLOCK;
+        for dtype in [DType::F16, DType::F32] {
+            let raw = encode_raw(dtype, &vals);
+            let tok_bytes = (h as usize) * dtype.bytes_per_element();
+
+            // INT4: exact 66 B / 128 elems for tokens 1..s, BOS token 0 verbatim.
+            let (code4, wire4) =
+                try_encode_with_mode(ActivationCompression::Int4RotHad128, dtype, [1, s, h], &raw)
+                    .expect("eligible prefill INT4");
+            let want_code4 = match dtype {
+                DType::F16 => WIRE_DTYPE_F16_INT4_ROT_HAD128,
+                DType::F32 => WIRE_DTYPE_F32_INT4_ROT_HAD128,
+                _ => unreachable!(),
+            };
+            assert_eq!(code4, want_code4);
+            let want_body4 = (s as usize - 1) * blocks_per_tok * HAD128_INT4_BLOCK_BYTES;
+            assert_eq!(wire4.len(), tok_bytes + want_body4);
+            let raw_body = raw.len() - tok_bytes;
+            let body_ratio4 = raw_body as f64 / want_body4 as f64;
+            if dtype == DType::F32 {
+                assert!((body_ratio4 - 512.0 / 66.0).abs() < 1e-12);
+            } else {
+                assert!((body_ratio4 - 256.0 / 66.0).abs() < 1e-12);
+            }
+
+            let restored4 = decode_with_mode(
+                ActivationCompression::Int4RotHad128,
+                dtype,
+                [1, s, h],
+                &wire4,
+            )
+            .expect("INT4 decode ok");
+            assert_eq!(restored4.len(), raw.len());
+            assert_eq!(
+                &restored4[..tok_bytes],
+                &raw[..tok_bytes],
+                "INT4 pos=0 BOS must be bit-exact"
+            );
+            let nmse4 = nmse_f64(dtype, &raw, &restored4, tok_bytes);
+            assert!(nmse4 < 0.015, "{dtype:?} INT4 NMSE={nmse4:.6}");
+
+            // INT8 on the same input: exact 130 B / 128 elems, NMSE < 2e-4.
+            let (code8, wire8) =
+                try_encode_with_mode(ActivationCompression::Int8RotHad128, dtype, [1, s, h], &raw)
+                    .expect("eligible prefill INT8");
+            let want_code8 = match dtype {
+                DType::F16 => WIRE_DTYPE_F16_INT8_ROT_HAD128,
+                DType::F32 => WIRE_DTYPE_F32_INT8_ROT_HAD128,
+                _ => unreachable!(),
+            };
+            assert_eq!(code8, want_code8);
+            let want_body8 = (s as usize - 1) * blocks_per_tok * HAD128_BLOCK_BYTES;
+            assert_eq!(wire8.len(), tok_bytes + want_body8);
+
+            let restored8 = decode_with_mode(
+                ActivationCompression::Int8RotHad128,
+                dtype,
+                [1, s, h],
+                &wire8,
+            )
+            .expect("INT8 decode ok");
+            assert_eq!(&restored8[..tok_bytes], &raw[..tok_bytes]);
+            let nmse8 = nmse_f64(dtype, &raw, &restored8, tok_bytes);
+            assert!(nmse8 < 2e-4, "{dtype:?} INT8 NMSE={nmse8:.6}");
+            assert!(
+                nmse8 < nmse4,
+                "INT8 NMSE ({nmse8}) must be < INT4 ({nmse4})"
+            );
+        }
+    }
+
+    #[test]
+    fn int4_rejects_bad_scale_and_nan_input() {
+        let mut with_nan = vec![0u8; 64 * 128 * 4];
+        let nan_off = 128 * 4 + 8;
+        with_nan[nan_off..nan_off + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(try_encode_with_mode(
+            ActivationCompression::Int4RotHad128,
+            DType::F32,
+            [1, 64, 128],
+            &with_nan
+        )
+        .is_none());
+
+        // Bad FP16 scale in block 0 (0.0, NaN, -1.0) must be rejected on decode.
+        let tok_bytes = 128 * 4;
+        let wire_len = tok_bytes + 63 * HAD128_INT4_BLOCK_BYTES;
+        for bad_scale in [0x0000u16, 0x7e00u16, 0xbc00u16] {
+            let mut bad_wire = vec![0u8; wire_len];
+            for t in 0..63usize {
+                let off = tok_bytes + t * HAD128_INT4_BLOCK_BYTES;
+                bad_wire[off..off + 2].copy_from_slice(&0x3c00u16.to_le_bytes());
+            }
+            bad_wire[tok_bytes..tok_bytes + 2].copy_from_slice(&bad_scale.to_le_bytes());
+            assert!(decode_with_mode(
+                ActivationCompression::Int4RotHad128,
+                DType::F32,
+                [1, 64, 128],
+                &bad_wire
+            )
+            .is_none());
+        }
+    }
+
+    #[test]
+    fn int4_sign_extension_covers_full_signed_range() {
+        for q in -7i8..=7i8 {
+            assert_eq!(sign_extend_i4((q as u8) & 0x0f), q);
+        }
+        assert_eq!(sign_extend_i4(0x08), -8);
     }
 }
