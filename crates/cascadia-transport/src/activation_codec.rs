@@ -28,10 +28,10 @@ pub const MIN_PREFILL_SEQ_LEN: u32 = 64;
 /// `DType::from_code` maps unknown codes to `F32` and rejects the frame on `payload_len != raw_len`
 /// (`TransportError::MalformedFrame`).
 ///
-/// The byte format behind codes 16/17 is frozen once released (pinned by the
-/// `wire_format_golden_vectors` test). Any change to signs, seed, scale encoding, rounding or
-/// layout must use a new code: an old receiver's length check would accept a same-length frame
-/// in the changed format and misdecode it silently.
+/// The byte format behind codes 16/17/18/19 is frozen once released (pinned by the
+/// `wire_format_golden_vectors` test). Any change to signs, seed, scale encoding, rounding,
+/// nibble order or layout must use a new code: an old receiver's length check would accept a
+/// same-length frame in the changed format and misdecode it silently.
 pub(crate) const WIRE_DTYPE_F16_INT8_ROT_HAD128: u32 = 16;
 pub(crate) const WIRE_DTYPE_F32_INT8_ROT_HAD128: u32 = 17;
 /// Wire-only `dtype_code` values for `int4_rot_had128`-compressed tensors.
@@ -772,8 +772,9 @@ mod tests {
         assert_eq!(non_finite, 0, "decoded F16 values must all be finite");
     }
 
-    /// Pins the `int8_rot_had128` wire format behind codes 16/17. If this fails, the encoded
-    /// bytes changed: a released format must not change; use a new wire dtype code instead.
+    /// Pins the `int8_rot_had128` (codes 16/17) and `int4_rot_had128` (codes 18/19) wire formats.
+    /// If this fails, the encoded bytes changed: a released format must not change; use a new wire
+    /// dtype code instead.
     #[test]
     fn wire_format_golden_vectors() {
         fn fnv1a64(bytes: &[u8]) -> u64 {
@@ -784,24 +785,48 @@ mod tests {
         let shape = [1u32, 64, 256];
         let vals = sample_values(64 * 256, 2024);
         let cases = [
-            (DType::F16, WIRE_DTYPE_F16_INT8_ROT_HAD128, GOLDEN_F16),
-            (DType::F32, WIRE_DTYPE_F32_INT8_ROT_HAD128, GOLDEN_F32),
+            (
+                ActivationCompression::Int8RotHad128,
+                DType::F16,
+                WIRE_DTYPE_F16_INT8_ROT_HAD128,
+                GOLDEN_F16,
+            ),
+            (
+                ActivationCompression::Int8RotHad128,
+                DType::F32,
+                WIRE_DTYPE_F32_INT8_ROT_HAD128,
+                GOLDEN_F32,
+            ),
+            (
+                ActivationCompression::Int4RotHad128,
+                DType::F16,
+                WIRE_DTYPE_F16_INT4_ROT_HAD128,
+                GOLDEN_F16_INT4,
+            ),
+            (
+                ActivationCompression::Int4RotHad128,
+                DType::F32,
+                WIRE_DTYPE_F32_INT4_ROT_HAD128,
+                GOLDEN_F32_INT4,
+            ),
         ];
-        for (dtype, want_code, (want_len, want_hash)) in cases {
+        for (mode, dtype, want_code, (want_len, want_hash)) in cases {
             let raw = encode_raw(dtype, &vals);
-            let (code, wire) = try_encode(dtype, shape, &raw).expect("eligible prefill");
-            assert_eq!(code, want_code, "{dtype:?} wire code");
-            assert_eq!(wire.len(), want_len, "{dtype:?} wire length");
+            let (code, wire) =
+                try_encode_with_mode(mode, dtype, shape, &raw).expect("eligible prefill");
+            assert_eq!(code, want_code, "{mode:?} {dtype:?} wire code");
+            assert_eq!(wire.len(), want_len, "{mode:?} {dtype:?} wire length");
+            let got_hash = fnv1a64(&wire);
             assert_eq!(
-                fnv1a64(&wire),
-                want_hash,
-                "{dtype:?} wire bytes changed (got {:#018x})",
-                fnv1a64(&wire)
+                got_hash, want_hash,
+                "{mode:?} {dtype:?} wire bytes changed (got {got_hash:#018x})"
             );
         }
     }
     const GOLDEN_F16: (usize, u64) = (16_892, 0x6995_68fb_f830_dae2);
     const GOLDEN_F32: (usize, u64) = (17_404, 0x8582_58f5_4de0_d832);
+    const GOLDEN_F16_INT4: (usize, u64) = (8_828, 0xf81f_44e9_3a87_7733);
+    const GOLDEN_F32_INT4: (usize, u64) = (9_340, 0x74a7_05c9_dad5_aefd);
 
     #[test]
     fn decode_s1_short_seq_non_multiple_128_and_nan_stay_raw() {
