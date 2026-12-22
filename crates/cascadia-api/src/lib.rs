@@ -165,13 +165,17 @@ pub struct AppState {
     /// Special-token message framing to translate back into text delimiters
     /// (Inkling). See [`MarkerDialect`].
     pub marker_dialect: Option<MarkerDialect>,
-    /// The served model writes a reasoning block that ends in `</think>`
-    /// before its answer. Only then are tool calls drafted inside that block
-    /// kept from counting, streamed or not (see [`AppState::thinking_applies`]).
+    /// The served model writes a reasoning block before its answer (using the
+    /// closing delimiter of [`AppState::format_dialect`]). Only then are tool
+    /// calls drafted inside that block kept from counting, streamed or not
+    /// (see [`AppState::thinking_applies`]).
     pub thinks: bool,
     /// The chat template switches reasoning with `enable_thinking`, so a
     /// request that turns it off gets a reply with no reasoning block.
     pub thinking_switch: bool,
+    /// Reasoning and tool-call format dialect detected once from the model's
+    /// chat template (see [`ModelFormatDialect`]).
+    pub format_dialect: ModelFormatDialect,
     /// Pipeline readiness for `/health`. Starts `true`; a completion that fails
     /// with a 5xx (e.g. the distributed pipeline dropped a peer link) flips it
     /// `false`, a success flips it back `true` — so `/health` reflects the real
@@ -315,7 +319,7 @@ impl DecisionDump {
 
 impl AppState {
     /// Whether a reply to a request with `requested` thinking may open with
-    /// reasoning, so a call counts only after its `</think>`.
+    /// reasoning, so a call counts only after its dialect's closing delimiter.
     fn thinking_applies(&self, requested: bool) -> bool {
         tool_stream::thinking_applies(self.thinks, self.thinking_switch, requested)
     }
@@ -844,6 +848,7 @@ fn make_router_with_live(
     live_streams: stream_shape::LiveStreams,
 ) -> Router {
     let model_id: String = model_id.into();
+    let format_dialect = tool_stream::model_format_dialect(thinking_template(&cfg));
     let state = AppState {
         runner,
         live_streams,
@@ -886,6 +891,7 @@ fn make_router_with_live(
         thinks: !cfg.engine_separates_reasoning
             && tool_stream::model_thinks(thinking_template(&cfg), cfg.marker_dialect.is_some()),
         thinking_switch: tool_stream::template_reads_thinking_flag(thinking_template(&cfg)),
+        format_dialect,
         marker_dialect: cfg.marker_dialect.clone(),
         ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         decisions: cfg.decisions.clone(),
@@ -2626,11 +2632,15 @@ fn build_choice(
     tool_choice: &Option<serde_json::Value>,
     tools_present: bool,
     enable_thinking: bool,
+    dialect: ModelFormatDialect,
 ) -> (ChatChoiceMessage, &'static str) {
     let parse_enabled =
         tools_present && tool_choice.as_ref().and_then(|v| v.as_str()) != Some("none");
     if parse_enabled {
-        if let Some(calls) = parse_tool_calls(tool_call_scan_text(&buf, enable_thinking)) {
+        if let Some(calls) = parse_tool_calls_for_dialect(
+            tool_call_scan_text(&buf, enable_thinking, dialect),
+            dialect,
+        ) {
             return (
                 ChatChoiceMessage {
                     role: "assistant",
@@ -2653,6 +2663,20 @@ fn build_choice(
     )
 }
 
+/// Reasoning and tool-call format dialect detected once from the served
+/// model's chat template so one model family's delimiters never leak into
+/// another's prose or scratchpad.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ModelFormatDialect {
+    /// `</think>` reasoning close; `<tool_call>`, `<|python_tag|>`, or bare JSON calls.
+    #[default]
+    Standard,
+    /// `[/THINK]` reasoning close; `[TOOL_CALLS]` calls (Mistral 5 / NemoChonk Tekken v15).
+    Tekken,
+    /// `to=self<|message|>…<|eom|>` reasoning; `<atem:function_calls>` / `<atem:invoke>` calls (Meta Muse Glimmer 1.5).
+    Muse,
+}
+
 /// Closing delimiters for hybrid-reasoning templates this stack serves:
 /// - `</think>` (GLM-4.5+, Qwen3/4, Nemotron-H, R1-distill)
 /// - `[/THINK]` (Mistral 5 / NemoChonk Tekken v15)
@@ -2662,35 +2686,49 @@ const MISTRAL_THINK_CLOSE: &str = "[/THINK]";
 const MUSE_THINK_OPEN: &str = "to=self<|message|>";
 const MUSE_THINK_CLOSE: &str = "<|eom|>";
 
-/// Byte offset immediately past the first reasoning block's closing delimiter,
-/// if any supported reasoning delimiter has closed in `buf`.
-fn find_reasoning_close_end(buf: &str) -> Option<usize> {
-    let mut best: Option<usize> = None;
-    if let Some(i) = buf.find(THINK_CLOSE) {
-        best = Some(i + THINK_CLOSE.len());
-    }
-    if let Some(i) = buf.find(MISTRAL_THINK_CLOSE) {
-        let end = i + MISTRAL_THINK_CLOSE.len();
-        best = Some(best.map_or(end, |b| b.min(end)));
-    }
-    if let Some(open) = buf.find(MUSE_THINK_OPEN) {
-        let after_open = open + MUSE_THINK_OPEN.len();
-        if let Some(rel) = buf[after_open..].find(MUSE_THINK_CLOSE) {
-            let end = after_open + rel + MUSE_THINK_CLOSE.len();
-            best = Some(best.map_or(end, |b| b.min(end)));
+/// Byte offset immediately past the first reasoning block's closing delimiter
+/// for `dialect`, if that dialect's reasoning block has closed in `buf`.
+fn find_reasoning_close_end(buf: &str, dialect: ModelFormatDialect) -> Option<usize> {
+    match dialect {
+        ModelFormatDialect::Standard => buf.find(THINK_CLOSE).map(|i| i + THINK_CLOSE.len()),
+        ModelFormatDialect::Tekken => buf
+            .find(MISTRAL_THINK_CLOSE)
+            .map(|i| i + MISTRAL_THINK_CLOSE.len()),
+        ModelFormatDialect::Muse => {
+            let open = buf.find(MUSE_THINK_OPEN)?;
+            let after_open = open + MUSE_THINK_OPEN.len();
+            let rel = buf[after_open..].find(MUSE_THINK_CLOSE)?;
+            Some(after_open + rel + MUSE_THINK_CLOSE.len())
         }
     }
-    best
 }
 
 /// Restrict tool-call scanning to text after the model's private scratchpad,
-/// so a `<tool_call>`, `[TOOL_CALLS]`, or `<atem:function_calls>` block drafted
-/// while reasoning isn't executed as a real call.
-fn tool_call_scan_text(buf: &str, enable_thinking: bool) -> &str {
+/// so a tool call drafted while reasoning isn't executed as a real call.
+/// Splits on the FIRST closing delimiter for `dialect` (`</think>` for
+/// Standard, `[/THINK]` for Tekken, `<|eom|>` after `to=self<|message|>` for
+/// Muse) — the answer itself may go on to mention the literal string again,
+/// and that must not re-open the scratchpad.
+///
+/// Armed by `enable_thinking` from the REQUEST, not by sniffing `buf`:
+/// tool-call markers are self-announcing, a reasoning delimiter is not, so
+/// arming is decided by the REQUEST. Sniffing the first delimiter regardless
+/// of arming state is wrong in both directions — thinking-off has no
+/// scratchpad, so a real call whose own arguments happen to contain the
+/// literal delimiter gets truncated and silently dropped (a regression this
+/// arming closes); thinking-on still cannot be fully unambiguous since the
+/// scratchpad and the delimiter both come from the model, but that is the
+/// pre-existing, narrower risk this function was written to bound.
+///
+/// A request truncated mid-reasoning has no closing delimiter at all, so the
+/// whole buffer — scratchpad included — is still scanned and a drafted call can
+/// still fire. Closing that gap needs a request-armed reasoning/answer split,
+/// deferred to a follow-up along with the wiring that would use it.
+fn tool_call_scan_text(buf: &str, enable_thinking: bool, dialect: ModelFormatDialect) -> &str {
     if !enable_thinking {
         return buf;
     }
-    find_reasoning_close_end(buf).map_or(buf, |end| &buf[end..])
+    find_reasoning_close_end(buf, dialect).map_or(buf, |end| &buf[end..])
 }
 
 /// Opening marker of the `<tool_call>…</tool_call>` block dialects
@@ -2735,7 +2773,8 @@ struct ToolStreamSplitter {
     /// Bytes of `buf` already released as content.
     emitted: usize,
     enable_thinking: bool,
-    /// Where tool-call scanning starts: 0, or just past the first `</think>`.
+    dialect: ModelFormatDialect,
+    /// Where tool-call scanning starts: 0, or just past the first closing delimiter.
     scan_start: usize,
     /// Thinking on, no `</think>` yet: where the next search for it starts.
     think_from: Option<usize>,
@@ -2768,11 +2807,12 @@ enum ToolStreamEnd<'a> {
 }
 
 impl ToolStreamSplitter {
-    fn new(enable_thinking: bool) -> Self {
+    fn new(enable_thinking: bool, dialect: ModelFormatDialect) -> Self {
         Self {
             buf: String::new(),
             emitted: 0,
             enable_thinking,
+            dialect,
             scan_start: 0,
             think_from: enable_thinking.then_some(0),
             muse_open_end: None,
@@ -2801,7 +2841,10 @@ impl ToolStreamSplitter {
     fn finish(&mut self, text: &str) -> ToolStreamEnd<'_> {
         self.push(text);
         let start = self.emitted;
-        let calls = parse_tool_calls(tool_call_scan_text(&self.buf, self.enable_thinking));
+        let calls = parse_tool_calls_for_dialect(
+            tool_call_scan_text(&self.buf, self.enable_thinking, self.dialect),
+            self.dialect,
+        );
         let end = if calls.is_some() {
             self.hold_point().max(start)
         } else {
@@ -2819,26 +2862,27 @@ impl ToolStreamSplitter {
         self.buf.push_str(text);
         if let Some(from) = self.think_from {
             let slice = &self.buf[from..];
-            let mut found_end: Option<usize> = None;
-            if let Some(i) = slice.find(THINK_CLOSE) {
-                found_end = Some(from + i + THINK_CLOSE.len());
-            }
-            if let Some(i) = slice.find(MISTRAL_THINK_CLOSE) {
-                let end = from + i + MISTRAL_THINK_CLOSE.len();
-                found_end = Some(found_end.map_or(end, |b| b.min(end)));
-            }
-            if self.muse_open_end.is_none() {
-                if let Some(i) = slice.find(MUSE_THINK_OPEN) {
-                    self.muse_open_end = Some(from + i + MUSE_THINK_OPEN.len());
+            let found_end = match self.dialect {
+                ModelFormatDialect::Standard => slice
+                    .find(THINK_CLOSE)
+                    .map(|i| from + i + THINK_CLOSE.len()),
+                ModelFormatDialect::Tekken => slice
+                    .find(MISTRAL_THINK_CLOSE)
+                    .map(|i| from + i + MISTRAL_THINK_CLOSE.len()),
+                ModelFormatDialect::Muse => {
+                    if self.muse_open_end.is_none() {
+                        if let Some(i) = slice.find(MUSE_THINK_OPEN) {
+                            self.muse_open_end = Some(from + i + MUSE_THINK_OPEN.len());
+                        }
+                    }
+                    self.muse_open_end.and_then(|open_end| {
+                        let search_from = from.max(open_end);
+                        self.buf[search_from..]
+                            .find(MUSE_THINK_CLOSE)
+                            .map(|rel| search_from + rel + MUSE_THINK_CLOSE.len())
+                    })
                 }
-            }
-            if let Some(open_end) = self.muse_open_end {
-                let search_from = from.max(open_end);
-                if let Some(rel) = self.buf[search_from..].find(MUSE_THINK_CLOSE) {
-                    let end = search_from + rel + MUSE_THINK_CLOSE.len();
-                    found_end = Some(found_end.map_or(end, |b| b.min(end)));
-                }
-            }
+            };
             let scanned = found_end
                 .map(|end| end.saturating_sub(from))
                 .unwrap_or(slice.len());
@@ -2849,25 +2893,23 @@ impl ToolStreamSplitter {
                     self.think_from = None;
                     self.lead = self.scan_start;
                 }
-                // Only a tail that is a proper prefix of a delimiter can
-                // start one the next feed completes.
+                // Only a tail that is a proper prefix of the active dialect's
+                // delimiter can start one the next feed completes.
                 None => {
-                    let max_delim = THINK_CLOSE
-                        .len()
-                        .max(MISTRAL_THINK_CLOSE.len())
-                        .max(MUSE_THINK_CLOSE.len())
-                        .max(MUSE_THINK_OPEN.len());
-                    let tail = self.buf.len().saturating_sub(max_delim - 1);
+                    let needle = match self.dialect {
+                        ModelFormatDialect::Standard => THINK_CLOSE,
+                        ModelFormatDialect::Tekken => MISTRAL_THINK_CLOSE,
+                        ModelFormatDialect::Muse if self.muse_open_end.is_some() => {
+                            MUSE_THINK_CLOSE
+                        }
+                        ModelFormatDialect::Muse => MUSE_THINK_OPEN,
+                    };
+                    let tail = self.buf.len().saturating_sub(needle.len() - 1);
                     let next = (tail.max(from)..self.buf.len())
                         .find(|&k| {
-                            self.buf.get(k..).is_some_and(|rest| {
-                                THINK_CLOSE.starts_with(rest)
-                                    || MISTRAL_THINK_CLOSE.starts_with(rest)
-                                    || (self.muse_open_end.is_some()
-                                        && MUSE_THINK_CLOSE.starts_with(rest))
-                                    || (self.muse_open_end.is_none()
-                                        && MUSE_THINK_OPEN.starts_with(rest))
-                            })
+                            self.buf
+                                .get(k..)
+                                .is_some_and(|rest| needle.starts_with(rest))
                         })
                         .unwrap_or(self.buf.len());
                     self.think_from = Some(next);
@@ -2897,9 +2939,10 @@ impl ToolStreamSplitter {
         let start = self.scan_start;
         let lead = &self.buf[self.lead..];
         if lead.is_empty()
-            || lead.starts_with(['{', '['])
-            || lead.starts_with(PYTHON_TAG)
-            || PYTHON_TAG.starts_with(lead)
+            || (self.dialect == ModelFormatDialect::Standard
+                && (lead.starts_with(['{', '['])
+                    || lead.starts_with(PYTHON_TAG)
+                    || PYTHON_TAG.starts_with(lead)))
         {
             return start;
         }
@@ -2910,12 +2953,11 @@ impl ToolStreamSplitter {
             return at;
         }
         let rest = &self.buf[from..];
-        let markers = [
-            TOOL_CALL_OPEN,
-            MISTRAL_TOOL_CALLS,
-            MUSE_ATEM_OPEN,
-            MUSE_ATEM_INVOKE,
-        ];
+        let markers: &[&str] = match self.dialect {
+            ModelFormatDialect::Standard => &[TOOL_CALL_OPEN],
+            ModelFormatDialect::Tekken => &[MISTRAL_TOOL_CALLS],
+            ModelFormatDialect::Muse => &[MUSE_ATEM_OPEN, MUSE_ATEM_INVOKE],
+        };
         let found = markers
             .iter()
             .filter_map(|m| rest.find(m).map(|i| (i, m.len())))
@@ -2937,11 +2979,38 @@ impl ToolStreamSplitter {
     }
 }
 
-/// Parse model tool-call output into structured calls; None when none found.
-/// Shape-based + engine-agnostic; never panics (each block parsed independently,
-/// malformed blocks skipped).
+/// Parse model tool-call output using the standard dialect into structured
+/// calls; None when none found. Shape-based + engine-agnostic; never panics
+/// (each block parsed independently, malformed blocks skipped).
 pub fn parse_tool_calls(text: &str) -> Option<Vec<ToolCall>> {
+    parse_tool_calls_for_dialect(text, ModelFormatDialect::Standard)
+}
+
+/// Parse model tool-call output for `dialect` into structured calls; None when
+/// none found. Tekken `[TOOL_CALLS]` is only parsed for [`ModelFormatDialect::Tekken`]
+/// and Muse `<atem:function_calls>` / `<atem:invoke>` only for [`ModelFormatDialect::Muse`].
+fn parse_tool_calls_for_dialect(text: &str, dialect: ModelFormatDialect) -> Option<Vec<ToolCall>> {
     let mut calls = Vec::new();
+    match dialect {
+        ModelFormatDialect::Tekken => {
+            // Mistral 5 / NemoChonk Tekken v15:
+            // `[TOOL_CALLS]name[ARGS]{...}` (optionally with `[CALL_ID]id`), or
+            // `[TOOL_CALLS][{"name": ..., "arguments": ...}]`.
+            if text.contains(MISTRAL_TOOL_CALLS) {
+                calls.extend(parse_mistral_tool_calls(text));
+            }
+            return (!calls.is_empty()).then_some(calls);
+        }
+        ModelFormatDialect::Muse => {
+            // Meta Muse Glimmer 1.5 ATEM XML:
+            // `<atem:function_calls><atem:invoke name="..."><atem:parameter name="...">...</atem:parameter></atem:invoke></atem:function_calls>`
+            if text.contains(MUSE_ATEM_OPEN) || text.contains(MUSE_ATEM_INVOKE) {
+                calls.extend(parse_muse_atem_tool_calls(text));
+            }
+            return (!calls.is_empty()).then_some(calls);
+        }
+        ModelFormatDialect::Standard => {}
+    }
     if text.contains(TOOL_CALL_OPEN) {
         // Qwen/Hermes/Nemotron/GLM: each <tool_call>…</tool_call> block.
         let mut tags = CloseTags::default();
@@ -2954,15 +3023,6 @@ pub fn parse_tool_calls(text: &str) -> Option<Vec<ToolCall>> {
             calls.extend(block.call);
             pos = at + block.consumed;
         }
-    } else if text.contains(MISTRAL_TOOL_CALLS) {
-        // Mistral 5 / NemoChonk Tekken v15:
-        // `[TOOL_CALLS]name[ARGS]{...}` (optionally with `[CALL_ID]id`), or
-        // `[TOOL_CALLS][{"name": ..., "arguments": ...}]`.
-        calls.extend(parse_mistral_tool_calls(text));
-    } else if text.contains(MUSE_ATEM_OPEN) || text.contains(MUSE_ATEM_INVOKE) {
-        // Meta Muse Glimmer 1.5 ATEM XML:
-        // `<atem:function_calls><atem:invoke name="..."><atem:parameter name="...">...</atem:parameter></atem:invoke></atem:function_calls>`
-        calls.extend(parse_muse_atem_tool_calls(text));
     } else {
         // Llama-3.1: <|python_tag|> is an explicit tool-call marker. A BARE
         // whole-output JSON (no marker) is only treated as a call if it carries
@@ -3194,19 +3254,19 @@ fn parse_mistral_tool_calls(text: &str) -> Vec<ToolCall> {
             };
             let args_tail = segment[args_pos + "[ARGS]".len()..].trim_start();
             if !name_raw.is_empty() {
-                let (args_str, consumed_args) = if let Some(len) = balanced_json_end(args_tail) {
-                    let s = args_tail[..len].trim();
-                    (
-                        if s.is_empty() {
-                            "{}".to_string()
-                        } else {
-                            s.to_string()
-                        },
-                        len,
-                    )
-                } else {
-                    ("{}".to_string(), args_tail.len())
+                let Some(len) = balanced_json_end(args_tail) else {
+                    pos = at + next_marker;
+                    continue;
                 };
+                let s = args_tail[..len].trim();
+                let args_offset = segment.len() - args_tail.len() + len;
+                pos = at + args_offset.min(next_marker);
+                if !matches!(
+                    serde_json::from_str::<serde_json::Value>(s),
+                    Ok(serde_json::Value::Object(_))
+                ) {
+                    continue;
+                }
                 let id = call_id
                     .filter(|id| !id.is_empty())
                     .map(str::to_string)
@@ -3216,11 +3276,9 @@ fn parse_mistral_tool_calls(text: &str) -> Vec<ToolCall> {
                     r#type: "function".to_string(),
                     function: FunctionCall {
                         name: name_raw.to_string(),
-                        arguments: args_str,
+                        arguments: s.to_string(),
                     },
                 });
-                let args_offset = segment.len() - args_tail.len() + consumed_args;
-                pos = at + args_offset.min(next_marker);
                 continue;
             }
         }
@@ -3231,6 +3289,7 @@ fn parse_mistral_tool_calls(text: &str) -> Vec<ToolCall> {
 
 /// Parse Meta Muse Glimmer 1.5 ATEM XML tool calls:
 /// `<atem:invoke name="FUNC"><atem:parameter name="K">V</atem:parameter>...</atem:invoke>`
+/// Parameter values are kept as strings (matching [`call_from_xml_function`]).
 fn parse_muse_atem_tool_calls(text: &str) -> Vec<ToolCall> {
     const INVOKE_CLOSE: &str = "</atem:invoke>";
     const PARAM_OPEN: &str = "<atem:parameter";
@@ -3301,9 +3360,10 @@ fn parse_muse_atem_tool_calls(text: &str) -> Vec<ToolCall> {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                let value = serde_json::from_str::<serde_json::Value>(raw_val)
-                    .unwrap_or_else(|_| serde_json::Value::String(raw_val.to_string()));
-                args.insert(key.to_string(), value);
+                args.insert(
+                    key.to_string(),
+                    serde_json::Value::String(raw_val.to_string()),
+                );
             }
         }
         if let Ok(arguments) = serde_json::to_string(&serde_json::Value::Object(args)) {
@@ -3905,6 +3965,7 @@ async fn chat_completions(
         &req.tool_choice,
         req.tools.as_ref().is_some_and(|t| !t.is_empty()),
         state.thinking_applies(enable_thinking),
+        state.format_dialect,
     );
     // A parsed tool call overrides `stop`. A generation cut at its limit
     // keeps `length` and still carries the calls that came out whole, as
@@ -4263,7 +4324,7 @@ async fn stream_completion(
             keepalive: KeepAlive::new(state.sse_keepalive),
             marker: state.marker_dialect.clone().map(MarkerFilter::new),
             stop,
-            splitter: ToolStreamSplitter::new(enable_thinking),
+            splitter: ToolStreamSplitter::new(enable_thinking, state.format_dialect),
             calls: tool_stream::ToolCallEmitter::new(legacy_functions),
             logprobs,
             stats: state.stats.clone(),
@@ -9873,20 +9934,25 @@ mod tests {
         // A call drafted in the scratchpad while deliberating must not fire —
         // armed (thinking on).
         let buf = "<tool_call>{\"name\":\"get_weather\",\"arguments\":{}}</tool_call></think>no calls needed";
-        assert!(parse_tool_calls(tool_call_scan_text(buf, true)).is_none());
+        assert!(
+            parse_tool_calls(tool_call_scan_text(buf, true, ModelFormatDialect::Standard))
+                .is_none()
+        );
     }
 
     #[test]
     fn tool_call_after_think_close_is_parsed() {
         let buf = "reasoning...</think><tool_call>{\"name\":\"get_weather\",\"arguments\":{}}</tool_call>";
-        let calls = parse_tool_calls(tool_call_scan_text(buf, true)).expect("one");
+        let calls = parse_tool_calls(tool_call_scan_text(buf, true, ModelFormatDialect::Standard))
+            .expect("one");
         assert_eq!(calls[0].function.name, "get_weather");
     }
 
     #[test]
     fn only_tool_call_after_think_close_is_parsed_when_both_present() {
         let buf = "<tool_call>{\"name\":\"draft\",\"arguments\":{}}</tool_call></think><tool_call>{\"name\":\"real\",\"arguments\":{}}</tool_call>";
-        let calls = parse_tool_calls(tool_call_scan_text(buf, true)).expect("one");
+        let calls = parse_tool_calls(tool_call_scan_text(buf, true, ModelFormatDialect::Standard))
+            .expect("one");
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].function.name, "real");
     }
@@ -9895,7 +9961,8 @@ mod tests {
     fn tool_call_with_no_think_close_is_parsed_unchanged() {
         // Non-reasoning models never emit `</think>`; behaviour must be unchanged.
         let buf = "<tool_call>{\"name\":\"get_weather\",\"arguments\":{}}</tool_call>";
-        let calls = parse_tool_calls(tool_call_scan_text(buf, true)).expect("one");
+        let calls = parse_tool_calls(tool_call_scan_text(buf, true, ModelFormatDialect::Standard))
+            .expect("one");
         assert_eq!(calls[0].function.name, "get_weather");
     }
 
@@ -9905,7 +9972,7 @@ mod tests {
         let buf =
             "</think>middle</think><tool_call>{\"name\":\"real\",\"arguments\":{}}</tool_call>";
         assert_eq!(
-            tool_call_scan_text(buf, true),
+            tool_call_scan_text(buf, true, ModelFormatDialect::Standard),
             "middle</think><tool_call>{\"name\":\"real\",\"arguments\":{}}</tool_call>"
         );
     }
@@ -9918,7 +9985,12 @@ mod tests {
     #[test]
     fn disarmed_scan_keeps_real_call_whose_argument_contains_think_close() {
         let buf = r#"<tool_call>{"name":"echo","arguments":{"text":"</think>"}}</tool_call>"#;
-        let calls = parse_tool_calls(tool_call_scan_text(buf, false)).expect("one");
+        let calls = parse_tool_calls(tool_call_scan_text(
+            buf,
+            false,
+            ModelFormatDialect::Standard,
+        ))
+        .expect("one");
         assert_eq!(calls[0].function.name, "echo");
     }
 
@@ -9926,14 +9998,24 @@ mod tests {
     fn disarmed_scan_keeps_real_call_whose_argument_mentions_think_close_in_prose() {
         let buf =
             r#"<tool_call>{"name":"write","arguments":{"body":"strip </think> tags"}}</tool_call>"#;
-        let calls = parse_tool_calls(tool_call_scan_text(buf, false)).expect("one");
+        let calls = parse_tool_calls(tool_call_scan_text(
+            buf,
+            false,
+            ModelFormatDialect::Standard,
+        ))
+        .expect("one");
         assert_eq!(calls[0].function.name, "write");
     }
 
     #[test]
     fn disarmed_scan_keeps_real_call_when_think_close_trails_it() {
         let buf = r#"<tool_call>{"name":"a","arguments":{}}</tool_call> aside: </think> ends it"#;
-        let calls = parse_tool_calls(tool_call_scan_text(buf, false)).expect("one");
+        let calls = parse_tool_calls(tool_call_scan_text(
+            buf,
+            false,
+            ModelFormatDialect::Standard,
+        ))
+        .expect("one");
         assert_eq!(calls[0].function.name, "a");
     }
 
@@ -11536,6 +11618,7 @@ level={{ effort_map[eff] }}";
             &Some(serde_json::json!("auto")),
             true,
             true,
+            ModelFormatDialect::Standard,
         );
         assert_eq!(fr, "tool_calls");
         assert!(m.content.is_none());
@@ -11549,6 +11632,7 @@ level={{ effort_map[eff] }}";
             &Some(serde_json::json!("none")),
             true,
             true,
+            ModelFormatDialect::Standard,
         );
         assert_eq!(fr, "stop");
         assert!(m.tool_calls.is_none());
@@ -11563,6 +11647,7 @@ level={{ effort_map[eff] }}";
             &Some(serde_json::json!("auto")),
             false,
             true,
+            ModelFormatDialect::Standard,
         );
         assert_eq!(fr, "stop");
         assert!(m.tool_calls.is_none());
@@ -11579,6 +11664,7 @@ level={{ effort_map[eff] }}";
             &Some(serde_json::json!("auto")),
             true,
             false,
+            ModelFormatDialect::Standard,
         );
         assert_eq!(fr, "tool_calls");
         assert_eq!(m.tool_calls.unwrap()[0].function.name, "echo");
@@ -11586,7 +11672,13 @@ level={{ effort_map[eff] }}";
 
     #[test]
     fn build_choice_plain_is_stop() {
-        let (m, fr) = build_choice("hello".into(), &None, true, true);
+        let (m, fr) = build_choice(
+            "hello".into(),
+            &None,
+            true,
+            true,
+            ModelFormatDialect::Standard,
+        );
         assert_eq!(fr, "stop");
         assert!(m.tool_calls.is_none());
         assert_eq!(m.content.as_deref(), Some("hello"));
@@ -11842,7 +11934,7 @@ level={{ effort_map[eff] }}";
     /// Feed every piece but the last, finish with the last. Returns each
     /// released content piece (the finish content last) and parsed calls.
     fn run_splitter(pieces: &[&str], thinking: bool) -> (Vec<String>, Option<Vec<ToolCall>>) {
-        let mut s = ToolStreamSplitter::new(thinking);
+        let mut s = ToolStreamSplitter::new(thinking, ModelFormatDialect::Standard);
         let (last, body) = pieces.split_last().unwrap();
         let mut out: Vec<String> = body.iter().map(|p| s.feed(p).to_owned()).collect();
         match s.finish(last) {
@@ -11989,7 +12081,11 @@ level={{ effort_map[eff] }}";
         };
         for input in &inputs {
             for thinking in [false, true] {
-                let expected = functions(parse_tool_calls(tool_call_scan_text(input, thinking)));
+                let expected = functions(parse_tool_calls(tool_call_scan_text(
+                    input,
+                    thinking,
+                    ModelFormatDialect::Standard,
+                )));
                 for i in (0..=input.len()).filter(|&i| input.is_char_boundary(i)) {
                     let (out, calls) = run_splitter(&[&input[..i], &input[i..], ""], thinking);
                     let streamed = out.concat();
@@ -11998,7 +12094,9 @@ level={{ effort_map[eff] }}";
                         assert_eq!(&streamed, input, "split at {i}");
                     } else {
                         assert!(input.starts_with(&streamed), "{input:?} split at {i}");
-                        let scanned = input.len() - tool_call_scan_text(input, thinking).len();
+                        let scanned = input.len()
+                            - tool_call_scan_text(input, thinking, ModelFormatDialect::Standard)
+                                .len();
                         assert!(
                             streamed.len() <= scanned
                                 || !streamed[scanned..].contains(TOOL_CALL_OPEN),
@@ -17065,7 +17163,7 @@ level={{ effort_map[eff] }}";
             keepalive: KeepAlive::new(SSE_KEEPALIVE_INTERVAL),
             marker: None,
             stop: StopMatcher::new(&["STOP".to_owned()]),
-            splitter: ToolStreamSplitter::new(false),
+            splitter: ToolStreamSplitter::new(false, ModelFormatDialect::Standard),
             calls: tool_stream::ToolCallEmitter::new(false),
             logprobs: stream_shape::LogprobQueue::new(None),
             stats: Arc::new(ApiStats::default()),
@@ -18901,8 +18999,9 @@ level={{ effort_map[eff] }}";
         let raw = "[THINK]Drafting [TOOL_CALLS]fake[ARGS]{\"x\":1} inside scratchpad[/THINK]\
                    [TOOL_CALLS]get_weather[CALL_ID]call_42[ARGS]{\"city\":\"Madrid\",\"unit\":\"c\"}\
                    [TOOL_CALLS]get_time[ARGS]{\"tz\":\"CET\"}";
-        let scanned = tool_call_scan_text(raw, true);
-        let calls = parse_tool_calls(scanned).expect("expected Tekken v15 calls");
+        let scanned = tool_call_scan_text(raw, true, ModelFormatDialect::Tekken);
+        let calls = parse_tool_calls_for_dialect(scanned, ModelFormatDialect::Tekken)
+            .expect("expected Tekken v15 calls");
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].id, "call_42");
         assert_eq!(calls[0].function.name, "get_weather");
@@ -18915,12 +19014,13 @@ level={{ effort_map[eff] }}";
 
         // JSON array fallback
         let json_arr = r#"[TOOL_CALLS][{"name":"ping","arguments":{"host":"127.0.0.1"}}]"#;
-        let arr_calls = parse_tool_calls(json_arr).expect("expected JSON array call");
+        let arr_calls = parse_tool_calls_for_dialect(json_arr, ModelFormatDialect::Tekken)
+            .expect("expected JSON array call");
         assert_eq!(arr_calls.len(), 1);
         assert_eq!(arr_calls[0].function.name, "ping");
 
         // Streaming splitter holds from [TOOL_CALLS] and ignores drafted call inside [THINK]
-        let mut splitter = ToolStreamSplitter::new(true);
+        let mut splitter = ToolStreamSplitter::new(true, ModelFormatDialect::Tekken);
         let mut emitted = String::new();
         for ch in raw.chars() {
             emitted.push_str(splitter.feed(&ch.to_string()));
@@ -18945,18 +19045,23 @@ level={{ effort_map[eff] }}";
                    <atem:parameter name=\"q\">panther lake</atem:parameter>\
                    <atem:parameter name=\"limit\">5</atem:parameter>\
                    <atem:parameter name=\"exact\">true</atem:parameter>\
+                   <atem:parameter name=\"year\">2024</atem:parameter>\
+                   <atem:parameter name=\"cursor\">null</atem:parameter>\
                    </atem:invoke></atem:function_calls>";
-        let scanned = tool_call_scan_text(raw, true);
-        let calls = parse_tool_calls(scanned).expect("expected ATEM tool call");
+        let scanned = tool_call_scan_text(raw, true, ModelFormatDialect::Muse);
+        let calls = parse_tool_calls_for_dialect(scanned, ModelFormatDialect::Muse)
+            .expect("expected ATEM tool call");
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].function.name, "search");
         let parsed: serde_json::Value = serde_json::from_str(&calls[0].function.arguments).unwrap();
         assert_eq!(parsed["q"], "panther lake");
-        assert_eq!(parsed["limit"], 5);
-        assert_eq!(parsed["exact"], true);
+        assert_eq!(parsed["limit"], "5");
+        assert_eq!(parsed["exact"], "true");
+        assert_eq!(parsed["year"], "2024");
+        assert_eq!(parsed["cursor"], "null");
 
         // Streaming splitter releases prose before <atem:function_calls> and holds the call
-        let mut splitter = ToolStreamSplitter::new(true);
+        let mut splitter = ToolStreamSplitter::new(true, ModelFormatDialect::Muse);
         let mut emitted = String::new();
         for chunk in raw.as_bytes().chunks(7) {
             emitted.push_str(splitter.feed(std::str::from_utf8(chunk).unwrap()));
@@ -18970,5 +19075,114 @@ level={{ effort_map[eff] }}";
             }
             ToolStreamEnd::Content(_) => panic!("expected ATEM tool call"),
         }
+    }
+
+    #[test]
+    fn dialect_detection_and_cross_dialect_reasoning_isolation() {
+        assert_eq!(
+            tool_stream::model_format_dialect(Some("<think></think>")),
+            ModelFormatDialect::Standard
+        );
+        assert_eq!(
+            tool_stream::model_format_dialect(Some("[THINK][/THINK]")),
+            ModelFormatDialect::Tekken
+        );
+        assert_eq!(
+            tool_stream::model_format_dialect(Some("[TOOL_CALLS]")),
+            ModelFormatDialect::Tekken
+        );
+        assert_eq!(
+            tool_stream::model_format_dialect(Some("to=self<|message|><|eom|>")),
+            ModelFormatDialect::Muse
+        );
+        assert_eq!(
+            tool_stream::model_format_dialect(Some("<atem:function_calls>")),
+            ModelFormatDialect::Muse
+        );
+        assert_eq!(
+            tool_stream::model_format_dialect(None),
+            ModelFormatDialect::Standard
+        );
+        // Non-thinking Tekken/Muse templates must not arm the thinking guard.
+        assert!(!tool_stream::model_thinks(Some("[TOOL_CALLS]"), false));
+        assert!(!tool_stream::model_thinks(
+            Some("<atem:function_calls>"),
+            false
+        ));
+        assert!(tool_stream::model_thinks(Some("[/THINK]"), false));
+        assert!(tool_stream::model_thinks(Some("to=self<|message|>"), false));
+
+        // Qwen reasoning mentioning foreign closing delimiters must NOT close reasoning.
+        for raw in [
+            r#"<think>Mistral uses [/THINK] here <tool_call>{"name":"draft","arguments":{}}</tool_call></think>Done."#,
+            r#"<think>to=self<|message|>foo<|eom|> <tool_call>{"name":"draft","arguments":{}}</tool_call></think>Done."#,
+        ] {
+            let scanned = tool_call_scan_text(raw, true, ModelFormatDialect::Standard);
+            assert!(
+                parse_tool_calls_for_dialect(scanned, ModelFormatDialect::Standard).is_none(),
+                "buffered leak for {raw}"
+            );
+            let mut splitter = ToolStreamSplitter::new(true, ModelFormatDialect::Standard);
+            let mut emitted = String::new();
+            for ch in raw.chars() {
+                emitted.push_str(splitter.feed(&ch.to_string()));
+            }
+            match splitter.finish("") {
+                ToolStreamEnd::Content(tail) => {
+                    emitted.push_str(tail);
+                    assert_eq!(emitted, raw);
+                }
+                ToolStreamEnd::ToolCalls { calls, .. } => {
+                    panic!("streaming leak for {raw}: {calls:?}")
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn standard_dialect_ignores_tekken_and_atem_prose() {
+        for prose in [
+            r#"Mistral uses [TOOL_CALLS]name[ARGS]{"x":1}"#,
+            r#"Muse uses <atem:function_calls><atem:invoke name="search"><atem:parameter name="q">hi</atem:parameter></atem:invoke></atem:function_calls>"#,
+        ] {
+            assert!(parse_tool_calls(prose).is_none(), "parsed prose: {prose}");
+            let mut splitter = ToolStreamSplitter::new(false, ModelFormatDialect::Standard);
+            let mut emitted = String::new();
+            for ch in prose.chars() {
+                emitted.push_str(splitter.feed(&ch.to_string()));
+            }
+            match splitter.finish("") {
+                ToolStreamEnd::Content(tail) => {
+                    emitted.push_str(tail);
+                    assert_eq!(emitted, prose);
+                }
+                ToolStreamEnd::ToolCalls { calls, .. } => {
+                    panic!("streaming parsed prose {prose}: {calls:?}")
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tekken_malformed_arguments_are_skipped() {
+        // Truncated JSON, brace-balanced invalid JSON, empty args, and non-object JSON.
+        for bad in [
+            r#"[TOOL_CALLS]ping[ARGS]{"city":"Mad"#,
+            r#"[TOOL_CALLS]ping[ARGS]{"a": }"#,
+            r#"[TOOL_CALLS]ping[ARGS]"#,
+            r#"[TOOL_CALLS]ping[ARGS][1, 2]"#,
+        ] {
+            assert!(
+                parse_tool_calls_for_dialect(bad, ModelFormatDialect::Tekken).is_none(),
+                "expected malformed Tekken call to be skipped: {bad}"
+            );
+        }
+        // A valid call after malformed calls is still parsed.
+        let mixed = r#"[TOOL_CALLS]bad1[ARGS]{"a": }[TOOL_CALLS]bad2[ARGS]{"trunc":1[TOOL_CALLS]good[ARGS]{"ok":true}"#;
+        let calls = parse_tool_calls_for_dialect(mixed, ModelFormatDialect::Tekken)
+            .expect("expected valid call after malformed calls");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].function.name, "good");
+        assert_eq!(calls[0].function.arguments, r#"{"ok":true}"#);
     }
 }
