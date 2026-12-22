@@ -614,7 +614,8 @@ pub struct WorkerArgs {
     pub llama_kv_v: Option<String>,
 
     /// sycl-llama: directory for disk-backed KV slot cache save/restore
-    /// (`--slot-save-path <DIR>`), e.g. a Phison aiDAPTIV+ `/mnt/aicache` volume.
+    /// (`--slot-save-path <DIR>`), e.g. a high-endurance NVMe volume at
+    /// `/var/cache/cascadia/kv`.
     #[arg(long, value_name = "DIR")]
     pub llama_slot_save_path: Option<PathBuf>,
 
@@ -1026,7 +1027,8 @@ pub struct RunArgs {
     pub llama_kv_v: Option<String>,
 
     /// sycl-llama: directory for disk-backed KV slot cache save/restore
-    /// (`--slot-save-path <DIR>`), e.g. a Phison aiDAPTIV+ `/mnt/aicache` volume.
+    /// (`--slot-save-path <DIR>`), e.g. a high-endurance NVMe volume at
+    /// `/var/cache/cascadia/kv`.
     #[arg(long, value_name = "DIR")]
     pub llama_slot_save_path: Option<PathBuf>,
 
@@ -2655,6 +2657,17 @@ fn build_builder(
             if args.total != 1 {
                 return Err(anyhow!("sycl-llama is single-stage only; use --total 1"));
             }
+            if args.llama_mtp && args.llama_spec_type.is_some() {
+                return Err(anyhow!(
+                    "--llama-mtp and --llama-spec-type cannot both be set; use one of them"
+                ));
+            }
+            let extra_args = llama_extra_args(args);
+            validate_extra_args(
+                &extra_args,
+                args.llama_mtp || args.llama_spec_type.is_some(),
+            )
+            .map_err(|e| anyhow!("{e}"))?;
             let bin = resolve_llama_bin(
                 args.llama_bin.as_deref(),
                 std::env::var_os("CASCADIA_LLAMA_BIN"),
@@ -2681,8 +2694,6 @@ fn build_builder(
                      (device weight streaming; ~8 GB/s / model_GB decode, KV still reserved)"
                 );
             }
-            let extra_args = llama_extra_args(args);
-            validate_extra_args(&extra_args, args.llama_mtp).map_err(|e| anyhow!("{e}"))?;
             Ok(Box::new(LlamaCppBuilder::new(LlamaCppConfig {
                 llama_bin: bin,
                 model: args.model.clone().into(),
@@ -7213,6 +7224,32 @@ mod generation_defaults_tests {
         let (d, s) = resolve(&w, ModelGenerationInfo::default());
         assert_eq!(d.max_tokens, 4096);
         assert_eq!(s.max_tokens, DefaultSource::Fallback);
+    }
+
+    #[test]
+    fn sycl_llama_rejects_mtp_and_spec_type_together() {
+        let mut w = worker(EngineKind::SyclLlama, "GPU");
+        w.llama_mtp = true;
+        w.llama_spec_type = Some("draft-dflash2".into());
+        let err = build_builder(&w, 0, false).err().unwrap().to_string();
+        assert!(
+            err.contains("--llama-mtp") && err.contains("--llama-spec-type"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn sycl_llama_rejects_spec_type_with_raw_llama_args_spec_type() {
+        for raw in [
+            vec!["--spec-type".to_string(), "ngram-mod".to_string()],
+            vec!["--spec-type=ngram-mod".to_string()],
+        ] {
+            let mut w = worker(EngineKind::SyclLlama, "GPU");
+            w.llama_spec_type = Some("draft-dflash2".into());
+            w.llama_args = raw;
+            let err = build_builder(&w, 0, false).err().unwrap().to_string();
+            assert!(err.contains("--llama-spec-type"), "{err}");
+        }
     }
 
     #[test]
