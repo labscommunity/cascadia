@@ -39,3 +39,5 @@ tempfile = { workspace = true }
 # `test-util` for tokio::time::pause — the control-ack bound test drives a 15 s
 # timeout on the paused clock instead of sleeping it for real.
 tokio = { workspace = true, features = ["test-util"] }
+# Captures the engine's log lines in the stateful-cancel tests.
+tracing-subscriber = { workspace = true }

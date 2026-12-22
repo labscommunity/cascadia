@@ -2086,6 +2086,48 @@ fn parse_ov_config(entries: &[String]) -> Vec<(String, String)> {
         .collect()
 }
 
+/// The chat template the API renders for `engine` serving `model` (each
+/// engine's export layout keeps it in a different place).
+fn api_chat_template(engine: EngineKind, model: &str) -> cascadia_api::ChatTemplateConfig {
+    match engine {
+        // ov-genai: render the template API-side so enable_thinking is
+        // honored; the engine sets apply_chat_template=false so ov-genai
+        // doesn't double-wrap (build_builder mirrors via with_prompt_pretemplated).
+        EngineKind::OvGenai => ovgenai_chat_template(model),
+        // qwen36 surgery trees keep chat_template.jinja at the model
+        // root with no tokenizer_config.json.
+        EngineKind::Qwen36Moe => {
+            cascadia_api::load_chat_template_config_at(std::path::Path::new(model))
+        }
+        EngineKind::SyclLlama => cascadia_api::ChatTemplateConfig::default(),
+        // sparse-moe exports (dsv4) keep the tokenizer files and
+        // chat_template.jinja at the model root, not in a tokenizer/
+        // subdir. Read the root first; fall back to the subdir layout so
+        // other sparse-moe models (MiniMax-M2) that ship a tokenizer/
+        // subdir still resolve their template.
+        EngineKind::SparseMoe => {
+            let root = cascadia_api::load_chat_template_config_at(std::path::Path::new(model));
+            if root.template.is_some() {
+                root
+            } else {
+                cascadia_api::load_chat_template_config(std::path::Path::new(model))
+            }
+        }
+        _ => cascadia_api::load_chat_template_config(std::path::Path::new(model)),
+    }
+}
+
+/// The marker dialect the API translates for `engine` serving `model`: the
+/// model's special-token message framing, read from the template the API
+/// renders and its tokenizer_config.json. `cmd_worker` loads it once and uses
+/// it for both the API and the engines' stop check: with a dialect the
+/// engine's text isn't the text the API matches stops against, so the engine
+/// must not end an answer at a `stop` match itself (a cancel still works).
+fn model_marker_dialect(engine: EngineKind, model: &str) -> Option<cascadia_api::MarkerDialect> {
+    let template = api_chat_template(engine, model).template;
+    cascadia_api::MarkerDialect::load(std::path::Path::new(model), template.as_deref())
+}
+
 /// Load a whole-model chat template for ov-genai, tolerating both layouts:
 /// `tokenizer/tokenizer_config.json` (HF subdir) and a root-level
 /// `tokenizer_config.json` / `chat_template.jinja` (OV int4 exports).
@@ -2268,7 +2310,7 @@ fn preflight_model_path(args: &WorkerArgs) -> Result<()> {
 
 /// The ov-genai builder for `args`, as its own type so tests can read what the
 /// flags and the model directory set on it.
-fn ov_genai_builder(args: &WorkerArgs) -> Result<OvGenaiBuilder> {
+fn ov_genai_builder(args: &WorkerArgs, engine_stop_check: bool) -> Result<OvGenaiBuilder> {
     if args.total != 1 {
         return Err(anyhow!("ov-genai is single-stage only; use --total 1"));
     }
@@ -2320,6 +2362,7 @@ fn ov_genai_builder(args: &WorkerArgs) -> Result<OvGenaiBuilder> {
         .as_deref()
         .is_some_and(cascadia_api::chat_template_is_parseable);
     b = b.with_prompt_pretemplated(api_renders_template);
+    b = b.with_engine_stop_check(engine_stop_check);
     // Without --cb one generate() call makes the whole answer, so the
     // engine cuts its limit to what the prompt leaves of the window.
     let info = cascadia_api::read_model_generation_info(std::path::Path::new(&args.model));
@@ -2384,13 +2427,76 @@ fn sycl_thinking(
     }
 }
 
+/// The sparse-moe builder config for `args` (the `--engine sparse-moe` arm of
+/// [`build_builder`]).
+fn sparse_moe_config(args: &WorkerArgs, engine_stop_check: bool) -> Result<SparseMoEBuilderConfig> {
+    let mut cfg = sparse_moe_base_config(args);
+    if let Some(dir) = resolve_ov_cache_dir(args.ov_cache_dir.as_deref()) {
+        cfg.cache_dir = Some(dir);
+    }
+    cfg.ov_properties = ov_perf_properties(args);
+    cfg.top_k_override = args.top_k_override;
+    cfg.routing_threshold = args.routing_threshold;
+    cfg.max_seq = args.max_seq;
+    cfg.max_cached_experts = args.max_cached_experts;
+    cfg.ffn_sparsity_threshold = args.ffn_sparsity_threshold;
+    cfg.ffn_axpy_down = args.ffn_axpy_down;
+    cfg.ffn_axpy_prebuild = args.ffn_axpy_prebuild;
+    cfg.ffn_sparsity_thresholds_file = args.ffn_sparsity_thresholds_file.clone();
+    cfg.ffn_sparsity_capture_dir = args.ffn_sparsity_capture_dir.clone();
+    // Expert-parallel roles (Inkling).
+    cfg.ep_workers = args
+        .ep_workers
+        .iter()
+        .map(|w| parse_addr(w, "127.0.0.1"))
+        .collect::<Result<Vec<_>>>()?;
+    cfg.ep_worker = match (args.ep_worker_index, args.ep_worker_count) {
+        (Some(i), Some(n)) => Some((i, n)),
+        _ => None,
+    };
+    cfg.ep_placement = args.ep_placement.clone();
+    // Issue #38: capture surfaces silu(gate) via the AXPY
+    // scratch — if the user asked to capture but didn't ask
+    // for AXPY, warn (the capture will silently be empty
+    // because the non-AXPY path doesn't expose silu(gate)).
+    if args.ffn_sparsity_capture_dir.is_some() && !args.ffn_axpy_down {
+        tracing::warn!(
+            "--ffn-sparsity-capture-dir requires --ffn-axpy-down to surface silu(gate); \
+             capture will be empty without it"
+        );
+    }
+    // N-gram speculative decode (sparse-moe single-stage).
+    // The `--prompt-lookup` flag is the canonical opt-in (it
+    // already drives the ov-genai prompt-lookup path); when
+    // set on sparse-moe single-stage, we enable n-gram spec
+    // decode with K = max(prompt_lookup, spec_k). On
+    // multi-stage configs this is ignored — see
+    // `SparseMoEBuilder::build` for the warning.
+    let spec_k = if args.prompt_lookup > 0 {
+        Some(args.spec_k.max(args.prompt_lookup))
+    } else {
+        None
+    };
+    if let Some(k) = spec_k {
+        cfg = cfg.with_spec_decode_k(k);
+    }
+    Ok(cfg.with_engine_stop_check(engine_stop_check))
+}
+
 /// `prefix_cache_bytes` is resolved by the caller before the model loads (see
 /// [`cmd_worker`]); only the qwen35 arm has anywhere to put it.
-fn build_builder(args: &WorkerArgs, prefix_cache_bytes: usize) -> Result<Box<dyn Builder>> {
+/// `engine_stop_check`: whether a one-shot engine may end a generation at a
+/// `stop` match itself (off for a marker-dialect model; see
+/// [`model_marker_dialect`]).
+fn build_builder(
+    args: &WorkerArgs,
+    prefix_cache_bytes: usize,
+    engine_stop_check: bool,
+) -> Result<Box<dyn Builder>> {
     warn_ignored_ov_perf_flags(args);
     match args.engine {
         EngineKind::Mock => Ok(Box::new(MockBuilder::new())),
-        EngineKind::OvGenai => Ok(Box::new(ov_genai_builder(args)?)),
+        EngineKind::OvGenai => Ok(Box::new(ov_genai_builder(args, engine_stop_check)?)),
         EngineKind::OvRuntime => {
             let mut b = OvRuntimeBuilder::new(&args.model, args.rank, args.total, &args.device);
             if let Some(dev) = &args.prefill_device {
@@ -2465,59 +2571,10 @@ fn build_builder(args: &WorkerArgs, prefix_cache_bytes: usize) -> Result<Box<dyn
                 Ok(Box::new(b))
             }
         }
-        EngineKind::SparseMoe => {
-            let mut cfg = sparse_moe_base_config(args);
-            if let Some(dir) = resolve_ov_cache_dir(args.ov_cache_dir.as_deref()) {
-                cfg.cache_dir = Some(dir);
-            }
-            cfg.ov_properties = ov_perf_properties(args);
-            cfg.top_k_override = args.top_k_override;
-            cfg.routing_threshold = args.routing_threshold;
-            cfg.max_seq = args.max_seq;
-            cfg.max_cached_experts = args.max_cached_experts;
-            cfg.ffn_sparsity_threshold = args.ffn_sparsity_threshold;
-            cfg.ffn_axpy_down = args.ffn_axpy_down;
-            cfg.ffn_axpy_prebuild = args.ffn_axpy_prebuild;
-            cfg.ffn_sparsity_thresholds_file = args.ffn_sparsity_thresholds_file.clone();
-            cfg.ffn_sparsity_capture_dir = args.ffn_sparsity_capture_dir.clone();
-            // Expert-parallel roles (Inkling).
-            cfg.ep_workers = args
-                .ep_workers
-                .iter()
-                .map(|w| parse_addr(w, "127.0.0.1"))
-                .collect::<Result<Vec<_>>>()?;
-            cfg.ep_worker = match (args.ep_worker_index, args.ep_worker_count) {
-                (Some(i), Some(n)) => Some((i, n)),
-                _ => None,
-            };
-            cfg.ep_placement = args.ep_placement.clone();
-            // Issue #38: capture surfaces silu(gate) via the AXPY
-            // scratch — if the user asked to capture but didn't ask
-            // for AXPY, warn (the capture will silently be empty
-            // because the non-AXPY path doesn't expose silu(gate)).
-            if args.ffn_sparsity_capture_dir.is_some() && !args.ffn_axpy_down {
-                tracing::warn!(
-                    "--ffn-sparsity-capture-dir requires --ffn-axpy-down to surface silu(gate); \
-                     capture will be empty without it"
-                );
-            }
-            // N-gram speculative decode (sparse-moe single-stage).
-            // The `--prompt-lookup` flag is the canonical opt-in (it
-            // already drives the ov-genai prompt-lookup path); when
-            // set on sparse-moe single-stage, we enable n-gram spec
-            // decode with K = max(prompt_lookup, spec_k). On
-            // multi-stage configs this is ignored — see
-            // `SparseMoEBuilder::build` for the warning.
-            let spec_k = if args.prompt_lookup > 0 {
-                Some(args.spec_k.max(args.prompt_lookup))
-            } else {
-                None
-            };
-            if let Some(k) = spec_k {
-                cfg = cfg.with_spec_decode_k(k);
-            }
-            Ok(Box::new(SparseMoEBuilder::new(cfg)))
-        }
+        EngineKind::SparseMoe => Ok(Box::new(SparseMoEBuilder::new(sparse_moe_config(
+            args,
+            engine_stop_check,
+        )?))),
         EngineKind::SyclLlama => {
             if args.total != 1 {
                 return Err(anyhow!("sycl-llama is single-stage only; use --total 1"));
@@ -3186,7 +3243,10 @@ async fn cmd_worker(args: WorkerArgs) -> Result<()> {
         args.max_decision_requests,
         decisions.is_some(),
     )?;
-    let builder = build_builder(&args, prefix_cache_bytes)?;
+    // Loaded once, for the API (marker translation) and for the engines'
+    // in-engine stop check, which is off with a dialect.
+    let marker_dialect = model_marker_dialect(args.engine, &args.model);
+    let builder = build_builder(&args, prefix_cache_bytes, marker_dialect.is_none())?;
     let runner = Arc::new(Runner::new(builder));
     let listen = if !is_first {
         Some((listen_host.as_str(), listen_port))
@@ -3387,33 +3447,7 @@ async fn cmd_worker(args: WorkerArgs) -> Result<()> {
         // exact format the model was trained on. Falls back gracefully
         // to the legacy "role: content" join if the file or fields are
         // missing.
-        let chat_template = match args.engine {
-            // ov-genai: render the template API-side so enable_thinking is
-            // honored; the engine sets apply_chat_template=false so ov-genai
-            // doesn't double-wrap (build_builder mirrors via with_prompt_pretemplated).
-            EngineKind::OvGenai => ovgenai_chat_template(&args.model),
-            // qwen36 surgery trees keep chat_template.jinja at the model
-            // root with no tokenizer_config.json.
-            EngineKind::Qwen36Moe => {
-                cascadia_api::load_chat_template_config_at(std::path::Path::new(&args.model))
-            }
-            EngineKind::SyclLlama => cascadia_api::ChatTemplateConfig::default(),
-            // sparse-moe exports (dsv4) keep the tokenizer files and
-            // chat_template.jinja at the model root, not in a tokenizer/
-            // subdir. Read the root first; fall back to the subdir layout so
-            // other sparse-moe models (MiniMax-M2) that ship a tokenizer/
-            // subdir still resolve their template.
-            EngineKind::SparseMoe => {
-                let root =
-                    cascadia_api::load_chat_template_config_at(std::path::Path::new(&args.model));
-                if root.template.is_some() {
-                    root
-                } else {
-                    cascadia_api::load_chat_template_config(std::path::Path::new(&args.model))
-                }
-            }
-            _ => cascadia_api::load_chat_template_config(std::path::Path::new(&args.model)),
-        };
+        let chat_template = api_chat_template(args.engine, &args.model);
         if chat_template.template.is_some() {
             info!(
                 model = %args.model,
@@ -3427,15 +3461,14 @@ async fn cmd_worker(args: WorkerArgs) -> Result<()> {
                 "no chat_template found; /v1/chat/completions will use legacy formatting"
             );
         }
-        let mut cfg = cascadia_api::Config::default();
-        // Special-token message framing (Inkling): translated back into the
-        // textual delimiters the API's response side understands.
-        cfg.marker_dialect = cascadia_api::MarkerDialect::load(
-            std::path::Path::new(&args.model),
-            chat_template.template.as_deref(),
-        );
-        cfg.chat_template = chat_template;
-        cfg.decisions = decisions;
+        let mut cfg = cascadia_api::Config {
+            // Special-token message framing (Inkling): translated back into the
+            // textual delimiters the API's response side understands.
+            marker_dialect: marker_dialect.clone(),
+            chat_template,
+            decisions,
+            ..Default::default()
+        };
         if let Some(p) =
             decision_dump_target(args.decision_dump.as_deref(), cfg.decisions.is_some())
         {
@@ -5382,6 +5415,89 @@ mod engine_failure_tests {
 mod tests {
     use super::*;
 
+    /// A model dir whose tokenizer_config.json carries `template` and the
+    /// five marker tokens a marker dialect needs.
+    fn model_with_template(template: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let markers = [
+            "<|message_model|>",
+            "<|content_text|>",
+            "<|content_thinking|>",
+            "<|end_message|>",
+            "<|content_invoke_tool_json|>",
+        ];
+        let decoder: serde_json::Map<String, serde_json::Value> = markers
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                (
+                    (100 + i).to_string(),
+                    serde_json::json!({ "content": m, "special": true }),
+                )
+            })
+            .collect();
+        let cfg = serde_json::json!({
+            "chat_template": template,
+            "added_tokens_decoder": decoder,
+        });
+        std::fs::write(
+            dir.path().join("tokenizer_config.json"),
+            serde_json::to_vec(&cfg).unwrap(),
+        )
+        .unwrap();
+        dir
+    }
+
+    /// The engine stop check is off exactly when the API gets a marker
+    /// dialect, on the builders of both engines that run one-shot
+    /// generations: decided the way `cmd_worker` does (one dialect load,
+    /// `is_none()`), then read back off the built ov-genai builder and the
+    /// sparse-moe config.
+    #[test]
+    fn engine_stop_check_is_off_for_a_marker_dialect_model() {
+        let marker = model_with_template(
+            "{% for m in messages %}<|message_model|><|content_thinking|>{{ m.content }}<|end_message|>{% endfor %}",
+        );
+        let plain = model_with_template("{% for m in messages %}{{ m.content }}{% endfor %}");
+        let none = tempfile::tempdir().unwrap();
+        let built = |engine: EngineKind, name: &str, model: &str| -> bool {
+            let argv = [
+                "cascadia", "worker", "--rank", "0", "--total", "1", "--engine", name, "--model",
+                model,
+            ];
+            let Command::Worker(args) = Cli::try_parse_from(argv).expect("parse worker argv").cmd
+            else {
+                panic!("expected worker subcommand");
+            };
+            assert_eq!(args.engine, engine);
+            let check = model_marker_dialect(args.engine, &args.model).is_none();
+            match engine {
+                EngineKind::OvGenai => ov_genai_builder(&args, check).unwrap().engine_stop_check,
+                EngineKind::SparseMoe => sparse_moe_config(&args, check).unwrap().engine_stop_check,
+                _ => unreachable!(),
+            }
+        };
+        for (engine, name) in [
+            (EngineKind::OvGenai, "ov-genai"),
+            (EngineKind::SparseMoe, "sparse-moe"),
+        ] {
+            let m = marker.path().to_str().unwrap();
+            assert!(
+                model_marker_dialect(engine, m).is_some(),
+                "{engine:?}: the fixture must give the API a marker dialect"
+            );
+            assert!(!built(engine, name, m), "{engine:?}: marker model");
+            assert!(
+                built(engine, name, plain.path().to_str().unwrap()),
+                "{engine:?}: plain template"
+            );
+            assert!(
+                built(engine, name, none.path().to_str().unwrap()),
+                "{engine:?}: no template"
+            );
+        }
+    }
+
     #[test]
     fn api_max_concurrent_rejects_bad_values() {
         assert_eq!(api_max_concurrent(None, 64), 64);
@@ -6084,6 +6200,76 @@ mod tests {
             ]
         );
     }
+
+    /// The node's own server loop drops a request's handler when the client
+    /// closes its socket mid-request, even while the handler is just
+    /// waiting: the API relies on that to interrupt a running one-shot step
+    /// on a non-streaming disconnect.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn serve_with_nodelay_drops_the_handler_on_a_client_close() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use tokio::io::AsyncWriteExt;
+
+        struct SetOnDrop(Arc<AtomicBool>);
+        impl Drop for SetOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let entered = Arc::new(AtomicBool::new(false));
+        let app = {
+            let (dropped, entered) = (dropped.clone(), entered.clone());
+            axum::Router::new().route(
+                "/hang",
+                axum::routing::post(move || {
+                    let guard = SetOnDrop(dropped.clone());
+                    let entered = entered.clone();
+                    async move {
+                        let _guard = guard;
+                        entered.store(true, Ordering::SeqCst);
+                        std::future::pending::<()>().await;
+                    }
+                }),
+            )
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Never sent: this test is about a client disconnect, not a shutdown.
+        let (_no_shutdown, stop) = tokio::sync::watch::channel(false);
+        tokio::spawn(serve_with_nodelay(listener, app, stop));
+
+        let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+        sock.write_all(b"POST /hang HTTP/1.1\r\nhost: localhost\r\ncontent-length: 2\r\n\r\n{}")
+            .await
+            .unwrap();
+        for _ in 0..500 {
+            if entered.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        assert!(entered.load(Ordering::SeqCst), "the handler never ran");
+        assert!(!dropped.load(Ordering::SeqCst));
+        let closed = std::time::Instant::now();
+        drop(sock);
+        while !dropped.load(Ordering::SeqCst)
+            && closed.elapsed() < std::time::Duration::from_secs(5)
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        let took = closed.elapsed();
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "the handler was never dropped"
+        );
+        assert!(
+            took < std::time::Duration::from_millis(100),
+            "the handler was dropped {took:?} after the close"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -6206,7 +6392,7 @@ mod sycl_llama_flag_tests {
         argv.extend(["--gpu-keepalive-ms", "2"]);
         let a = worker_args(&argv);
         assert_eq!(a.gpu_keepalive_ms, 2);
-        assert!(build_builder(&a, 0).is_ok());
+        assert!(build_builder(&a, 0, true).is_ok());
         let bad = Cli::try_parse_from(base.iter().copied().chain(["--gpu-keepalive-ms", "fast"]));
         assert!(bad.is_err(), "the period is an integer number of ms");
     }
@@ -6876,13 +7062,16 @@ mod generation_defaults_tests {
         let dir = tempfile::tempdir().unwrap();
         let mut w = worker(EngineKind::OvGenai, "CPU");
         w.model = dir.path().to_str().unwrap().into();
-        assert_eq!(ov_genai_builder(&w).unwrap().context_window, None);
+        assert_eq!(ov_genai_builder(&w, true).unwrap().context_window, None);
         std::fs::write(
             dir.path().join("config.json"),
             r#"{"max_position_embeddings": 4096}"#,
         )
         .unwrap();
-        assert_eq!(ov_genai_builder(&w).unwrap().context_window, Some(4096));
+        assert_eq!(
+            ov_genai_builder(&w, true).unwrap().context_window,
+            Some(4096)
+        );
     }
 
     #[test]

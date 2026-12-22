@@ -17,6 +17,7 @@
 #include <fstream>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <optional>
 #include <sstream>
@@ -33,6 +34,7 @@
 #include <openvino/genai/llm_pipeline.hpp>
 #include <openvino/genai/generation_config.hpp>
 #include <openvino/genai/tokenizer.hpp>
+#include <openvino/genai/streamer_base.hpp>
 #include <openvino/genai/visual_language/pipeline.hpp>
 #include <openvino/genai/continuous_batching_pipeline.hpp>
 #include <openvino/genai/scheduler_config.hpp>
@@ -599,13 +601,168 @@ void cascadia_genconfig_set_rng_seed(cascadia_genconfig_t* cfg, uint64_t v) {
     if (cfg) cfg->cfg.rng_seed = static_cast<size_t>(v);
 }
 
-int32_t cascadia_pipeline_generate(
+}  // extern "C" (reopened below: the streamer is C++ and internal)
+
+namespace {
+
+// Streamer behind cascadia_pipeline_generate_polled. It keeps every generated
+// id. On each write it polls Rust once with the write's token count and, when
+// `tail_tokens` > 0, a fresh decode of the last `tail_tokens` ids (a suffix
+// decode: a substring of the full decode apart from a dropped leading space
+// or U+FFFD at the window start). With `tail_tokens` 0 it decodes nothing and
+// passes len 0. The answer maps to a StreamingStatus. end() polls once more
+// with n_tokens 0 and len 0, also after a STOP/CANCEL; that answer is ignored.
+//
+// No TextStreamer: its pieces are not guaranteed to concatenate to the
+// returned decode, so text checked against them could disagree with
+// the answer.
+//
+// The decode passes no detokenization params (tokenizer.hpp:198,
+// `decode(tokens, detokenization_params = {})`): the same default
+// detokenization params as ov-genai's TextStreamer (text_streamer.hpp:30).
+// Whether the pipeline's own result decode passes other params is unverified
+// and is checked on hardware.
+//
+// Only a window's worth of ids is kept: none when `tail_tokens` is 0, else the
+// buffer is cut back to the last `tail_tokens` ids once it passes twice that.
+//
+// Every entry point holds `m_mu`, and close() (called by the shim when
+// generate returns or throws) sets `m_closed` under it: after close() no call
+// reaches `m_poll`, so the Rust `ctx` may live on the caller's stack even if
+// ov-genai drives this streamer from a worker thread (ThreadedStreamerWrapper
+// on the continuous-batching based pipelines) or keeps a reference to it.
+class PolledStreamer final : public ov::genai::StreamerBase {
+public:
+    PolledStreamer(const ov::genai::Tokenizer& tokenizer, size_t tail_tokens,
+                   cascadia_poll_fn poll, void* ctx)
+        : m_tokenizer(tokenizer), m_tail_tokens(tail_tokens), m_poll(poll), m_ctx(ctx) {}
+
+    ov::genai::StreamingStatus write(int64_t token) override {
+        return feed_and_poll([&] { keep_ids(&token, &token + 1); }, 1);
+    }
+
+    ov::genai::StreamingStatus write(const std::vector<int64_t>& tokens) override {
+        return feed_and_poll([&] { keep_ids(tokens.data(), tokens.data() + tokens.size()); },
+                             tokens.size());
+    }
+
+    void end() override {
+        std::lock_guard<std::mutex> lock(m_mu);
+        if (m_closed || m_ended || m_poisoned) return;
+        m_ended = true;
+        call_poll_locked(nullptr, 0, 0);
+    }
+
+    // No poll after this returns. Idempotent.
+    void close() {
+        std::lock_guard<std::mutex> lock(m_mu);
+        m_closed = true;
+    }
+
+    // An exception the tail decode threw (it was turned into a CANCEL rather
+    // than let loose on an ov-genai worker thread). Read after close().
+    std::string error() {
+        std::lock_guard<std::mutex> lock(m_mu);
+        return m_error;
+    }
+
+private:
+    // Appends ids for the tail decode; with m_mu held.
+    void keep_ids(const int64_t* first, const int64_t* last) {
+        if (m_tail_tokens == 0) return;
+        m_ids.insert(m_ids.end(), first, last);
+        if (m_ids.size() > 2 * m_tail_tokens) {
+            m_ids.erase(m_ids.begin(),
+                        m_ids.end() - static_cast<std::ptrdiff_t>(m_tail_tokens));
+        }
+    }
+
+    template <typename Feed>
+    ov::genai::StreamingStatus feed_and_poll(Feed&& feed, size_t n_tokens) {
+        std::lock_guard<std::mutex> lock(m_mu);
+        if (m_closed || m_poisoned) return ov::genai::StreamingStatus::CANCEL;
+        // Once Rust said STOP / CANCEL, keep saying it without polling again
+        // (a threaded wrapper may still drain queued tokens).
+        if (m_status != ov::genai::StreamingStatus::RUNNING) return m_status;
+        std::string tail;
+        try {
+            feed();
+            if (m_tail_tokens > 0 && n_tokens > 0) {
+                const size_t n = std::min(m_tail_tokens, m_ids.size());
+                const std::vector<int64_t> window(m_ids.end() - static_cast<std::ptrdiff_t>(n),
+                                                  m_ids.end());
+                tail = m_tokenizer.decode(window);
+            }
+        } catch (const std::exception& e) {
+            record_error_locked(e.what());
+            return ov::genai::StreamingStatus::CANCEL;
+        } catch (...) {
+            record_error_locked("unknown C++ exception in the streamer's tail decode");
+            return ov::genai::StreamingStatus::CANCEL;
+        }
+        return call_poll_locked(tail.data(), tail.size(), n_tokens);
+    }
+
+    ov::genai::StreamingStatus call_poll_locked(const char* ptr, size_t len, size_t n_tokens) {
+        const int32_t rc = m_poll(m_ctx, ptr, len, n_tokens);
+        ov::genai::StreamingStatus status;
+        switch (rc) {
+            case CASCADIA_POLL_RUNNING: status = ov::genai::StreamingStatus::RUNNING; break;
+            case CASCADIA_POLL_STOP: status = ov::genai::StreamingStatus::STOP; break;
+            default: status = ov::genai::StreamingStatus::CANCEL; break;
+        }
+        if (status != ov::genai::StreamingStatus::RUNNING) m_status = status;
+        return status;
+    }
+
+    void record_error_locked(const char* msg) {
+        m_poisoned = true;
+        if (m_error.empty()) m_error = msg ? msg : "(null)";
+    }
+
+    std::mutex m_mu;
+    ov::genai::Tokenizer m_tokenizer;
+    const size_t m_tail_tokens;
+    cascadia_poll_fn m_poll;
+    void* m_ctx;
+    std::vector<int64_t> m_ids;
+    ov::genai::StreamingStatus m_status = ov::genai::StreamingStatus::RUNNING;
+    bool m_closed = false;
+    bool m_ended = false;
+    bool m_poisoned = false;
+    std::string m_error;
+};
+
+// Closes the streamer when generate returns or unwinds.
+struct PolledStreamerCloser {
+    std::shared_ptr<PolledStreamer>& streamer;
+    ~PolledStreamerCloser() {
+        if (streamer) streamer->close();
+    }
+};
+
+// One body for cascadia_pipeline_generate (poll == NULL: no streamer, exactly
+// as before) and cascadia_pipeline_generate_polled.
+int32_t pipeline_generate_impl(
     cascadia_pipeline_t* handle, const char* prompt, const cascadia_genconfig_t* cfg,
-    char** out_text, uint32_t* out_token_count, int32_t* out_finish_reason) {
+    size_t tail_tokens, cascadia_poll_fn poll, void* ctx, char** out_text,
+    uint32_t* out_token_count, int32_t* out_finish_reason, const char* fn_name) {
     if (!handle || (!handle->pipe && !handle->vlm) || !prompt || !out_text) {
-        set_last_error("null arg in pipeline_generate"); return 1;
+        set_last_error((std::string("null arg in ") + fn_name).c_str()); return 1;
     }
     try {
+        std::shared_ptr<PolledStreamer> polled;
+        PolledStreamerCloser closer{polled};
+        // StreamerVariant{} default-constructs its FIRST alternative — an
+        // empty std::function — which fast-fails (0xc0000409) when invoked.
+        // Pass monostate explicitly: "no streamer".
+        ov::genai::StreamerVariant streamer{std::monostate{}};
+        if (poll) {
+            polled = std::make_shared<PolledStreamer>(
+                handle->vlm ? handle->vlm->get_tokenizer() : handle->pipe->get_tokenizer(),
+                tail_tokens, poll, ctx);
+            streamer = std::static_pointer_cast<ov::genai::StreamerBase>(polled);
+        }
         std::string text;
         uint32_t generated = 0;
         int32_t finish = CASCADIA_CB_FINISH_NONE;
@@ -614,12 +771,8 @@ int32_t cascadia_pipeline_generate(
             // Keep the model's multi-EOS stop tokens (see merge_genconfig).
             ov::genai::GenerationConfig gen_cfg =
                 merge_genconfig(handle->vlm->get_generation_config(), cfg);
-            // StreamerVariant{} default-constructs its FIRST alternative —
-            // an empty std::function — which fast-fails (0xc0000409) when
-            // invoked. Pass monostate explicitly: "no streamer".
             ov::genai::VLMDecodedResults results = handle->vlm->generate(
-                std::string(prompt), std::vector<ov::Tensor>{}, gen_cfg,
-                ov::genai::StreamerVariant{std::monostate{}});
+                std::string(prompt), std::vector<ov::Tensor>{}, gen_cfg, streamer);
             text = results.texts.empty() ? std::string{} : results.texts[0];
             finish = first_finish_code(results.finish_reasons);
             try {
@@ -636,7 +789,8 @@ int32_t cascadia_pipeline_generate(
             if (enc) {
                 // Already-rendered prompt: generate from its ids so BOS is not
                 // added twice, and decode the way the string overload does.
-                ov::genai::EncodedResults results = handle->pipe->generate(*enc, gen_cfg);
+                ov::genai::EncodedResults results =
+                    handle->pipe->generate(*enc, gen_cfg, streamer);
                 text = results.tokens.empty() ? std::string{} : tok.decode(results.tokens[0]);
                 finish = first_finish_code(results.finish_reasons);
                 try {
@@ -644,13 +798,21 @@ int32_t cascadia_pipeline_generate(
                         results.perf_metrics.get_num_generated_tokens());
                 } catch (...) { generated = 0; }
             } else {
-                ov::genai::DecodedResults results = handle->pipe->generate(p, gen_cfg);
+                ov::genai::DecodedResults results = handle->pipe->generate(p, gen_cfg, streamer);
                 text = results;
                 finish = first_finish_code(results.finish_reasons);
                 try {
                     generated = static_cast<uint32_t>(
                         results.perf_metrics.get_num_generated_tokens());
                 } catch (...) { generated = 0; }
+            }
+        }
+        if (polled) {
+            polled->close();
+            const std::string streamer_error = polled->error();
+            if (!streamer_error.empty()) {
+                set_last_error(("streamer failed: " + streamer_error).c_str());
+                return 1;
             }
         }
         if (text.size() > MAX_GENERATED_TEXT_BYTES) {
@@ -674,8 +836,28 @@ int32_t cascadia_pipeline_generate(
     } catch (const std::exception& e) {
         set_last_error(e); return 1;
     } catch (...) {
-        set_last_error("unknown C++ exception in pipeline_generate"); return 1;
+        set_last_error((std::string("unknown C++ exception in ") + fn_name).c_str()); return 1;
     }
+}
+
+}  // namespace
+
+extern "C" {
+
+int32_t cascadia_pipeline_generate(
+    cascadia_pipeline_t* handle, const char* prompt, const cascadia_genconfig_t* cfg,
+    char** out_text, uint32_t* out_token_count, int32_t* out_finish_reason) {
+    return pipeline_generate_impl(handle, prompt, cfg, 0, nullptr, nullptr, out_text,
+                                  out_token_count, out_finish_reason, "pipeline_generate");
+}
+
+int32_t cascadia_pipeline_generate_polled(
+    cascadia_pipeline_t* handle, const char* prompt, const cascadia_genconfig_t* cfg,
+    size_t tail_tokens, cascadia_poll_fn poll, void* ctx, char** out_text,
+    uint32_t* out_token_count, int32_t* out_finish_reason) {
+    return pipeline_generate_impl(handle, prompt, cfg, tail_tokens, poll, ctx, out_text,
+                                  out_token_count, out_finish_reason,
+                                  "pipeline_generate_polled");
 }
 
 void cascadia_free_string(char* s) { std::free(s); }

@@ -355,12 +355,49 @@ context window still ends an answer where the prompt plus the answer fill it
   on sycl-llama is rare, because `llama-server` applies `stop` itself. A
   request may send at most 64 `stop` strings, 8 KiB in total; one over either
   cap gets a 400.
-- **What still runs to the window.** Two engines run a generation as one call
-  that cannot be cancelled: the default (non-`--cb`) ov-genai path and
-  single-stage sparse-moe. There an answer that never reaches end-of-sequence
-  (or a `stop` match, which can only be applied once the call returns) holds
-  the engine for up to one context window instead of 256 tokens, and a client
-  disconnect does not stop it. ov-runtime (CPU/GPU and NPU), dist-spec,
+- **One-shot engines end early too.** Two engines make a whole answer in one
+  call: the default (non-`--cb`) ov-genai path and single-stage sparse-moe.
+  That call now ends early when the client disconnects (streaming or not),
+  on `/v1/cancel/{task_id}`, or when a `stop` sequence matches. It ends within one token,
+  or within one decode round with Kimi-K2.6's speculative decode (sparse-moe
+  `--prompt-lookup`). With ov-genai's `--draft-model` or `--prompt-lookup` it
+  ends within two decode rounds, because the streamer thread sees the signal
+  one round late. A round is up to `num_assistant_tokens` + 1 tokens, so 12
+  tokens by default; with `--prompt-lookup`, `num_assistant_tokens` is 5, not
+  the n-gram size. Then the engine is free for the next request.
+  - The first 4 `stop` sequences that are non-empty, at most 256 bytes and
+    contain no U+FFFD are checked in the engine; all others are still cut by
+    the API once the answer is complete.
+  - The engine's own stop check is off for models whose chat template frames
+    output with special tokens (Inkling's `<|content_thinking|>` style), since
+    there the engine's text is not the text the API matches. The API still
+    cuts at the stop, and a disconnect or `/v1/cancel/{task_id}` still ends the call.
+  - A cancel during the prompt prefill of the glm and inkling sparse-moe
+    models waits for the prefill to finish, because those models prefill the
+    prompt as one batch.
+  - On these paths every generated token now costs one extra check, plus a
+    short decode of the newest tokens while a `stop` is set.
+  - ov-genai prefills the prompt in one call that can't be interrupted, so a
+    cancel during a long prompt's prefill waits for it to finish.
+  - When ov-genai runs its streamer on a worker thread (the paged-attention /
+    continuous-batching backend a plain pipeline can pick, or the speculative
+    pipelines; the node logs `ov-genai streamer thread threaded_streamer=true`
+    once), a cancel or stop lands one step later.
+  - When the answer starts with text the server strips (an echoed prompt and
+    the whitespace after it; an empty prompt counts as echoed), the engine's
+    stop check starts one short window after that text: about the longest stop's length + 16 tokens, plus one
+    speculative round with draft / prompt-lookup. If the stripped text runs
+    past that window, the check is skipped for the request. The API still
+    cuts at the stop, so the answer is the same either way. A chat answer
+    that merely starts with whitespace is checked at once.
+  - A non-streaming client that half-closes its socket after the request
+    (`shutdown(SHUT_WR)`: raw sockets, `nc -N`, some proxies) counts as a
+    disconnect, and the request is cancelled. curl and the OpenAI SDKs don't
+    half-close.
+- **What still runs to the window.** On the two one-shot engines above, an
+  answer that never reaches end-of-sequence or a `stop` match holds the engine
+  for up to one context window instead of 256 tokens, unless the client
+  disconnects or cancels. ov-runtime (CPU/GPU and NPU), dist-spec,
   `gemma4` and multi-stage `qwen35` have no window stop of their own; with a
   known window such an answer now runs until the prompt plus the answer fill
   it (above), not to the full limit, unless `stop` matches first. On these
