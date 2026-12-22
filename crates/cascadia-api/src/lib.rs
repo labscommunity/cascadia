@@ -776,11 +776,12 @@ fn escape_think(text: &str) -> String {
 }
 
 /// The blank line between a recipient-framed reply's shown messages, as
-/// [`MarkerFilter`] writes it: a placeholder the [`StopMatcher`] skips (stops
+/// [`MarkerFilter`] writes it: a placeholder the API's stop matcher skips (stops
 /// match only the model's own text) and releases as `"\n\n"`, the same length
-/// so byte offsets hold. shortcut: a model's own U+0080 also becomes a blank
+/// so byte offsets hold (a server stopping on the text itself releases it the
+/// same way). shortcut: a model's own U+0080 also becomes a blank
 /// line; carry the breaks out of band if a model ever writes one.
-const MSG_BREAK: &str = "\u{80}";
+pub const MSG_BREAK: &str = "\u{80}";
 const _: () = assert!(MSG_BREAK.len() == "\n\n".len());
 
 /// Undoes an engine's `<|` escape in text between special tokens: `<` + k+1
@@ -855,7 +856,7 @@ const ATEM_OPEN: &str = "<atem:function_calls>";
 pub type StringParams = std::collections::HashMap<String, std::collections::HashMap<String, bool>>;
 
 /// [`StringParams`] of a request's `tools`.
-fn string_params(tools: Option<&[Tool]>) -> StringParams {
+pub fn string_params(tools: Option<&[Tool]>) -> StringParams {
     // The schema's own types, and each `anyOf`/`oneOf` branch's (Pydantic
     // writes Optional[str] as `anyOf: [{type: string}, {type: null}]`).
     fn types(schema: &serde_json::Value) -> Vec<&str> {
