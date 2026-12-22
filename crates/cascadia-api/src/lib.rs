@@ -874,7 +874,8 @@ fn string_params(tools: Option<&[Tool]>) -> StringParams {
     // `Some(nullable)` for a string parameter.
     let string_type = |schema: &serde_json::Value| {
         let ts = types(schema);
-        ts.contains(&"string").then(|| ts.contains(&"null"))
+        ts.contains(&"string")
+            .then(|| ts.contains(&"null") || schema["nullable"] == true)
     };
     tools
         .unwrap_or_default()
@@ -5503,8 +5504,7 @@ async fn stream_completion(
     // releases it, and each tool call streams as it is generated (header,
     // then its arguments). A reply with no call streamed by its end is
     // decided there, on the same text and parse as the non-streaming path.
-    let tools_active =
-        tools_present && tool_choice.as_ref().and_then(|v| v.as_str()) != Some("none");
+    let tools_active = tools_active(&tool_choice, tools_present);
     if tools_active {
         let tool_stream = ToolStream {
             chunks,
@@ -14213,6 +14213,7 @@ level={{ effort_map[eff] }}";
                 "label": {"type": "string"},
                 "maybe": {"anyOf": [{"type": "string"}, {"type": "null"}]},
                 "either": {"oneOf": [{"type": "string"}, {"type": "null"}]},
+                "openapi": {"type": "string", "nullable": true},
                 "count": {"type": "integer"},
                 "tags": {"type": "array"}
             }}}
@@ -14221,13 +14222,14 @@ level={{ effort_map[eff] }}";
         let param =
             |k: &str, v: &str| format!("<atem:parameter name=\"{k}\">{v}</atem:parameter>\n");
         let body = format!(
-            "<atem:function_calls>\n<atem:invoke name=\"f\">\n{}{}{}{}{}{}{}{}{}</atem:invoke>\n</atem:function_calls>",
+            "<atem:function_calls>\n<atem:invoke name=\"f\">\n{}{}{}{}{}{}{}{}{}{}</atem:invoke>\n</atem:function_calls>",
             param("zip", "12345"),
             param("note", "  two spaces"),
             param("gone", "null"),
             param("label", "null"),
             param("maybe", "12345"),
             param("either", "null"),
+            param("openapi", "null"),
             param("count", "3"),
             param("tags", "[\"a\"]"),
             param("other", "7"),
@@ -14242,7 +14244,7 @@ level={{ effort_map[eff] }}";
         assert_eq!(
             args,
             serde_json::json!({"zip": "12345", "note": "  two spaces", "gone": null,
-                "label": "null", "maybe": "12345", "either": null, "count": 3,
+                "label": "null", "maybe": "12345", "either": null, "openapi": null, "count": 3,
                 "tags": ["a"], "other": 7})
         );
         // The request's own tools reach the filter, streamed and not.
