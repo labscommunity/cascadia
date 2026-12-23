@@ -933,9 +933,15 @@ pub fn string_params(tools: Option<&[Tool]>) -> StringParams {
             if s["nullable"] == true {
                 seen.null = true;
             }
-            let target = s["$ref"]
-                .as_str()
-                .and_then(|r| root.pointer(r.strip_prefix('#')?));
+            // Resolving a `$ref` walks its whole text: charge it by length.
+            let r = s["$ref"].as_str().unwrap_or_default();
+            let cost = r.len() / 64 + usize::from(!r.is_empty());
+            if cost > *left {
+                *left = 0;
+                break;
+            }
+            *left -= cost;
+            let target = r.strip_prefix('#').and_then(|r| root.pointer(r));
             let branches = ["anyOf", "oneOf", "allOf"]
                 .iter()
                 .filter_map(|k| s[*k].as_array())
@@ -14380,6 +14386,14 @@ level={{ effort_map[eff] }}";
             "properties": {"a": {"enum": huge}, "b": {"type": "string"}}
         }));
         let got = string_params(Some(std::slice::from_ref(&over)));
+        assert!(got["f"].is_empty(), "{got:?}");
+
+        let long = format!("#/$defs/s{}", "/x".repeat(3_000_000));
+        let costly = tool(serde_json::json!({
+            "$defs": {"s": {"type": "string"}},
+            "properties": {"a": {"$ref": long}, "b": {"type": "string"}}
+        }));
+        let got = string_params(Some(std::slice::from_ref(&costly)));
         assert!(got["f"].is_empty(), "{got:?}");
     }
 
