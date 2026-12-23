@@ -340,13 +340,6 @@ impl AppState {
         tool_stream::thinking_applies(self.thinks, self.thinking_switch, requested)
     }
 
-    /// Whether a reply to a request with `requested` thinking is split into
-    /// reasoning and answer: the same rule as [`Self::thinking_applies`]
-    /// (the model reasons, and the request did not turn off a switch its
-    /// template honours), on [`AppState::template_thinks`].
-    ///
-    /// A task with `reasoning_as_text` is split too: its engine writes a
-    /// `<think>` block only around reasoning the model actually sent.
     /// The marker dialect frames by recipient: the reply can reason again
     /// after its answer began, and every `<think>` in its text is the marker
     /// filter's, so every reasoning block is split out and skipped by stops.
@@ -356,6 +349,13 @@ impl AppState {
             .is_some_and(|d| matches!(d.ids, MarkerIds::Recipient { .. }))
     }
 
+    /// Whether a reply to a request with `requested` thinking is split into
+    /// reasoning and answer: the same rule as [`Self::thinking_applies`]
+    /// (the model reasons, and the request did not turn off a switch its
+    /// template honours), on [`AppState::template_thinks`].
+    ///
+    /// A task with `reasoning_as_text` is split too: its engine writes a
+    /// `<think>` block only around reasoning the model actually sent.
     fn reasoning_split_armed(&self, task: &GenerationTask) -> bool {
         task.reasoning_as_text
             || tool_stream::thinking_applies(
@@ -821,11 +821,19 @@ fn escape_held(tail: &str) -> String {
 }
 
 /// `text` is, or may become, what is left of a header after `<|start|>`:
-/// `assistant to=RECIPIENT`, its role already in the prompt or not.
+/// `assistant to=RECIPIENT`, its role already in the prompt or not. Text that
+/// goes on after the name (`to=5 dollars`) is not one.
 fn may_be_recipient_header(text: &str) -> bool {
     let text = text.trim_start();
     let to = text.strip_prefix("assistant").unwrap_or(text).trim_start();
-    "assistant".starts_with(text) || "to=".starts_with(to) || to.starts_with("to=")
+    "assistant".starts_with(text) || "to=".starts_with(to) || {
+        to.strip_prefix("to=")
+            .is_some_and(|name| name.trim_end().chars().all(is_recipient_char))
+    }
+}
+
+fn is_recipient_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')
 }
 
 /// Bytes of `text` that finish the header begun by `held`, where the marker
@@ -836,9 +844,7 @@ fn recipient_header_len(held: &str, text: &str) -> usize {
         return text.len();
     };
     let to = &all[at..];
-    let name = to
-        .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')))
-        .unwrap_or(to.len());
+    let name = to.find(|c| !is_recipient_char(c)).unwrap_or(to.len());
     let body = &to[name..];
     let is_call = !body.is_empty() && (body.starts_with(ATEM_OPEN) || ATEM_OPEN.starts_with(body));
     let len = ["self", "user", "commentary"]
@@ -850,43 +856,76 @@ fn recipient_header_len(held: &str, text: &str) -> usize {
 
 const ATEM_OPEN: &str = "<atem:function_calls>";
 
+/// What else a parameter typed as a string may be.
+#[derive(Clone, Copy, Debug)]
+pub struct StringParam {
+    null: bool,
+    array: bool,
+    object: bool,
+}
+
 /// Per function name, its parameters whose JSON schema type is `string`
-/// (alone or in a type list), from a request's `tools`, each with whether
-/// the list also allows `null`.
-pub type StringParams = std::collections::HashMap<String, std::collections::HashMap<String, bool>>;
+/// (alone or among others), from a request's `tools`.
+pub type StringParams =
+    std::collections::HashMap<String, std::collections::HashMap<String, StringParam>>;
 
 /// [`StringParams`] of a request's `tools`.
 pub fn string_params(tools: Option<&[Tool]>) -> StringParams {
-    // The schema's own types, and each `anyOf`/`oneOf` branch's (Pydantic
-    // writes Optional[str] as `anyOf: [{type: string}, {type: null}]`).
-    fn types(schema: &serde_json::Value) -> Vec<&str> {
-        let own = match &schema["type"] {
-            serde_json::Value::String(t) => vec![t.as_str()],
-            serde_json::Value::Array(ts) => ts.iter().filter_map(|t| t.as_str()).collect(),
-            _ => Vec::new(),
-        };
-        let branches = ["anyOf", "oneOf"]
-            .iter()
-            .filter_map(|k| schema[*k].as_array())
-            .flatten()
-            .flat_map(types);
-        own.into_iter().chain(branches).collect()
+    // Schemas read per parameter, so a `$ref` to itself ends.
+    const MAX_SCHEMAS: usize = 256;
+    // The types of `schema`, of each branch (Pydantic writes Optional[str] as
+    // `anyOf: [{type: string}, {type: null}]`) and of what a `$ref` into the
+    // tool's own schema (`root`) names.
+    fn types<'a>(root: &'a serde_json::Value, schema: &'a serde_json::Value) -> Vec<&'a str> {
+        let mut types = Vec::new();
+        let mut schemas = vec![schema];
+        let mut next = 0;
+        while let Some(&s) = schemas.get(next) {
+            next += 1;
+            match &s["type"] {
+                serde_json::Value::String(t) => types.push(t.as_str()),
+                serde_json::Value::Array(ts) => types.extend(ts.iter().filter_map(|t| t.as_str())),
+                _ if s["enum"]
+                    .as_array()
+                    .is_some_and(|vs| !vs.is_empty() && vs.iter().all(|v| v.is_string())) =>
+                {
+                    types.push("string")
+                }
+                _ => {}
+            }
+            if s["nullable"] == true {
+                types.push("null");
+            }
+            let target = s["$ref"]
+                .as_str()
+                .and_then(|r| root.pointer(r.strip_prefix('#')?));
+            let branches = ["anyOf", "oneOf", "allOf"]
+                .iter()
+                .filter_map(|k| s[*k].as_array())
+                .flatten();
+            let room = MAX_SCHEMAS - schemas.len();
+            schemas.extend(target.into_iter().chain(branches).take(room));
+        }
+        types
     }
-    // `Some(nullable)` for a string parameter.
-    let string_type = |schema: &serde_json::Value| {
-        let ts = types(schema);
-        ts.contains(&"string")
-            .then(|| ts.contains(&"null") || schema["nullable"] == true)
+    let string_type = |root, schema| {
+        let ts = types(root, schema);
+        ts.contains(&"string").then(|| StringParam {
+            null: ts.contains(&"null"),
+            array: ts.contains(&"array"),
+            object: ts.contains(&"object"),
+        })
     };
     tools
         .unwrap_or_default()
         .iter()
         .filter_map(|t| {
             let name = t.function["name"].as_str()?;
-            let props = t.function["parameters"]["properties"].as_object()?;
+            let root = &t.function["parameters"];
+            let props = root["properties"].as_object()?;
             let strings = props
                 .iter()
-                .filter_map(|(k, schema)| Some((k.clone(), string_type(schema)?)))
+                .filter_map(|(k, schema)| Some((k.clone(), string_type(root, schema)?)))
                 .collect();
             Some((name.to_owned(), strings))
         })
@@ -896,8 +935,9 @@ pub fn string_params(tools: Option<&[Tool]>) -> StringParams {
 /// Muse Glimmer's tool-call body, as its template's `render_atem` writes it →
 /// `(name, arguments)` per call. Values are raw text, as the template writes
 /// strings and scalars ("spaces for string values are not stripped"): a
-/// parameter `strings` types as a string stays that text, any other is JSON
-/// when it parses as JSON, else a string. `None` for anything the format
+/// parameter `strings` types as a string stays that text (unless it is a JSON
+/// array or object the type also allows), any other is JSON when it parses as
+/// JSON, else a string. `None` for anything the format
 /// does not produce (a truncated call, a key written twice, a second invoke:
 /// the template writes one call per message, each key once), so text copied
 /// into an argument cannot redirect another argument or add a call. Text that
@@ -927,8 +967,13 @@ fn parse_atem_calls(
             let key = attr(key);
             let value = match string_param(&key) {
                 // The template writes a None as `null`.
-                Some(true) if raw == "null" => serde_json::Value::Null,
-                Some(_) => raw.into(),
+                Some(p) if p.null && raw == "null" => serde_json::Value::Null,
+                Some(p) => serde_json::from_str(raw)
+                    .ok()
+                    .filter(|v: &serde_json::Value| {
+                        (p.array && v.is_array()) || (p.object && v.is_object())
+                    })
+                    .unwrap_or_else(|| raw.into()),
                 None => serde_json::from_str(raw).unwrap_or_else(|_| raw.into()),
             };
             if args.insert(key, value).is_some() {
@@ -970,6 +1015,8 @@ pub struct MarkerFilter {
     /// Framed by recipient: the reasoning goes out (`<think>…</think>`), or
     /// is dropped (thinking off).
     show_thinking: bool,
+    /// A chat reply, see [`Self::for_chat`].
+    chat: bool,
     /// Text that may be a `<think>`/`</think>` split across chunks.
     think_tail: String,
     /// Read off the text: a `<` and spaces the next text may make an escaped
@@ -1029,6 +1076,7 @@ impl MarkerFilter {
             calls: None,
             emitted: 0,
             show_thinking: true,
+            chat: false,
             think_tail: String::new(),
             bar_tail: String::new(),
             shown: [false; 2],
@@ -1064,6 +1112,14 @@ impl MarkerFilter {
     /// Framed by recipient: thinking off drops the reasoning from the reply.
     pub fn with_thinking(mut self, on: bool) -> Self {
         self.show_thinking = on;
+        self
+    }
+
+    /// Framed by recipient, a chat reply: one that is only ` to` is its header
+    /// cut by the token limit, and dropped. A raw completion keeps it: there
+    /// it can be the prompt's next word.
+    pub fn for_chat(mut self) -> Self {
+        self.chat = true;
         self
     }
 
@@ -1126,10 +1182,12 @@ impl MarkerFilter {
             }
             // The reply ended before its header did: no header (one always
             // ends in `<|message|>`), so the text is the answer, unless it
-            // names a recipient.
+            // names a recipient (or, in chat, was about to).
             MarkerMode::Opening => {
                 let held = std::mem::take(&mut self.header);
-                if !held.contains("to=") {
+                let cut_header = (held.contains("to=") && may_be_recipient_header(&held))
+                    || (self.chat && self.first_header && held.trim() == "to");
+                if !cut_header {
                     self.mode = MarkerMode::Text;
                     self.route_escaped(&held, out, true);
                     self.hold_tag(out);
@@ -3920,6 +3978,7 @@ fn chat_marker(
     strings: StringParams,
 ) -> Option<MarkerFilter> {
     let f = MarkerFilter::new(state.marker_dialect.clone()?)
+        .for_chat()
         .with_thinking(thinking)
         .with_string_params(strings);
     Some(if tools_active {
@@ -14159,10 +14218,10 @@ level={{ effort_map[eff] }}";
             ("Together, they", "Together, they"),
             // Ended inside what could only have been a header: the answer.
             ("as<|eot|>", "as"),
-            (" to", " to"),
+            (" to", ""),
             (" to=self<|eot|>", ""),
         ] {
-            let mut f = MarkerFilter::new(muse_dialect(true));
+            let mut f = MarkerFilter::new(muse_dialect(true)).for_chat();
             assert_eq!(feed_texts(&mut f, &[raw]).concat(), want, "{raw}");
         }
     }
@@ -14237,12 +14296,26 @@ level={{ effort_map[eff] }}";
 
     /// A parameter the tool's schema types as a string stays the model's
     /// text, spaces and all, except `null` where the type also allows null
-    /// (the template writes a None so); any other is JSON when it parses.
+    /// (the template writes a None so) and a JSON array or object where it
+    /// allows that; any other is JSON when it parses.
     #[tokio::test]
     async fn recipient_call_keeps_string_parameters_as_text() {
         let tools: Vec<Tool> = serde_json::from_value(serde_json::json!([{
             "type": "function",
-            "function": {"name": "f", "parameters": {"type": "object", "properties": {
+            "function": {"name": "f", "parameters": {"type": "object", "$defs": {
+                "Zip": {"type": "string"},
+                "Loop": {"anyOf": [{"$ref": "#/$defs/Loop"}, {"$ref": "#/$defs/Loop"},
+                    {"type": "string"}]}
+            }, "properties": {
+                "list": {"anyOf": [{"type": "string"},
+                    {"type": "array", "items": {"type": "string"}}]},
+                "list_text": {"type": ["string", "array"]},
+                "list_braces": {"type": ["string", "array"]},
+                "map": {"type": ["string", "object"]},
+                "all": {"allOf": [{"type": "string"}, {"minLength": 1}]},
+                "enum": {"enum": ["1", "2"]},
+                "ref": {"$ref": "#/$defs/Zip"},
+                "loop": {"$ref": "#/$defs/Loop"},
                 "zip": {"type": "string"},
                 "note": {"type": ["string", "null"]},
                 "gone": {"type": ["string", "null"]},
@@ -14258,7 +14331,19 @@ level={{ effort_map[eff] }}";
         let param =
             |k: &str, v: &str| format!("<atem:parameter name=\"{k}\">{v}</atem:parameter>\n");
         let body = format!(
-            "<atem:function_calls>\n<atem:invoke name=\"f\">\n{}{}{}{}{}{}{}{}{}{}</atem:invoke>\n</atem:function_calls>",
+            "<atem:function_calls>\n<atem:invoke name=\"f\">\n{}{}{}{}{}{}{}{}{}{}{}</atem:invoke>\n</atem:function_calls>",
+            [
+                ("list", " [\"a\",\"b\"]"),
+                ("list_text", "12345"),
+                ("list_braces", "{\"a\":1}"),
+                ("map", "{\"a\":1}"),
+                ("all", "1"),
+                ("enum", "1"),
+                ("ref", "1"),
+                ("loop", "1"),
+            ]
+            .map(|(k, v)| param(k, v))
+            .concat(),
             param("zip", "12345"),
             param("note", "  two spaces"),
             param("gone", "null"),
@@ -14281,7 +14366,9 @@ level={{ effort_map[eff] }}";
             args,
             serde_json::json!({"zip": "12345", "note": "  two spaces", "gone": null,
                 "label": "null", "maybe": "12345", "either": null, "openapi": null, "count": 3,
-                "tags": ["a"], "other": 7})
+                "tags": ["a"], "other": 7, "list": ["a", "b"], "list_text": "12345",
+                "list_braces": "{\"a\":1}", "map": {"a": 1}, "all": "1", "enum": "1",
+                "ref": "1", "loop": "1"})
         );
         // The request's own tools reach the filter, streamed and not.
         for stream in [false, true] {
@@ -14586,6 +14673,13 @@ level={{ effort_map[eff] }}";
                 "r",
             ),
             (" to=user<|message|>Hi<|eot|> bye", "Hi bye", ""),
+            (
+                " to=user<|message|>Hi<|eom|>Paris, set to=5.",
+                "HiParis, set to=5.",
+                "",
+            ),
+            // The token limit cut the first header.
+            (" to", "", ""),
         ];
         for (reply, want, want_reasoning) in cases {
             for stream in [false, true] {
@@ -19423,6 +19517,18 @@ level={{ effort_map[eff] }}";
             (Some(muse_dialect(true)), muse, "a f <| x\n\nb"),
             (Some(inkling_dialect()), inkling, "<think>r</think>f <| x"),
             (None, "plain f < | x", "plain f < | x"),
+            // No framing: the prompt's own text goes on.
+            (
+                Some(muse_dialect(true)),
+                "to=2024-12-31&page=1",
+                "to=2024-12-31&page=1",
+            ),
+            (
+                Some(muse_dialect(true)),
+                " to=5 dollars and more",
+                " to=5 dollars and more",
+            ),
+            (Some(muse_dialect(true)), " to", " to"),
         ];
         for (dialect, raw, want) in cases {
             for at in (0..=raw.len()).filter(|&at| raw.is_char_boundary(at)) {

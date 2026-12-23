@@ -2379,11 +2379,14 @@ fn ov_genai_builder(args: &WorkerArgs) -> Result<OvGenaiBuilder> {
     b = b.with_prompt_pretemplated(ovgenai_prompt_pretemplated(&args.model));
     // A marker dialect (the same load the API runs on this template) frames
     // its answer with special tokens the API reads off the text, so the
-    // decode must keep them, where it can do so safely.
+    // decode must keep them, where it can do so safely. With no API nothing
+    // reads them: the worker prints the text itself.
     let template = ovgenai_chat_template(&args.model).template;
     let dialect =
         cascadia_api::MarkerDialect::load(std::path::Path::new(&args.model), template.as_deref());
-    b = b.with_keep_special_tokens(dialect.is_some() && ovgenai_reads_marker_text(&args.model));
+    b = b.with_keep_special_tokens(
+        args.api.is_some() && dialect.is_some() && ovgenai_reads_marker_text(&args.model),
+    );
     // Without --cb one generate() call makes the whole answer, so the
     // engine cuts its limit to what the prompt leaves of the window.
     let info = cascadia_api::read_model_generation_info(std::path::Path::new(&args.model));
@@ -7082,6 +7085,9 @@ mod generation_defaults_tests {
         other.engine = EngineKind::Mock;
         assert!(ov_genai_builder(&w).unwrap().keep_special_tokens);
         assert_eq!(api(&w), Some(true));
+        let mut no_api = w.clone();
+        no_api.api = None;
+        assert!(!ov_genai_builder(&no_api).unwrap().keep_special_tokens);
         // Only where every prompt the API sends is templated by it, and the
         // ids are decoded: not when the template does not build, nor for a
         // VLM layout.

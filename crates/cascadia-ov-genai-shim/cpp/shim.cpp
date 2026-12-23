@@ -472,14 +472,6 @@ uint32_t input_tokens(ov::genai::PerfMetrics& m) {
     }
 }
 
-// `tok`'s decode of `ids`: as before (no params) unless the request keeps
-// special tokens (cascadia_genconfig_set_skip_special_tokens(cfg, 0)). Then
-// the ids are split at the special ones: each special id is decoded with its
-// text kept, and each run of other ids is decoded whole (a special token never
-// sits inside a multi-byte character) with one space added after every "<"
-// that k >= 0 spaces and a "|" follow ("<|" -> "< |", "< |" -> "<  |"), so only
-// real special tokens may carry marker text and a marker the model spells is
-// plain text. The API undoes it (unescape_bars), so clients never see it.
 // Special: empty with special tokens skipped, not empty with them kept.
 bool is_special_id(ov::genai::Tokenizer& tok, int64_t id, SpecialIdCache& cache) {
     {
@@ -495,6 +487,14 @@ bool is_special_id(ov::genai::Tokenizer& tok, int64_t id, SpecialIdCache& cache)
     return special;
 }
 
+// `tok`'s decode of `ids`: as before (no params) unless the request keeps
+// special tokens (cascadia_genconfig_set_skip_special_tokens(cfg, 0)). Then
+// the ids are split at the special ones: each special id is decoded with its
+// text kept, and each run of other ids is decoded whole (a special token never
+// sits inside a multi-byte character) with one space added after every "<"
+// that k >= 0 spaces and a "|" follow ("<|" -> "< |", "< |" -> "<  |"), so only
+// real special tokens may carry marker text and a marker the model spells is
+// plain text. The API undoes it (unescape_bars), so clients never see it.
 std::string decode_ids(ov::genai::Tokenizer& tok, const std::vector<int64_t>& ids, bool skip,
                        SpecialIdCache& cache) {
     if (skip) return tok.decode(ids);
