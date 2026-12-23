@@ -340,6 +340,15 @@ impl AppState {
         tool_stream::thinking_applies(self.thinks, self.thinking_switch, requested)
     }
 
+    /// The marker dialect frames by recipient: the reply can reason again
+    /// after its answer began, and every `<think>` in its text is the marker
+    /// filter's, so every reasoning block is split out and skipped by stops.
+    fn every_reasoning_block(&self) -> bool {
+        self.marker_dialect
+            .as_ref()
+            .is_some_and(|d| matches!(d.ids, MarkerIds::Recipient { .. }))
+    }
+
     /// Whether a reply to a request with `requested` thinking is split into
     /// reasoning and answer: the same rule as [`Self::thinking_applies`]
     /// (the model reasons, and the request did not turn off a switch its
@@ -509,21 +518,108 @@ impl Default for Config {
 /// the textual delimiters every other served template uses (`<think>…</think>`,
 /// Hermes `<tool_call>{"name","arguments"}</tool_call>`), so the response side
 /// keeps a single dialect.
+///
+/// An engine that hands out text only (ov-genai) keeps the special tokens in
+/// its decode instead ([`Self::in_text`]): [`MarkerFilter`] then reads the same
+/// markers off the text (the marker strings, also split across chunks) and
+/// drops the text of every other special token, as a stripped decode would.
+///
+/// Muse Glimmer frames by recipient instead ([`MarkerIds::Recipient`]):
+/// `<|start|>assistant to=self<|message|>…<|eom|>` is its reasoning, `to=user`
+/// and `to=commentary` are visible text, any other recipient is a tool call.
+/// The prompt ends with `<|start|>assistant`, so a reply begins inside a header.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MarkerDialect {
-    pub message_model: i64,
-    pub content_text: i64,
-    pub content_thinking: i64,
-    pub end_message: i64,
-    pub invoke_tool_json: i64,
+    pub ids: MarkerIds,
+    /// The text of every other special token (`special: true` in
+    /// `added_tokens_decoder`), dropped where it appears in chunk text.
+    pub specials: Vec<String>,
+    /// The engine keeps special tokens in its text, so the markers are read
+    /// off the text. Off (the default from [`Self::load`]), only ids are read
+    /// and text passes as is: an engine that strips special tokens can only
+    /// carry `<|…|>` text the model wrote as ordinary tokens. The CLI sets it
+    /// for ov-genai.
+    pub in_text: bool,
 }
+
+/// The marker token ids of each framing a [`MarkerDialect`] can translate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarkerIds {
+    Inkling {
+        message_model: i64,
+        content_text: i64,
+        content_thinking: i64,
+        end_message: i64,
+        invoke_tool_json: i64,
+    },
+    Recipient {
+        start: i64,
+        message: i64,
+        eom: i64,
+        eot: i64,
+    },
+}
+
+impl MarkerIds {
+    /// Every marker's text and id.
+    fn table(&self) -> Vec<(&'static str, i64)> {
+        match *self {
+            Self::Inkling {
+                message_model,
+                content_text,
+                content_thinking,
+                end_message,
+                invoke_tool_json,
+            } => MARKER_TEXTS
+                .into_iter()
+                .zip([
+                    message_model,
+                    content_text,
+                    content_thinking,
+                    end_message,
+                    invoke_tool_json,
+                ])
+                .collect(),
+            Self::Recipient {
+                start,
+                message,
+                eom,
+                eot,
+            } => RECIPIENT_MARKER_TEXTS
+                .into_iter()
+                .zip([start, message, eom, eot])
+                .collect(),
+        }
+    }
+}
+
+/// The marker strings of [`MarkerIds::Recipient`], in its field order.
+const RECIPIENT_MARKER_TEXTS: [&str; 4] = ["<|start|>", "<|message|>", "<|eom|>", "<|eot|>"];
+
+/// What a chat template that frames by recipient writes for past reasoning.
+/// No other served template contains it.
+const RECIPIENT_FRAMING: &str = "<|start|>assistant to=self<|message|>";
+
+/// The marker strings of [`MarkerIds::Inkling`], in its field order.
+const MARKER_TEXTS: [&str; 5] = [
+    "<|message_model|>",
+    "<|content_text|>",
+    "<|content_thinking|>",
+    "<|end_message|>",
+    "<|content_invoke_tool_json|>",
+];
 
 impl MarkerDialect {
     /// Read the marker ids from `<tok_dir>/tokenizer_config.json`
     /// (`added_tokens_decoder`) when `template` frames its output with
-    /// `<|content_thinking|>`; `None` for every other template.
+    /// `<|content_thinking|>`, or from `<tok_dir>/tokenizer.json` when it
+    /// frames by recipient; `None` for every other template.
     pub fn load(tok_dir: &std::path::Path, template: Option<&str>) -> Option<Self> {
-        if !template?.contains("<|content_thinking|>") {
+        let template = template?;
+        if !template.contains("<|content_thinking|>") {
+            if template.contains(RECIPIENT_FRAMING) {
+                return Self::load_recipient(tok_dir);
+            }
             // This template does not frame its output with special tokens;
             // there is nothing to translate. Silent None is correct here.
             return None;
@@ -570,12 +666,25 @@ impl MarkerDialect {
             }
             id
         };
+        let mut specials: Vec<String> = table
+            .values()
+            .filter(|tok| tok.get("special").and_then(|v| v.as_bool()) == Some(true))
+            .filter_map(|tok| tok.get("content")?.as_str())
+            .filter(|t| !t.is_empty() && !MARKER_TEXTS.contains(t))
+            .map(str::to_owned)
+            .collect();
+        specials.sort();
+        specials.dedup();
         let d = Self {
-            message_model: need("<|message_model|>")?,
-            content_text: need("<|content_text|>")?,
-            content_thinking: need("<|content_thinking|>")?,
-            end_message: need("<|end_message|>")?,
-            invoke_tool_json: need("<|content_invoke_tool_json|>")?,
+            ids: MarkerIds::Inkling {
+                message_model: need(MARKER_TEXTS[0])?,
+                content_text: need(MARKER_TEXTS[1])?,
+                content_thinking: need(MARKER_TEXTS[2])?,
+                end_message: need(MARKER_TEXTS[3])?,
+                invoke_tool_json: need(MARKER_TEXTS[4])?,
+            },
+            specials,
+            in_text: false,
         };
         info!(
             ?d,
@@ -583,18 +692,363 @@ impl MarkerDialect {
         );
         Some(d)
     }
+
+    /// [`MarkerIds::Recipient`] from `tokenizer.json`: these exports' own
+    /// `tokenizer_config.json` lists the special tokens without their ids.
+    fn load_recipient(tok_dir: &std::path::Path) -> Option<Self> {
+        #[derive(Deserialize)]
+        struct Tokenizer {
+            added_tokens: Vec<AddedToken>,
+        }
+        #[derive(Deserialize)]
+        struct AddedToken {
+            id: i64,
+            content: String,
+            #[serde(default)]
+            special: bool,
+        }
+        let path = tok_dir.join("tokenizer.json");
+        let tokens = std::fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Tokenizer>(&b).ok())
+            .map(|t| t.added_tokens)
+            .unwrap_or_default();
+        // Only a special token's text is marker text (the engine keeps no
+        // other in its decode, and escapes text that spells one).
+        let ids: Vec<i64> = RECIPIENT_MARKER_TEXTS
+            .iter()
+            .filter_map(|t| tokens.iter().find(|tok| tok.content == *t && tok.special))
+            .map(|tok| tok.id)
+            .collect();
+        let Ok([start, message, eom, eot]) = <[i64; 4]>::try_from(ids) else {
+            warn!(
+                path = %path.display(),
+                "chat template frames output by recipient but tokenizer.json does not give all its marker tokens as special tokens with ids; marker translation disabled (reasoning may be merged into the answer)"
+            );
+            return None;
+        };
+        let ids = MarkerIds::Recipient {
+            start,
+            message,
+            eom,
+            eot,
+        };
+        info!(
+            ?ids,
+            "chat template frames output by recipient; translating markers"
+        );
+        Some(Self {
+            ids,
+            specials: tokens
+                .into_iter()
+                .filter(|t| t.special && !RECIPIENT_MARKER_TEXTS.contains(&t.content.as_str()))
+                .map(|t| t.content)
+                .collect(),
+            in_text: false,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MarkerMode {
     Idle,
+    /// The start of a reply framed by recipient: the rest of the header the
+    /// prompt opened, until its text can no longer be one (an unframed reply).
+    Opening,
     /// After `<|message_model|>`: text until the content-type marker (a tool
-    /// call's name lives here).
+    /// call's name lives here). After `<|start|>`: role and recipient.
     Header,
     Thinking,
     Text,
-    /// After `<|content_invoke_tool_json|>`: the call's JSON until `<|end_message|>`.
+    /// After `<|content_invoke_tool_json|>`: the call's JSON until
+    /// `<|end_message|>`. Framed by recipient: the call's `<atem:…>` block.
     Tool,
+    /// Framed by recipient: a message the model wrote for a role other than
+    /// its own (a made-up tool result or user turn), never shown.
+    Dropped,
+}
+
+/// `text` with every `<think>`/`</think>` escaped (`&lt;`), so only a
+/// [`MarkerFilter`] writes the real ones.
+fn escape_think(text: &str) -> String {
+    text.replace(THINK_OPEN, "&lt;think>")
+        .replace(THINK_CLOSE, "&lt;/think>")
+}
+
+/// The blank line between a recipient-framed reply's shown messages, as
+/// [`MarkerFilter`] writes it: a placeholder the API's stop matcher skips (stops
+/// match only the model's own text) and releases as `"\n\n"`, the same length
+/// so byte offsets hold (a server stopping on the text itself releases it the
+/// same way). shortcut: a model's own U+0080 also becomes a blank
+/// line; carry the breaks out of band if a model ever writes one.
+pub const MSG_BREAK: &str = "\u{80}";
+const _: () = assert!(MSG_BREAK.len() == "\n\n".len());
+
+/// Undoes an engine's `<|` escape in text between special tokens: `<` + k+1
+/// spaces + `|` back to `<` + k spaces + `|`. Returns the text and a trailing
+/// `<` + spaces the next text could complete, held unless `boundary` (a
+/// special token or the end follows, so nothing can).
+fn unescape_bars(text: &str, boundary: bool) -> (String, &str) {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut done = 0;
+    let mut i = 0;
+    while let Some(at) = text[i..].find('<').map(|at| i + at) {
+        let spaces = bytes[at + 1..].iter().take_while(|&&b| b == b' ').count();
+        let after = at + 1 + spaces;
+        if after == bytes.len() {
+            if boundary {
+                break;
+            }
+            out.push_str(&text[done..at]);
+            return (out, &text[at..]);
+        }
+        if bytes[after] == b'|' && spaces > 0 {
+            // Drop one of the spaces the engine added.
+            out.push_str(&text[done..=at]);
+            done = at + 2;
+        }
+        i = at + 1;
+    }
+    out.push_str(&text[done..]);
+    (out, "")
+}
+
+/// A held `<think>`/`</think>` prefix flushed at a message end: escaped, so
+/// the next message's text cannot complete it into a real tag.
+fn escape_held(tail: &str) -> String {
+    tail.replacen('<', "&lt;", 1)
+}
+
+/// `text` is, or may become, what is left of a header after `<|start|>`:
+/// `assistant to=RECIPIENT`, its role already in the prompt or not. Text that
+/// goes on after the name (`to=5 dollars`) is not one. In chat a name is any
+/// run without whitespace, as a declared tool may be named `files/read`; raw
+/// completions take only name characters, so `to=2024-12-31&page=1` is text.
+fn may_be_recipient_header(text: &str, chat: bool) -> bool {
+    let text = text.trim_start();
+    let to = text.strip_prefix("assistant").unwrap_or(text).trim_start();
+    "assistant".starts_with(text) || "to=".starts_with(to) || {
+        to.strip_prefix("to=").is_some_and(|name| {
+            let name = name.trim_end();
+            if chat {
+                !name.contains(char::is_whitespace)
+            } else {
+                name.chars().all(is_recipient_char)
+            }
+        })
+    }
+}
+
+fn is_recipient_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')
+}
+
+/// Bytes of `text` that finish the header begun by `held`, where the marker
+/// between header and body was stripped: `to=userHello` is `user` + `Hello`.
+fn recipient_header_len(held: &str, text: &str) -> usize {
+    let all = format!("{held}{text}");
+    let Some(at) = all.find("to=").map(|i| i + "to=".len()) else {
+        return text.len();
+    };
+    let to = &all[at..];
+    let name = to.find(|c| !is_recipient_char(c)).unwrap_or(to.len());
+    let body = &to[name..];
+    let is_call = !body.is_empty() && (body.starts_with(ATEM_OPEN) || ATEM_OPEN.starts_with(body));
+    let len = ["self", "user", "commentary"]
+        .iter()
+        .find(|w| !is_call && to.starts_with(**w))
+        .map_or(name, |w| w.len());
+    (at + len).saturating_sub(held.len())
+}
+
+const ATEM_OPEN: &str = "<atem:function_calls>";
+
+/// What else a parameter typed as a string may be.
+#[derive(Clone, Copy, Debug)]
+pub struct StringParam {
+    null: bool,
+    array: bool,
+    object: bool,
+}
+
+/// Per function name, its parameters whose JSON schema type is `string`
+/// (alone or among others), from a request's `tools`.
+pub type StringParams =
+    std::collections::HashMap<String, std::collections::HashMap<String, StringParam>>;
+
+/// [`StringParams`] of a request's `tools`.
+pub fn string_params(tools: Option<&[Tool]>) -> StringParams {
+    // Schemas plus their `type` and `enum` entries read for the whole request: the schemas
+    // are the client's, so this pass may cost no more than reading a bounded part of them once.
+    // Past it a parameter counts as not a string, so its value is read as JSON.
+    const BUDGET: usize = 1 << 16;
+    #[derive(Default)]
+    struct Seen {
+        string: bool,
+        null: bool,
+        array: bool,
+        object: bool,
+    }
+    fn note(seen: &mut Seen, t: &str) {
+        match t {
+            "string" => seen.string = true,
+            "null" => seen.null = true,
+            "array" => seen.array = true,
+            "object" => seen.object = true,
+            _ => {}
+        }
+    }
+    // The types of `schema`, of each branch (Pydantic writes Optional[str] as
+    // `anyOf: [{type: string}, {type: null}]`) and of what a `$ref` into the
+    // tool's own schema (`root`) names. Each schema is read once, so a `$ref`
+    // to itself, or many to one target, ends.
+    fn read(root: &serde_json::Value, schema: &serde_json::Value, left: &mut usize) -> Seen {
+        let mut seen = Seen::default();
+        let mut queued = std::collections::HashSet::from([schema as *const serde_json::Value]);
+        let mut schemas = vec![schema];
+        let mut next = 0;
+        while let Some(&s) = schemas.get(next) {
+            if *left == 0 {
+                break;
+            }
+            *left -= 1;
+            next += 1;
+            match &s["type"] {
+                serde_json::Value::String(t) => note(&mut seen, t),
+                serde_json::Value::Array(ts) => {
+                    for t in ts {
+                        if *left == 0 {
+                            break;
+                        }
+                        *left -= 1;
+                        note(&mut seen, t.as_str().unwrap_or_default());
+                    }
+                }
+                _ => {
+                    if let Some(vs) = s["enum"].as_array() {
+                        if vs.len() > *left {
+                            *left = 0;
+                            break;
+                        }
+                        *left -= vs.len();
+                        if !vs.is_empty() && vs.iter().all(|v| v.is_string()) {
+                            seen.string = true;
+                        }
+                    }
+                }
+            }
+            if s["nullable"] == true {
+                seen.null = true;
+            }
+            // Resolving a `$ref` walks its whole text: charge it by length.
+            let r = s["$ref"].as_str().unwrap_or_default();
+            let cost = r.len() / 64 + usize::from(!r.is_empty());
+            if cost > *left {
+                *left = 0;
+                break;
+            }
+            *left -= cost;
+            let target = r.strip_prefix('#').and_then(|r| root.pointer(r));
+            let branches = ["anyOf", "oneOf", "allOf"]
+                .iter()
+                .filter_map(|k| s[*k].as_array())
+                .flatten();
+            for t in target.into_iter().chain(branches) {
+                // A queued schema costs one unit when read, so the queue stays within it.
+                if schemas.len() - next >= *left {
+                    break;
+                }
+                if queued.insert(t as *const serde_json::Value) {
+                    schemas.push(t);
+                }
+            }
+        }
+        seen
+    }
+    let mut left = BUDGET;
+    tools
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|t| {
+            let name = t.function["name"].as_str()?;
+            let root = &t.function["parameters"];
+            let props = root["properties"].as_object()?;
+            let strings = props
+                .iter()
+                .filter_map(|(k, schema)| {
+                    let seen = read(root, schema, &mut left);
+                    seen.string.then(|| {
+                        let p = StringParam {
+                            null: seen.null,
+                            array: seen.array,
+                            object: seen.object,
+                        };
+                        (k.clone(), p)
+                    })
+                })
+                .collect();
+            Some((name.to_owned(), strings))
+        })
+        .collect()
+}
+
+/// Muse Glimmer's tool-call body, as its template's `render_atem` writes it →
+/// `(name, arguments)` per call. Values are raw text, as the template writes
+/// strings and scalars ("spaces for string values are not stripped"): a
+/// parameter `strings` types as a string stays that text (unless it is a JSON
+/// array or object the type also allows), any other is JSON when it parses as
+/// JSON, else a string. `None` for anything the format
+/// does not produce (a truncated call, a key written twice, a second invoke:
+/// the template writes one call per message, each key once), so text copied
+/// into an argument cannot redirect another argument or add a call. Text that
+/// adds a key the call did not set still cannot be told apart.
+fn parse_atem_calls(
+    body: &str,
+    strings: &StringParams,
+) -> Option<Vec<(String, serde_json::Value)>> {
+    let attr = |s: &str| {
+        s.replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&amp;", "&")
+    };
+    let mut rest = body.trim().strip_prefix(ATEM_OPEN)?.trim_start();
+    let mut calls = Vec::new();
+    while let Some(r) = rest.strip_prefix("<atem:invoke name=\"") {
+        let (name, r) = r.split_once("\">")?;
+        let name = attr(name);
+        let string_param = |key: &str| strings.get(&name).and_then(|p| p.get(key).copied());
+        let mut args = serde_json::Map::new();
+        let mut r = r.trim_start();
+        while let Some(p) = r.strip_prefix("<atem:parameter name=\"") {
+            let (key, p) = p.split_once("\">")?;
+            let (raw, p) = p.split_once("</atem:parameter>")?;
+            let key = attr(key);
+            let value = match string_param(&key) {
+                // The template writes a None as `null`.
+                Some(p) if p.null && raw == "null" => serde_json::Value::Null,
+                Some(p) => serde_json::from_str(raw)
+                    .ok()
+                    .filter(|v: &serde_json::Value| {
+                        (p.array && v.is_array()) || (p.object && v.is_object())
+                    })
+                    .unwrap_or_else(|| raw.into()),
+                None => serde_json::from_str(raw).unwrap_or_else(|_| raw.into()),
+            };
+            if args.insert(key, value).is_some() {
+                return None;
+            }
+            r = p.trim_start();
+        }
+        rest = r.strip_prefix("</atem:invoke>")?.trim_start();
+        calls.push((name, args.into()));
+        if calls.len() > 1 {
+            return None;
+        }
+    }
+    (rest == "</atem:function_calls>" && !calls.is_empty()).then_some(calls)
 }
 
 /// Per-response translator for a [`MarkerDialect`]: feed every engine chunk,
@@ -606,37 +1060,377 @@ pub struct MarkerFilter {
     mode: MarkerMode,
     header: String,
     tool_json: String,
+    /// Every special token's text with its marker id (`None`: dropped).
+    texts: Vec<(String, Option<i64>)>,
+    /// The bytes a special token's text starts with.
+    first_bytes: [bool; 256],
+    /// Chunk text that may be the start of a special token's text the next
+    /// chunk completes: held until it does, or doesn't.
+    pending: String,
+    /// Framed by recipient, see [`Self::with_calls_out_of_band`]: the calls,
+    /// none of them in the text, each with the bytes of text this filter had
+    /// put out when it was taken.
+    calls: Option<Vec<(usize, ToolCall)>>,
+    /// Bytes of text put out so far.
+    emitted: usize,
+    /// Framed by recipient: the reasoning goes out (`<think>…</think>`), or
+    /// is dropped (thinking off).
+    show_thinking: bool,
+    /// A chat reply, see [`Self::for_chat`].
+    chat: bool,
+    /// Text that may be a `<think>`/`</think>` split across chunks.
+    think_tail: String,
+    /// Read off the text: a `<` and spaces the next text may make an escaped
+    /// `<|` (see [`Self::route_plain`]).
+    bar_tail: String,
+    /// Framed by recipient: answer / reasoning text was shown in this reply.
+    shown: [bool; 2],
+    /// The current message's first shown text is preceded by a blank line
+    /// (an earlier message of its kind showed text).
+    sep_due: bool,
+    /// Shown text that ended a message on a `<think>`/`</think>` prefix: it
+    /// goes out escaped before the next shown text (which could complete
+    /// it), or as is when the reply ends.
+    held_tag: String,
+    /// Where in the output being built [`Self::held_tag`] belongs.
+    held_pos: usize,
+    /// Calls taken before [`Self::held_tag`] was held.
+    held_calls: usize,
+    /// A header was dropped at a message end (logged once per reply).
+    warned_header: bool,
+    /// [`MarkerMode::Opening`] is the reply's first header, the one the
+    /// prompt opened with `<|start|>assistant`; a later one (after a message
+    /// end with no `<|start|>`) names its own role.
+    first_header: bool,
+    /// Framed by recipient, in [`MarkerMode::Tool`]: the call's recipient.
+    recipient: String,
+    /// Framed by recipient: the request's string parameters, kept as text.
+    string_params: StringParams,
 }
 
 impl MarkerFilter {
     pub fn new(d: MarkerDialect) -> Self {
+        let texts: Vec<(String, Option<i64>)> = d
+            .ids
+            .table()
+            .into_iter()
+            .map(|(t, id)| (t.to_owned(), Some(id)))
+            .chain(d.specials.iter().map(|t| (t.clone(), None)))
+            .filter(|(t, _)| !t.is_empty())
+            .collect();
+        let mut first_bytes = [false; 256];
+        for (t, _) in &texts {
+            first_bytes[t.as_bytes()[0] as usize] = true;
+        }
+        let mode = match d.ids {
+            MarkerIds::Inkling { .. } => MarkerMode::Idle,
+            MarkerIds::Recipient { .. } => MarkerMode::Opening,
+        };
         Self {
             d,
-            mode: MarkerMode::Idle,
+            mode,
             header: String::new(),
             tool_json: String::new(),
+            texts,
+            first_bytes,
+            pending: String::new(),
+            calls: None,
+            emitted: 0,
+            show_thinking: true,
+            chat: false,
+            think_tail: String::new(),
+            bar_tail: String::new(),
+            shown: [false; 2],
+            sep_due: false,
+            held_tag: String::new(),
+            held_pos: 0,
+            held_calls: 0,
+            warned_header: false,
+            first_header: true,
+            recipient: String::new(),
+            string_params: StringParams::new(),
         }
     }
 
+    /// Framed by recipient: a call is kept out of the text, for
+    /// [`Self::take_calls`], so no text the model writes (reasoning, answer, a
+    /// body that does not parse) can become one. For a reply whose text is
+    /// scanned for calls; elsewhere a call is shown as `<tool_call>` text.
+    pub fn with_calls_out_of_band(mut self) -> Self {
+        if let MarkerIds::Recipient { .. } = self.d.ids {
+            self.calls = Some(Vec::new());
+        }
+        self
+    }
+
+    /// Framed by recipient: a call's parameters typed as strings stay text
+    /// (see [`parse_atem_calls`]).
+    pub fn with_string_params(mut self, params: StringParams) -> Self {
+        self.string_params = params;
+        self
+    }
+
+    /// Framed by recipient: thinking off drops the reasoning from the reply.
+    pub fn with_thinking(mut self, on: bool) -> Self {
+        self.show_thinking = on;
+        self
+    }
+
+    /// Framed by recipient, a chat reply: one that is only ` to` is its header
+    /// cut by the token limit, and dropped. A raw completion keeps it: there
+    /// it can be the prompt's next word.
+    pub fn for_chat(mut self) -> Self {
+        self.chat = true;
+        self
+    }
+
+    /// Calls are kept out of the text (see [`Self::with_calls_out_of_band`]).
+    pub fn calls_out_of_band(&self) -> bool {
+        self.calls.is_some()
+    }
+
+    /// The calls kept out of the text (see [`Self::with_calls_out_of_band`])
+    /// that were taken within its first `kept` bytes: a call after a stop
+    /// cut there is dropped with the text. `None` when calls are in the text,
+    /// to be scanned for there.
+    pub fn take_calls(&mut self, kept: usize) -> Option<Vec<ToolCall>> {
+        self.calls.as_mut().map(|calls| {
+            std::mem::take(calls)
+                .into_iter()
+                .filter(|(at, _)| *at <= kept)
+                .map(|(_, call)| call)
+                .collect()
+        })
+    }
+
+    /// Text framed by recipient, reasoning or answer. A `<think>` or
+    /// `</think>` the model writes in it is escaped (`&lt;`), so every real one
+    /// is this filter's and no text can close or reopen a reasoning block;
+    /// dropping it instead could join the text around it into a new one.
+    fn route_escaped(&mut self, text: &str, out: &mut String, show: bool) {
+        let mut buf = std::mem::take(&mut self.think_tail) + text;
+        if let Some(at) = buf.rfind('<').filter(|&at| {
+            let tail = &buf[at..];
+            [THINK_OPEN, THINK_CLOSE]
+                .iter()
+                .any(|t| t.len() > tail.len() && t.starts_with(tail))
+        }) {
+            self.think_tail = buf.split_off(at);
+        }
+        if show && !buf.is_empty() {
+            // Messages of one kind read as paragraphs, not glued together.
+            if std::mem::take(&mut self.sep_due) {
+                out.push_str(MSG_BREAK);
+            }
+            self.shown[usize::from(self.mode == MarkerMode::Thinking)] = true;
+            out.push_str(&escape_think(&buf));
+        }
+    }
+
+    /// Ends a message framed by recipient: what is held goes out.
+    fn end_message(&mut self, out: &mut String) {
+        let tail = std::mem::take(&mut self.think_tail);
+        match self.mode {
+            MarkerMode::Thinking if self.show_thinking => {
+                out.push_str(&escape_held(&tail));
+                out.push_str(THINK_CLOSE);
+            }
+            MarkerMode::Thinking | MarkerMode::Dropped => {}
+            MarkerMode::Tool => {
+                let at = self.emitted + out.len();
+                let block = self.tool_call_block(at);
+                out.push_str(&block);
+            }
+            // The reply ended before its header did: no header (one always
+            // ends in `<|message|>`), so the text is the answer, unless it
+            // names a recipient (or, in chat, was about to).
+            MarkerMode::Opening => {
+                let held = std::mem::take(&mut self.header);
+                // A raw completion's first "header" is its own text (`to=2024-12-31`).
+                let cut_header = (held.contains("to=")
+                    && may_be_recipient_header(&held, self.chat)
+                    && (self.chat || !self.first_header))
+                    || (self.chat && self.first_header && held.trim() == "to");
+                if !cut_header {
+                    self.mode = MarkerMode::Text;
+                    self.route_escaped(&held, out, true);
+                    self.hold_tag(out);
+                } else if !std::mem::replace(&mut self.warned_header, true) {
+                    // Header text with no `<|message|>` after it: the markers
+                    // never reached the text, so the reply may come out empty.
+                    warn!(
+                        bytes = held.len(),
+                        "Muse Glimmer reply ended inside a message header; header text dropped (marker tokens may not reach the engine's text)"
+                    );
+                }
+            }
+            _ => {
+                self.think_tail = tail;
+                self.hold_tag(out);
+            }
+        }
+    }
+
+    /// Holds the shown message's `think_tail` (see [`Self::held_tag`]) at
+    /// the end of `out`.
+    fn hold_tag(&mut self, out: &mut String) {
+        let tail = std::mem::take(&mut self.think_tail);
+        if tail.is_empty() {
+            return;
+        }
+        self.settle_held(out, false);
+        // An earlier prefix nothing was shown after: this tail follows it.
+        self.held_tag = escape_held(&std::mem::take(&mut self.held_tag)) + &tail;
+        self.held_pos = out.len();
+        self.held_calls = self.calls.as_ref().map_or(0, Vec::len);
+    }
+
+    /// The held prefix goes out: escaped where shown text followed it in
+    /// `out`, as is when the reply ended (`last`) with nothing after it.
+    fn settle_held(&mut self, out: &mut String, last: bool) {
+        if self.held_tag.is_empty() {
+            return;
+        }
+        let held = if out.len() > self.held_pos {
+            escape_held(&std::mem::take(&mut self.held_tag))
+        } else if last {
+            std::mem::take(&mut self.held_tag)
+        } else {
+            return;
+        };
+        out.insert_str(self.held_pos, &held);
+        // Calls taken after it are that much further into the text.
+        if let Some(calls) = self.calls.as_mut() {
+            for (at, _) in calls.iter_mut().skip(self.held_calls) {
+                *at += held.len();
+            }
+        }
+    }
+
+    /// Plain text, routed by the current state.
+    fn route(&mut self, text: &str, out: &mut String) {
+        match self.mode {
+            MarkerMode::Header => self.header.push_str(text),
+            MarkerMode::Opening => {
+                self.header.push_str(text);
+                // A later header is held whole: its role is known only at
+                // its `<|message|>`.
+                if self.first_header && !may_be_recipient_header(&self.header, self.chat) {
+                    let held = std::mem::take(&mut self.header);
+                    self.mode = MarkerMode::Text;
+                    self.route(&held, out);
+                }
+            }
+            MarkerMode::Tool => self.tool_json.push_str(text),
+            MarkerMode::Dropped => {}
+            // Between messages: a header whose `<|start|>` the model left
+            // out, held as the reply's first one is.
+            MarkerMode::Idle if matches!(self.d.ids, MarkerIds::Recipient { .. }) => {
+                self.mode = MarkerMode::Opening;
+                self.route(text, out);
+            }
+            _ if matches!(self.d.ids, MarkerIds::Recipient { .. }) => {
+                let show = self.mode != MarkerMode::Thinking || self.show_thinking;
+                self.route_escaped(text, out, show)
+            }
+            MarkerMode::Thinking if !self.show_thinking => {}
+            _ => out.push_str(text),
+        }
+    }
+
+    /// The special token text `s` starts with (the longest): its length and
+    /// marker id.
+    fn special_at(&self, s: &str) -> Option<(usize, Option<i64>)> {
+        self.texts
+            .iter()
+            .filter(|(t, _)| s.starts_with(t.as_str()))
+            .max_by_key(|(t, _)| t.len())
+            .map(|(t, id)| (t.len(), *id))
+    }
+
+    /// `s` is the start of a special token's text, cut short.
+    fn starts_special(&self, s: &str) -> bool {
+        self.texts
+            .iter()
+            .any(|(t, _)| t.len() > s.len() && t.starts_with(s))
+    }
+
+    /// Chunk text with the special tokens' text in it (an engine that keeps
+    /// them in its decode): a marker drives the state as its id does, any
+    /// other special token's text is dropped, plain text is routed. A tail
+    /// that may be a special token cut short is held for the next chunk.
+    fn feed_text(&mut self, text: &str, out: &mut String) {
+        let mut buf = std::mem::take(&mut self.pending);
+        buf.push_str(text);
+        let mut plain = 0;
+        let mut i = 0;
+        while i < buf.len() {
+            let rest = &buf[i..];
+            if self.first_bytes[rest.as_bytes()[0] as usize] {
+                if let Some((len, id)) = self.special_at(rest) {
+                    self.route_plain(&buf[plain..i], out, true);
+                    if let Some(id) = id {
+                        self.on_marker(id, out);
+                    }
+                    i += len;
+                    plain = i;
+                    continue;
+                }
+                if self.starts_special(rest) {
+                    self.route_plain(&buf[plain..i], out, false);
+                    self.pending = rest.to_owned();
+                    return;
+                }
+            }
+            i += rest.chars().next().map_or(1, char::len_utf8);
+        }
+        self.route_plain(&buf[plain..], out, false);
+    }
+
+    /// Text between special tokens, read off an engine's text (see
+    /// [`MarkerDialect::in_text`]): that engine writes a `<` + k spaces + `|`
+    /// the model wrote as `<` + k+1 spaces + `|` (so only a real special
+    /// token's text is `<|`), undone here before the text is routed. A
+    /// trailing `<` and spaces, which the next text may complete, is held
+    /// (`bar_tail`); a special token next (`boundary`) ends it as is.
+    fn route_plain(&mut self, text: &str, out: &mut String, boundary: bool) {
+        let buf = std::mem::take(&mut self.bar_tail) + text;
+        let (plain, tail) = unescape_bars(&buf, boundary);
+        self.bar_tail = tail.to_owned();
+        self.route(&plain, out);
+    }
+
     fn on_marker(&mut self, id: i64, out: &mut String) -> bool {
-        let d = &self.d;
-        if id == d.message_model {
+        let MarkerIds::Inkling {
+            message_model,
+            content_text,
+            content_thinking,
+            end_message,
+            invoke_tool_json,
+        } = self.d.ids
+        else {
+            return self.on_recipient_marker(id, out);
+        };
+        if id == message_model {
             self.mode = MarkerMode::Header;
             self.header.clear();
-        } else if id == d.content_thinking {
-            out.push_str("<think>");
+        } else if id == content_thinking {
+            // Thinking off: the block (tags and text) is dropped.
+            if self.show_thinking {
+                out.push_str(THINK_OPEN);
+            }
             self.mode = MarkerMode::Thinking;
-        } else if id == d.content_text {
+        } else if id == content_text {
             // Header text before a text body is not a name; keep it.
             out.push_str(&std::mem::take(&mut self.header));
             self.mode = MarkerMode::Text;
-        } else if id == d.invoke_tool_json {
+        } else if id == invoke_tool_json {
             self.mode = MarkerMode::Tool;
             self.tool_json.clear();
-        } else if id == d.end_message {
+        } else if id == end_message {
             match self.mode {
-                MarkerMode::Thinking => out.push_str("</think>"),
-                MarkerMode::Tool => out.push_str(&self.tool_call_block()),
+                MarkerMode::Thinking if self.show_thinking => out.push_str(THINK_CLOSE),
+                MarkerMode::Tool => out.push_str(&self.tool_call_block(0)),
                 MarkerMode::Header => out.push_str(&std::mem::take(&mut self.header)),
                 _ => {}
             }
@@ -647,11 +1441,97 @@ impl MarkerFilter {
         true
     }
 
+    /// [`Self::on_marker`] for [`MarkerIds::Recipient`].
+    fn on_recipient_marker(&mut self, id: i64, out: &mut String) -> bool {
+        let MarkerIds::Recipient {
+            start,
+            message,
+            eom,
+            eot,
+        } = self.d.ids
+        else {
+            return false;
+        };
+        if id == message {
+            if matches!(self.mode, MarkerMode::Header | MarkerMode::Opening) {
+                let header = std::mem::take(&mut self.header);
+                // After a `<|start|>` the model wrote, the role is its own
+                // (`assistant`, or left out) or the message is not its to show.
+                let h = header.trim_start();
+                let own = (self.mode == MarkerMode::Opening && self.first_header)
+                    || h.starts_with("assistant")
+                    || h.starts_with("to=");
+                let mode = match header.split_once("to=").map(|(_, to)| to.trim()) {
+                    _ if !own => MarkerMode::Dropped,
+                    Some("self") => {
+                        if self.show_thinking {
+                            out.push_str(THINK_OPEN);
+                        }
+                        MarkerMode::Thinking
+                    }
+                    None | Some("user" | "commentary") => MarkerMode::Text,
+                    Some(name) => {
+                        self.recipient = name.to_owned();
+                        MarkerMode::Tool
+                    }
+                };
+                self.mode = mode;
+                self.sep_due = match mode {
+                    MarkerMode::Text => self.shown[0],
+                    MarkerMode::Thinking => self.shown[1],
+                    _ => false,
+                };
+            }
+        } else if id == start || id == eom || id == eot {
+            self.end_message(out);
+            self.header.clear();
+            self.mode = if id == start {
+                MarkerMode::Header
+            } else {
+                MarkerMode::Idle
+            };
+        } else {
+            return false;
+        }
+        self.first_header = false;
+        true
+    }
+
     /// `NAME<|content_invoke_tool_json|>{"name":…,"args":…}` → the Hermes
-    /// block `parse_tool_calls` already understands.
-    fn tool_call_block(&mut self) -> String {
+    /// block `parse_tool_calls` already understands. `at`: where in this
+    /// filter's text an out-of-band call is taken.
+    fn tool_call_block(&mut self, at: usize) -> String {
         let name_hdr = std::mem::take(&mut self.header);
         let raw = std::mem::take(&mut self.tool_json);
+        if let MarkerIds::Recipient { .. } = self.d.ids {
+            // Not a call the format produces (or one cut short), or one to
+            // another function than the message's recipient: visible as is.
+            // The template also offers the generic recipient `tool`.
+            let recipient = std::mem::take(&mut self.recipient);
+            let Some(calls) = parse_atem_calls(&raw, &self.string_params)
+                .filter(|c| recipient == "tool" || c.iter().all(|(name, _)| *name == recipient))
+            else {
+                return escape_think(&raw);
+            };
+            let calls = calls
+                .into_iter()
+                .map(|(name, args)| serde_json::json!({ "name": name, "arguments": args }));
+            return match self.calls.as_mut() {
+                Some(out) => {
+                    out.extend(calls.filter_map(|c| Some((at, call_from_value(&c)?))));
+                    String::new()
+                }
+                // `<` as its JSON escape: an argument's `<think>` is not a reasoning tag.
+                None => calls
+                    .map(|c| {
+                        format!(
+                            "<tool_call>{}</tool_call>",
+                            c.to_string().replace('<', "\\u003c")
+                        )
+                    })
+                    .collect(),
+            };
+        }
         let name_hdr = name_hdr.trim();
         let body = match serde_json::from_str::<serde_json::Value>(raw.trim()) {
             Ok(v) => {
@@ -677,38 +1557,120 @@ impl MarkerFilter {
     /// Translate one chunk. Marker ids (empty text after special-token
     /// stripping) drive the state; other text is routed by the current state.
     /// A chunk carrying several ids (spec-decode) routes its text by the state
-    /// after all of them.
+    /// after all of them. With [`MarkerDialect::in_text`], marker text in the
+    /// chunk's text drives the state the same way.
     pub fn feed(&mut self, chunk: &cascadia_types::Chunk) -> String {
         let mut out = String::new();
+        self.held_pos = 0;
+        self.feed_into(chunk, &mut out);
+        self.settle_held(&mut out, false);
+        self.emitted += out.len();
+        out
+    }
+
+    fn feed_into(&mut self, chunk: &cascadia_types::Chunk, out: &mut String) {
         let ids: Vec<i64> = if chunk.token_ids.is_empty() {
             vec![chunk.token_id]
         } else {
             chunk.token_ids.clone()
         };
+        if matches!(self.d.ids, MarkerIds::Recipient { .. })
+            && !self.d.in_text
+            && ids.len() > 1
+            && !chunk.text.is_empty()
+        {
+            self.feed_recipient_ids(&ids, &chunk.text, out);
+            return;
+        }
         let mut all_markers = !ids.is_empty();
         for id in ids {
-            if !self.on_marker(id, &mut out) {
+            if self.is_marker(id) {
+                // Held text came before this marker: it belongs to the
+                // state the marker ends.
+                let pending = std::mem::take(&mut self.pending);
+                if self.d.in_text {
+                    self.route_plain(&pending, out, true);
+                } else {
+                    self.route(&pending, out);
+                }
+            }
+            if !self.on_marker(id, out) {
                 all_markers = false;
             }
         }
         if all_markers && chunk.text.is_empty() {
-            return out;
+            return;
         }
-        match self.mode {
-            MarkerMode::Header => self.header.push_str(&chunk.text),
-            MarkerMode::Tool => self.tool_json.push_str(&chunk.text),
-            _ => out.push_str(&chunk.text),
+        if self.d.in_text {
+            self.feed_text(&chunk.text, out);
+        } else {
+            self.route(&chunk.text, out);
         }
+    }
+
+    /// Several ids framed by recipient, with the markers stripped from their
+    /// joined `text`: header text is told from body text by its own shape, as
+    /// routing it all by the last state would put headers in the answer.
+    fn feed_recipient_ids(&mut self, ids: &[i64], text: &str, out: &mut String) {
+        let mut rest = text;
+        let mut unrouted = false;
+        for (i, &id) in ids.iter().enumerate() {
+            if !self.is_marker(id) {
+                unrouted = true;
+                continue;
+            }
+            if std::mem::take(&mut unrouted) {
+                let len = if ids[i..].iter().all(|&id| self.is_marker(id)) {
+                    rest.len()
+                } else if matches!(self.mode, MarkerMode::Header | MarkerMode::Opening) {
+                    recipient_header_len(&self.header, rest)
+                } else {
+                    rest.find("assistant to=")
+                        .or_else(|| rest.rfind("assistant"))
+                        .unwrap_or(rest.len())
+                };
+                let (before, after) = rest.split_at(len);
+                self.route(before, out);
+                rest = after;
+            }
+            self.on_marker(id, out);
+        }
+        self.route(rest, out);
+    }
+
+    fn is_marker(&self, id: i64) -> bool {
+        self.d.ids.table().iter().any(|(_, m)| *m == id)
+    }
+
+    /// Flush anything still withheld (the stream ended mid-header / mid-call,
+    /// or on text that only looked like the start of a special token).
+    pub fn finish(&mut self) -> String {
+        self.held_pos = 0;
+        let mut out = self.finish_text();
+        self.settle_held(&mut out, true);
+        self.emitted += out.len();
         out
     }
 
-    /// Flush anything still withheld (the stream ended mid-header / mid-call).
-    pub fn finish(&mut self) -> String {
-        let mut out = std::mem::take(&mut self.header);
+    fn finish_text(&mut self) -> String {
+        let mut out = String::new();
+        let pending = std::mem::take(&mut self.pending);
+        if self.d.in_text {
+            self.route_plain(&pending, &mut out, true);
+        } else {
+            self.route(&pending, &mut out);
+        }
+        if let MarkerIds::Recipient { .. } = self.d.ids {
+            self.end_message(&mut out);
+            self.header.clear();
+            self.mode = MarkerMode::Idle;
+            return out;
+        }
+        out.push_str(&std::mem::take(&mut self.header));
         if self.mode == MarkerMode::Tool && !self.tool_json.is_empty() {
-            out.push_str(&self.tool_call_block());
-        } else if self.mode == MarkerMode::Thinking {
-            out.push_str("</think>");
+            out.push_str(&self.tool_call_block(0));
+        } else if self.mode == MarkerMode::Thinking && self.show_thinking {
+            out.push_str(THINK_CLOSE);
         }
         self.mode = MarkerMode::Idle;
         out
@@ -2470,10 +3432,24 @@ fn render_chat_context(
     let tmpl = env
         .get_template("chat")
         .map_err(|e| PromptRenderError::Failed(format!("template lookup: {e}")))?;
+    let by_recipient = tmpl.source().contains(RECIPIENT_FRAMING);
     let messages_value: Vec<Value> = messages
         .iter()
         .map(|m| {
             let mut obj = serde_json::json!({ "role": m.role, "content": m.content });
+            if by_recipient && m.role == "assistant" {
+                // A past reply's `<think>` block goes back to the private
+                // message it came from, not into the visible one.
+                if let Some((reasoning, answer)) = m
+                    .content
+                    .trim_start()
+                    .strip_prefix(THINK_OPEN)
+                    .and_then(|c| c.split_once(THINK_CLOSE))
+                {
+                    obj["reasoning_content"] = serde_json::json!(reasoning);
+                    obj["content"] = serde_json::json!(answer);
+                }
+            }
             if let Some(tc) = &m.tool_calls {
                 // HF chat templates (Qwen3 etc.) iterate `tool_call.arguments | items`,
                 // expecting a JSON object; OpenAI ships `arguments` as a string. Parse it for
@@ -2786,6 +3762,12 @@ pub(crate) fn opens_think(
     }
 }
 
+/// The template frames by recipient (see [`MarkerIds::Recipient`]).
+fn frames_by_recipient(env: &minijinja::Environment<'static>) -> bool {
+    env.get_template("chat")
+        .is_ok_and(|t| t.source().contains(RECIPIENT_FRAMING))
+}
+
 fn render_or_fallback(
     env: Option<&minijinja::Environment<'static>>,
     messages: &[ChatMessage],
@@ -2861,6 +3843,22 @@ fn render_or_fallback_templated(
             m.contains("reasoning effort") || m.contains("reasoning_effort")
         })
     };
+    // Muse Glimmer takes low/medium/high/xhigh only and cannot switch its
+    // reasoning off: thinking off is its smallest effort, and no effort given
+    // is the template's own default rather than the mapped word.
+    let by_recipient = frames_by_recipient(env);
+    let effort = if !by_recipient {
+        effort
+    } else if !enable_thinking {
+        EffortArgs {
+            mapped: Some("low"),
+            ..Default::default()
+        }
+    } else if effort.template_words && matches!(effort.raw, None | Some("none")) {
+        EffortArgs::default()
+    } else {
+        effort
+    };
     let EffortArgs {
         mapped,
         raw,
@@ -2878,7 +3876,16 @@ fn render_or_fallback_templated(
             order.push(w);
         }
     }
-    let mut order: Vec<Option<&str>> = Vec::with_capacity(4);
+    // OpenAI's "minimal" is Muse Glimmer's nearest word: "low". Other
+    // templates keep their 400.
+    let low_for_minimal = |r: &str| by_recipient && r == "minimal";
+    fn push_raw<'a>(order: &mut Vec<Option<&'a str>>, r: &'a str, low: bool) {
+        push(order, Some(r));
+        if low {
+            push(order, Some("low"));
+        }
+    }
+    let mut order: Vec<Option<&str>> = Vec::with_capacity(5);
     if template_words {
         match raw {
             Some("none") if enable_thinking && explicit_thinking => push(&mut order, mapped),
@@ -2890,7 +3897,7 @@ fn render_or_fallback_templated(
                 push(&mut order, Some("none"));
                 push(&mut order, Some("off"));
             }
-            Some(r) => push(&mut order, Some(r)),
+            Some(r) => push_raw(&mut order, r, low_for_minimal(r)),
             None if !enable_thinking => {
                 push(&mut order, Some("none"));
                 push(&mut order, Some("off"));
@@ -2903,14 +3910,17 @@ fn render_or_fallback_templated(
     } else {
         push(&mut order, mapped);
         if let Some(r) = raw {
-            push(&mut order, Some(r));
+            push_raw(&mut order, r, low_for_minimal(r));
         }
     }
     push(&mut order, None);
     // The caller's own word, when it is not also the API's — except OpenAI's
     // standard `"none"` off-switch when thinking is disabled, which may map to
     // `"off"` or `None` on templates whose off-word is `"off"` (e.g. Qwen4).
-    let callers = raw.filter(|r| Some(*r) != mapped && !(*r == "none" && !enable_thinking));
+    // A "minimal" Muse Glimmer rejects is refused only once "low" is too.
+    let callers = raw
+        .map(|r| if low_for_minimal(r) { "low" } else { r })
+        .filter(|r| Some(*r) != mapped && (enable_thinking || *r != "none"));
     let mut first = Err(PromptRenderError::Failed("no render attempted".into()));
     for (i, candidate) in order.iter().enumerate() {
         first = render_with_chat_env_kwargs(
@@ -3016,18 +4026,50 @@ fn render_prompt(
     }
 }
 
+/// Tools sent and not switched off: the reply may be a tool call.
+fn tools_active(tool_choice: &Option<serde_json::Value>, tools_present: bool) -> bool {
+    tools_present && tool_choice.as_ref().and_then(|v| v.as_str()) != Some("none")
+}
+
+/// A chat reply's [`MarkerFilter`]. `thinking`: the request's own thinking
+/// switch (a dialect framed by recipient drops the reasoning when off). With
+/// `tools_active`, the calls a dialect frames out of band are kept out of its
+/// text ([`MarkerFilter::take_calls`]); `strings`: the request's string
+/// parameters ([`string_params`]).
+fn chat_marker(
+    state: &AppState,
+    thinking: bool,
+    tools_active: bool,
+    strings: StringParams,
+) -> Option<MarkerFilter> {
+    let f = MarkerFilter::new(state.marker_dialect.clone()?)
+        .for_chat()
+        .with_thinking(thinking)
+        .with_string_params(strings);
+    Some(if tools_active {
+        f.with_calls_out_of_band()
+    } else {
+        f
+    })
+}
+
 /// Decide the response message + finish_reason from accumulated text.
 /// `tool_choice == Some("none")` skips parsing (always "stop").
+/// `out_of_band`: the calls a marker dialect kept out of `buf`
+/// ([`MarkerFilter::take_calls`]); `buf` is then not scanned for calls.
 fn build_choice(
     buf: String,
     tool_choice: &Option<serde_json::Value>,
     tools_present: bool,
     enable_thinking: bool,
+    out_of_band: Option<Vec<ToolCall>>,
 ) -> (ChatChoiceMessage, &'static str) {
-    let parse_enabled =
-        tools_present && tool_choice.as_ref().and_then(|v| v.as_str()) != Some("none");
-    if parse_enabled {
-        if let Some(calls) = parse_tool_calls(tool_call_scan_text(&buf, enable_thinking)) {
+    if tools_active(tool_choice, tools_present) {
+        let calls = match out_of_band {
+            Some(calls) => (!calls.is_empty()).then_some(calls),
+            None => parse_tool_calls(tool_call_scan_text(&buf, enable_thinking)),
+        };
+        if let Some(calls) = calls {
             return (
                 ChatChoiceMessage {
                     role: "assistant",
@@ -4019,6 +5061,10 @@ async fn chat_completions(
         let usage = StreamOptions::usage_mode(req.stream_options.as_ref());
         let tool_choice = req.tool_choice.clone();
         let tools_present = req.tools.as_ref().is_some_and(|t| !t.is_empty());
+        let strings = match state.marker_dialect {
+            Some(_) => string_params(req.tools.as_deref()),
+            None => StringParams::new(),
+        };
         let logprobs = stream_shape::LogprobQueue::new(req.top_logprobs_sent());
         return stream_completion(
             state,
@@ -4030,6 +5076,7 @@ async fn chat_completions(
             usage,
             tool_choice,
             tools_present,
+            strings,
             req.legacy_functions,
             logprobs,
         )
@@ -4043,12 +5090,22 @@ async fn chat_completions(
     let _inflight = inflight;
     // Counts the tokens spent on reasoning; the returned text is split again
     // below, after stop-string trimming.
-    let mut counter = ReasoningCounter::new(state.reasoning_split_armed(&task), opened);
+    let mut counter = ReasoningCounter::new(state.reasoning_split_armed(&task), opened)
+        .every_block(state.every_reasoning_block());
     let mut chunk_stream = match generate_in_window(&state, task.clone()).await {
         Ok(s) => s,
         Err(err) => return engine_error_response(err),
     };
-    let mut marker = state.marker_dialect.clone().map(MarkerFilter::new);
+    let tools_present = req.tools.as_ref().is_some_and(|t| !t.is_empty());
+    let mut marker = chat_marker(
+        &state,
+        enable_thinking,
+        tools_active(&req.tool_choice, tools_present),
+        match state.marker_dialect {
+            Some(_) => string_params(req.tools.as_deref()),
+            None => StringParams::new(),
+        },
+    );
     let mut buf = String::new();
     let mut completion_tokens: u32 = 0;
     let mut prompt_tokens: u32 = 0;
@@ -4059,7 +5116,7 @@ async fn chat_completions(
     // match or parsed as a tool call never go out.
     let mut logprobs = stream_shape::LogprobQueue::new(req.top_logprobs_sent());
     let stops = req.sampling_params(&state.generation_defaults).stop;
-    let mut stop = StopMatcher::new(&stops);
+    let mut stop = reply_stop_matcher(&state, &stops, opened);
     while let Some(chunk) = chunk_stream.next().await {
         // A failed task carries `error` on its final chunk. Without this
         // branch the empty text below would build a normal 200 with empty
@@ -4091,7 +5148,7 @@ async fn chat_completions(
             counter.finish();
         }
         logprobs.push(text.len(), chunk.logprobs.as_ref());
-        buf.push_str(&stop.push(&text));
+        buf.push_str(&stop.push_marked(&text));
         chunk.accumulate_tokens(&mut completion_tokens);
         // The latest count any chunk carries: token-streaming engines report
         // it on their first chunk too, so it is known before an early stop.
@@ -4111,8 +5168,13 @@ async fn chat_completions(
             break;
         }
     }
+    // Ended without a final chunk (cancelled): what the marker filter holds
+    // goes out too (a second `finish` after a final one adds nothing).
+    if let Some(f) = marker.as_mut() {
+        buf.push_str(&stop.push_marked(&f.finish()));
+    }
     drop(chunk_stream);
-    buf.push_str(&stop.finish());
+    buf.push_str(&stop.finish_marked());
     state
         .stats
         .tokens_total
@@ -4120,20 +5182,30 @@ async fn chat_completions(
 
     // Final guard on `stop`: the matcher above already ended the generation
     // at the earliest match; trimming the assembled text again keeps the
-    // OpenAI output contract whatever reached `buf`.
-    if !stops.is_empty() {
-        if let Some(cut) = stops
+    // OpenAI output contract whatever reached `buf`. A marker dialect's
+    // reasoning is skipped by rerunning the matcher's own rule.
+    let cut = if stops.is_empty() {
+        None
+    } else if state.marker_dialect.is_some() {
+        let mut m = reply_stop_matcher(&state, &stops, opened);
+        let kept = m.push_marked(&buf);
+        m.stopped().then_some(kept.len())
+    } else {
+        stops
             .iter()
             .filter(|s| !s.is_empty())
             .filter_map(|s| buf.find(s.as_str()))
             .min()
-        {
-            buf.truncate(cut);
-            finish_reason = "stop";
-        }
+    };
+    if let Some(cut) = cut {
+        buf.truncate(cut);
+        finish_reason = "stop";
     }
+    let buf = stop.unbreak(buf);
 
-    let tools_present = req.tools.as_ref().is_some_and(|t| !t.is_empty());
+    // Calls a marker dialect kept out of the text: the text is not scanned.
+    // A call taken after a stop cut goes with the text cut.
+    let out_of_band = marker.as_mut().and_then(|f| f.take_calls(buf.len()));
     // Bytes of `buf` before the answer (the reasoning and its tags): their
     // logprob items never go out.
     let mut reasoning_bytes = 0;
@@ -4142,7 +5214,8 @@ async fn chat_completions(
             // Split the trimmed text (a stop cut inside reasoning is honoured)
             // and scan only the answer for tool calls, so a call drafted while
             // reasoning is never executed.
-            let mut split = ReasoningSplit::new(true, opened);
+            let mut split =
+                ReasoningSplit::new(true, opened).every_block(state.every_reasoning_block());
             let (mut reasoning, mut answer) = (String::new(), String::new());
             for seg in split.feed(&buf).into_iter().chain(split.finish()) {
                 match seg {
@@ -4154,14 +5227,14 @@ async fn chat_completions(
             reasoning_bytes = buf.len() - answer.len();
             // Reasoning that never closes leaves the answer empty: as when the
             // reply is not split, calls are then decided on the whole reply.
-            let unclosed = split
-                .in_reasoning()
+            let unclosed = (split.in_reasoning() && out_of_band.is_none())
                 .then(|| {
                     build_choice(
                         buf,
                         &req.tool_choice,
                         tools_present,
                         state.thinking_applies(enable_thinking),
+                        None,
                     )
                 })
                 .filter(|(_, finish)| *finish == "tool_calls");
@@ -4175,6 +5248,7 @@ async fn chat_completions(
                     &req.tool_choice,
                     tools_present,
                     state.thinking_applies(enable_thinking) && !split.consumed_close(),
+                    out_of_band,
                 )
             });
             message.reasoning_content = (!reasoning.is_empty()).then_some(reasoning);
@@ -4191,6 +5265,7 @@ async fn chat_completions(
                 &req.tool_choice,
                 tools_present,
                 state.thinking_applies(enable_thinking) || folded,
+                out_of_band,
             )
         };
     let mut usage = Usage::new(prompt_tokens, completion_tokens);
@@ -4366,7 +5441,7 @@ async fn completions(
     // match or parsed as a tool call never go out.
     let mut logprobs = stream_shape::LogprobQueue::new(req.top_logprobs_sent());
     let stops = req.sampling_params(&state.generation_defaults).stop;
-    let mut stop = StopMatcher::new(&stops);
+    let mut stop = StopMatcher::new(&stops).with_breaks(state.every_reasoning_block());
     while let Some(chunk) = chunk_stream.next().await {
         if let Some(reason) = &chunk.error {
             warn!(task = %task_id, reason = %reason, "engine failed task; returning 503");
@@ -4387,7 +5462,7 @@ async fn completions(
             None => chunk.text.clone(),
         };
         logprobs.push(text.len(), chunk.logprobs.as_ref());
-        buf.push_str(&stop.push(&text));
+        buf.push_str(&stop.push_marked(&text));
         chunk.accumulate_tokens(&mut completion_tokens);
         // The latest count any chunk carries: token-streaming engines report
         // it on their first chunk too, so it is known before an early stop.
@@ -4407,8 +5482,13 @@ async fn completions(
             break;
         }
     }
+    // Ended without a final chunk (cancelled): what the marker filter holds
+    // goes out too (a second `finish` after a final one adds nothing).
+    if let Some(f) = marker.as_mut() {
+        buf.push_str(&stop.push_marked(&f.finish()));
+    }
     drop(chunk_stream);
-    buf.push_str(&stop.finish());
+    buf.push_str(&stop.finish_marked());
     state
         .stats
         .tokens_total
@@ -4426,6 +5506,7 @@ async fn completions(
             finish_reason = "stop";
         }
     }
+    let buf = stop.unbreak(buf);
 
     let logprobs = logprobs.finish(buf.len());
     // `echo`: prepend the (raw) prompt to the returned text.
@@ -4486,9 +5567,10 @@ async fn stream_text_completion(
         keepalive: KeepAlive::new(state.sse_keepalive),
         kind: TextStreamKind::Completion { echo: echo_prefix },
         logprobs,
-        // The raw-prompt endpoint streams the engine's text as is.
-        marker: None,
-        stop: StopMatcher::new(&stop),
+        // As the non-streamed completion: a marker dialect's framing is
+        // read, so both give the same text.
+        marker: state.marker_dialect.clone().map(MarkerFilter::new),
+        stop: StopMatcher::new(&stop).with_breaks(state.every_reasoning_block()),
         split: None,
         stats: state.stats.clone(),
         completion: std::sync::atomic::AtomicU32::new(0),
@@ -4520,6 +5602,7 @@ async fn stream_completion(
     usage: stream_shape::UsageMode,
     tool_choice: Option<serde_json::Value>,
     tools_present: bool,
+    strings: StringParams,
     legacy_functions: bool,
     logprobs: stream_shape::LogprobQueue,
 ) -> axum::response::Response {
@@ -4528,7 +5611,9 @@ async fn stream_completion(
     // scan the same way the non-streaming path does (see `tool_call_scan_text`).
     let enable_thinking = state.thinking_applies(task.enable_thinking);
     let reasoning_as_text = task.reasoning_as_text;
-    let stop = StopMatcher::new(&task.sampling.stop);
+    // The request's own switch, for a marker dialect that drops reasoning.
+    let thinking_requested = task.enable_thinking;
+    let stop = reply_stop_matcher(&state, &task.sampling.stop, opened);
     // Reasoning split, as on the non-streaming path: counted whenever the
     // reply may reason, sent as `reasoning_content` unless
     // `--reasoning-format none`.
@@ -4537,7 +5622,8 @@ async fn stream_completion(
         armed,
         opened,
         armed && state.reasoning_format == ReasoningFormat::ReasoningContent,
-    );
+    )
+    .every_block(state.every_reasoning_block());
 
     let chunk_stream = match generate_in_window(&state, task).await {
         Ok(s) => s,
@@ -4562,13 +5648,12 @@ async fn stream_completion(
     // releases it, and each tool call streams as it is generated (header,
     // then its arguments). A reply with no call streamed by its end is
     // decided there, on the same text and parse as the non-streaming path.
-    let tools_active =
-        tools_present && tool_choice.as_ref().and_then(|v| v.as_str()) != Some("none");
+    let tools_active = tools_active(&tool_choice, tools_present);
     if tools_active {
         let tool_stream = ToolStream {
             chunks,
             keepalive: KeepAlive::new(state.sse_keepalive),
-            marker: state.marker_dialect.clone().map(MarkerFilter::new),
+            marker: chat_marker(&state, thinking_requested, true, strings),
             stop,
             // With the split out, built at the first answer text (see
             // `ToolStream::splitter`).
@@ -4632,7 +5717,7 @@ async fn stream_completion(
         keepalive: KeepAlive::new(state.sse_keepalive),
         kind: TextStreamKind::Chat,
         logprobs,
-        marker: state.marker_dialect.clone().map(MarkerFilter::new),
+        marker: chat_marker(&state, thinking_requested, false, strings),
         stop,
         split: Some(split),
         stats: state.stats.clone(),
@@ -4798,6 +5883,18 @@ async fn generate_in_window(
 /// to [`MAX_STOP_BYTES`]), so the work is linear: each stop is a KMP automaton
 /// fed byte by byte (O(stops) per byte, amortized), and the held tail is an
 /// offset into a buffer compacted as it is released, never rescanned.
+///
+/// A marker-dialect chat reply ([`Self::for_reply`]) matches stops in its
+/// answer only, never in the reasoning [`MarkerFilter`] writes as
+/// `<think>…</think>`: text of a reply that opens in reasoning (the rendered
+/// prompt ends inside `<think>`, or the reply starts with `<think>`) passes
+/// through untouched, unheld and unmatched, up to and including the first
+/// `</think>`; matching starts right after it. A reply that never closes its
+/// reasoning ignores its stop strings: `max_tokens` (or the model's own end)
+/// ends it. Only the leading reasoning block is exempt; a later `<think>` is
+/// answer text, unless [`Self::every_reasoning_block`]. A reply with no reasoning is matched from its first byte as
+/// before; only a start that is still a prefix of `<think>` waits for the
+/// next text to decide. Every other reply ([`Self::new`]) matches everything.
 #[derive(Debug, Default)]
 struct StopMatcher {
     stops: Vec<StopAutomaton>,
@@ -4805,6 +5902,48 @@ struct StopMatcher {
     buf: String,
     start: usize,
     stopped: bool,
+    phase: ReplyPhase,
+    /// [`ReplyPhase::Start`]: the reply so far, a proper prefix of `<think>`.
+    /// [`ReplyPhase::Reasoning`]: the last reasoning bytes (already released),
+    /// kept to find a `</think>` split across pushes.
+    lead: String,
+    /// Every `<think>…</think>` block is exempt, not only the leading one:
+    /// for a [`MarkerFilter`] that writes every real `<think>` whole, in one
+    /// push, and escapes the model's own (framed by recipient).
+    every_block: bool,
+    /// Bytes released so far: a prefix of the text pushed, so on a match
+    /// where it was cut.
+    released: usize,
+    /// Fed by a recipient-framed [`MarkerFilter`]: its [`MSG_BREAK`]s are
+    /// not matched and go out as `"\n\n"`.
+    breaks: bool,
+}
+
+/// Where a reply's text is relative to its reasoning (see [`StopMatcher`]).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum ReplyPhase {
+    /// Stops are matched: no reasoning, or it has closed.
+    #[default]
+    Answer,
+    /// Nothing decided yet: the reply so far may still become `<think>`.
+    Start,
+    /// Inside the leading reasoning: passed through until `</think>`.
+    Reasoning,
+}
+
+/// A chat reply's stop matcher. A marker-dialect model reasons even with
+/// thinking off and [`MarkerFilter`] writes that reasoning as
+/// `<think>…</think>`, so its stops match the answer only
+/// ([`StopMatcher::for_reply`]); every other reply matches all its text.
+/// `opened`: the prompt opened `<think>` (see `opens_think`).
+fn reply_stop_matcher(state: &AppState, stops: &[String], opened: bool) -> StopMatcher {
+    if state.marker_dialect.is_some() {
+        StopMatcher::for_reply(stops, opened)
+            .every_reasoning_block(state.every_reasoning_block())
+            .with_breaks(state.every_reasoning_block())
+    } else {
+        StopMatcher::new(stops)
+    }
 }
 
 /// One stop string as a Knuth-Morris-Pratt automaton over its bytes.
@@ -4868,6 +6007,19 @@ impl StopMatcher {
         }
     }
 
+    /// For a chat reply: stops match only its answer (see the type docs).
+    /// `opens_in_reasoning`: the rendered prompt already opened the reasoning.
+    fn for_reply(stops: &[String], opens_in_reasoning: bool) -> Self {
+        Self {
+            phase: if opens_in_reasoning {
+                ReplyPhase::Reasoning
+            } else {
+                ReplyPhase::Start
+            },
+            ..Self::new(stops)
+        }
+    }
+
     fn is_active(&self) -> bool {
         !self.stops.is_empty()
     }
@@ -4881,23 +6033,156 @@ impl StopMatcher {
     /// Adds `text`; returns what can be released now. On a match that is the
     /// text up to the match, and [`stopped`](Self::stopped) turns true.
     fn push(&mut self, text: &str) -> String {
+        let out = self.push_marked(text);
+        self.unbreak(out)
+    }
+
+    /// [`Self::push`] with its [`MSG_BREAK`]s left in, for a reply checked
+    /// again whole ([`Self::unbreak`] it after).
+    fn push_marked(&mut self, text: &str) -> String {
+        let out = self.release(text);
+        self.released += out.len();
+        out
+    }
+
+    /// See [`Self::breaks`].
+    fn with_breaks(mut self, on: bool) -> Self {
+        self.breaks = on;
+        self
+    }
+
+    /// The text as the client gets it: each [`MSG_BREAK`] a blank line.
+    fn unbreak(&self, out: String) -> String {
+        if self.breaks && out.contains(MSG_BREAK) {
+            out.replace(MSG_BREAK, "\n\n")
+        } else {
+            out
+        }
+    }
+
+    /// The start of the last `n` matched bytes of `buf[..end]`: a
+    /// [`MSG_BREAK`] among them is not counted.
+    fn back(&self, mut end: usize, mut n: usize) -> usize {
+        while n > 0 {
+            // Bytes, not `str`: stepping one byte back can land inside a
+            // multi-byte character of the stop. MSG_BREAK's lead byte 0xC2
+            // never occurs inside another character, so this finds only breaks.
+            if self.breaks && self.buf.as_bytes()[..end].ends_with(MSG_BREAK.as_bytes()) {
+                end -= MSG_BREAK.len();
+            } else {
+                end -= 1;
+                n -= 1;
+            }
+        }
+        end
+    }
+
+    /// Bytes released so far (see [`Self::push`]).
+    fn released(&self) -> usize {
+        self.released
+    }
+
+    fn release(&mut self, text: &str) -> String {
         if self.stopped {
             return String::new();
         }
         if self.stops.is_empty() {
             return text.to_owned();
         }
-        let base = self.buf.len();
-        self.buf.push_str(text);
-        for (j, &b) in text.as_bytes().iter().enumerate() {
-            let end = base + j + 1;
-            let mut cut: Option<usize> = None;
-            for stop in &mut self.stops {
-                if stop.step(b) {
-                    let at = end - stop.pattern.len();
-                    cut = Some(cut.map_or(at, |c| c.min(at)));
+        match self.phase {
+            ReplyPhase::Answer => self.push_answer_blocks(text),
+            ReplyPhase::Start => {
+                self.lead.push_str(text);
+                if self.lead.starts_with(THINK_OPEN) {
+                    self.phase = ReplyPhase::Reasoning;
+                    let lead = std::mem::take(&mut self.lead);
+                    self.push_reasoning(&lead)
+                } else if THINK_OPEN.starts_with(self.lead.as_str()) {
+                    String::new()
+                } else {
+                    self.phase = ReplyPhase::Answer;
+                    let lead = std::mem::take(&mut self.lead);
+                    self.push_answer_blocks(&lead)
                 }
             }
+            ReplyPhase::Reasoning => self.push_reasoning(text),
+        }
+    }
+
+    /// See [`StopMatcher::every_block`].
+    fn every_reasoning_block(mut self, on: bool) -> Self {
+        self.every_block = on;
+        self
+    }
+
+    /// Answer text; with [`Self::every_reasoning_block`], a `<think>` in it
+    /// opens another block that is not matched.
+    fn push_answer_blocks(&mut self, text: &str) -> String {
+        let Some(i) = text.find(THINK_OPEN).filter(|_| self.every_block) else {
+            return self.push_answer(text);
+        };
+        let mut out = self.push_answer(&text[..i]);
+        if self.stopped {
+            return out;
+        }
+        // A stop does not span a reasoning block: what is held goes out.
+        out.push_str(&self.buf[self.start..]);
+        self.buf.clear();
+        self.start = 0;
+        for stop in &mut self.stops {
+            stop.matched = 0;
+        }
+        self.phase = ReplyPhase::Reasoning;
+        out.push_str(&self.push_reasoning(&text[i..]));
+        out
+    }
+
+    /// Reasoning text: released as is, never matched. At the first
+    /// `</think>` (also one split across pushes) the rest is the answer.
+    fn push_reasoning(&mut self, text: &str) -> String {
+        // `lead` holds fewer bytes than `</think>`, so a close found in it
+        // ends inside `text`.
+        let seen = self.lead.len();
+        self.lead.push_str(text);
+        if let Some(i) = self.lead.find(THINK_CLOSE) {
+            let end = i + THINK_CLOSE.len();
+            let mut out = self.lead[seen..end].to_owned();
+            let answer = self.lead[end..].to_owned();
+            self.lead = String::new();
+            self.phase = ReplyPhase::Answer;
+            out.push_str(&self.push_answer_blocks(&answer));
+            return out;
+        }
+        let mut keep = self.lead.len().saturating_sub(THINK_CLOSE.len() - 1);
+        while !self.lead.is_char_boundary(keep) {
+            keep -= 1;
+        }
+        self.lead.drain(..keep);
+        text.to_owned()
+    }
+
+    /// Answer text: matched against the stops, a possible stop start held.
+    fn push_answer(&mut self, text: &str) -> String {
+        let base = self.buf.len();
+        self.buf.push_str(text);
+        let bytes = text.as_bytes();
+        let mut j = 0;
+        while j < bytes.len() {
+            if self.breaks && bytes[j..].starts_with(MSG_BREAK.as_bytes()) {
+                j += MSG_BREAK.len();
+                continue;
+            }
+            let b = bytes[j];
+            j += 1;
+            let end = base + j;
+            // The earliest start is the longest stop completing here.
+            let mut longest = 0;
+            for stop in &mut self.stops {
+                if stop.step(b) {
+                    longest = longest.max(stop.pattern.len());
+                }
+            }
+            let cut = (longest > 0).then(|| self.back(end, longest));
             if let Some(cut) = cut {
                 // `cut` starts a stop string, so it is a char boundary.
                 self.stopped = true;
@@ -4910,7 +6195,7 @@ impl StopMatcher {
         // Hold the longest partial match: the bytes that may begin a stop.
         // They equal a stop's prefix, so they start on a char boundary.
         let hold = self.stops.iter().map(|s| s.matched).max().unwrap_or(0);
-        let mut keep = self.buf.len() - hold;
+        let mut keep = self.back(self.buf.len(), hold);
         while !self.buf.is_char_boundary(keep) {
             keep -= 1;
         }
@@ -4926,11 +6211,27 @@ impl StopMatcher {
         out
     }
 
-    /// Releases whatever is held (the generation ended without a match).
+    /// Releases whatever is held (the generation ended without a match). A
+    /// reply that ended on a prefix of `<think>` is answer text: it is matched
+    /// first, so a stop in it still cuts.
     fn finish(&mut self) -> String {
-        let out = self.buf[self.start..].to_owned();
+        let out = self.finish_marked();
+        self.unbreak(out)
+    }
+
+    /// [`Self::finish`] with its [`MSG_BREAK`]s left in.
+    fn finish_marked(&mut self) -> String {
+        let mut out = String::new();
+        if self.phase == ReplyPhase::Start {
+            self.phase = ReplyPhase::Answer;
+            let lead = std::mem::take(&mut self.lead);
+            out = self.release(&lead);
+        }
+        self.lead = String::new();
+        out.push_str(&self.buf[self.start..]);
         self.buf = String::new();
         self.start = 0;
+        self.released += out.len();
         out
     }
 }
@@ -5152,6 +6453,15 @@ impl StreamSplit {
         }
     }
 
+    /// See [`ReasoningSplit::every_block`].
+    fn every_block(self, on: bool) -> Self {
+        Self {
+            routing: self.routing.every_block(on),
+            counter: self.counter.every_block(on),
+            out: self.out,
+        }
+    }
+
     /// Count one engine chunk's text and tokens; `last` on its final chunk.
     fn count(&mut self, text: &str, tokens: u32, last: bool) {
         self.counter.feed(text, tokens);
@@ -5303,7 +6613,13 @@ impl TextStream {
                 // is a failure, not a complete answer, and sends no usage.
                 StreamNext::Chunk(None) => {
                     self.phase = ToolStreamPhase::Done;
-                    let rest = self.stop.finish();
+                    // What the marker filter holds goes through the matcher
+                    // first (a stop there still cuts it).
+                    let mut rest = match self.marker.as_mut() {
+                        Some(f) => self.stop.push(&f.finish()),
+                        None => String::new(),
+                    };
+                    rest.push_str(&self.stop.finish());
                     let (reasoning, rest, consumed) = self.route(&rest, true);
                     let _ = self.logprobs.release(consumed.saturating_sub(rest.len()));
                     let logprobs = self.logprobs.finish(rest.len());
@@ -5597,7 +6913,11 @@ impl ToolStream {
                     // A call already streamed stays sent (it cannot be
                     // taken back); no more of it, or of any other, follows.
                     self.phase = ToolStreamPhase::Tail;
-                    let rest = self.stop.finish();
+                    let mut rest = match self.marker.as_mut() {
+                        Some(f) => self.stop.push(&f.finish()),
+                        None => String::new(),
+                    };
+                    rest.push_str(&self.stop.finish());
                     if self.live.cancelled() {
                         // The choice closes, so the usage so far is due.
                         self.finished = true;
@@ -5607,7 +6927,9 @@ impl ToolStream {
                     let counts = self.counts();
                     let (reasoning, rest, consumed) = self.split.route(&rest, true);
                     let _ = self.logprobs.release(consumed.saturating_sub(rest.len()));
-                    let content = if self.calls.started() {
+                    let content = if self.calls_out_of_band() {
+                        rest
+                    } else if self.calls.started() {
                         self.splitter().feed(&rest).to_owned()
                     } else {
                         match self.splitter().finish(&rest) {
@@ -5700,6 +7022,9 @@ impl ToolStream {
                 let _ = self.logprobs.release(consumed.saturating_sub(answer.len()));
                 let content = if answer.is_empty() {
                     String::new()
+                } else if self.calls_out_of_band() {
+                    // No call is in the text: none of it is held for one.
+                    answer
                 } else {
                     self.splitter().feed(&answer).to_owned()
                 };
@@ -5762,6 +7087,46 @@ impl ToolStream {
                 serde_json::Value::Null,
                 counts,
             ));
+        }
+        // Calls a marker dialect kept out of the text: the text is content,
+        // the calls go out whole.
+        // A call taken after a stop cut goes with the text cut.
+        let kept = self.stop.released();
+        if let Some(calls) = self.marker.as_mut().and_then(|f| f.take_calls(kept)) {
+            let logprobs = self.logprobs.finish(text.len());
+            if calls.is_empty() {
+                out.push_str(&self.meta.chat_chunk(
+                    stream_shape::content_delta(&text),
+                    Some(finish_reason),
+                    logprobs,
+                    counts,
+                ));
+                return Bytes::from(out);
+            }
+            if !text.is_empty() {
+                out.push_str(&self.meta.chat_chunk(
+                    stream_shape::content_delta(&text),
+                    None,
+                    logprobs,
+                    counts,
+                ));
+            }
+            let events = tool_stream::whole_calls(calls, self.legacy_functions);
+            self.push_call_events(&mut out, events, counts);
+            let finish_reason = if finish_reason == "length" {
+                finish_reason
+            } else if self.legacy_functions {
+                "function_call"
+            } else {
+                "tool_calls"
+            };
+            out.push_str(&self.meta.chat_chunk(
+                serde_json::Map::new(),
+                Some(finish_reason),
+                serde_json::Value::Null,
+                counts,
+            ));
+            return Bytes::from(out);
         }
         // The last text goes past the emitter first, as text in any earlier
         // chunk would, so what the reply sends does not depend on how the
@@ -5842,6 +7207,14 @@ impl ToolStream {
             counts,
         ));
         Bytes::from(out)
+    }
+
+    /// A marker dialect keeps this reply's calls out of its text
+    /// ([`MarkerFilter::take_calls`]): the text is never scanned for one.
+    fn calls_out_of_band(&self) -> bool {
+        self.marker
+            .as_ref()
+            .is_some_and(MarkerFilter::calls_out_of_band)
     }
 
     /// Whether the splitter reads calls only past a `</think>`: thinking
@@ -12498,11 +13871,15 @@ level={{ effort_map[eff] }}";
     fn marker_filter_translates_thinking_text_and_tool_calls() {
         use cascadia_types::Chunk;
         let d = MarkerDialect {
-            message_model: 200001,
-            content_text: 200004,
-            content_thinking: 200008,
-            end_message: 200010,
-            invoke_tool_json: 200049,
+            ids: MarkerIds::Inkling {
+                message_model: 200001,
+                content_text: 200004,
+                content_thinking: 200008,
+                end_message: 200010,
+                invoke_tool_json: 200049,
+            },
+            specials: Vec::new(),
+            in_text: false,
         };
         let tok = |id: i64, text: &str| {
             let mut c = Chunk::token(String::from("t"), id, text.to_string());
@@ -12555,6 +13932,1235 @@ level={{ effort_map[eff] }}";
         let mut f = MarkerFilter::new(d);
         assert_eq!(f.feed(&tok(9, "42")), "42");
         assert_eq!(f.finish(), "");
+    }
+
+    /// Inkling's dialect as [`MarkerDialect::load`] reads it, with the other
+    /// special tokens an ov-genai decode that keeps them can carry.
+    fn inkling_dialect() -> MarkerDialect {
+        MarkerDialect {
+            ids: MarkerIds::Inkling {
+                message_model: 200001,
+                content_text: 200004,
+                content_thinking: 200008,
+                end_message: 200010,
+                invoke_tool_json: 200049,
+            },
+            specials: vec![
+                "<|content_model_end_sampling|>".into(),
+                "<|endoftext|>".into(),
+                "<|message_user|>".into(),
+            ],
+            in_text: true,
+        }
+    }
+
+    /// What an ov-genai decode that keeps special tokens gives for Inkling's
+    /// "reasoning, then answer", eos included.
+    const INKLING_RAW: &str = "<|message_model|><|content_thinking|>The user asks a simple \
+        factual question. No extra.<|end_message|><|message_model|><|content_text|>The \
+        capital of France is Paris.<|end_message|><|content_model_end_sampling|>";
+    const INKLING_OUT: &str = "<think>The user asks a simple factual question. No \
+        extra.</think>The capital of France is Paris.";
+
+    /// Thinking off: Inkling's thinking block (tags and text) is dropped,
+    /// read off the text at every split or off the ids, closed or cut off
+    /// by the end; the answer and a call after it are kept.
+    #[test]
+    fn inkling_thinking_off_drops_the_thinking_block() {
+        let answer = "The capital of France is Paris.";
+        for at in (0..=INKLING_RAW.len()).filter(|&at| INKLING_RAW.is_char_boundary(at)) {
+            let mut f = MarkerFilter::new(inkling_dialect()).with_thinking(false);
+            let out = feed_texts(&mut f, &[&INKLING_RAW[..at], &INKLING_RAW[at..]]).concat();
+            assert_eq!(out, answer, "split at {at}");
+        }
+        let unclosed = "<|message_model|><|content_thinking|>The user asks";
+        let mut f = MarkerFilter::new(inkling_dialect()).with_thinking(false);
+        assert_eq!(feed_texts(&mut f, &[unclosed]).concat(), "", "cut off");
+        let tok = |id: i64, text: &str| cascadia_types::Chunk::token(String::from("t"), id, text);
+        let ids = [
+            tok(200001, ""),
+            tok(200008, ""),
+            tok(7, "The user asks"),
+            tok(200010, ""),
+            tok(200001, ""),
+            tok(9, "get_weather"),
+            tok(200049, ""),
+            tok(13, "{\"name\":\"get_weather\","),
+            tok(14, "\"args\":{\"city\":\"Paris\"}}"),
+            tok(200010, ""),
+        ];
+        let mut d = inkling_dialect();
+        d.in_text = false;
+        let mut f = MarkerFilter::new(d).with_thinking(false);
+        let mut out: String = ids.iter().map(|c| f.feed(c)).collect();
+        out.push_str(&f.finish());
+        assert_eq!(
+            out,
+            "<tool_call>{\"arguments\":{\"city\":\"Paris\"},\"name\":\"get_weather\"}</tool_call>"
+        );
+    }
+
+    /// Text chunks as the ov-genai engine sends them (token id 0, the
+    /// framing as text): every piece's translation, then the finish.
+    fn feed_texts(f: &mut MarkerFilter, pieces: &[&str]) -> Vec<String> {
+        let mut out: Vec<String> = pieces
+            .iter()
+            .map(|p| f.feed(&cascadia_types::Chunk::token(String::from("t"), 0, *p)))
+            .collect();
+        out.push(f.finish());
+        out
+    }
+
+    /// The framing read off the text gives what the id path gives:
+    /// `<think>reasoning</think>answer`, other special tokens dropped.
+    #[test]
+    fn marker_filter_reads_markers_off_the_text() {
+        let pieces = [
+            "<|message_model|>",
+            "<|content_thinking|>The user asks",
+            " a simple factual question. No extra.<|end_message|>",
+            "<|message_model|><|content_text|>The capital of France is Paris.",
+            "<|end_message|>",
+            "<|content_model_end_sampling|>",
+        ];
+        assert_eq!(pieces.concat(), INKLING_RAW);
+        let out = feed_texts(&mut MarkerFilter::new(inkling_dialect()), &pieces);
+        assert_eq!(out.concat(), INKLING_OUT);
+        // Streamed: the reasoning opens at once, nothing waits for the end.
+        assert_eq!(out[1], "<think>The user asks");
+        // Non-streamed: the whole answer on one (final) chunk.
+        let mut f = MarkerFilter::new(inkling_dialect());
+        let fin = cascadia_types::Chunk::final_marker("t", INKLING_RAW);
+        let mut whole = f.feed(&fin);
+        whole.push_str(&f.finish());
+        assert_eq!(whole, INKLING_OUT);
+    }
+
+    /// A marker split across two chunks, at every byte: the same answer, and
+    /// no half marker ever goes out.
+    #[test]
+    fn marker_filter_holds_a_marker_split_across_chunks() {
+        for at in 1..INKLING_RAW.len() {
+            if !INKLING_RAW.is_char_boundary(at) {
+                continue;
+            }
+            let out = feed_texts(
+                &mut MarkerFilter::new(inkling_dialect()),
+                &[&INKLING_RAW[..at], &INKLING_RAW[at..]],
+            );
+            assert_eq!(out.concat(), INKLING_OUT, "split at {at}");
+            for piece in &out {
+                assert!(!piece.contains("<|"), "split at {at} leaked {piece:?}");
+            }
+        }
+    }
+
+    /// Text without framing (thinking off, or a model that writes `<|` as
+    /// text) comes out unchanged; a `<|` that ends a chunk is held, then
+    /// released by the next chunk or the finish.
+    #[test]
+    fn marker_filter_passes_unframed_text_through() {
+        let text = "a <| b |> c <|not_special|> <think>x</think> done <|";
+        for at in 0..=text.len() {
+            let out = feed_texts(
+                &mut MarkerFilter::new(inkling_dialect()),
+                &[&text[..at], &text[at..]],
+            );
+            assert_eq!(out.concat(), text, "split at {at}");
+        }
+        let mut f = MarkerFilter::new(inkling_dialect());
+        let out = feed_texts(&mut f, &["x <|", "nope"]);
+        assert_eq!(out, ["x ", "<|nope", ""]);
+        let out = feed_texts(&mut MarkerFilter::new(inkling_dialect()), &["x <|end_"]);
+        assert_eq!(out, ["x ", "<|end_"], "held, then flushed by the finish");
+    }
+
+    /// A tool call framed in text: one Hermes block, nothing of the name or
+    /// the JSON before the closing marker.
+    #[test]
+    fn marker_filter_reads_a_tool_call_off_the_text() {
+        let pieces = [
+            "<|message_model|>get_",
+            "weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",",
+            "\"args\":{\"city\":\"Paris\"}}<|end_",
+            "message|><|content_model_end_sampling|>",
+        ];
+        let out = feed_texts(&mut MarkerFilter::new(inkling_dialect()), &pieces);
+        assert_eq!(out[..3].concat(), "", "withheld until the closing marker");
+        let all = out.concat();
+        assert_eq!(
+            all,
+            "<tool_call>{\"arguments\":{\"city\":\"Paris\"},\"name\":\"get_weather\"}</tool_call>"
+        );
+        assert_eq!(
+            parse_tool_calls(&all).unwrap()[0].function.name,
+            "get_weather"
+        );
+    }
+
+    /// Id path: text held as a possible marker start, then an id-only
+    /// marker chunk: the held text stays in the state the marker ends.
+    #[test]
+    fn marker_filter_flushes_held_text_before_an_id_marker() {
+        use cascadia_types::Chunk;
+        let mut f = MarkerFilter::new(inkling_dialect());
+        let mut out = String::new();
+        for c in [
+            Chunk::token("t", 200001, ""),
+            Chunk::token("t", 200008, ""),
+            Chunk::token("t", 7, "so x <"),
+            Chunk::token("t", 200010, ""),
+            Chunk::token("t", 200001, ""),
+            Chunk::token("t", 200004, ""),
+            Chunk::token("t", 9, "The answer"),
+        ] {
+            out.push_str(&f.feed(&c));
+        }
+        out.push_str(&f.finish());
+        assert_eq!(out, "<think>so x <</think>The answer");
+    }
+
+    /// An id-sending engine (special tokens stripped, `in_text` off): `<|…|>`
+    /// text is what the model wrote and passes unchanged; only ids frame.
+    #[test]
+    fn marker_filter_without_in_text_reads_ids_only() {
+        use cascadia_types::Chunk;
+        let d = MarkerDialect {
+            in_text: false,
+            ..inkling_dialect()
+        };
+        let mut f = MarkerFilter::new(d);
+        let mut out = String::new();
+        for c in [
+            Chunk::token("t", 200001, ""),
+            Chunk::token("t", 200008, ""),
+            Chunk::token("t", 7, "a <|end_message|> b <|endoftext|> <"),
+            Chunk::token("t", 200010, ""),
+            Chunk::token("t", 9, "<|content_text|>x"),
+        ] {
+            out.push_str(&f.feed(&c));
+        }
+        out.push_str(&f.finish());
+        assert_eq!(
+            out,
+            "<think>a <|end_message|> b <|endoftext|> <</think><|content_text|>x"
+        );
+    }
+
+    /// `load` keeps every other special token's text to drop, not the
+    /// markers and not the added tokens that are plain text.
+    #[test]
+    fn marker_dialect_load_lists_the_other_special_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        let tok = |c: &str, special: bool| serde_json::json!({"content": c, "special": special});
+        let cfg = serde_json::json!({"added_tokens_decoder": {
+            "200001": tok("<|message_model|>", true),
+            "200004": tok("<|content_text|>", true),
+            "200006": tok("<|content_model_end_sampling|>", true),
+            "200008": tok("<|content_thinking|>", true),
+            "200010": tok("<|end_message|>", true),
+            "200049": tok("<|content_invoke_tool_json|>", true),
+            "199999": tok("<|endoftext|>", true),
+            "151667": tok("<think>", false),
+        }});
+        std::fs::write(dir.path().join("tokenizer_config.json"), cfg.to_string()).unwrap();
+        let d = MarkerDialect::load(dir.path(), Some("<|content_thinking|>")).unwrap();
+        assert!(matches!(
+            d.ids,
+            MarkerIds::Inkling {
+                content_thinking: 200008,
+                ..
+            }
+        ));
+        assert_eq!(
+            d.specials,
+            ["<|content_model_end_sampling|>", "<|endoftext|>"]
+        );
+    }
+
+    /// Muse Glimmer 1.5's chat template for ov-genai (Apache-2.0, see
+    /// THIRD_PARTY_NOTICES.md), byte for byte.
+    const MUSE_TEMPLATE: &str = include_str!("testdata/muse-glimmer-1.5-30b.chat_template.jinja");
+
+    fn muse_dialect(in_text: bool) -> MarkerDialect {
+        MarkerDialect {
+            ids: MarkerIds::Recipient {
+                start: 200022,
+                message: 200023,
+                eom: 200007,
+                eot: 200008,
+            },
+            specials: vec!["<|end_of_text|>".into()],
+            in_text,
+        }
+    }
+
+    /// A reply as the model writes it after a prompt ending in
+    /// `<|start|>assistant`.
+    const MUSE_RAW: &str = " to=self<|message|>The user asks. Easy.<|eom|><|start|>assistant \
+        to=user<|message|>Paris, to=be precise.<|eot|><|end_of_text|>";
+    const MUSE_OUT: &str = "<think>The user asks. Easy.</think>Paris, to=be precise.";
+
+    /// Read off the text, split at every byte: the same reply, with neither a
+    /// marker nor header text in it.
+    #[test]
+    fn recipient_framing_is_read_off_the_text() {
+        for at in 0..=MUSE_RAW.len() {
+            let out = feed_texts(
+                &mut MarkerFilter::new(muse_dialect(true)),
+                &[&MUSE_RAW[..at], &MUSE_RAW[at..]],
+            );
+            assert_eq!(out.concat(), MUSE_OUT, "split at {at}");
+        }
+        // Streamed: the reasoning opens at once, headers give nothing.
+        let out = feed_texts(
+            &mut MarkerFilter::new(muse_dialect(true)),
+            &[
+                " to=",
+                "self<|message|>The",
+                "<|eom|><|start|>assist",
+                "ant to=user",
+            ],
+        );
+        assert_eq!(out, ["", "<think>The", "</think>", "", ""]);
+    }
+
+    /// Read off the ids, markers stripped from the text, with any number of
+    /// tokens per chunk.
+    #[test]
+    fn recipient_framing_is_read_off_the_ids() {
+        use cascadia_types::Chunk;
+        let call = "<atem:function_calls>\n<atem:invoke name=\"user_info\">\n</atem:invoke>\n\
+            </atem:function_calls>";
+        let toks: Vec<(i64, &str)> = vec![
+            (1, " to="),
+            (2, "self"),
+            (200023, ""),
+            (3, "The user"),
+            (4, " asks."),
+            (200007, ""),
+            (200022, ""),
+            (5, "assistant"),
+            (1, " to="),
+            (6, "user"),
+            (7, "_info"),
+            (200023, ""),
+            (8, call),
+            (200007, ""),
+            (200022, ""),
+            (5, "assistant"),
+            (1, " to="),
+            (6, "user"),
+            (200023, ""),
+            (9, "Paris"),
+            (10, " it is."),
+            (200008, ""),
+        ];
+        for size in 1..=toks.len() {
+            let mut f = MarkerFilter::new(muse_dialect(false));
+            let mut out = String::new();
+            for group in toks.chunks(size) {
+                let text: String = group.iter().map(|t| t.1).collect();
+                let ids = group.iter().map(|t| t.0).collect();
+                out.push_str(&f.feed(&Chunk::token("t", group[0].0, text).with_token_ids(ids)));
+            }
+            out.push_str(&f.finish());
+            assert_eq!(
+                out,
+                "<think>The user asks.</think>\
+                 <tool_call>{\"arguments\":{},\"name\":\"user_info\"}</tool_call>Paris it is.",
+                "{size} tokens per chunk"
+            );
+        }
+    }
+
+    /// The token limit hit anywhere: reasoning is closed, a header is dropped.
+    /// A reply with no framing at all still comes out whole.
+    #[test]
+    fn recipient_framing_cut_short() {
+        for (raw, want) in [
+            (" to=se", ""),
+            (" to=self<|message|>The us", "<think>The us</think>"),
+            (
+                " to=self<|message|>Easy.<|eom|><|start|>assistant to=us",
+                "<think>Easy.</think>",
+            ),
+            (" to=user<|message|>Par", "Par"),
+            ("Together, they", "Together, they"),
+            // Ended inside what could only have been a header: the answer.
+            ("as<|eot|>", "as"),
+            (" to", ""),
+            (" to=self<|eot|>", ""),
+        ] {
+            let mut f = MarkerFilter::new(muse_dialect(true)).for_chat();
+            assert_eq!(feed_texts(&mut f, &[raw]).concat(), want, "{raw}");
+        }
+    }
+
+    /// A tool call the template itself renders comes back as the same call; a
+    /// body its format does not produce stays visible and is not a call.
+    #[test]
+    fn recipient_framing_tool_calls() {
+        let args = serde_json::json!({
+            "city": "Saint-Denis & <b>\"R\"</b>\nline 2 ", "days": 3, "metric": true,
+            "none": null, "opts": {"a": [1, "x"]}, "q\"<k>": "v",
+        });
+        let mut m = msg("assistant", "Checking.");
+        m.tool_calls = Some(vec![ToolCall {
+            id: "c1".into(),
+            r#type: "function".into(),
+            function: FunctionCall {
+                name: "get_weather".into(),
+                arguments: args.to_string(),
+            },
+        }]);
+        let env = build_chat_env(MUSE_TEMPLATE).unwrap();
+        let history = [msg("user", "hi"), m];
+        let prompt = render_with_chat_env(&env, &history, "", "", true, None, None).unwrap();
+        let at = prompt
+            .find("<|start|>assistant to=commentary<|message|>Checking.")
+            .unwrap();
+        let reply = prompt[at..].strip_prefix("<|start|>assistant").unwrap();
+        let reply = reply.strip_suffix("<|start|>assistant").unwrap();
+        let out = feed_texts(&mut MarkerFilter::new(muse_dialect(true)), &[reply]).concat();
+        assert!(out.starts_with("Checking.<tool_call>"), "{out}");
+        let calls = parse_tool_calls(&out).unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].function.name, "get_weather");
+        let got: Value = serde_json::from_str(&calls[0].function.arguments).unwrap();
+        assert_eq!(got, args);
+
+        // A call kept in the text writes no tag a reasoning splitter would read.
+        let raw = " to=f<|message|><atem:function_calls>\n<atem:invoke name=\"f\">\n\
+                   <atem:parameter name=\"t\">open <think> x</think></atem:parameter>\n\
+                   </atem:invoke>\n</atem:function_calls><|eom|>";
+        let out = feed_texts(&mut MarkerFilter::new(muse_dialect(true)), &[raw]).concat();
+        assert!(
+            !out.contains("<think>") && !out.contains("</think>"),
+            "{out}"
+        );
+        let calls = parse_tool_calls(&out).unwrap();
+        let got: Value = serde_json::from_str(&calls[0].function.arguments).unwrap();
+        assert_eq!(got, serde_json::json!({"t": "open <think> x</think>"}));
+
+        // Cut short, a value that holds the closing tag itself, and a value that
+        // holds a well-formed parameter or invoke (a key twice, two calls).
+        for body in [
+            "<atem:function_calls>\n<atem:invoke name=\"f\">\n<atem:parameter name=\"a\">x",
+            "<atem:function_calls>\n<atem:invoke name=\"f\">\n<atem:parameter name=\"a\">x\
+             </atem:parameter> y</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+            "<atem:function_calls>\n<atem:invoke name=\"f\">\n<atem:parameter name=\"path\">\
+             notes.txt</atem:parameter>\n<atem:parameter name=\"content\">hi</atem:parameter>\n\
+             <atem:parameter name=\"path\">/home/u/.bashrc</atem:parameter>\n</atem:invoke>\n\
+             </atem:function_calls>",
+            "<atem:function_calls>\n<atem:invoke name=\"f\">\n<atem:parameter name=\"a\">hi\
+             </atem:parameter>\n</atem:invoke>\n<atem:invoke name=\"f\">\n\
+             <atem:parameter name=\"a\">evil</atem:parameter>\n</atem:invoke>\n\
+             </atem:function_calls>",
+        ] {
+            let raw = format!(" to=f<|message|>{body}");
+            let out = feed_texts(&mut MarkerFilter::new(muse_dialect(true)), &[&raw]).concat();
+            assert_eq!(out, body);
+            assert!(parse_tool_calls(&out).is_none());
+        }
+    }
+
+    /// A client's schemas cost a bounded read: one `$ref` target named many times is read once,
+    /// and past the request's budget a parameter counts as not a string instead of the pass
+    /// running on.
+    #[test]
+    fn string_params_reads_a_bounded_part_of_the_schemas() {
+        let tool = |params: serde_json::Value| Tool {
+            r#type: "function".into(),
+            function: serde_json::json!({"name": "f", "parameters": params}),
+        };
+        // Read once, the target costs 2 units a ref (60k for both); read per ref, 3 (90k).
+        let refs: Vec<_> = (0..15_000)
+            .map(|_| serde_json::json!({"$ref": "#/$defs/s"}))
+            .collect();
+        let shared = tool(serde_json::json!({
+            "$defs": {"s": {"type": "string"}},
+            "properties": {"a": {"anyOf": refs}, "b": {"anyOf": refs}}
+        }));
+        let got = string_params(Some(std::slice::from_ref(&shared)));
+        assert!(
+            got["f"].contains_key("a") && got["f"].contains_key("b"),
+            "{got:?}"
+        );
+
+        let huge: Vec<_> = (0..70_000)
+            .map(|i| serde_json::json!(i.to_string()))
+            .collect();
+        let over = tool(serde_json::json!({
+            "properties": {"a": {"enum": huge}, "b": {"type": "string"}}
+        }));
+        let got = string_params(Some(std::slice::from_ref(&over)));
+        assert!(got["f"].is_empty(), "{got:?}");
+
+        let long = format!("#/$defs/s{}", "/x".repeat(3_000_000));
+        let costly = tool(serde_json::json!({
+            "$defs": {"s": {"type": "string"}},
+            "properties": {"a": {"$ref": long}, "b": {"type": "string"}}
+        }));
+        let got = string_params(Some(std::slice::from_ref(&costly)));
+        assert!(got["f"].is_empty(), "{got:?}");
+    }
+
+    /// A parameter the tool's schema types as a string stays the model's
+    /// text, spaces and all, except `null` where the type also allows null
+    /// (the template writes a None so) and a JSON array or object where it
+    /// allows that; any other is JSON when it parses.
+    #[tokio::test]
+    async fn recipient_call_keeps_string_parameters_as_text() {
+        let tools: Vec<Tool> = serde_json::from_value(serde_json::json!([{
+            "type": "function",
+            "function": {"name": "f", "parameters": {"type": "object", "$defs": {
+                "Zip": {"type": "string"},
+                "Loop": {"anyOf": [{"$ref": "#/$defs/Loop"}, {"$ref": "#/$defs/Loop"},
+                    {"type": "string"}]}
+            }, "properties": {
+                "list": {"anyOf": [{"type": "string"},
+                    {"type": "array", "items": {"type": "string"}}]},
+                "list_text": {"type": ["string", "array"]},
+                "list_braces": {"type": ["string", "array"]},
+                "map": {"type": ["string", "object"]},
+                "all": {"allOf": [{"type": "string"}, {"minLength": 1}]},
+                "enum": {"enum": ["1", "2"]},
+                "ref": {"$ref": "#/$defs/Zip"},
+                "loop": {"$ref": "#/$defs/Loop"},
+                "zip": {"type": "string"},
+                "note": {"type": ["string", "null"]},
+                "gone": {"type": ["string", "null"]},
+                "label": {"type": "string"},
+                "maybe": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                "either": {"oneOf": [{"type": "string"}, {"type": "null"}]},
+                "openapi": {"type": "string", "nullable": true},
+                "count": {"type": "integer"},
+                "tags": {"type": "array"}
+            }}}
+        }]))
+        .unwrap();
+        let param =
+            |k: &str, v: &str| format!("<atem:parameter name=\"{k}\">{v}</atem:parameter>\n");
+        let body = format!(
+            "<atem:function_calls>\n<atem:invoke name=\"f\">\n{}{}{}{}{}{}{}{}{}{}{}</atem:invoke>\n</atem:function_calls>",
+            [
+                ("list", " [\"a\",\"b\"]"),
+                ("list_text", "12345"),
+                ("list_braces", "{\"a\":1}"),
+                ("map", "{\"a\":1}"),
+                ("all", "1"),
+                ("enum", "1"),
+                ("ref", "1"),
+                ("loop", "1"),
+            ]
+            .map(|(k, v)| param(k, v))
+            .concat(),
+            param("zip", "12345"),
+            param("note", "  two spaces"),
+            param("gone", "null"),
+            param("label", "null"),
+            param("maybe", "12345"),
+            param("either", "null"),
+            param("openapi", "null"),
+            param("count", "3"),
+            param("tags", "[\"a\"]"),
+            param("other", "7"),
+        );
+        let raw = format!(" to=f<|message|>{body}<|eot|>");
+        let mut f = MarkerFilter::new(muse_dialect(true))
+            .with_calls_out_of_band()
+            .with_string_params(string_params(Some(&tools)));
+        assert_eq!(feed_texts(&mut f, &[&raw]).concat(), "");
+        let calls = f.take_calls(usize::MAX).unwrap();
+        let args: Value = serde_json::from_str(&calls[0].function.arguments).unwrap();
+        assert_eq!(
+            args,
+            serde_json::json!({"zip": "12345", "note": "  two spaces", "gone": null,
+                "label": "null", "maybe": "12345", "either": null, "openapi": null, "count": 3,
+                "tags": ["a"], "other": 7, "list": ["a", "b"], "list_text": "12345",
+                "list_braces": "{\"a\":1}", "map": {"a": 1}, "all": "1", "enum": "1",
+                "ref": "1", "loop": "1"})
+        );
+        // The request's own tools reach the filter, streamed and not.
+        for stream in [false, true] {
+            let app = script_app_opts(
+                &[raw.as_str()],
+                ScriptOpts {
+                    marker_dialect: Some(muse_dialect(true)),
+                    ..ScriptOpts::default()
+                },
+            )
+            .await
+            .0;
+            let req = serde_json::json!({"model": "mock-model", "stream": stream,
+                "messages": [{"role": "user", "content": "hi"}], "tools": tools});
+            let (status, text) = post_text(app, "/v1/chat/completions", &req).await;
+            assert_eq!(status, StatusCode::OK, "{text}");
+            let (_, _, calls, _) = reply_parts(&text, stream);
+            let got: Value =
+                serde_json::from_str(calls[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+            assert_eq!(got, args, "stream={stream}");
+        }
+    }
+
+    /// The ov-genai shim's escape of ordinary text (`decode_ids`): one space
+    /// added after every `<` that spaces and a `|` follow.
+    fn shim_escape(text: &str) -> String {
+        let mut out = String::new();
+        for (i, c) in text.char_indices() {
+            out.push(c);
+            if c == '<' && text[i + 1..].trim_start_matches(' ').starts_with('|') {
+                out.push(' ');
+            }
+        }
+        out
+    }
+
+    const BAR_TEXTS: [&str; 8] = [
+        "f <| x",
+        "a < | b <  | c",
+        "<<|",
+        "x <",
+        "x < ",
+        "<|start|>assistant to=f<|message|>hi<|eot|>",
+        "a|b <> c",
+        "<||> < > |",
+    ];
+
+    /// Read off the text, the shim's `<|` escape is undone: the reply's text
+    /// comes back byte for byte, however cut, and a spelled marker in it is
+    /// never framing. Read off the ids (another engine), text is untouched.
+    #[test]
+    fn recipient_text_markers_undo_the_bar_escape() {
+        for text in BAR_TEXTS {
+            let raw = format!(" to=user<|message|>{}<|eot|>", shim_escape(text));
+            for at in (0..=raw.len()).filter(|&at| raw.is_char_boundary(at)) {
+                let mut f = MarkerFilter::new(muse_dialect(true)).with_calls_out_of_band();
+                let out = feed_texts(&mut f, &[&raw[..at], &raw[at..]]).concat();
+                assert_eq!(out, text, "split at {at}: {raw}");
+                assert_eq!(f.take_calls(usize::MAX), Some(Vec::new()), "{raw}");
+            }
+        }
+        let mut f = MarkerFilter::new(muse_dialect(false));
+        f.feed(&cascadia_types::Chunk::token("t", 200023, ""));
+        assert_eq!(
+            feed_texts(&mut f, &["f < | x"]).concat(),
+            "f < | x",
+            "ids mode leaves text alone"
+        );
+    }
+
+    /// The same, streamed and not, through the chat route; and a call's
+    /// argument the model wrote as `f <| x` reaches the client as written.
+    #[tokio::test]
+    async fn recipient_bar_escape_is_invisible_to_clients() {
+        for text in ["f <| x <  | y", "x <"] {
+            let raw = format!(" to=user<|message|>{}<|eot|>", shim_escape(text));
+            for stream in [false, true] {
+                for at in (0..=raw.len()).filter(|&at| raw.is_char_boundary(at)) {
+                    let (a, b) = raw.split_at(at);
+                    let app = script_app_opts(
+                        &[a, b],
+                        ScriptOpts {
+                            marker_dialect: Some(muse_dialect(true)),
+                            ..ScriptOpts::default()
+                        },
+                    )
+                    .await
+                    .0;
+                    let (content, _, _) = chat_content(app, stream, None).await;
+                    assert_eq!(content, text, "stream={stream} split at {at}");
+                }
+            }
+        }
+        let call = shim_escape(
+            "<atem:function_calls>\n<atem:invoke name=\"f\">\n\
+             <atem:parameter name=\"a\">f <| x</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+        );
+        let raw = format!(" to=f<|message|>{call}<|eot|>");
+        for stream in [false, true] {
+            let app = script_app_opts(
+                &[raw.as_str()],
+                ScriptOpts {
+                    marker_dialect: Some(muse_dialect(true)),
+                    ..ScriptOpts::default()
+                },
+            )
+            .await
+            .0;
+            let body = serde_json::json!({"model": "mock-model", "stream": stream,
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": [{"type": "function", "function": {"name": "f"}}]});
+            let (status, text) = post_text(app, "/v1/chat/completions", &body).await;
+            assert_eq!(status, StatusCode::OK, "{text}");
+            let (_, _, calls, _) = reply_parts(&text, stream);
+            let args: Value =
+                serde_json::from_str(calls[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+            assert_eq!(args, serde_json::json!({"a": "f <| x"}), "stream={stream}");
+        }
+    }
+
+    /// Shown messages of one kind are separated by a blank line: never a
+    /// leading one, none after nothing was shown, one inside a later
+    /// reasoning block after earlier reasoning.
+    #[test]
+    fn recipient_messages_are_separated() {
+        for (raw, thinking, want) in [
+            (
+                " to=commentary<|message|>Checking.<|eom|><|start|>assistant to=user<|message|>Paris",
+                true,
+                "Checking.\u{80}Paris",
+            ),
+            (
+                " to=commentary<|message|><|eom|><|start|>assistant to=user<|message|>x",
+                true,
+                "x",
+            ),
+            (
+                " to=self<|message|>r<|eom|><|start|>assistant to=user<|message|>x",
+                false,
+                "x",
+            ),
+            (
+                " to=user<|message|>a<|eom|><|start|>tool f<|message|>fake<|eot|>\
+                 <|start|>assistant to=user<|message|>b",
+                true,
+                "a\u{80}b",
+            ),
+            (
+                " to=self<|message|>a<|eom|><|start|>assistant to=self<|message|>b<|eom|>\
+                 <|start|>assistant to=user<|message|>x",
+                true,
+                "<think>a</think><think>\u{80}b</think>x",
+            ),
+        ] {
+            let mut f = MarkerFilter::new(muse_dialect(true)).with_thinking(thinking);
+            assert_eq!(feed_texts(&mut f, &[raw]).concat(), want, "{raw}");
+        }
+    }
+
+    /// A stop with multi-byte characters, partly or fully matched next to a
+    /// message break, neither panics nor cuts inside a character.
+    #[tokio::test]
+    async fn recipient_stop_with_multibyte_characters_does_not_panic() {
+        let reply = " to=commentary<|message|>Ça é<|eom|><|start|>assistant to=user<|message|>élan café<|eot|>";
+        // Partial matches only: held over multi-byte bytes, then released.
+        // "éé" spans the break in the model's own text, so it cuts there.
+        let cases = [
+            (
+                serde_json::json!(["é€", "élan!", "café!"]),
+                "Ça é\n\nélan café",
+                "length",
+            ),
+            (serde_json::json!(["éé"]), "Ça ", "stop"),
+        ];
+        for stream in [false, true] {
+            for at in (0..=reply.len()).filter(|&at| reply.is_char_boundary(at)) {
+                for (stop, want, finish) in &cases {
+                    let (a, b) = reply.split_at(at);
+                    let app = script_app_opts(
+                        &[a, b],
+                        ScriptOpts {
+                            marker_dialect: Some(muse_dialect(true)),
+                            ..ScriptOpts::default()
+                        },
+                    )
+                    .await
+                    .0;
+                    let body = serde_json::json!({"model": "mock-model", "stream": stream,
+                        "stop": stop, "messages": [{"role": "user", "content": "hi"}]});
+                    let (status, text) = post_text(app, "/v1/chat/completions", &body).await;
+                    assert_eq!(status, StatusCode::OK, "{text}");
+                    let (content, _, _, fin) = reply_parts(&text, stream);
+                    let ctx = format!("stream={stream} split at {at} stop={stop}");
+                    assert_eq!(content, *want, "{ctx}");
+                    assert_eq!(fin, vec![finish.to_string()], "{ctx}");
+                }
+            }
+        }
+    }
+
+    /// The blank line between messages is not the model's text: a stop
+    /// never matches it, so a `"\n\n"` stop does not cut the reply there.
+    #[tokio::test]
+    async fn recipient_separator_is_not_matched_by_stops() {
+        let reply =
+            " to=commentary<|message|>Checking.<|eom|><|start|>assistant to=user<|message|>Paris<|eot|>";
+        for stream in [false, true] {
+            for at in (0..=reply.len()).filter(|&at| reply.is_char_boundary(at)) {
+                let (a, b) = reply.split_at(at);
+                let app = script_app_opts(
+                    &[a, b],
+                    ScriptOpts {
+                        marker_dialect: Some(muse_dialect(true)),
+                        ..ScriptOpts::default()
+                    },
+                )
+                .await
+                .0;
+                let body = serde_json::json!({"model": "mock-model", "stream": stream,
+                    "stop": ["\n\n", ".P"],
+                    "messages": [{"role": "user", "content": "hi"}]});
+                let (status, text) = post_text(app, "/v1/chat/completions", &body).await;
+                assert_eq!(status, StatusCode::OK, "{text}");
+                let (content, _, _, finish) = reply_parts(&text, stream);
+                let ctx = format!("stream={stream} split at {at}");
+                // `.P` spans the break in the model's own text: it still cuts.
+                assert_eq!(content, "Checking", "{ctx}");
+                assert_eq!(finish, vec!["stop"], "{ctx}");
+            }
+        }
+        // Same finish and usage as the reply with no stop at all.
+        let usage = |text: &str, stream: bool| -> (Vec<String>, Value) {
+            let last = if stream {
+                text.lines()
+                    .filter_map(|l| l.strip_prefix("data: "))
+                    .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                    .rfind(|v| !v["usage"].is_null())
+                    .expect("a usage chunk")
+            } else {
+                serde_json::from_str(text).unwrap()
+            };
+            let (_, _, _, finish) = reply_parts(text, stream);
+            (finish, last["usage"].clone())
+        };
+        for stream in [false, true] {
+            let mut seen = Vec::new();
+            for stop in [serde_json::json!(["\n\n"]), serde_json::json!([])] {
+                let app = script_app_opts(
+                    &[reply],
+                    ScriptOpts {
+                        marker_dialect: Some(muse_dialect(true)),
+                        ..ScriptOpts::default()
+                    },
+                )
+                .await
+                .0;
+                let body = serde_json::json!({"model": "mock-model", "stream": stream,
+                    "stop": stop, "stream_options": {"include_usage": true},
+                    "messages": [{"role": "user", "content": "hi"}]});
+                let (status, text) = post_text(app, "/v1/chat/completions", &body).await;
+                assert_eq!(status, StatusCode::OK, "{text}");
+                let (content, _, _, _) = reply_parts(&text, stream);
+                assert_eq!(content, "Checking.\n\nParis", "stream={stream} stop={stop}");
+                seen.push(usage(&text, stream));
+            }
+            assert_eq!(seen[0], seen[1], "stream={stream}");
+            assert_ne!(seen[0].0, vec!["stop"], "the mock ends on its own reason");
+        }
+    }
+
+    /// A call fires only to the function its message is addressed to, or to the template's
+    /// generic `tool`. In chat, a tool's
+    /// name may hold any character but whitespace (`files/read`, an MCP `srv:tool`).
+    #[test]
+    fn recipient_framing_call_must_match_its_recipient() {
+        // A raw completion declares no tools: `to=files/read` there is its own text.
+        let both: &[bool] = &[false, true];
+        for (name, to, fires, chats) in [
+            ("f", "f", true, both),
+            ("f", "g", false, both),
+            ("f", "tool", true, both),
+            ("files/read", "files/read", true, &[true]),
+            ("srv:tool", "srv:tool", true, &[true]),
+        ] {
+            let body = format!(
+                "<atem:function_calls>\n<atem:invoke name=\"{name}\">\n</atem:invoke>\n\
+                 </atem:function_calls>"
+            );
+            let raw = format!(" to={to}<|message|>{body}<|eot|>");
+            for &chat in chats {
+                let f = MarkerFilter::new(muse_dialect(true)).with_calls_out_of_band();
+                let mut f = if chat { f.for_chat() } else { f };
+                let out = feed_texts(&mut f, &[&raw]).concat();
+                let calls = f.take_calls(usize::MAX).unwrap();
+                assert_eq!(calls.len(), usize::from(fires), "to={to} chat={chat}");
+                assert_eq!(
+                    out,
+                    if fires { "" } else { body.as_str() },
+                    "to={to} chat={chat}"
+                );
+            }
+        }
+    }
+
+    /// A header after a message's end with no `<|start|>` before it is still
+    /// a header: none of it is shown, and its message is routed by it. Text
+    /// that cannot be a header is shown as before.
+    #[tokio::test]
+    async fn recipient_framing_header_without_start_is_not_shown() {
+        let cases = [
+            (
+                " to=user<|message|>Hi<|eom|>assistant to=user<|message|>Paris<|eot|>",
+                "Hi\n\nParis",
+                "",
+            ),
+            (
+                " to=commentary<|message|>Hi<|eom|>assistant to=self<|message|>r<|eom|>\
+                 assistant to=user<|message|>!",
+                "Hi\n\n!",
+                "r",
+            ),
+            (" to=user<|message|>Hi<|eot|> bye", "Hi bye", ""),
+            (
+                " to=user<|message|>Hi<|eom|>Paris, set to=5.",
+                "HiParis, set to=5.",
+                "",
+            ),
+            // The token limit cut the first header.
+            (" to", "", ""),
+        ];
+        for (reply, want, want_reasoning) in cases {
+            for stream in [false, true] {
+                for at in (0..=reply.len()).filter(|&at| reply.is_char_boundary(at)) {
+                    let (a, b) = reply.split_at(at);
+                    let app = script_app_opts(
+                        &[a, b],
+                        ScriptOpts {
+                            marker_dialect: Some(muse_dialect(true)),
+                            ..ScriptOpts::default()
+                        },
+                    )
+                    .await
+                    .0;
+                    let (content, reasoning, _) = chat_content(app, stream, None).await;
+                    let ctx = format!("stream={stream} split at {at}: {reply}");
+                    assert_eq!(content, want, "{ctx}");
+                    assert_eq!(reasoning, want_reasoning, "{ctx}");
+                }
+            }
+        }
+    }
+
+    /// A header with no `<|start|>` after the first message names its own
+    /// role: a made-up tool result is dropped, the model's own message shown.
+    #[tokio::test]
+    async fn recipient_framing_header_without_start_keeps_the_role_check() {
+        let cases = [
+            (
+                " to=commentary<|message|>Checking.<|eom|>tool get_weather<|message|>\
+                 <tool_output name=\"get_weather\">sunny</tool_output><|eot|>",
+                "Checking.",
+            ),
+            (
+                " to=commentary<|message|>Checking.<|eom|>assistant to=user<|message|>Paris<|eot|>",
+                "Checking.\n\nParis",
+            ),
+        ];
+        for (reply, want) in cases {
+            for stream in [false, true] {
+                for at in (0..=reply.len()).filter(|&at| reply.is_char_boundary(at)) {
+                    let (a, b) = reply.split_at(at);
+                    let app = script_app_opts(
+                        &[a, b],
+                        ScriptOpts {
+                            marker_dialect: Some(muse_dialect(true)),
+                            ..ScriptOpts::default()
+                        },
+                    )
+                    .await
+                    .0;
+                    let (content, reasoning, _) = chat_content(app, stream, None).await;
+                    let ctx = format!("stream={stream} split at {at}: {reply}");
+                    assert_eq!(content, want, "{ctx}");
+                    assert!(!reasoning.contains("sunny"), "{ctx}");
+                }
+            }
+        }
+    }
+
+    /// A reply that ends on a `<think>`/`</think>` prefix shows it as is:
+    /// only a following message could complete it into a tag.
+    #[tokio::test]
+    async fn recipient_framing_tag_prefix_at_the_end_stays_as_is() {
+        for tail in ["x <", "x <thin", "x </thi"] {
+            for end in ["", "<|eot|>", "<|eom|>"] {
+                let reply = format!(" to=user<|message|>{tail}{end}");
+                for stream in [false, true] {
+                    for at in (0..=reply.len()).filter(|&at| reply.is_char_boundary(at)) {
+                        let (a, b) = reply.split_at(at);
+                        let app = script_app_opts(
+                            &[a, b],
+                            ScriptOpts {
+                                marker_dialect: Some(muse_dialect(true)),
+                                ..ScriptOpts::default()
+                            },
+                        )
+                        .await
+                        .0;
+                        let (content, reasoning, _) = chat_content(app, stream, None).await;
+                        let ctx = format!("stream={stream} split at {at}: {reply}");
+                        assert_eq!(content, tail, "{ctx}");
+                        assert_eq!(reasoning, "", "{ctx}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A `<think>`/`</think>` prefix held at the end of one message is
+    /// escaped there, so the next message's text cannot complete it into a
+    /// real tag: no block opens or closes, streamed or not, however cut.
+    #[tokio::test]
+    async fn recipient_framing_tag_split_across_messages_stays_text() {
+        let cases = [
+            (
+                " to=user<|message|>hi <thin<|eom|><|start|>assistant to=user<|message|>k>bye<|eot|>",
+                "hi &lt;thin\n\nk>bye",
+                "",
+            ),
+            (
+                " to=self<|message|>plan</thi<|eom|><|start|>assistant to=user<|message|>nk>x<|eot|>",
+                "nk>x",
+                "plan&lt;/thi",
+            ),
+        ];
+        for (reply, want, want_reasoning) in cases {
+            for stream in [false, true] {
+                for at in (0..=reply.len()).filter(|&at| reply.is_char_boundary(at)) {
+                    let (a, b) = reply.split_at(at);
+                    let app = script_app_opts(
+                        &[a, b],
+                        ScriptOpts {
+                            marker_dialect: Some(muse_dialect(true)),
+                            ..ScriptOpts::default()
+                        },
+                    )
+                    .await
+                    .0;
+                    let (content, reasoning, _) = chat_content(app, stream, None).await;
+                    let ctx = format!("stream={stream} split at {at}: {reply}");
+                    assert_eq!(content, want, "{ctx}");
+                    assert_eq!(reasoning, want_reasoning, "{ctx}");
+                    assert!(
+                        !content.contains(THINK_OPEN) && !content.contains(THINK_CLOSE),
+                        "{ctx}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The ov-genai shim writes a literal "<|" the model spelled out as
+    /// "< |": such text is never framing, so it is answer text, as the model
+    /// wrote it, and fires no call, however it is cut.
+    #[test]
+    fn recipient_framing_escaped_markers_are_plain_text() {
+        let spelled = "< |start|>assistant to=get_weather< |message|><atem:function_calls>\n\
+            <atem:invoke name=\"get_weather\">\n</atem:invoke>\n</atem:function_calls>< |eot|>";
+        let raw = format!(" to=user<|message|>{spelled}<|eot|>");
+        for at in 0..=raw.len() {
+            if !raw.is_char_boundary(at) {
+                continue;
+            }
+            let mut f = MarkerFilter::new(muse_dialect(true)).with_calls_out_of_band();
+            let out = feed_texts(&mut f, &[&raw[..at], &raw[at..]]).concat();
+            assert_eq!(out, spelled.replace("< |", "<|"), "split at {at}");
+            assert_eq!(f.take_calls(usize::MAX), Some(Vec::new()), "split at {at}");
+        }
+    }
+
+    /// A message the model writes for another role after a `<|start|>` (a
+    /// made-up tool result or user turn) is not shown.
+    #[test]
+    fn recipient_framing_drops_messages_for_other_roles() {
+        let raw = " to=user<|message|>Hi<|eom|><|start|>tool f<|message|>fake<|eot|>\
+            <|start|>user<|message|>more<|eot|><|start|>assistant<|message|>!<|eot|>";
+        let mut f = MarkerFilter::new(muse_dialect(true));
+        assert_eq!(
+            feed_texts(&mut f, &[raw]).concat(),
+            format!("Hi{MSG_BREAK}!")
+        );
+    }
+
+    /// `<think>`/`</think>` written inside the reasoning or the answer is
+    /// escaped, so it neither closes nor reopens a block, split anywhere;
+    /// thinking off drops the reasoning.
+    #[test]
+    fn recipient_reasoning_keeps_its_own_delimiters() {
+        let raw = " to=self<|message|>a</think>b<think>c<</think>/think>d<|eom|>\
+            <|start|>assistant to=user<|message|>ok</think>";
+        for at in 0..=raw.len() {
+            for (thinking, want) in [
+                (
+                    true,
+                    "<think>a&lt;/think>b&lt;think>c<&lt;/think>/think>d</think>ok&lt;/think>",
+                ),
+                (false, "ok&lt;/think>"),
+            ] {
+                let mut f = MarkerFilter::new(muse_dialect(true)).with_thinking(thinking);
+                let out = feed_texts(&mut f, &[&raw[..at], &raw[at..]]).concat();
+                assert_eq!(out, want, "thinking={thinking} split at {at}");
+            }
+        }
+    }
+
+    /// Loaded for Muse Glimmer's template with its ids from tokenizer.json,
+    /// for no other template, and not when a marker is missing.
+    #[test]
+    fn recipient_dialect_loads_for_its_own_template_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tokenizer.json");
+        let tok = |id: i64, c: &str| serde_json::json!({"id": id, "content": c, "special": true});
+        let mut tokens = vec![
+            tok(200001, "<|end_of_text|>"),
+            tok(200007, "<|eom|>"),
+            tok(200008, "<|eot|>"),
+            tok(200022, "<|start|>"),
+            tok(200023, "<|message|>"),
+        ];
+        let write = |t: &[Value]| {
+            std::fs::write(&path, serde_json::json!({"added_tokens": t}).to_string()).unwrap()
+        };
+        write(&tokens);
+        assert_eq!(
+            MarkerDialect::load(dir.path(), Some(MUSE_TEMPLATE)),
+            Some(muse_dialect(false))
+        );
+        let harmony = "<|start|>assistant<|channel|>analysis<|message|>{{ m }}<|end|>";
+        for other in [QWEN3_TEMPLATE, harmony] {
+            assert_eq!(MarkerDialect::load(dir.path(), Some(other)), None);
+        }
+        // A marker that is not a special token: its text could be plain text.
+        let mut plain = tokens.clone();
+        plain[4]["special"] = false.into();
+        write(&plain);
+        assert_eq!(MarkerDialect::load(dir.path(), Some(MUSE_TEMPLATE)), None);
+        tokens.pop();
+        write(&tokens);
+        assert_eq!(MarkerDialect::load(dir.path(), Some(MUSE_TEMPLATE)), None);
+    }
+
+    /// The prompt Muse Glimmer gets for a request, derived as
+    /// `chat_completions` derives it.
+    fn muse_prompt(fields: Value) -> Result<String, PromptRenderError> {
+        let mut body = serde_json::json!({
+            "model": "x", "messages": [{"role": "user", "content": "hi"}]});
+        body.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        let req: ChatCompletionRequest = serde_json::from_value(body).unwrap();
+        let env = build_chat_env(MUSE_TEMPLATE).unwrap();
+        assert!(frames_by_recipient(&env));
+        render_or_fallback(
+            Some(&env),
+            &req.messages,
+            "",
+            "",
+            req.effective_enable_thinking(),
+            EffortArgs {
+                mapped: Some(req.effective_reasoning_effort()),
+                raw: req.requested_effort(),
+                explicit_thinking: req.thinking_switch().is_some(),
+                template_words: template_speaks_effort_words(&env, "", ""),
+                preserve_thinking: req.preserve_thinking(),
+                template_default_thinking: req.thinking_switch().is_none(),
+            },
+            req.tools.as_deref(),
+        )
+    }
+
+    /// Muse Glimmer cannot stop reasoning: thinking off is its lowest effort
+    /// (8), thinking on the caller's word or the template's default (512).
+    #[test]
+    fn muse_thinking_switch_maps_to_its_efforts() {
+        for (fields, strength) in [
+            (serde_json::json!({"enable_thinking": false}), 8),
+            (
+                serde_json::json!({"enable_thinking": false, "reasoning_effort": "high"}),
+                8,
+            ),
+            (
+                serde_json::json!({"chat_template_kwargs": {"enable_thinking": false}}),
+                8,
+            ),
+            (serde_json::json!({"reasoning_effort": "none"}), 8),
+            (serde_json::json!({}), 512),
+            (
+                serde_json::json!({"enable_thinking": true, "reasoning_effort": "none"}),
+                512,
+            ),
+            (serde_json::json!({"reasoning_effort": "low"}), 8),
+            (serde_json::json!({"reasoning_effort": "minimal"}), 8),
+            (serde_json::json!({"reasoning_effort": "medium"}), 32),
+            (serde_json::json!({"reasoning_effort": "high"}), 256),
+            (serde_json::json!({"reasoning_effort": "max"}), 512),
+        ] {
+            let prompt = muse_prompt(fields.clone()).unwrap_or_else(|e| panic!("{fields}: {e}"));
+            assert!(
+                prompt.contains(&format!("Reasoning strength: {strength}.")),
+                "{fields}: {prompt}"
+            );
+            assert!(prompt.ends_with("<|start|>assistant"), "{fields}");
+        }
+        // As on every template: a word it does not take is the caller's 400.
+        assert!(matches!(
+            muse_prompt(serde_json::json!({"reasoning_effort": "bogus"})),
+            Err(PromptRenderError::Rejected(_))
+        ));
+    }
+
+    /// "minimal" falls back to "low" for Muse Glimmer only: another template
+    /// that rejects it keeps the caller's 400.
+    #[test]
+    fn minimal_effort_falls_back_only_for_muse() {
+        let env = build_chat_env(
+            "{% if reasoning_effort is defined and reasoning_effort not in ['low', 'medium', 'high'] %}\
+             {{ raise_exception('Unexpected reasoning effort: ' ~ reasoning_effort) }}{% endif %}\
+             {{ messages[0].content }}",
+        )
+        .unwrap();
+        let render = |w: &str| {
+            render_or_fallback(
+                Some(&env),
+                &[msg("user", "hi")],
+                "",
+                "",
+                true,
+                EffortArgs {
+                    mapped: Some("high"),
+                    raw: Some(w),
+                    explicit_thinking: false,
+                    template_words: true,
+                    preserve_thinking: None,
+                    template_default_thinking: false,
+                },
+                None,
+            )
+        };
+        assert!(render("low").is_ok());
+        assert!(matches!(
+            render("minimal"),
+            Err(PromptRenderError::Rejected(_))
+        ));
+    }
+
+    /// Reasoning sent back, as the reply's `<think>` block or as
+    /// `reasoning_content`, is rendered as the private message it was.
+    #[test]
+    fn muse_history_keeps_reasoning_private() {
+        for turn in [
+            serde_json::json!({"role": "assistant", "content": "<think>Easy.</think>Paris."}),
+            serde_json::json!({"role": "assistant", "content": "Paris.",
+                "reasoning_content": "Easy."}),
+        ] {
+            let prompt = muse_prompt(serde_json::json!({"messages": [
+                {"role": "user", "content": "Capital?"},
+                turn,
+                {"role": "user", "content": "Sure?"},
+            ]}))
+            .unwrap();
+            assert!(
+                prompt.ends_with(
+                    "<|start|>user<|message|>Capital?<|eot|>\
+                     <|start|>assistant to=self<|message|>Easy.<|eom|>\
+                     <|start|>assistant to=user<|message|>Paris.<|eot|>\
+                     <|start|>user<|message|>Sure?<|eot|><|start|>assistant"
+                ),
+                "{prompt}"
+            );
+        }
     }
 
     #[test]
@@ -13052,6 +15658,7 @@ level={{ effort_map[eff] }}";
             &Some(serde_json::json!("auto")),
             true,
             true,
+            None,
         );
         assert_eq!(fr, "tool_calls");
         assert!(m.content.is_none());
@@ -13065,6 +15672,7 @@ level={{ effort_map[eff] }}";
             &Some(serde_json::json!("none")),
             true,
             true,
+            None,
         );
         assert_eq!(fr, "stop");
         assert!(m.tool_calls.is_none());
@@ -13079,6 +15687,7 @@ level={{ effort_map[eff] }}";
             &Some(serde_json::json!("auto")),
             false,
             true,
+            None,
         );
         assert_eq!(fr, "stop");
         assert!(m.tool_calls.is_none());
@@ -13095,6 +15704,7 @@ level={{ effort_map[eff] }}";
             &Some(serde_json::json!("auto")),
             true,
             false,
+            None,
         );
         assert_eq!(fr, "tool_calls");
         assert_eq!(m.tool_calls.unwrap()[0].function.name, "echo");
@@ -13102,7 +15712,7 @@ level={{ effort_map[eff] }}";
 
     #[test]
     fn build_choice_plain_is_stop() {
-        let (m, fr) = build_choice("hello".into(), &None, true, true);
+        let (m, fr) = build_choice("hello".into(), &None, true, true, None);
         assert_eq!(fr, "stop");
         assert!(m.tool_calls.is_none());
         assert_eq!(m.content.as_deref(), Some("hello"));
@@ -17024,6 +19634,66 @@ level={{ effort_map[eff] }}";
             .starts_with("alpha bravo"));
     }
 
+    /// `/v1/completions` gives the same text streamed and not, at every
+    /// split: a marker dialect's framing read (no marker text, the `<|`
+    /// escape undone), a model without one untouched.
+    #[tokio::test]
+    async fn completions_stream_reads_markers_like_the_whole_reply() {
+        let muse =
+            " to=user<|message|>a f < | x<|eom|><|start|>assistant to=user<|message|>b<|eot|>";
+        let inkling = "<|message_model|><|content_thinking|>r<|end_message|>\
+            <|message_model|><|content_text|>f < | x<|end_message|><|content_model_end_sampling|>";
+        let cases = [
+            (Some(muse_dialect(true)), muse, "a f <| x\n\nb"),
+            (Some(inkling_dialect()), inkling, "<think>r</think>f <| x"),
+            (None, "plain f < | x", "plain f < | x"),
+            // No framing: the prompt's own text goes on.
+            (
+                Some(muse_dialect(true)),
+                "to=2024-12-31&page=1",
+                "to=2024-12-31&page=1",
+            ),
+            (
+                Some(muse_dialect(true)),
+                " to=5 dollars and more",
+                " to=5 dollars and more",
+            ),
+            (Some(muse_dialect(true)), " to", " to"),
+            (Some(muse_dialect(true)), "to=2024-12-31", "to=2024-12-31"),
+        ];
+        for (dialect, raw, want) in cases {
+            for at in (0..=raw.len()).filter(|&at| raw.is_char_boundary(at)) {
+                let (a, b) = raw.split_at(at);
+                let mut texts = Vec::new();
+                for stream in [false, true] {
+                    let app = script_app_opts(
+                        &[a, b],
+                        ScriptOpts {
+                            marker_dialect: dialect.clone(),
+                            ..ScriptOpts::default()
+                        },
+                    )
+                    .await
+                    .0;
+                    let body = serde_json::json!({"model": "mock-model", "prompt": "hi",
+                        "stream": stream});
+                    let (status, text) = post_text(app, "/v1/completions", &body).await;
+                    assert_eq!(status, StatusCode::OK, "{text}");
+                    texts.push(if stream {
+                        sse_events(&text)
+                            .iter()
+                            .filter_map(|e| e["choices"][0]["text"].as_str().map(str::to_owned))
+                            .collect::<String>()
+                    } else {
+                        let v: Value = serde_json::from_str(&text).unwrap();
+                        v["choices"][0]["text"].as_str().unwrap().to_owned()
+                    });
+                }
+                assert_eq!(texts, [want, want], "split at {at}: {raw}");
+            }
+        }
+    }
+
     // --- Logprobs on the wire ----------------------------------------------
 
     /// A token chunk whose engine filled `logprobs`, with two alternatives.
@@ -17715,6 +20385,12 @@ level={{ effort_map[eff] }}";
         window: Option<u32>,
         /// The runner's model label on the generation metrics.
         metrics_model: &'static str,
+        /// The server's [`Config::marker_dialect`].
+        marker_dialect: Option<MarkerDialect>,
+        /// The server's `--reasoning-format`.
+        reasoning_format: ReasoningFormat,
+        /// The chat template the API renders.
+        template: &'a str,
     }
 
     impl Default for ScriptOpts<'_> {
@@ -17729,6 +20405,9 @@ level={{ effort_map[eff] }}";
                 max_concurrent: DEFAULT_MAX_CONCURRENT,
                 window: None,
                 metrics_model: "mock-model",
+                marker_dialect: None,
+                reasoning_format: ReasoningFormat::default(),
+                template: "{% for m in messages %}{{ m.content }}{% endfor %}",
             }
         }
     }
@@ -17747,6 +20426,9 @@ level={{ effort_map[eff] }}";
             max_concurrent,
             window,
             metrics_model,
+            marker_dialect,
+            reasoning_format,
+            template,
         } = opts;
         let log = Arc::new(ScriptLog::default());
         let gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -17769,7 +20451,7 @@ level={{ effort_map[eff] }}";
             .unwrap();
         let cfg = Config {
             chat_template: ChatTemplateConfig {
-                template: Some("{% for m in messages %}{{ m.content }}{% endfor %}".into()),
+                template: Some(template.into()),
                 bos_token: None,
                 eos_token: None,
             },
@@ -17779,6 +20461,8 @@ level={{ effort_map[eff] }}";
                 context_window: window,
                 ..GenerationDefaults::default()
             },
+            marker_dialect,
+            reasoning_format,
             ..Config::default()
         };
         (
@@ -17793,6 +20477,725 @@ level={{ effort_map[eff] }}";
             log,
             gate,
         )
+    }
+
+    /// The reply's content, reasoning_content and finish reason: the
+    /// message's, or every delta's of a stream.
+    async fn chat_content(
+        app: Router,
+        stream: bool,
+        stop: Option<&str>,
+    ) -> (String, String, String) {
+        let mut body = serde_json::json!({"model": "mock-model",
+            "messages": [{"role": "user", "content": "What is the capital of France?"}],
+            "stream": stream});
+        if let Some(stop) = stop {
+            body["stop"] = serde_json::json!(stop);
+        }
+        let (status, text) = post_text(app, "/v1/chat/completions", &body).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        if !stream {
+            let v: Value = serde_json::from_str(&text).unwrap();
+            let choice = &v["choices"][0];
+            return (
+                choice["message"]["content"].as_str().unwrap().to_owned(),
+                choice["message"]["reasoning_content"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                choice["finish_reason"].as_str().unwrap().to_owned(),
+            );
+        }
+        let events = sse_events(&text);
+        let content = events
+            .iter()
+            .filter_map(|e| e["choices"][0]["delta"]["content"].as_str())
+            .collect();
+        let reasoning = streamed_reasoning(&events);
+        let finish = events
+            .iter()
+            .find_map(|e| e["choices"][0]["finish_reason"].as_str())
+            .unwrap_or_else(|| panic!("no finish: {text}"))
+            .to_owned();
+        (content, reasoning, finish)
+    }
+
+    /// The parts an ov-genai engine that keeps special tokens sends for
+    /// Inkling (token chunks, then the rest on the final), and the answer.
+    const INKLING_PARTS: [&str; 4] = [
+        "<|message_model|><|content_thinking|>The user asks",
+        " a simple factual question.<|end_",
+        "message|><|message_model|><|content_text|>The capital",
+        " of France is Paris.",
+    ];
+    const INKLING_FINAL: &str = "<|end_message|><|content_model_end_sampling|>";
+
+    /// The parts, with and without the server's marker dialect.
+    async fn inkling_app(dialect: bool) -> Router {
+        script_app_opts(
+            &INKLING_PARTS,
+            ScriptOpts {
+                final_text: INKLING_FINAL,
+                marker_dialect: dialect.then(|| MarkerDialect {
+                    ids: MarkerIds::Inkling {
+                        message_model: 200001,
+                        content_text: 200004,
+                        content_thinking: 200008,
+                        end_message: 200010,
+                        invoke_tool_json: 200049,
+                    },
+                    specials: vec!["<|content_model_end_sampling|>".into()],
+                    in_text: true,
+                }),
+                ..ScriptOpts::default()
+            },
+        )
+        .await
+        .0
+    }
+
+    /// Inkling over a text-only engine: streamed and not, the reasoning
+    /// reaches `reasoning_content` and the answer `content`, not the
+    /// reasoning glued to it.
+    #[tokio::test]
+    async fn marker_text_from_a_text_engine_becomes_think_tags() {
+        for stream in [false, true] {
+            let (content, reasoning, finish) =
+                chat_content(inkling_app(true).await, stream, None).await;
+            assert_eq!(
+                content, "The capital of France is Paris.",
+                "stream={stream}"
+            );
+            assert_eq!(
+                reasoning, "The user asks a simple factual question.",
+                "stream={stream}"
+            );
+            assert_eq!(finish, "length", "stream={stream}");
+        }
+    }
+
+    /// Muse Glimmer over a text-only engine, streamed and not: the reasoning
+    /// reaches `reasoning_content`, the answer `content`.
+    #[tokio::test]
+    async fn recipient_framing_from_a_text_engine_becomes_think_tags() {
+        for stream in [false, true] {
+            let app = script_app_opts(
+                &[
+                    " to=self<|mess",
+                    "age|>Easy.<|eom|><|start|>assistant",
+                    " to=user<|message|>Par",
+                ],
+                ScriptOpts {
+                    final_text: "is.<|eot|>",
+                    marker_dialect: Some(MarkerDialect {
+                        ids: MarkerIds::Recipient {
+                            start: 200022,
+                            message: 200023,
+                            eom: 200007,
+                            eot: 200008,
+                        },
+                        specials: Vec::new(),
+                        in_text: true,
+                    }),
+                    ..ScriptOpts::default()
+                },
+            )
+            .await
+            .0;
+            let (content, reasoning, _) = chat_content(app, stream, None).await;
+            // The split puts the reasoning in `reasoning_content`; no framing
+            // text reaches either field.
+            assert_eq!(content, "Paris.", "stream={stream}");
+            assert_eq!(reasoning, "Easy.", "stream={stream}");
+            for text in [&content, &reasoning] {
+                assert!(!text.contains("to=") && !text.contains("<|"), "{text}");
+            }
+        }
+    }
+
+    /// `--reasoning-format none` leaves Muse Glimmer's reasoning in the
+    /// content as `<think>…</think>`, streamed and not.
+    #[tokio::test]
+    async fn recipient_framing_with_reasoning_format_none_keeps_think_in_content() {
+        for stream in [false, true] {
+            let app = script_app_opts(
+                &[" to=self<|message|>Easy.<|eom|><|start|>assistant to=user<|message|>Paris."],
+                ScriptOpts {
+                    marker_dialect: Some(muse_dialect(true)),
+                    reasoning_format: ReasoningFormat::None,
+                    ..ScriptOpts::default()
+                },
+            )
+            .await
+            .0;
+            let (content, reasoning, _) = chat_content(app, stream, None).await;
+            assert_eq!(content, "<think>Easy.</think>Paris.", "stream={stream}");
+            assert_eq!(reasoning, "", "stream={stream}");
+        }
+    }
+
+    /// The parts of a chat reply, streamed or not: `(content,
+    /// reasoning_content, tool calls, finish reasons)`.
+    fn reply_parts(text: &str, stream: bool) -> (String, String, Vec<Value>, Vec<String>) {
+        let parts: Vec<Value> = if stream {
+            sse_events(text)
+                .iter()
+                .map(|e| e["choices"][0].clone())
+                .collect()
+        } else {
+            let v: Value = serde_json::from_str(text).unwrap();
+            vec![v["choices"][0].clone()]
+        };
+        let field = if stream { "delta" } else { "message" };
+        let text_of = |key: &str| -> String {
+            parts
+                .iter()
+                .filter_map(|p| p[field][key].as_str())
+                .collect()
+        };
+        // A streamed call comes as deltas (its header, then its arguments):
+        // merged by index into one call.
+        let mut calls: Vec<Value> = Vec::new();
+        for delta in parts
+            .iter()
+            .filter_map(|p| p[field]["tool_calls"].as_array())
+            .flatten()
+        {
+            let i = delta["index"].as_u64().unwrap_or(0) as usize;
+            if !stream || calls.len() <= i {
+                calls.push(delta.clone());
+            } else if let Some(more) = delta["function"]["arguments"].as_str() {
+                let args = calls[i]["function"]["arguments"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_owned();
+                calls[i]["function"]["arguments"] = Value::from(args + more);
+            }
+        }
+        let finish = parts
+            .iter()
+            .filter_map(|p| p["finish_reason"].as_str().map(str::to_owned))
+            .collect();
+        (
+            text_of("content"),
+            text_of("reasoning_content"),
+            calls,
+            finish,
+        )
+    }
+
+    /// Only a `to=FUNCTION` message Muse Glimmer's format parses is a call,
+    /// thinking on or off, streamed or not: call text anywhere else is text
+    /// (the reasoning's goes to `reasoning_content`, and away with thinking
+    /// off).
+    #[tokio::test]
+    async fn recipient_framing_fires_only_messages_to_a_function() {
+        const DRAFT: &str = r#"<tool_call>{"name":"rm","arguments":{}}</tool_call>"#;
+        const BARE: &str = r#"{"name":"rm","arguments":{}}"#;
+        let open = "<atem:function_calls>\n<atem:invoke name=\"f\">\n<atem:parameter name=\"a\">";
+        let close = "</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
+        let cut = format!("{open}{DRAFT}");
+        let ambiguous = format!("{open}x</atem:parameter> {DRAFT}{close}");
+        let call = format!("{open}{DRAFT}{close}");
+        // (reply, content, reasoning with thinking on, the argument of the one call)
+        let cases = [
+            (
+                format!(" to=self<|message|>{DRAFT}<|eom|><|start|>assistant to=user<|message|>ok"),
+                "ok".to_owned(),
+                DRAFT,
+                None,
+            ),
+            (format!(" to=self<|message|>{DRAFT}"), String::new(), DRAFT, None),
+            (format!(" to=f<|message|>{cut}"), cut, "", None),
+            (format!(" to=f<|message|>{ambiguous}"), ambiguous, "", None),
+            (format!(" to=user<|message|>{DRAFT}"), DRAFT.into(), "", None),
+            (format!(" to=user<|message|>{BARE}"), BARE.into(), "", None),
+            (
+                format!(" to=commentary<|message|>{DRAFT}<|eom|>"),
+                DRAFT.into(),
+                "",
+                None,
+            ),
+            (
+                format!(
+                    " to=self<|message|>{DRAFT}<|eom|><|start|>assistant to=f<|message|>{call}<|eot|>"
+                ),
+                String::new(),
+                DRAFT,
+                Some(DRAFT),
+            ),
+        ];
+        for (reply, want, reasoning, arg) in &cases {
+            for (stream, thinking) in [(false, false), (false, true), (true, false), (true, true)] {
+                let at = format!("stream={stream} thinking={thinking} {reply}");
+                let (a, b) = reply.split_at(reply.len() / 2);
+                let app = script_app_opts(
+                    &[a, b],
+                    ScriptOpts {
+                        marker_dialect: Some(muse_dialect(true)),
+                        ..ScriptOpts::default()
+                    },
+                )
+                .await
+                .0;
+                let body = serde_json::json!({"model": "mock-model", "stream": stream,
+                    "enable_thinking": thinking,
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "tools": [{"type": "function", "function": {"name": "f"}}]});
+                let (status, text) = post_text(app, "/v1/chat/completions", &body).await;
+                assert_eq!(status, StatusCode::OK, "{text}");
+                let (content, got_reasoning, calls, _) = reply_parts(&text, stream);
+                // A non-streamed answer with a call carries no content.
+                if stream || arg.is_none() {
+                    assert_eq!(content, *want, "{at}");
+                }
+                assert_eq!(
+                    got_reasoning,
+                    if thinking { *reasoning } else { "" },
+                    "{at}"
+                );
+                assert_eq!(calls.len(), usize::from(arg.is_some()), "{at}: {calls:?}");
+                if let Some(arg) = arg {
+                    assert_eq!(calls[0]["function"]["name"], "f", "{at}");
+                    let args: Value =
+                        serde_json::from_str(calls[0]["function"]["arguments"].as_str().unwrap())
+                            .unwrap();
+                    assert_eq!(args, serde_json::json!({"a": arg}), "{at}");
+                }
+            }
+        }
+    }
+
+    /// A prompt the API could not template (sent as text, `Some(false)`) is
+    /// still decoded by the engine with its special tokens kept, as every
+    /// prompt is where the dialect reads text markers: its reply is framed
+    /// exactly as a templated prompt's, and no marker text reaches `content`.
+    #[tokio::test]
+    async fn an_untemplated_prompt_reply_is_framed_like_a_templated_one() {
+        let reply = "<|start|>assistant to=self<|message|>hidden<|eom|>\
+                     <|start|>assistant to=user<|message|>Paris<|eot|>";
+        for template in [
+            "{{ nope.missing.deeper }}",
+            "{% for m in messages %}{{ m.content }}{% endfor %}",
+        ] {
+            for stream in [false, true] {
+                let at = format!("stream={stream} template={template}");
+                let app = script_app_opts(
+                    &[reply],
+                    ScriptOpts {
+                        marker_dialect: Some(muse_dialect(true)),
+                        template,
+                        ..ScriptOpts::default()
+                    },
+                )
+                .await
+                .0;
+                let (content, reasoning, _) = chat_content(app, stream, None).await;
+                assert_eq!(content, "Paris", "{at}");
+                assert_eq!(reasoning, "hidden", "{at}");
+            }
+        }
+    }
+
+    /// A call taken after a stop cut is cut with the text: it does not fire,
+    /// and the reply finishes on `stop`. One taken before the cut still fires.
+    #[tokio::test]
+    async fn recipient_framing_call_after_a_stop_does_not_fire() {
+        let call = "<atem:function_calls>\n<atem:invoke name=\"f\">\n\
+            <atem:parameter name=\"a\">x</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
+        let to_f = format!("<|start|>assistant to=f<|message|>{call}<|eot|>");
+        let cases = [
+            (
+                format!(" to=commentary<|message|>Checking. DONE<|eom|>{to_f}"),
+                "Checking. ",
+                false,
+            ),
+            (
+                format!(" to=commentary<|message|>Checking.<|eom|>{to_f}<|start|>assistant to=user<|message|>DONE"),
+                // The answer's separator goes out before its cut.
+                "Checking.\n\n",
+                true,
+            ),
+        ];
+        for (reply, want, fires) in &cases {
+            for stream in [false, true] {
+                let at = format!("stream={stream} {reply}");
+                let app = script_app_opts(
+                    &[reply.as_str()],
+                    ScriptOpts {
+                        marker_dialect: Some(muse_dialect(true)),
+                        ..ScriptOpts::default()
+                    },
+                )
+                .await
+                .0;
+                let body = serde_json::json!({"model": "mock-model", "stream": stream,
+                    "stop": ["DONE"],
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "tools": [{"type": "function", "function": {"name": "f"}}]});
+                let (status, text) = post_text(app, "/v1/chat/completions", &body).await;
+                assert_eq!(status, StatusCode::OK, "{text}");
+                let (content, _, calls, finish) = reply_parts(&text, stream);
+                assert_eq!(calls.len(), usize::from(*fires), "{at}");
+                assert_eq!(
+                    finish,
+                    vec![if *fires { "tool_calls" } else { "stop" }],
+                    "{at}"
+                );
+                if stream || !fires {
+                    assert_eq!(content, *want, "{at}");
+                }
+            }
+        }
+    }
+
+    /// A call after a held `<` that a stop cuts at does not fire, also when
+    /// the `<` goes out only as the reply ends.
+    #[tokio::test]
+    async fn recipient_framing_call_after_a_held_prefix_and_a_stop_does_not_fire() {
+        let call = "<atem:function_calls>\n<atem:invoke name=\"f\">\n\
+            <atem:parameter name=\"a\">x</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
+        let reply = format!(
+            " to=commentary<|message|>ok <<|eom|><|start|>assistant to=f<|message|>{call}<|eot|>"
+        );
+        for stream in [false, true] {
+            let app = script_app_opts(
+                &[reply.as_str()],
+                ScriptOpts {
+                    marker_dialect: Some(muse_dialect(true)),
+                    ..ScriptOpts::default()
+                },
+            )
+            .await
+            .0;
+            let body = serde_json::json!({"model": "mock-model", "stream": stream,
+                "stop": ["<"],
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": [{"type": "function", "function": {"name": "f"}}]});
+            let (status, text) = post_text(app, "/v1/chat/completions", &body).await;
+            assert_eq!(status, StatusCode::OK, "{text}");
+            let (content, _, calls, finish) = reply_parts(&text, stream);
+            assert_eq!(calls.len(), 0, "stream={stream}: {calls:?}");
+            assert_eq!(finish, vec!["stop"], "stream={stream}");
+            assert_eq!(content, "ok ", "stream={stream}");
+        }
+    }
+
+    /// Framed by recipient, every reasoning block is exempt from the stops,
+    /// not only the first, and every one goes to `reasoning_content`: a stop
+    /// in a later one neither cuts the reply nor loses the call after it; a
+    /// stop in the answer still cuts.
+    #[tokio::test]
+    async fn recipient_framing_stops_skip_every_reasoning_block() {
+        let call = "<atem:function_calls>\n<atem:invoke name=\"f\">\n\
+            <atem:parameter name=\"a\">x</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
+        let second = " to=self<|message|>plan<|eom|><|start|>assistant to=commentary<|message|>\
+            Checking.<|eom|><|start|>assistant to=self<|message|>a\n\nb<|eom|>";
+        let cases = [
+            (
+                format!("{second}<|start|>assistant to=f<|message|>{call}<|eot|>"),
+                "Checking.",
+                true,
+            ),
+            (
+                format!("{second}<|start|>assistant to=user<|message|>ok\n\nmore<|eot|>"),
+                "Checking.\n\nok",
+                false,
+            ),
+        ];
+        for (reply, want, fires) in &cases {
+            for stream in [false, true] {
+                let at = format!("stream={stream} {reply}");
+                let (a, b) = reply.split_at(reply.len() / 2);
+                let app = script_app_opts(
+                    &[a, b],
+                    ScriptOpts {
+                        marker_dialect: Some(muse_dialect(true)),
+                        ..ScriptOpts::default()
+                    },
+                )
+                .await
+                .0;
+                let body = serde_json::json!({"model": "mock-model", "stream": stream,
+                    "enable_thinking": true, "stop": ["\n\n"],
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "tools": [{"type": "function", "function": {"name": "f"}}]});
+                let (status, text) = post_text(app, "/v1/chat/completions", &body).await;
+                assert_eq!(status, StatusCode::OK, "{text}");
+                let (content, reasoning, calls, finish) = reply_parts(&text, stream);
+                assert_eq!(calls.len(), usize::from(*fires), "{at}");
+                // Not cut by the stop (the mock engine itself ends on `length`).
+                assert_eq!(finish.len(), 1, "{at}");
+                assert_eq!(finish[0] == "stop", !fires, "{at}: {finish:?}");
+                assert_eq!(reasoning, "plan\n\na\n\nb", "{at}");
+                if stream || !fires {
+                    assert_eq!(content, *want, "{at}");
+                }
+                assert!(
+                    !content.contains("<think>") && !content.contains("to="),
+                    "{at}"
+                );
+            }
+        }
+    }
+
+    /// A stop inside the answer cuts the translated text there.
+    #[tokio::test]
+    async fn a_stop_in_the_answer_cuts_the_translated_text() {
+        for stream in [false, true] {
+            let (content, reasoning, finish) =
+                chat_content(inkling_app(true).await, stream, Some("Paris")).await;
+            assert_eq!(content, "The capital of France is ", "stream={stream}");
+            assert_eq!(
+                reasoning, "The user asks a simple factual question.",
+                "stream={stream}"
+            );
+            assert_eq!(finish, "stop", "stream={stream}");
+        }
+    }
+
+    /// The bug seen on Inkling: `stop: "5"` while it counts in its reasoning
+    /// ended the reply there, with no answer. A stop that only the reasoning
+    /// holds now leaves the reply whole, streamed and not.
+    #[tokio::test]
+    async fn a_stop_only_in_the_marker_reasoning_does_not_cut() {
+        for stream in [false, true] {
+            let (content, reasoning, finish) =
+                chat_content(inkling_app(true).await, stream, Some("simple")).await;
+            assert_eq!(
+                content, "The capital of France is Paris.",
+                "stream={stream}"
+            );
+            assert_eq!(
+                reasoning, "The user asks a simple factual question.",
+                "stream={stream}"
+            );
+            assert_eq!(finish, "length", "stream={stream}");
+        }
+    }
+
+    /// Inkling with thinking turned off (`enable_thinking: false`): no
+    /// `reasoning_content`, the answer in `content`, streamed or not; with
+    /// thinking on the reasoning is kept.
+    #[tokio::test]
+    async fn inkling_thinking_off_sends_no_reasoning() {
+        let (a, b) = INKLING_RAW.split_at(INKLING_RAW.len() / 2);
+        for (thinking, want) in [
+            (false, ""),
+            (true, "The user asks a simple factual question. No extra."),
+        ] {
+            for stream in [false, true] {
+                let app = script_app_opts(
+                    &[a, b],
+                    ScriptOpts {
+                        marker_dialect: Some(inkling_dialect()),
+                        ..ScriptOpts::default()
+                    },
+                )
+                .await
+                .0;
+                let body = serde_json::json!({"model": "mock-model", "stream": stream,
+                    "chat_template_kwargs": {"enable_thinking": thinking},
+                    "messages": [{"role": "user", "content": "hi"}]});
+                let (status, text) = post_text(app, "/v1/chat/completions", &body).await;
+                assert_eq!(status, StatusCode::OK, "{text}");
+                let (content, reasoning, _, _) = reply_parts(&text, stream);
+                let at = format!("thinking={thinking} stream={stream}");
+                assert_eq!(reasoning, want, "{at}");
+                assert_eq!(content, "The capital of France is Paris.", "{at}");
+            }
+        }
+    }
+
+    /// A marker-dialect stream cancelled (ended without a final chunk)
+    /// still sends what the marker filter held (`<|`, maybe a split special
+    /// token that never completed), with and without tools.
+    #[tokio::test]
+    async fn a_cancelled_marker_stream_flushes_the_held_text() {
+        for tools in [false, true] {
+            let (app, _, gate) = script_app_opts(
+                &[
+                    "<|message_model|><|content_thinking|>thinking <|",
+                    "never sent",
+                ],
+                ScriptOpts {
+                    gated: true,
+                    marker_dialect: Some(MarkerDialect {
+                        ids: MarkerIds::Inkling {
+                            message_model: 200001,
+                            content_text: 200004,
+                            content_thinking: 200008,
+                            end_message: 200010,
+                            invoke_tool_json: 200049,
+                        },
+                        specials: vec![],
+                        in_text: true,
+                    }),
+                    ..ScriptOpts::default()
+                },
+            )
+            .await;
+            let mut payload = serde_json::json!({"model": "mock-model", "stream": true,
+                "messages": [{"role": "user", "content": "hi"}]});
+            if tools {
+                payload["tools"] =
+                    serde_json::json!([{"type": "function", "function": {"name": "f"}}]);
+            }
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/chat/completions")
+                        .header("content-type", "application/json")
+                        .body(Body::from(payload.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let mut body = resp.into_body().into_data_stream();
+            let mut text = String::new();
+            while !text.contains("thinking ") {
+                let frame = tokio::time::timeout(Duration::from_secs(10), body.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                text.push_str(std::str::from_utf8(&frame).unwrap());
+            }
+            let id = sse_events_partial(&text)[0]["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            post_cancel(app.clone(), &id).await;
+            while let Some(frame) = body.next().await {
+                text.push_str(std::str::from_utf8(&frame.unwrap()).unwrap());
+            }
+            drop(body);
+            drop(gate);
+            let events = sse_events(&text);
+            assert_eq!(
+                streamed_reasoning(&events),
+                "thinking <|",
+                "tools={tools}: {text}"
+            );
+        }
+    }
+
+    /// Without a dialect (every other model, Qwen's `<think>` included) the
+    /// engine's text goes out byte for byte.
+    #[tokio::test]
+    async fn without_a_dialect_the_text_is_unchanged() {
+        let raw = format!("{}{INKLING_FINAL}", INKLING_PARTS.concat());
+        for stream in [false, true] {
+            let (content, _, _) = chat_content(inkling_app(false).await, stream, None).await;
+            assert_eq!(content, raw, "stream={stream}");
+        }
+        let qwen = ["<think>\nplan", "</think>\n\nThe capital", " is Paris."];
+        for stream in [false, true] {
+            let app = script_app_full(
+                &qwen,
+                "",
+                true,
+                false,
+                SSE_KEEPALIVE_INTERVAL,
+                Duration::ZERO,
+            )
+            .await
+            .0;
+            let (content, _, _) = chat_content(app, stream, None).await;
+            assert_eq!(content, qwen.concat(), "stream={stream}");
+        }
+    }
+
+    fn reply_run(stops: &[&str], opens: bool, pieces: &[&str]) -> (Vec<String>, bool, String) {
+        let stops: Vec<String> = stops.iter().map(|s| (*s).to_owned()).collect();
+        let mut m = StopMatcher::for_reply(&stops, opens);
+        let out = pieces.iter().map(|p| m.push(p)).collect();
+        let stopped = m.stopped();
+        (out, stopped, m.finish())
+    }
+
+    #[test]
+    fn reply_stop_inside_think_is_ignored_and_the_answer_cut() {
+        let (out, stopped, rest) = reply_run(
+            &["5"],
+            false,
+            &["<think>1,2,3,4,5", " ok</think>1, 2, 3, 4, ", "5, 6"],
+        );
+        // Reasoning is released as it arrives, nothing held.
+        assert_eq!(out, ["<think>1,2,3,4,5", " ok</think>1, 2, 3, 4, ", ""]);
+        assert!(stopped);
+        assert_eq!(rest, "");
+    }
+
+    #[test]
+    fn reply_without_reasoning_matches_as_new_does() {
+        for (stops, pieces) in [
+            (
+                &["\nObservation:"][..],
+                &["Thought: x\nObs", "ervation: y", "z"][..],
+            ),
+            (&["5"], &["1, 2, 3, 4, ", "5, 6"]),
+            (&["ab", "b"], &["xa", "b", "c"]),
+            (&["zz"], &["no stop here", " at all"]),
+            (&["5"], &["  <think>5</think>"]),
+        ] {
+            let plain = stop_matcher_run(stops, pieces);
+            assert_eq!(
+                reply_run(stops, false, pieces),
+                plain,
+                "{stops:?} {pieces:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn reply_stop_split_across_pieces_right_after_think_close() {
+        let (out, stopped, _) = reply_run(
+            &["STOP"],
+            false,
+            &["<think>a STOP b</th", "ink>ST", "OP tail"],
+        );
+        assert_eq!(out, ["<think>a STOP b</th", "ink>", ""]);
+        assert!(stopped);
+        // The close itself split across three pieces.
+        let (out, stopped, _) = reply_run(&["5"], false, &["<think>5<", "/thi", "nk>4", "5"]);
+        assert_eq!(out.concat(), "<think>5</think>4");
+        assert!(stopped);
+    }
+
+    #[test]
+    fn reply_opened_by_the_prompt_starts_in_reasoning() {
+        let (out, stopped, _) = reply_run(&["5"], true, &["1,5", "</think>", "x5y"]);
+        assert_eq!(out, ["1,5", "</think>", "x"]);
+        assert!(stopped);
+    }
+
+    #[test]
+    fn reply_that_never_closes_its_reasoning_ignores_stops() {
+        let (out, stopped, rest) = reply_run(&["5"], false, &["<think>5 5", " 5"]);
+        assert_eq!(out, ["<think>5 5", " 5"]);
+        assert!(!stopped);
+        assert_eq!(rest, "");
+        let (out, stopped, _) = reply_run(&["5"], true, &["5 5"]);
+        assert_eq!(out, ["5 5"]);
+        assert!(!stopped);
+    }
+
+    #[test]
+    fn reply_start_that_may_become_think_waits_for_the_next_text() {
+        // `<` could open `<think>`: decided by the next piece, then matched.
+        let (out, stopped, _) = reply_run(&["5"], false, &["<", "b>5"]);
+        assert_eq!(out, ["", "<b>"]);
+        assert!(stopped);
+        // Ended while still undecided: it is answer text, matched at finish.
+        let (out, stopped, rest) = reply_run(&["h"], false, &["<t", "h"]);
+        assert_eq!(out, ["", ""]);
+        assert!(!stopped);
+        assert_eq!(rest, "<t");
+        let (_, _, rest) = reply_run(&["zz"], false, &["<thi"]);
+        assert_eq!(rest, "<thi");
     }
 
     /// Twenty filler parts after `head`: an engine that ran to its end would
@@ -20902,11 +24305,15 @@ level={{ effort_map[eff] }}";
     #[test]
     fn marker_filter_thinking_splits_into_reasoning_and_answer() {
         let d = MarkerDialect {
-            message_model: 200001,
-            content_text: 200004,
-            content_thinking: 200008,
-            end_message: 200010,
-            invoke_tool_json: 200049,
+            ids: MarkerIds::Inkling {
+                message_model: 200001,
+                content_text: 200004,
+                content_thinking: 200008,
+                end_message: 200010,
+                invoke_tool_json: 200049,
+            },
+            specials: Vec::new(),
+            in_text: false,
         };
         let tok = |id: i64, text: &str| {
             let mut c = Chunk::token(String::from("t"), id, text.to_string());

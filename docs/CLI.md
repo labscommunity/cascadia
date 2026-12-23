@@ -323,6 +323,40 @@ context window still ends an answer where the prompt plus the answer fill it
     `finish_reason="length"` and one it ends at a `stop` match books `stop`;
     neither counts as a cancel. A `stop` match inside the very chunk that
     fills the window answers `stop` but books `length`.
+- **Muse Glimmer 1.5** (its chat template frames each message as
+  `<|start|>assistant to=RECIPIENT<|message|>…`): the API reads the framing
+  and drops it. `to=self` messages are the reasoning: in `reasoning_content`
+  (in `content` as `<think>…</think>` under `--reasoning-format none`), and
+  left out when the request turns thinking off. Every reasoning block of a
+  reply goes there, not only the first, and `stop` strings skip all of them.
+  `to=user` and `to=commentary` messages are the answer. Shown messages of
+  one kind are separated by a blank line (`Checking.\n\nParis`, not
+  `Checking.Paris`). A tool call is only a
+  message addressed to a function whose `<atem:invoke>` names that same
+  function, or to `tool`, the generic recipient the template also offers;
+  text anywhere else is never read for calls. The model cannot turn
+  its reasoning off: thinking off renders its lowest effort (`low`), no
+  effort renders its own default (`xhigh`), and `reasoning_effort: "minimal"`
+  renders `low`. A call's parameter that the request's tool schema types as
+  a string is passed as the model wrote it, spaces included.
+- **Marker-dialect models on `--engine ov-genai`** (Muse Glimmer 1.5, and
+  Inkling's `<|content_thinking|>` style): the engine keeps special tokens in
+  the text so the API can read the markers. Only a real special token may
+  carry marker text (otherwise a model could spell a marker, and with it a
+  tool call): the engine writes a `<|` the model types as `< |` (one space
+  added after any `<` that spaces and `|` follow), and the API removes that
+  space again after reading the markers, so clients get the model's text
+  unchanged, `f <| x` included.
+  Markers are read only where that holds: the model's chat template must build
+  and the export must not be a VLM layout. Otherwise no marker is read and the
+  reply's text, reasoning included, passes through as `content`.
+- **Muse Glimmer 1.5 on `--engine sycl-llama`**: the `llama-server` this
+  release ships cannot load its GGUF (`unknown pre-tokenizer type:
+  'inkling2'`; llama.cpp added that tokenizer on 2026-11-14). Pass a newer
+  build with `--llama-bin` (without the weight-streaming patch, so no
+  `--elastic`). There `llama-server` reads the framing itself, so two rules
+  above do not hold: a `stop` string also matches inside the reasoning, and
+  thinking off still generates the reasoning (only the reply omits it).
 - **`temperature` / `top_p`**: `--default-temperature` / `--default-top-p`,
   else the model's `generation_config.json` (root, then `tokenizer/`;
   `do_sample` is not applied), else `1`. A file value outside the OpenAI range

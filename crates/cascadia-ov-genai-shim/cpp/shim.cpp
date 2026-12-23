@@ -17,6 +17,7 @@
 #include <fstream>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <optional>
 #include <sstream>
@@ -208,18 +209,28 @@ std::string join_port_names(const Set& names) {
 
 }  // namespace
 
+// Which token ids are special (decode_ids), learned lazily per tokenizer.
+// Shared by every request on a pipeline, so guarded.
+struct SpecialIdCache {
+    std::mutex mu;
+    std::unordered_map<int64_t, bool> special;
+};
+
 struct cascadia_pipeline_t {
     // Exactly one of `pipe` / `vlm` is set; generate / get_tokenizer
     // dispatch on which. VLM handles are text-only (no image inputs
     // through this ABI).
     std::unique_ptr<ov::genai::LLMPipeline> pipe;
     std::unique_ptr<ov::genai::VLMPipeline> vlm;
+    SpecialIdCache special_ids;
 };
 struct cascadia_genconfig_t {
     ov::genai::GenerationConfig cfg;
     // The prompt is the model's chat template already rendered, carrying the
     // template's own special tokens: encode it without adding them again.
     bool prompt_templated = false;
+    // cascadia_genconfig_set_skip_special_tokens (shim.h).
+    bool skip_special_tokens = true;
 };
 
 namespace {
@@ -461,6 +472,59 @@ uint32_t input_tokens(ov::genai::PerfMetrics& m) {
     }
 }
 
+// Special: empty with special tokens skipped, not empty with them kept.
+bool is_special_id(ov::genai::Tokenizer& tok, int64_t id, SpecialIdCache& cache) {
+    {
+        std::lock_guard<std::mutex> lock(cache.mu);
+        auto it = cache.special.find(id);
+        if (it != cache.special.end()) return it->second;
+    }
+    const std::vector<int64_t> one{id};
+    const ov::AnyMap keep{{"skip_special_tokens", false}};
+    const bool special = tok.decode(one).empty() && !tok.decode(one, keep).empty();
+    std::lock_guard<std::mutex> lock(cache.mu);
+    cache.special[id] = special;
+    return special;
+}
+
+// `tok`'s decode of `ids`: as before (no params) unless the request keeps
+// special tokens (cascadia_genconfig_set_skip_special_tokens(cfg, 0)). Then
+// the ids are split at the special ones: each special id is decoded with its
+// text kept, and each run of other ids is decoded whole (a special token never
+// sits inside a multi-byte character) with one space added after every "<"
+// that k >= 0 spaces and a "|" follow ("<|" -> "< |", "< |" -> "<  |"), so only
+// real special tokens may carry marker text and a marker the model spells is
+// plain text. The API undoes it (unescape_bars), so clients never see it.
+std::string decode_ids(ov::genai::Tokenizer& tok, const std::vector<int64_t>& ids, bool skip,
+                       SpecialIdCache& cache) {
+    if (skip) return tok.decode(ids);
+    const ov::AnyMap keep{{"skip_special_tokens", false}};
+    auto is_special = [&](int64_t id) { return is_special_id(tok, id, cache); };
+    std::string out;
+    std::vector<int64_t> run;
+    auto flush_run = [&] {
+        if (run.empty()) return;
+        const std::string text = tok.decode(run);
+        run.clear();
+        for (size_t i = 0; i < text.size(); ++i) {
+            out += text[i];
+            if (text[i] != '<') continue;
+            size_t j = i + 1;
+            while (j < text.size() && text[j] == ' ') ++j;
+            if (j < text.size() && text[j] == '|') out += ' ';
+        }
+    };
+    for (const int64_t id : ids) {
+        if (is_special(id)) {
+            flush_run();
+            out += tok.decode(std::vector<int64_t>{id}, keep);
+        } else {
+            run.push_back(id);
+        }
+    }
+    flush_run();
+    return out;
+}
 }  // namespace
 
 extern "C" {
@@ -662,6 +726,9 @@ void cascadia_genconfig_set_presence_penalty(cascadia_genconfig_t* cfg, float v)
 void cascadia_genconfig_set_rng_seed(cascadia_genconfig_t* cfg, uint64_t v) {
     if (cfg) cfg->cfg.rng_seed = static_cast<size_t>(v);
 }
+void cascadia_genconfig_set_skip_special_tokens(cascadia_genconfig_t* cfg, int32_t skip) {
+    if (cfg) cfg->skip_special_tokens = skip != 0;
+}
 
 int32_t cascadia_pipeline_generate(
     cascadia_pipeline_t* handle, const char* prompt, const cascadia_genconfig_t* cfg,
@@ -712,12 +779,28 @@ int32_t cascadia_pipeline_generate(
                 enc = encode_templated(tok, p);
             } else if (!engine_templates(gen_cfg, tok)) {
                 enc = encode_bos_rendered(tok, p);
+            } else if (cfg && !cfg->skip_special_tokens) {
+                // Special tokens kept: render the engine's own template here (as
+                // the --cb path does) and generate from its ids, so this reply is
+                // decoded by decode_ids like every other kept one; the string
+                // overload would decode it with them dropped.
+                enc = cb_request_inputs(tok, p, /*apply_chat_template=*/true,
+                                        /*prompt_templated=*/false);
+            }
+            if (!enc && cfg && !cfg->skip_special_tokens) {
+                // Special tokens kept: no reply may skip decode_ids, which is
+                // what lets the API trust marker text. Encode as the string
+                // overload would (special tokens added) and generate from ids.
+                enc = tok.encode(p);
             }
             if (enc) {
                 // Already-rendered prompt: generate from its ids so BOS is not
                 // added twice, and decode the way the string overload does.
                 ov::genai::EncodedResults results = handle->pipe->generate(*enc, gen_cfg);
-                text = results.tokens.empty() ? std::string{} : tok.decode(results.tokens[0]);
+                text = results.tokens.empty()
+                           ? std::string{}
+                           : decode_ids(tok, results.tokens[0], !cfg || cfg->skip_special_tokens,
+                                        handle->special_ids);
                 finish = first_finish_code(results.finish_reasons);
                 try {
                     generated = static_cast<uint32_t>(
@@ -770,11 +853,13 @@ void cascadia_free_string(char* s) { std::free(s); }
 struct cascadia_cb_pipeline_t {
     std::unique_ptr<ov::genai::ContinuousBatchingPipeline> pipe;
     std::unique_ptr<ov::genai::Tokenizer> tok;
+    SpecialIdCache special_ids;
 };
 
 struct cascadia_cb_handle_t {
     ov::genai::GenerationHandle handle;
-    // Accumulated token ids. The whole sequence is re-decoded on every read
+    // Accumulated token ids. The whole sequence (with special tokens kept:
+    // all of it after the last special id, see kept_text) is re-decoded on every read
     // (decoding only the delta ids would split multi-byte codepoints whose
     // tokens land in different reads) and the FULL decode is returned; the
     // caller owns the emitted-prefix bookkeeping. Tracking it here as a byte
@@ -787,6 +872,15 @@ struct cascadia_cb_handle_t {
     // it appears rather than looked for at the end.
     ov::genai::GenerationFinishReason finish_reason =
         ov::genai::GenerationFinishReason::NONE;
+    // The request's cascadia_genconfig_set_skip_special_tokens.
+    bool skip_special_tokens = true;
+    // Special tokens kept: decode_ids splits at special ids, so the text of
+    // acc_ids up to and including the last special id never changes. It is
+    // decoded once (`kept_text` of the first `kept_ids` ids); `scanned`: ids
+    // already checked for a special one.
+    std::string kept_text;
+    size_t kept_ids = 0;
+    size_t scanned = 0;
 };
 
 int32_t cascadia_cb_pipeline_create(
@@ -836,6 +930,7 @@ int32_t cascadia_cb_add_request(
     }
     try {
         auto h = std::make_unique<cascadia_cb_handle_t>();
+        h->skip_special_tokens = cfg->skip_special_tokens;
         // The request's config plus the model's stop tokens (see merge_genconfig).
         const auto eff_cfg = merge_genconfig(handle->pipe->get_config(), cfg);
         if (auto enc = cb_request_inputs(
@@ -944,7 +1039,24 @@ int32_t cascadia_cb_handle_read(
         // Return the whole decode, not a delta. The caller diffs it against
         // what it has already emitted, which lets it notice a non-monotonic
         // re-decode instead of silently slicing at a stale offset.
-        std::string full = pipeline->tok->decode(handle->acc_ids);
+        std::string full;
+        if (handle->skip_special_tokens) {
+            full = decode_ids(*pipeline->tok, handle->acc_ids, true, pipeline->special_ids);
+        } else {
+            const auto& ids = handle->acc_ids;
+            size_t last = handle->kept_ids;
+            for (size_t i = handle->scanned; i < ids.size(); ++i) {
+                if (is_special_id(*pipeline->tok, ids[i], pipeline->special_ids)) last = i + 1;
+            }
+            handle->scanned = ids.size();
+            if (last > handle->kept_ids) {
+                const std::vector<int64_t> done(ids.begin() + handle->kept_ids, ids.begin() + last);
+                handle->kept_text += decode_ids(*pipeline->tok, done, false, pipeline->special_ids);
+                handle->kept_ids = last;
+            }
+            const std::vector<int64_t> tail(ids.begin() + handle->kept_ids, ids.end());
+            full = handle->kept_text + decode_ids(*pipeline->tok, tail, false, pipeline->special_ids);
+        }
         if (full.size() > MAX_GENERATED_TEXT_BYTES) {
             set_last_error("cb decoded text exceeds MAX_GENERATED_TEXT_BYTES");
             return 1;

@@ -35,6 +35,14 @@ use tracing::{info, warn};
 /// one `--spec-k` is ignored.
 const MAX_SPECULATIVE_K: u32 = 100;
 
+/// A VLM-layout export (Qwen3.5/3.6 etc.): language model + separate
+/// embeddings IRs, no `openvino_model.xml`. ov-genai serves it through
+/// VLMPipeline, text-only.
+pub fn is_vlm_layout(model_dir: &std::path::Path) -> bool {
+    model_dir.join("openvino_language_model.xml").exists()
+        && !model_dir.join("openvino_model.xml").exists()
+}
+
 #[derive(Default)]
 pub struct OvGenaiBuilder {
     pub model_path: String,
@@ -63,6 +71,9 @@ pub struct OvGenaiBuilder {
     /// call makes the whole answer, so its limit is cut to what the prompt
     /// leaves of this window.
     pub context_window: Option<u32>,
+    /// Keep special tokens in the answer's text (see
+    /// `with_keep_special_tokens`). Off by default.
+    pub keep_special_tokens: bool,
     pipe: Option<Box<dyn StatefulPipe>>,
     cb_pipe: Option<CbPipeline>,
 }
@@ -84,6 +95,7 @@ impl OvGenaiBuilder {
             continuous_batching: None,
             prompt_token_limit: 0,
             context_window: None,
+            keep_special_tokens: false,
             pipe: None,
             cb_pipe: None,
         }
@@ -92,6 +104,15 @@ impl OvGenaiBuilder {
     /// The server's known context window (see [`Self::context_window`]).
     pub fn with_context_window(mut self, window: Option<u32>) -> Self {
         self.context_window = window;
+        self
+    }
+
+    /// Keep special tokens in every decode of the answer
+    /// ([`GenConfig::keep_special_tokens`]), so a model that frames its answer
+    /// with them (the server's marker dialect: Inkling, Muse Glimmer) keeps
+    /// the framing for the API to translate. Off, the text is as before.
+    pub fn with_keep_special_tokens(mut self, on: bool) -> Self {
+        self.keep_special_tokens = on;
         self
     }
 
@@ -297,8 +318,7 @@ impl Builder for OvGenaiBuilder {
         // LLMPipeline fails on it with "Port for tensor name input_ids
         // was not found". Served text-only.
         let model_dir = PathBuf::from(&self.model_path);
-        let is_vlm_layout = model_dir.join("openvino_language_model.xml").exists()
-            && !model_dir.join("openvino_model.xml").exists();
+        let is_vlm_layout = is_vlm_layout(&model_dir);
         if let Some(sched) = &self.continuous_batching {
             if is_vlm_layout {
                 return Err(EngineError::InvalidConfig(
@@ -425,6 +445,7 @@ impl Builder for OvGenaiBuilder {
                 idle_steps: 0,
                 step_failures: 0,
                 rebuild_failures: 0,
+                keep_special_tokens: self.keep_special_tokens,
             }));
         }
         let pipe = self.pipe.ok_or(EngineError::NotLoaded)?;
@@ -437,6 +458,7 @@ impl Builder for OvGenaiBuilder {
             pending: Vec::new(),
             max_tokens_default: 256,
             context_window: self.context_window,
+            keep_special_tokens: self.keep_special_tokens,
         }))
     }
 }
@@ -646,6 +668,8 @@ pub struct OvGenaiEngine {
     /// The server's known context window: one `generate()` call makes the
     /// whole answer, so its limit is cut to what the prompt leaves of it.
     context_window: Option<u32>,
+    /// [`OvGenaiBuilder::with_keep_special_tokens`].
+    keep_special_tokens: bool,
 }
 
 impl Engine for OvGenaiEngine {
@@ -950,6 +974,8 @@ pub struct OvGenaiCbEngine {
     /// Consecutive failed rebuilds. At MAX_REBUILD_FAILURES the engine stops
     /// retrying and `submit()` refuses work until the worker restarts.
     rebuild_failures: u32,
+    /// [`OvGenaiBuilder::with_keep_special_tokens`].
+    keep_special_tokens: bool,
 }
 
 impl OvGenaiCbEngine {
@@ -1115,7 +1141,7 @@ impl Engine for OvGenaiCbEngine {
         } else {
             self.max_tokens_default
         };
-        let cfg = build_gen_config(
+        let mut cfg = build_gen_config(
             0,
             0,
             prompt_pretemplated(&task, self.prompt_pretemplated),
@@ -1124,6 +1150,7 @@ impl Engine for OvGenaiCbEngine {
             task.temperature,
             &task.sampling,
         );
+        cfg.keep_special_tokens = self.keep_special_tokens;
         let request_id = self.next_request_id;
         self.next_request_id = self.next_request_id.wrapping_add(1);
         let handle = pipe
@@ -1444,6 +1471,8 @@ fn build_gen_config(
         frequency_penalty: sampling.frequency_penalty,
         presence_penalty: sampling.presence_penalty,
         seed: sampling.seed,
+        // The engine's to set.
+        keep_special_tokens: false,
     };
     if speculative_k > 0 {
         cfg.num_assistant_tokens = speculative_k;
@@ -1479,7 +1508,7 @@ impl OvGenaiEngine {
         temperature: f32,
         sampling: &SamplingParams,
     ) -> GenConfig {
-        build_gen_config(
+        let mut cfg = build_gen_config(
             self.speculative_k,
             self.prompt_lookup_ngram,
             prompt_pretemplated,
@@ -1487,7 +1516,9 @@ impl OvGenaiEngine {
             max_tokens,
             temperature,
             sampling,
-        )
+        );
+        cfg.keep_special_tokens = self.keep_special_tokens;
+        cfg
     }
 }
 
@@ -1675,6 +1706,8 @@ mod tests {
         skips: Vec<bool>,
         /// `prompt_templated` of each added request's config, in order.
         templated: Vec<bool>,
+        /// `keep_special_tokens` of each added request's config, in order.
+        keep_special: Vec<bool>,
         /// `add_special_tokens` of each token count, in order.
         counted_with_special: Vec<bool>,
         cancelled: Vec<u64>,
@@ -1700,6 +1733,7 @@ mod tests {
             st.added.push(request_id);
             st.skips.push(cfg.skip_chat_template);
             st.templated.push(cfg.prompt_templated);
+            st.keep_special.push(cfg.keep_special_tokens);
             let idx = st.added.len() - 1;
             while st.reads.len() <= idx {
                 st.reads.push(VecDeque::new());
@@ -1822,6 +1856,7 @@ mod tests {
             idle_steps: 0,
             step_failures: 0,
             rebuild_failures: 0,
+            keep_special_tokens: false,
         }
     }
 
@@ -2848,6 +2883,7 @@ mod tests {
     #[derive(Default)]
     struct MockLlmState {
         templated: Vec<bool>,
+        keep_special: Vec<bool>,
         counted_with_special: Vec<bool>,
     }
 
@@ -2859,7 +2895,10 @@ mod tests {
 
     impl StatefulPipe for MockLlm {
         fn generate(&self, _prompt: &str, cfg: &GenConfig) -> Result<GenResult, OvError> {
-            self.st.lock().unwrap().templated.push(cfg.prompt_templated);
+            let mut st = self.st.lock().unwrap();
+            st.templated.push(cfg.prompt_templated);
+            st.keep_special.push(cfg.keep_special_tokens);
+            drop(st);
             Ok(GenResult {
                 text: "an answer".into(),
                 generated_tokens: self.generated_tokens,
@@ -2896,6 +2935,7 @@ mod tests {
             pending: Vec::new(),
             max_tokens_default: 256,
             context_window: None,
+            keep_special_tokens: false,
         }
     }
 
@@ -2950,6 +2990,32 @@ mod tests {
             st.counted_with_special,
             vec![true, false, true, false, false, false]
         );
+    }
+
+    /// A marker-dialect model keeps special tokens in its text: the builder's
+    /// switch reaches every generation's config, default path and `--cb`, and
+    /// only when set.
+    #[test]
+    fn keep_special_tokens_reaches_every_generation() {
+        assert!(!OvGenaiBuilder::new("/x", "CPU").keep_special_tokens);
+        assert!(
+            OvGenaiBuilder::new("/x", "CPU")
+                .with_keep_special_tokens(true)
+                .keep_special_tokens
+        );
+        for keep in [false, true] {
+            let st = Arc::new(Mutex::new(MockLlmState::default()));
+            let mut e = mock_llm_engine(&st, 3, 3);
+            e.keep_special_tokens = keep;
+            final_chunk(&mut e, task("t", 8));
+            assert_eq!(st.lock().unwrap().keep_special, [keep]);
+
+            let st = Arc::new(Mutex::new(MockState::default()));
+            let mut e = mock_engine(&st);
+            e.keep_special_tokens = keep;
+            e.submit(task("a", 4)).unwrap();
+            assert_eq!(st.lock().unwrap().keep_special, [keep]);
+        }
     }
 
     /// Skipping ov-genai's template and encoding without special tokens are

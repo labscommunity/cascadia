@@ -119,6 +119,17 @@ void cascadia_genconfig_set_top_k(cascadia_genconfig_t* cfg, uint32_t v);
 void cascadia_genconfig_set_frequency_penalty(cascadia_genconfig_t* cfg, float v);
 void cascadia_genconfig_set_presence_penalty(cascadia_genconfig_t* cfg, float v);
 void cascadia_genconfig_set_rng_seed(cascadia_genconfig_t* cfg, uint64_t v);
+// Shim-side, not a GenerationConfig field: whether the shim's decodes of the
+// generated ids skip special tokens. Default (never called, or skip != 0):
+// every decode is as before. skip == 0 keeps them, for a model that frames its
+// answer with special tokens (a marker dialect: Inkling, Muse Glimmer): the
+// text of cascadia_pipeline_generate (generated from encoded ids whenever
+// special tokens are kept) and every read of a CB handle.
+// Only real special ids carry marker text: the text of other ids comes back
+// with one space added after every "<" that spaces and a "|" follow ("<|" ->
+// "< |"), so a marker the model spells with ordinary tokens stays plain text.
+// The API removes that space again (reversible, invisible to clients).
+void cascadia_genconfig_set_skip_special_tokens(cascadia_genconfig_t* cfg, int32_t skip);
 
 // ---- Generation -----------------------------------------------------------
 

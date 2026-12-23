@@ -141,3 +141,19 @@ read the formulas and the wire format through Kev's Apache-2.0
 
 **Implementation:** Rust re-implementation. No TypeSafe source files have
 been copied into the cascadia tree.
+
+## Muse Glimmer 1.5 chat template (Apache-2.0)
+
+**Repository:** <https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B>, file
+`chat_template.jinja`.
+
+**Author:** Meta.
+
+**Licence:** Apache-2.0 (the `LICENSE` shipped with the model).
+
+**What we borrowed (data, test only):**
+- the template, in the reduced form the OpenVINO export ships (its header
+  comment lists what was left out), as
+  `crates/cascadia-api/src/testdata/muse-glimmer-1.5-30b.chat_template.jinja`.
+  Only the `cascadia-api` unit tests read it; nothing from it is compiled
+  into a release build.
