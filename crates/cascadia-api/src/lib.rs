@@ -3855,7 +3855,7 @@ fn render_or_fallback_templated(
     // A "minimal" Muse Glimmer rejects is refused only once "low" is too.
     let callers = raw
         .map(|r| if low_for_minimal(r) { "low" } else { r })
-        .filter(|r| Some(*r) != mapped && !(*r == "none" && !enable_thinking));
+        .filter(|r| Some(*r) != mapped && (enable_thinking || *r != "none"));
     let mut first = Err(PromptRenderError::Failed("no render attempted".into()));
     for (i, candidate) in order.iter().enumerate() {
         first = render_with_chat_env_kwargs(
@@ -14605,8 +14605,7 @@ level={{ effort_map[eff] }}";
                 text.lines()
                     .filter_map(|l| l.strip_prefix("data: "))
                     .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-                    .filter(|v| !v["usage"].is_null())
-                    .last()
+                    .rfind(|v| !v["usage"].is_null())
                     .expect("a usage chunk")
             } else {
                 serde_json::from_str(text).unwrap()
