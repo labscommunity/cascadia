@@ -822,13 +822,21 @@ fn escape_held(tail: &str) -> String {
 
 /// `text` is, or may become, what is left of a header after `<|start|>`:
 /// `assistant to=RECIPIENT`, its role already in the prompt or not. Text that
-/// goes on after the name (`to=5 dollars`) is not one.
-fn may_be_recipient_header(text: &str) -> bool {
+/// goes on after the name (`to=5 dollars`) is not one. In chat a name is any
+/// run without whitespace, as a declared tool may be named `files/read`; raw
+/// completions take only name characters, so `to=2024-12-31&page=1` is text.
+fn may_be_recipient_header(text: &str, chat: bool) -> bool {
     let text = text.trim_start();
     let to = text.strip_prefix("assistant").unwrap_or(text).trim_start();
     "assistant".starts_with(text) || "to=".starts_with(to) || {
-        to.strip_prefix("to=")
-            .is_some_and(|name| name.trim_end().chars().all(is_recipient_char))
+        to.strip_prefix("to=").is_some_and(|name| {
+            let name = name.trim_end();
+            if chat {
+                !name.contains(char::is_whitespace)
+            } else {
+                name.chars().all(is_recipient_char)
+            }
+        })
     }
 }
 
@@ -1238,7 +1246,10 @@ impl MarkerFilter {
             // names a recipient (or, in chat, was about to).
             MarkerMode::Opening => {
                 let held = std::mem::take(&mut self.header);
-                let cut_header = (held.contains("to=") && may_be_recipient_header(&held))
+                // A raw completion's first "header" is its own text (`to=2024-12-31`).
+                let cut_header = (held.contains("to=")
+                    && may_be_recipient_header(&held, self.chat)
+                    && (self.chat || !self.first_header))
                     || (self.chat && self.first_header && held.trim() == "to");
                 if !cut_header {
                     self.mode = MarkerMode::Text;
@@ -1304,7 +1315,7 @@ impl MarkerFilter {
                 self.header.push_str(text);
                 // A later header is held whole: its role is known only at
                 // its `<|message|>`.
-                if self.first_header && !may_be_recipient_header(&self.header) {
+                if self.first_header && !may_be_recipient_header(&self.header, self.chat) {
                     let held = std::mem::take(&mut self.header);
                     self.mode = MarkerMode::Text;
                     self.route(&held, out);
@@ -1495,9 +1506,10 @@ impl MarkerFilter {
         if let MarkerIds::Recipient { .. } = self.d.ids {
             // Not a call the format produces (or one cut short), or one to
             // another function than the message's recipient: visible as is.
+            // The template also offers the generic recipient `tool`.
             let recipient = std::mem::take(&mut self.recipient);
             let Some(calls) = parse_atem_calls(&raw, &self.string_params)
-                .filter(|c| c.iter().all(|(name, _)| *name == recipient))
+                .filter(|c| recipient == "tool" || c.iter().all(|(name, _)| *name == recipient))
             else {
                 return escape_think(&raw);
             };
@@ -14353,10 +14365,6 @@ level={{ effort_map[eff] }}";
         }
     }
 
-    /// A parameter the tool's schema types as a string stays the model's
-    /// text, spaces and all, except `null` where the type also allows null
-    /// (the template writes a None so) and a JSON array or object where it
-    /// allows that; any other is JSON when it parses.
     /// A client's schemas cost a bounded read: one `$ref` target named many times is read once,
     /// and past the request's budget a parameter counts as not a string instead of the pass
     /// running on.
@@ -14366,7 +14374,8 @@ level={{ effort_map[eff] }}";
             r#type: "function".into(),
             function: serde_json::json!({"name": "f", "parameters": params}),
         };
-        let refs: Vec<_> = (0..10_000)
+        // Read once, the target costs 2 units a ref (60k for both); read per ref, 3 (90k).
+        let refs: Vec<_> = (0..15_000)
             .map(|_| serde_json::json!({"$ref": "#/$defs/s"}))
             .collect();
         let shared = tool(serde_json::json!({
@@ -14397,6 +14406,10 @@ level={{ effort_map[eff] }}";
         assert!(got["f"].is_empty(), "{got:?}");
     }
 
+    /// A parameter the tool's schema types as a string stays the model's
+    /// text, spaces and all, except `null` where the type also allows null
+    /// (the template writes a None so) and a JSON array or object where it
+    /// allows that; any other is JSON when it parses.
     #[tokio::test]
     async fn recipient_call_keeps_string_parameters_as_text() {
         let tools: Vec<Tool> = serde_json::from_value(serde_json::json!([{
@@ -14738,18 +14751,37 @@ level={{ effort_map[eff] }}";
         }
     }
 
-    /// A call fires only to the function its message is addressed to.
+    /// A call fires only to the function its message is addressed to, or to the template's
+    /// generic `tool`. In chat, a tool's
+    /// name may hold any character but whitespace (`files/read`, an MCP `srv:tool`).
     #[test]
     fn recipient_framing_call_must_match_its_recipient() {
-        let body = "<atem:function_calls>\n<atem:invoke name=\"f\">\n</atem:invoke>\n\
-            </atem:function_calls>";
-        for (to, fires) in [("f", true), ("g", false)] {
+        // A raw completion declares no tools: `to=files/read` there is its own text.
+        let both: &[bool] = &[false, true];
+        for (name, to, fires, chats) in [
+            ("f", "f", true, both),
+            ("f", "g", false, both),
+            ("f", "tool", true, both),
+            ("files/read", "files/read", true, &[true]),
+            ("srv:tool", "srv:tool", true, &[true]),
+        ] {
+            let body = format!(
+                "<atem:function_calls>\n<atem:invoke name=\"{name}\">\n</atem:invoke>\n\
+                 </atem:function_calls>"
+            );
             let raw = format!(" to={to}<|message|>{body}<|eot|>");
-            let mut f = MarkerFilter::new(muse_dialect(true)).with_calls_out_of_band();
-            let out = feed_texts(&mut f, &[&raw]).concat();
-            let calls = f.take_calls(usize::MAX).unwrap();
-            assert_eq!(calls.len(), usize::from(fires), "to={to}");
-            assert_eq!(out, if fires { "" } else { body }, "to={to}");
+            for &chat in chats {
+                let f = MarkerFilter::new(muse_dialect(true)).with_calls_out_of_band();
+                let mut f = if chat { f.for_chat() } else { f };
+                let out = feed_texts(&mut f, &[&raw]).concat();
+                let calls = f.take_calls(usize::MAX).unwrap();
+                assert_eq!(calls.len(), usize::from(fires), "to={to} chat={chat}");
+                assert_eq!(
+                    out,
+                    if fires { "" } else { body.as_str() },
+                    "to={to} chat={chat}"
+                );
+            }
         }
     }
 
@@ -19627,6 +19659,7 @@ level={{ effort_map[eff] }}";
                 " to=5 dollars and more",
             ),
             (Some(muse_dialect(true)), " to", " to"),
+            (Some(muse_dialect(true)), "to=2024-12-31", "to=2024-12-31"),
         ];
         for (dialect, raw, want) in cases {
             for at in (0..=raw.len()).filter(|&at| raw.is_char_boundary(at)) {
