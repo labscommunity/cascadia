@@ -871,30 +871,67 @@ pub type StringParams =
 
 /// [`StringParams`] of a request's `tools`.
 pub fn string_params(tools: Option<&[Tool]>) -> StringParams {
-    // Schemas read per parameter, so a `$ref` to itself ends.
-    const MAX_SCHEMAS: usize = 256;
+    // Schemas plus their `type` and `enum` entries read for the whole request: the schemas
+    // are the client's, so this pass may cost no more than reading a bounded part of them once.
+    // Past it a parameter counts as not a string, so its value is read as JSON.
+    const BUDGET: usize = 1 << 16;
+    #[derive(Default)]
+    struct Seen {
+        string: bool,
+        null: bool,
+        array: bool,
+        object: bool,
+    }
+    fn note(seen: &mut Seen, t: &str) {
+        match t {
+            "string" => seen.string = true,
+            "null" => seen.null = true,
+            "array" => seen.array = true,
+            "object" => seen.object = true,
+            _ => {}
+        }
+    }
     // The types of `schema`, of each branch (Pydantic writes Optional[str] as
     // `anyOf: [{type: string}, {type: null}]`) and of what a `$ref` into the
-    // tool's own schema (`root`) names.
-    fn types<'a>(root: &'a serde_json::Value, schema: &'a serde_json::Value) -> Vec<&'a str> {
-        let mut types = Vec::new();
+    // tool's own schema (`root`) names. Each schema is read once, so a `$ref`
+    // to itself, or many to one target, ends.
+    fn read(root: &serde_json::Value, schema: &serde_json::Value, left: &mut usize) -> Seen {
+        let mut seen = Seen::default();
+        let mut queued = std::collections::HashSet::from([schema as *const serde_json::Value]);
         let mut schemas = vec![schema];
         let mut next = 0;
         while let Some(&s) = schemas.get(next) {
+            if *left == 0 {
+                break;
+            }
+            *left -= 1;
             next += 1;
             match &s["type"] {
-                serde_json::Value::String(t) => types.push(t.as_str()),
-                serde_json::Value::Array(ts) => types.extend(ts.iter().filter_map(|t| t.as_str())),
-                _ if s["enum"]
-                    .as_array()
-                    .is_some_and(|vs| !vs.is_empty() && vs.iter().all(|v| v.is_string())) =>
-                {
-                    types.push("string")
+                serde_json::Value::String(t) => note(&mut seen, t),
+                serde_json::Value::Array(ts) => {
+                    for t in ts {
+                        if *left == 0 {
+                            break;
+                        }
+                        *left -= 1;
+                        note(&mut seen, t.as_str().unwrap_or_default());
+                    }
                 }
-                _ => {}
+                _ => {
+                    if let Some(vs) = s["enum"].as_array() {
+                        if vs.len() > *left {
+                            *left = 0;
+                            break;
+                        }
+                        *left -= vs.len();
+                        if !vs.is_empty() && vs.iter().all(|v| v.is_string()) {
+                            seen.string = true;
+                        }
+                    }
+                }
             }
             if s["nullable"] == true {
-                types.push("null");
+                seen.null = true;
             }
             let target = s["$ref"]
                 .as_str()
@@ -903,19 +940,19 @@ pub fn string_params(tools: Option<&[Tool]>) -> StringParams {
                 .iter()
                 .filter_map(|k| s[*k].as_array())
                 .flatten();
-            let room = MAX_SCHEMAS - schemas.len();
-            schemas.extend(target.into_iter().chain(branches).take(room));
+            for t in target.into_iter().chain(branches) {
+                // A queued schema costs one unit when read, so the queue stays within it.
+                if schemas.len() - next >= *left {
+                    break;
+                }
+                if queued.insert(t as *const serde_json::Value) {
+                    schemas.push(t);
+                }
+            }
         }
-        types
+        seen
     }
-    let string_type = |root, schema| {
-        let ts = types(root, schema);
-        ts.contains(&"string").then(|| StringParam {
-            null: ts.contains(&"null"),
-            array: ts.contains(&"array"),
-            object: ts.contains(&"object"),
-        })
-    };
+    let mut left = BUDGET;
     tools
         .unwrap_or_default()
         .iter()
@@ -925,7 +962,17 @@ pub fn string_params(tools: Option<&[Tool]>) -> StringParams {
             let props = root["properties"].as_object()?;
             let strings = props
                 .iter()
-                .filter_map(|(k, schema)| Some((k.clone(), string_type(root, schema)?)))
+                .filter_map(|(k, schema)| {
+                    let seen = read(root, schema, &mut left);
+                    seen.string.then(|| {
+                        let p = StringParam {
+                            null: seen.null,
+                            array: seen.array,
+                            object: seen.object,
+                        };
+                        (k.clone(), p)
+                    })
+                })
                 .collect();
             Some((name.to_owned(), strings))
         })
@@ -4996,7 +5043,10 @@ async fn chat_completions(
         let usage = StreamOptions::usage_mode(req.stream_options.as_ref());
         let tool_choice = req.tool_choice.clone();
         let tools_present = req.tools.as_ref().is_some_and(|t| !t.is_empty());
-        let strings = string_params(req.tools.as_deref());
+        let strings = match state.marker_dialect {
+            Some(_) => string_params(req.tools.as_deref()),
+            None => StringParams::new(),
+        };
         let logprobs = stream_shape::LogprobQueue::new(req.top_logprobs_sent());
         return stream_completion(
             state,
@@ -5033,7 +5083,10 @@ async fn chat_completions(
         &state,
         enable_thinking,
         tools_active(&req.tool_choice, tools_present),
-        string_params(req.tools.as_deref()),
+        match state.marker_dialect {
+            Some(_) => string_params(req.tools.as_deref()),
+            None => StringParams::new(),
+        },
     );
     let mut buf = String::new();
     let mut completion_tokens: u32 = 0;
@@ -14298,6 +14351,38 @@ level={{ effort_map[eff] }}";
     /// text, spaces and all, except `null` where the type also allows null
     /// (the template writes a None so) and a JSON array or object where it
     /// allows that; any other is JSON when it parses.
+    /// A client's schemas cost a bounded read: one `$ref` target named many times is read once,
+    /// and past the request's budget a parameter counts as not a string instead of the pass
+    /// running on.
+    #[test]
+    fn string_params_reads_a_bounded_part_of_the_schemas() {
+        let tool = |params: serde_json::Value| Tool {
+            r#type: "function".into(),
+            function: serde_json::json!({"name": "f", "parameters": params}),
+        };
+        let refs: Vec<_> = (0..10_000)
+            .map(|_| serde_json::json!({"$ref": "#/$defs/s"}))
+            .collect();
+        let shared = tool(serde_json::json!({
+            "$defs": {"s": {"type": "string"}},
+            "properties": {"a": {"anyOf": refs}, "b": {"anyOf": refs}}
+        }));
+        let got = string_params(Some(std::slice::from_ref(&shared)));
+        assert!(
+            got["f"].contains_key("a") && got["f"].contains_key("b"),
+            "{got:?}"
+        );
+
+        let huge: Vec<_> = (0..70_000)
+            .map(|i| serde_json::json!(i.to_string()))
+            .collect();
+        let over = tool(serde_json::json!({
+            "properties": {"a": {"enum": huge}, "b": {"type": "string"}}
+        }));
+        let got = string_params(Some(std::slice::from_ref(&over)));
+        assert!(got["f"].is_empty(), "{got:?}");
+    }
+
     #[tokio::test]
     async fn recipient_call_keeps_string_parameters_as_text() {
         let tools: Vec<Tool> = serde_json::from_value(serde_json::json!([{
