@@ -333,7 +333,8 @@ context window still ends an answer where the prompt plus the answer fill it
   one kind are separated by a blank line (`Checking.\n\nParis`, not
   `Checking.Paris`). A tool call is only a
   message addressed to a function whose `<atem:invoke>` names that same
-  function; text anywhere else is never read for calls. The model cannot turn
+  function, or to `tool`, the generic recipient the template also offers;
+  text anywhere else is never read for calls. The model cannot turn
   its reasoning off: thinking off renders its lowest effort (`low`), no
   effort renders its own default (`xhigh`), and `reasoning_effort: "minimal"`
   renders `low`. A call's parameter that the request's tool schema types as
