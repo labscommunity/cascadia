@@ -682,7 +682,7 @@ Both are flags of `run` too.
 | Flag | Default | Meaning |
 |---|---|---|
 | `--embeddings` | off | Serve `/v1/embeddings` from an embedding model instead of completions. `ov-genai` (CPU or GPU) and `sycl-llama` only; other engines refuse to start with it. |
-| `--embedding-pooling <P>` | the model's `1_Pooling/config.json` | `ov-genai`: how token vectors become one: `cls`, `mean` or `last`. See [ov-genai](engines/ov-genai.md#embeddings). |
+| `--embedding-pooling <P>` | the model's own | How token vectors become one: `cls`, `mean` or `last`. See [ov-genai](engines/ov-genai.md#embeddings). |
 
 ### Sparse-MoE tuning
 

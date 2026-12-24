@@ -76,6 +76,13 @@ impl Builder for OvEmbeddingBuilder {
                 )));
             }
         }
+        // GenAI stops at pooling and normalizing.
+        if has_dense_layer(dir) {
+            return Err(EngineError::InvalidConfig(format!(
+                "{} has a dense layer after its pooling (modules.json), which is not supported",
+                self.model_path
+            )));
+        }
         // The wrong pooling gives plausible but useless vectors, so never guess.
         let Some(pooling) = self.pooling.or_else(|| pooling_of(dir)) else {
             return Err(EngineError::InvalidConfig(format!(
@@ -104,6 +111,15 @@ impl Builder for OvEmbeddingBuilder {
 
 fn read_json(path: &Path) -> Option<serde_json::Value> {
     serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+}
+
+/// Whether the model's sentence-transformers modules end in a projection.
+fn has_dense_layer(dir: &Path) -> bool {
+    let Some(modules) = read_json(&dir.join("modules.json")) else {
+        return false;
+    };
+    let mut modules = modules.as_array().into_iter().flatten();
+    modules.any(|m| m["type"].as_str().is_some_and(|t| t.ends_with(".Dense")))
 }
 
 /// The pooling the model's sentence-transformers files state, if it is exactly
@@ -141,12 +157,13 @@ fn window_of(dir: &Path) -> Option<u32> {
 
 /// Test seam over [`TextEmbedder`].
 trait EmbedPipe: Send {
-    fn count_tokens(&mut self, text: &str) -> Result<u32, OvError>;
+    /// The text's tokens, and how many of them `embed` keeps.
+    fn count_tokens(&mut self, text: &str) -> Result<(u32, u32), OvError>;
     fn embed(&mut self, texts: &[String]) -> Result<Vec<Vec<f32>>, OvError>;
 }
 
 impl EmbedPipe for TextEmbedder {
-    fn count_tokens(&mut self, text: &str) -> Result<u32, OvError> {
+    fn count_tokens(&mut self, text: &str) -> Result<(u32, u32), OvError> {
         TextEmbedder::count_tokens(self, text)
     }
     fn embed(&mut self, texts: &[String]) -> Result<Vec<Vec<f32>>, OvError> {
@@ -182,8 +199,15 @@ impl Engine for OvEmbeddingEngine {
         }
         let mut tokens = 0u32;
         for text in &texts {
-            let n = self.pipe.count_tokens(text).map_err(map_ov_err)?;
-            if let Some(message) = prompt_over_limit(n, self.window.unwrap_or(0)) {
+            let (n, kept) = self.pipe.count_tokens(text).map_err(map_ov_err)?;
+            // Spaces, for a tokenizer that adds no special tokens.
+            if n == 0 {
+                return Err(EngineError::InvalidConfig(
+                    "a text has no tokens for this model".into(),
+                ));
+            }
+            let limit = if kept < n { Some(kept) } else { self.window };
+            if let Some(message) = prompt_over_limit(n, limit.unwrap_or(0)) {
                 return Err(EngineError::PromptTooLong(message));
             }
             tokens = tokens.saturating_add(n);
@@ -303,17 +327,22 @@ mod tests {
         assert!(load("CPU", dir.path())
             .await
             .contains("--embedding-pooling"));
+        let dense = r#"[{"type": "sentence_transformers.models.Pooling"},
+                       {"type": "sentence_transformers.models.Dense"}]"#;
+        let dir = model(&[files[0], files[1], ("modules.json", dense)]);
+        assert!(load("CPU", dir.path()).await.contains("dense layer"));
         let empty = model(&[]);
         assert!(load("CPU", empty.path())
             .await
             .contains("openvino_model.xml missing"));
     }
 
-    /// A word is a token; a vector is the text's length.
-    struct Words;
+    /// A word is a token and the first `.0` are kept; a vector is the text's length.
+    struct Words(u32);
     impl EmbedPipe for Words {
-        fn count_tokens(&mut self, text: &str) -> Result<u32, OvError> {
-            Ok(text.split_whitespace().count() as u32)
+        fn count_tokens(&mut self, text: &str) -> Result<(u32, u32), OvError> {
+            let n = text.split_whitespace().count() as u32;
+            Ok((n, n.min(self.0)))
         }
         fn embed(&mut self, texts: &[String]) -> Result<Vec<Vec<f32>>, OvError> {
             Ok(texts.iter().map(|t| vec![t.len() as f32]).collect())
@@ -328,16 +357,23 @@ mod tests {
 
     #[test]
     fn a_task_is_embedded_in_order_and_an_overlong_text_is_refused() {
-        let mut engine = OvEmbeddingEngine {
-            pipe: Box::new(Words),
-            window: Some(3),
+        let engine = |kept, window| OvEmbeddingEngine {
+            pipe: Box::new(Words(kept)),
+            window,
             pending: VecDeque::new(),
         };
-        let refused = engine.submit(task("long", &["a", "a b c d"])).unwrap_err();
-        assert!(
-            matches!(&refused, EngineError::PromptTooLong(m) if m.contains("4 tokens")),
-            "{refused}"
-        );
+        // Over the stated window, or cut by a tokenizer whose files state none.
+        for mut engine in [engine(9, Some(3)), engine(3, None)] {
+            let refused = engine.submit(task("long", &["a", "a b c d"])).unwrap_err();
+            assert!(
+                matches!(&refused, EngineError::PromptTooLong(m)
+                    if m.contains("4 tokens") && m.ends_with("at most 3")),
+                "{refused}"
+            );
+        }
+        let mut engine = engine(9, Some(3));
+        let refused = engine.submit(task("spaces", &["  "])).unwrap_err();
+        assert!(matches!(refused, EngineError::InvalidConfig(_)));
         assert!(engine.submit(GenerationTask::new("chat", "hi")).is_err());
         engine.submit(task("gone", &["x"])).unwrap();
         engine.submit(task("kept", &["a b c", "z"])).unwrap();

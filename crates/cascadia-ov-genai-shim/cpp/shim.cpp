@@ -1199,13 +1199,17 @@ int32_t cascadia_embedder_create(
 void cascadia_embedder_destroy(cascadia_embedder_t* handle) { delete handle; }
 
 int32_t cascadia_embedder_count_tokens(
-    cascadia_embedder_t* handle, const char* text, size_t text_len, uint32_t* out_count) {
-    if (!handle || !text || !out_count) {
+    cascadia_embedder_t* handle, const char* text, size_t text_len,
+    uint32_t* out_count, uint32_t* out_kept) {
+    if (!handle || !text || !out_count || !out_kept) {
         set_last_error("null arg in embedder_count_tokens"); return 1;
     }
     try {
-        const auto ids = handle->tok.encode(std::string(text, text_len)).input_ids;
-        *out_count = static_cast<uint32_t>(ids.get_size());
+        const std::string input(text, text_len);
+        *out_count = static_cast<uint32_t>(handle->tok.encode(input).input_ids.get_size());
+        // As the pipeline encodes it: cut at the length in the tokenizer IR.
+        *out_kept = static_cast<uint32_t>(
+            handle->tok.encode(input, ov::genai::truncation(true)).input_ids.get_size());
         return 0;
     } catch (const std::exception& e) {
         set_last_error(e); return 1;

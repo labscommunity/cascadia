@@ -289,8 +289,8 @@ pub struct WorkerArgs {
     #[arg(long)]
     pub embeddings: bool,
 
-    /// How the embedding model pools its token vectors (ov-genai). Omit to
-    /// read it from the model's `1_Pooling/config.json`.
+    /// How the embedding model pools its token vectors. Omit to read it from
+    /// the model: its `1_Pooling/config.json` (ov-genai) or GGUF (sycl-llama).
     #[arg(long, value_enum, requires = "embeddings")]
     pub embedding_pooling: Option<EmbeddingPooling>,
 
@@ -999,8 +999,8 @@ pub struct RunArgs {
     #[arg(long)]
     pub embeddings: bool,
 
-    /// How the embedding model pools its token vectors (ov-genai). Omit to
-    /// read it from the model's `1_Pooling/config.json`.
+    /// How the embedding model pools its token vectors. Omit to read it from
+    /// the model: its `1_Pooling/config.json` (ov-genai) or GGUF (sycl-llama).
     #[arg(long, value_enum, requires = "embeddings")]
     pub embedding_pooling: Option<EmbeddingPooling>,
 
@@ -2350,6 +2350,11 @@ fn ov_embedding_builder(args: &WorkerArgs) -> Result<OvEmbeddingBuilder> {
             "--embeddings does not generate text; drop --cb / --draft-model / --prompt-lookup"
         ));
     }
+    if args.ov_kv_precision.is_some() || args.ov_dyn_quant_group.is_some() {
+        tracing::warn!(
+            "ignoring --ov-kv-precision / --ov-dyn-quant-group: they tune text generation"
+        );
+    }
     let mut props = ov_perf_properties(args);
     if let Some(dir) = resolve_ov_cache_dir(args.ov_cache_dir.as_deref()) {
         props.push(("CACHE_DIR".into(), dir));
@@ -2444,8 +2449,17 @@ fn sparse_moe_base_config(args: &WorkerArgs) -> SparseMoEBuilderConfig {
 /// The `--llama-args` the sycl-llama child is started with.
 fn llama_extra_args(args: &WorkerArgs) -> Vec<String> {
     let embeddings = args.embeddings.then(|| "--embeddings".to_string());
+    let pooling = args.embedding_pooling.map(|p| {
+        let pooling = match p {
+            EmbeddingPooling::Cls => "cls",
+            EmbeddingPooling::Mean => "mean",
+            EmbeddingPooling::Last => "last",
+        };
+        ["--pooling".to_string(), pooling.to_string()]
+    });
     embeddings
         .into_iter()
+        .chain(pooling.into_iter().flatten())
         .chain(args.llama_args.iter().filter(|a| !a.is_empty()).cloned())
         .collect()
 }
@@ -5999,8 +6013,13 @@ mod tests {
         args.cb = true;
         assert!(build_builder(&args, 0, false).is_err());
 
-        let args = worker(&["--embeddings", "--engine", "sycl-llama"]);
+        let mut args = worker(&["--embeddings", "--engine", "sycl-llama"]);
         assert_eq!(llama_extra_args(&args), ["--embeddings"]);
+        args.embedding_pooling = Some(EmbeddingPooling::Mean);
+        assert_eq!(
+            llama_extra_args(&args),
+            ["--embeddings", "--pooling", "mean"]
+        );
         assert!(llama_extra_args(&worker(&["--engine", "sycl-llama"])).is_empty());
     }
 

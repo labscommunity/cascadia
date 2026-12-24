@@ -305,10 +305,11 @@ int32_t cascadia_embedder_create(
 
 void cascadia_embedder_destroy(cascadia_embedder_t* handle);
 
-/// Tokens the model would see for one text, special tokens included, never
-/// truncated.
+/// Tokens of one text, special tokens included, and how many of them the
+/// pipeline keeps: fewer when it would cut the text.
 int32_t cascadia_embedder_count_tokens(
-    cascadia_embedder_t* handle, const char* text, size_t text_len, uint32_t* out_count);
+    cascadia_embedder_t* handle, const char* text, size_t text_len,
+    uint32_t* out_count, uint32_t* out_kept);
 
 /// Embed `count` texts. `*out_data` receives `count * *out_dim` floats, one
 /// vector after another, valid until the next embed or destroy on this handle.

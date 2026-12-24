@@ -301,6 +301,7 @@ mod sys {
             text: *const c_char,
             text_len: usize,
             out_count: *mut u32,
+            out_kept: *mut u32,
         ) -> c_int;
         pub fn cascadia_embedder_embed(
             handle: *mut cascadia_embedder_t,
@@ -998,7 +999,7 @@ impl TextEmbedder {
         Err(Error::Stub)
     }
 
-    pub fn count_tokens(&mut self, _text: &str) -> Result<u32> {
+    pub fn count_tokens(&mut self, _text: &str) -> Result<(u32, u32)> {
         Err(Error::Stub)
     }
 
@@ -1040,25 +1041,27 @@ impl TextEmbedder {
         Ok(Self { handle })
     }
 
-    /// Tokens the model sees for `text`, special tokens included.
-    pub fn count_tokens(&mut self, text: &str) -> Result<u32> {
-        let mut n = 0;
+    /// Tokens of `text`, special tokens included, and how many of them
+    /// [`Self::embed`] keeps: fewer when it would cut the text.
+    pub fn count_tokens(&mut self, text: &str) -> Result<(u32, u32)> {
+        let (mut n, mut kept) = (0, 0);
         let rc = unsafe {
             sys::cascadia_embedder_count_tokens(
                 self.handle,
                 text.as_ptr().cast(),
                 text.len(),
                 &mut n,
+                &mut kept,
             )
         };
         if rc != 0 {
             return Err(Error::Native(last_native_error()));
         }
-        Ok(n)
+        Ok((n, kept))
     }
 
-    /// One vector per text, in order. A text over the model's window is not
-    /// refused here: check [`Self::count_tokens`] first.
+    /// One vector per text, in order. A text over the model's window is cut,
+    /// not refused: check [`Self::count_tokens`] first.
     pub fn embed(&mut self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
         if texts.is_empty() {
             return Ok(Vec::new());

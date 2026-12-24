@@ -380,7 +380,7 @@ pub struct Config {
     /// See [`AppState::sse_keepalive`]; [`SSE_KEEPALIVE_INTERVAL`] by default.
     pub sse_keepalive: Duration,
     /// The engine serves `/v1/embeddings` instead of completions. Set by the
-    /// CLI for a sycl-llama child started with `--embeddings`.
+    /// CLI's `--embeddings`, or a sycl-llama child started with it.
     pub embeddings: bool,
     /// The engine's CLI name (e.g. `ov-genai`); one input of
     /// [`AppState::system_fingerprint`]. Empty by default.
