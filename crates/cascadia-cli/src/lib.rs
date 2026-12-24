@@ -16,8 +16,8 @@ use cascadia_engine_llamacpp::{
 };
 use cascadia_engine_mock::MockBuilder;
 use cascadia_engine_openvino::{
-    Gemma4Builder, OvDistSpecBuilder, OvDistSpecWorkerBuilder, OvGenaiBuilder, OvRuntimeBuilder,
-    Qwen36Builder,
+    Gemma4Builder, OvDistSpecBuilder, OvDistSpecWorkerBuilder, OvEmbeddingBuilder, OvGenaiBuilder,
+    OvRuntimeBuilder, Pooling, Qwen36Builder,
 };
 use cascadia_engine_sparse_moe::{SparseMoEBuilder, SparseMoEBuilderConfig};
 use cascadia_runner::Runner;
@@ -283,6 +283,16 @@ pub struct WorkerArgs {
     /// fitting available memory (up to native 1,048,576 for qwen4_moe).
     #[arg(long)]
     pub max_seq: Option<usize>,
+
+    /// Serve `/v1/embeddings` instead of completions, from an embedding model.
+    /// ov-genai (CPU or GPU) and sycl-llama only.
+    #[arg(long)]
+    pub embeddings: bool,
+
+    /// How the embedding model pools its token vectors (ov-genai). Omit to
+    /// read it from the model's `1_Pooling/config.json`.
+    #[arg(long, value_enum, requires = "embeddings")]
+    pub embedding_pooling: Option<EmbeddingPooling>,
 
     /// GPU layers for the spawned llama-server (-ngl). sycl-llama only.
     #[arg(long, default_value_t = 99)]
@@ -984,6 +994,16 @@ pub struct RunArgs {
     #[arg(long)]
     pub max_seq: Option<usize>,
 
+    /// Serve `/v1/embeddings` instead of completions, from an embedding model.
+    /// ov-genai (CPU or GPU) and sycl-llama only.
+    #[arg(long)]
+    pub embeddings: bool,
+
+    /// How the embedding model pools its token vectors (ov-genai). Omit to
+    /// read it from the model's `1_Pooling/config.json`.
+    #[arg(long, value_enum, requires = "embeddings")]
+    pub embedding_pooling: Option<EmbeddingPooling>,
+
     /// GPU layers for the spawned llama-server (-ngl). sycl-llama only.
     #[arg(long, default_value_t = 99)]
     pub llama_ngl: u32,
@@ -1113,6 +1133,8 @@ impl WorkerArgs {
             llama_ctx: 4096,
             max_seq: None,
             llama_ngl: 99,
+            embeddings: false,
+            embedding_pooling: None,
             llama_args: Vec::new(),
             llama_host_layers: None,
             llama_load_timeout: None,
@@ -1201,6 +1223,17 @@ pub struct ShardArgs {
     /// faster start.
     #[arg(long)]
     pub skip_check: bool,
+}
+
+/// `--embedding-pooling`.
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EmbeddingPooling {
+    /// The first token's vector.
+    Cls,
+    /// The average of all token vectors.
+    Mean,
+    /// The last token's vector.
+    Last,
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug)]
@@ -1394,6 +1427,8 @@ fn worker_from_run(args: RunArgs) -> WorkerArgs {
     worker.llama_ctx = args.llama_ctx;
     worker.max_seq = args.max_seq;
     worker.llama_ngl = args.llama_ngl;
+    worker.embeddings = args.embeddings;
+    worker.embedding_pooling = args.embedding_pooling;
     worker.llama_args = args.llama_args;
     worker.llama_host_layers = args.llama_host_layers;
     worker.llama_load_timeout = args.llama_load_timeout;
@@ -2308,6 +2343,30 @@ fn preflight_model_path(args: &WorkerArgs) -> Result<()> {
     Ok(())
 }
 
+/// The ov-genai builder for `--embeddings`.
+fn ov_embedding_builder(args: &WorkerArgs) -> Result<OvEmbeddingBuilder> {
+    if args.cb || args.draft_model.is_some() || args.prompt_lookup > 0 {
+        return Err(anyhow!(
+            "--embeddings does not generate text; drop --cb / --draft-model / --prompt-lookup"
+        ));
+    }
+    let mut props = ov_perf_properties(args);
+    if let Some(dir) = resolve_ov_cache_dir(args.ov_cache_dir.as_deref()) {
+        props.push(("CACHE_DIR".into(), dir));
+    }
+    let pooling = args.embedding_pooling.map(|p| match p {
+        EmbeddingPooling::Cls => Pooling::Cls,
+        EmbeddingPooling::Mean => Pooling::Mean,
+        EmbeddingPooling::Last => Pooling::LastToken,
+    });
+    Ok(OvEmbeddingBuilder::new(
+        &args.model,
+        &args.device,
+        pooling,
+        props,
+    ))
+}
+
 /// The ov-genai builder for `args`, as its own type so tests can read what the
 /// flags and the model directory set on it.
 fn ov_genai_builder(args: &WorkerArgs, engine_stop_check: bool) -> Result<OvGenaiBuilder> {
@@ -2384,10 +2443,10 @@ fn sparse_moe_base_config(args: &WorkerArgs) -> SparseMoEBuilderConfig {
 
 /// The `--llama-args` the sycl-llama child is started with.
 fn llama_extra_args(args: &WorkerArgs) -> Vec<String> {
-    args.llama_args
-        .iter()
-        .filter(|a| !a.is_empty())
-        .cloned()
+    let embeddings = args.embeddings.then(|| "--embeddings".to_string());
+    embeddings
+        .into_iter()
+        .chain(args.llama_args.iter().filter(|a| !a.is_empty()).cloned())
         .collect()
 }
 
@@ -2494,8 +2553,14 @@ fn build_builder(
     engine_stop_check: bool,
 ) -> Result<Box<dyn Builder>> {
     warn_ignored_ov_perf_flags(args);
+    if args.embeddings && !matches!(args.engine, EngineKind::OvGenai | EngineKind::SyclLlama) {
+        return Err(anyhow!(
+            "--embeddings needs --engine ov-genai or sycl-llama"
+        ));
+    }
     match args.engine {
         EngineKind::Mock => Ok(Box::new(MockBuilder::new())),
+        EngineKind::OvGenai if args.embeddings => Ok(Box::new(ov_embedding_builder(args)?)),
         EngineKind::OvGenai => Ok(Box::new(ov_genai_builder(args, engine_stop_check)?)),
         EngineKind::OvRuntime => {
             let mut b = OvRuntimeBuilder::new(&args.model, args.rank, args.total, &args.device);
@@ -3519,10 +3584,11 @@ async fn cmd_worker(args: WorkerArgs) -> Result<()> {
         // forwards the structured turns + tools); the API-side render is
         // only a placeholder so tool requests are not refused here
         cfg.engine_applies_template = matches!(args.engine, EngineKind::SyclLlama);
-        cfg.embeddings = args.engine == EngineKind::SyclLlama
-            && cascadia_engine_llamacpp::serves_embeddings(&llama_extra_args(&args), &|k| {
-                std::env::var_os(k).map(|v| v.to_string_lossy().into_owned())
-            });
+        cfg.embeddings = args.embeddings
+            || args.engine == EngineKind::SyclLlama
+                && cascadia_engine_llamacpp::serves_embeddings(&llama_extra_args(&args), &|k| {
+                    std::env::var_os(k).map(|v| v.to_string_lossy().into_owned())
+                });
         // The GGUF's own template is read only so the API knows whether the
         // model reasons before a tool call; the child still renders it.
         if args.engine == EngineKind::SyclLlama {
@@ -5911,6 +5977,31 @@ mod tests {
         assert_eq!(worker.api_max_body_mb, 2.0);
         assert_eq!(worker.rank, 0);
         assert_eq!(worker.total, 1);
+    }
+
+    #[test]
+    fn embeddings_flags_reach_the_engine_and_only_engines_that_have_them() {
+        let worker = |flags: &[&str]| {
+            let argv = ["cascadia", "run", "some-model-dir"];
+            let cli = Cli::try_parse_from(argv.iter().chain(flags)).expect("parse run argv");
+            let Command::Run(args) = cli.cmd else {
+                panic!("expected run subcommand");
+            };
+            worker_from_run(args)
+        };
+        let args = worker(&["--embeddings", "--embedding-pooling", "last"]);
+        assert_eq!(args.embedding_pooling, Some(EmbeddingPooling::Last));
+        assert!(build_builder(&args, 0, false).is_ok());
+        let args = worker(&["--embeddings", "--engine", "ov-runtime"]);
+        let refused = build_builder(&args, 0, false).err().expect("refused");
+        assert!(refused.to_string().contains("sycl-llama"), "{refused}");
+        let mut args = worker(&["--embeddings"]);
+        args.cb = true;
+        assert!(build_builder(&args, 0, false).is_err());
+
+        let args = worker(&["--embeddings", "--engine", "sycl-llama"]);
+        assert_eq!(llama_extra_args(&args), ["--embeddings"]);
+        assert!(llama_extra_args(&worker(&["--engine", "sycl-llama"])).is_empty());
     }
 
     #[test]

@@ -182,6 +182,10 @@ mod sys {
         _private: [u8; 0],
     }
     #[repr(C)]
+    pub struct cascadia_embedder_t {
+        _private: [u8; 0],
+    }
+    #[repr(C)]
     pub struct cascadia_cb_pipeline_t {
         _private: [u8; 0],
     }
@@ -282,6 +286,30 @@ mod sys {
         ) -> c_int;
 
         pub fn cascadia_free_string(s: *mut c_char);
+
+        pub fn cascadia_embedder_create(
+            model_path: *const c_char,
+            device: *const c_char,
+            pooling: i32,
+            properties_kv: *const *const c_char,
+            properties_count: usize,
+            out_handle: *mut *mut cascadia_embedder_t,
+        ) -> c_int;
+        pub fn cascadia_embedder_destroy(handle: *mut cascadia_embedder_t);
+        pub fn cascadia_embedder_count_tokens(
+            handle: *mut cascadia_embedder_t,
+            text: *const c_char,
+            text_len: usize,
+            out_count: *mut u32,
+        ) -> c_int;
+        pub fn cascadia_embedder_embed(
+            handle: *mut cascadia_embedder_t,
+            texts: *const *const c_char,
+            text_lens: *const usize,
+            count: usize,
+            out_data: *mut *const f32,
+            out_dim: *mut usize,
+        ) -> c_int;
 
         pub fn cascadia_cb_pipeline_create(
             model_path: *const c_char,
@@ -944,6 +972,124 @@ impl Drop for LlmPipeline {
             unsafe { sys::cascadia_pipeline_destroy(self.handle) };
             self.handle = ptr::null_mut();
         }
+    }
+}
+
+/// How a [`TextEmbedder`] makes one vector of a text's token vectors. The
+/// values are `cascadia_embedder_create`'s.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pooling {
+    Cls = 0,
+    Mean = 1,
+    LastToken = 2,
+}
+
+/// Owned `TextEmbeddingPipeline`; its vectors are L2-normalized.
+pub struct TextEmbedder {
+    #[cfg(feature = "openvino")]
+    handle: *mut sys::cascadia_embedder_t,
+}
+
+unsafe impl Send for TextEmbedder {}
+
+#[cfg(not(feature = "openvino"))]
+impl TextEmbedder {
+    pub fn new(_: &str, _: &str, _: Pooling, _: &PluginConfig) -> Result<Self> {
+        Err(Error::Stub)
+    }
+
+    pub fn count_tokens(&mut self, _text: &str) -> Result<u32> {
+        Err(Error::Stub)
+    }
+
+    pub fn embed(&mut self, _texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        Err(Error::Stub)
+    }
+}
+
+#[cfg(feature = "openvino")]
+impl TextEmbedder {
+    pub fn new(
+        model_path: &str,
+        device: &str,
+        pooling: Pooling,
+        plugin: &PluginConfig,
+    ) -> Result<Self> {
+        let model_c = cstr(model_path)?;
+        let device_c = cstr(device)?;
+        let mut owned: Vec<CString> = Vec::with_capacity(plugin.entries.len() * 2);
+        for (k, v) in &plugin.entries {
+            owned.push(cstr(k)?);
+            owned.push(cstr(v)?);
+        }
+        let kv: Vec<*const c_char> = owned.iter().map(|s| s.as_ptr()).collect();
+        let mut handle = ptr::null_mut();
+        let rc = unsafe {
+            sys::cascadia_embedder_create(
+                model_c.as_ptr(),
+                device_c.as_ptr(),
+                pooling as i32,
+                kv.as_ptr(),
+                plugin.entries.len(),
+                &mut handle,
+            )
+        };
+        if rc != 0 {
+            return Err(Error::Native(last_native_error()));
+        }
+        Ok(Self { handle })
+    }
+
+    /// Tokens the model sees for `text`, special tokens included.
+    pub fn count_tokens(&mut self, text: &str) -> Result<u32> {
+        let mut n = 0;
+        let rc = unsafe {
+            sys::cascadia_embedder_count_tokens(
+                self.handle,
+                text.as_ptr().cast(),
+                text.len(),
+                &mut n,
+            )
+        };
+        if rc != 0 {
+            return Err(Error::Native(last_native_error()));
+        }
+        Ok(n)
+    }
+
+    /// One vector per text, in order. A text over the model's window is not
+    /// refused here: check [`Self::count_tokens`] first.
+    pub fn embed(&mut self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ptrs: Vec<*const c_char> = texts.iter().map(|t| t.as_ptr().cast()).collect();
+        let lens: Vec<usize> = texts.iter().map(String::len).collect();
+        let (mut data, mut dim) = (ptr::null(), 0);
+        let rc = unsafe {
+            sys::cascadia_embedder_embed(
+                self.handle,
+                ptrs.as_ptr(),
+                lens.as_ptr(),
+                texts.len(),
+                &mut data,
+                &mut dim,
+            )
+        };
+        if rc != 0 {
+            return Err(Error::Native(last_native_error()));
+        }
+        // SAFETY: on success the shim holds `count * dim` floats at `data`,
+        // `dim > 0`, until the next call that takes `&mut self`.
+        let flat = unsafe { std::slice::from_raw_parts(data, texts.len() * dim) };
+        Ok(flat.chunks_exact(dim).map(<[f32]>::to_vec).collect())
+    }
+}
+
+#[cfg(feature = "openvino")]
+impl Drop for TextEmbedder {
+    fn drop(&mut self) {
+        unsafe { sys::cascadia_embedder_destroy(self.handle) };
     }
 }
 

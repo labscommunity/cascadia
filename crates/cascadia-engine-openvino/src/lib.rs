@@ -12,6 +12,7 @@
 
 mod decision;
 pub mod dist_spec;
+pub mod embeddings;
 pub mod gemma4;
 pub mod genai;
 #[cfg(feature = "kv_coord")]
@@ -31,6 +32,7 @@ pub use dist_spec::{
     DistributedMaskedReq, FrameKind, MaskedReq, OvDistSpecBuilder, OvDistSpecEngine,
     OvDistSpecWorkerBuilder, OvDistSpecWorkerEngine, SpecDecodeStats,
 };
+pub use embeddings::{OvEmbeddingBuilder, OvEmbeddingEngine, Pooling};
 pub use gemma4::{Gemma4Builder, Gemma4Engine};
 pub use genai::{OvGenaiBuilder, OvGenaiCbEngine, OvGenaiEngine};
 pub use qwen36::{Qwen36Builder, Qwen36Engine};

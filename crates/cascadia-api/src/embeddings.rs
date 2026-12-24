@@ -146,7 +146,7 @@ pub(crate) async fn create(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
             "This model does not serve embeddings. Serve an embedding model with \
-             --engine sycl-llama --llama-args \"--embeddings\".",
+             --embeddings (engine ov-genai or sycl-llama).",
             Some("model"),
             None,
         );
@@ -233,6 +233,24 @@ pub(crate) async fn create(
     .into_response()
 }
 
+/// The 400 for an engine error that is the input's fault; `None` for the engine's own.
+fn refused(reason: &str) -> Option<Response> {
+    let e = classify_chunk_error(reason, "input");
+    if e.code.is_some() {
+        count_rejected("prompt_over_window");
+        return Some(error(
+            StatusCode::BAD_REQUEST,
+            e.kind,
+            e.message,
+            e.param,
+            e.code,
+        ));
+    }
+    // The engine refused the request itself (`EngineError::InvalidConfig`).
+    let (_, refusal) = reason.split_once("invalid configuration: ")?;
+    Some(bad_request(refusal, Some("input")))
+}
+
 /// One engine task: the vectors of `texts`, in order, and their prompt tokens.
 async fn embed(state: &AppState, texts: &[String]) -> Result<(Vec<Vec<f32>>, u32), Response> {
     let failed = |reason: &str| {
@@ -248,29 +266,13 @@ async fn embed(state: &AppState, texts: &[String]) -> Result<(Vec<Vec<f32>>, u32
     let mut task = GenerationTask::new(format!("embd-{}", Uuid::new_v4().simple()), "");
     task.embedding = Some(texts.to_vec());
     // Dropping the stream (the client is gone) cancels the task.
-    let mut chunks = state
-        .runner
-        .generate_async(task)
-        .await
-        .map_err(|e| failed(&e.to_string()))?;
+    let mut chunks = state.runner.generate_async(task).await.map_err(|e| {
+        let reason = e.to_string();
+        refused(&reason).unwrap_or_else(|| failed(&reason))
+    })?;
     while let Some(chunk) = chunks.next().await {
         if let Some(reason) = &chunk.error {
-            let e = classify_chunk_error(reason, "input");
-            if e.code.is_some() {
-                count_rejected("prompt_over_window");
-                return Err(error(
-                    StatusCode::BAD_REQUEST,
-                    e.kind,
-                    e.message,
-                    e.param,
-                    e.code,
-                ));
-            }
-            // The engine refused the request itself (`EngineError::InvalidConfig`).
-            if let Some((_, refusal)) = reason.split_once("invalid configuration: ") {
-                return Err(bad_request(refusal, Some("input")));
-            }
-            return Err(failed(reason));
+            return Err(refused(reason).unwrap_or_else(|| failed(reason)));
         }
         if chunk.is_final {
             return match chunk.embeddings {
@@ -449,6 +451,26 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("--embeddings"));
+    }
+
+    /// An engine refuses a long text at submit or in its reply; both reach here as text.
+    #[test]
+    fn only_the_inputs_faults_are_400s() {
+        for (reason, code) in [
+            (
+                "prompt too long: prompt is 9 tokens but this model accepts at most 8",
+                Some(400),
+            ),
+            (
+                "task embd-1: invalid configuration: \"input\" is wrong",
+                Some(400),
+            ),
+            ("queue full (256 pending, cap 256)", None),
+            ("backend error: device lost", None),
+        ] {
+            let status = refused(reason).map(|r| r.status().as_u16());
+            assert_eq!(status, code, "{reason}");
+        }
     }
 
     #[tokio::test]

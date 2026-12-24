@@ -675,6 +675,15 @@ dropped, with a warning in the log.
 For distributed speculative decode, every rank needs `--engine ov-dist-spec` —
 they share a wire protocol. See [engines/ov-dist-spec.md](engines/ov-dist-spec.md).
 
+### Embeddings
+
+Both are flags of `run` too.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--embeddings` | off | Serve `/v1/embeddings` from an embedding model instead of completions. `ov-genai` (CPU or GPU) and `sycl-llama` only; other engines refuse to start with it. |
+| `--embedding-pooling <P>` | the model's `1_Pooling/config.json` | `ov-genai`: how token vectors become one: `cls`, `mean` or `last`. See [ov-genai](engines/ov-genai.md#embeddings). |
+
 ### Sparse-MoE tuning
 
 `sparse-moe` engine only. Deep-dives: [perf/A3_TOPK_REDUCTION.md](perf/A3_TOPK_REDUCTION.md),

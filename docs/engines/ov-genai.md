@@ -64,6 +64,25 @@ cascadia worker --rank 0 --total 1 --engine ov-genai --device GPU \
               --api :8000
 ```
 
+### Embeddings
+
+`--embeddings` serves `/v1/embeddings` from an embedding model (bge, e5, Qwen3-Embedding, ...) through `ov::genai::TextEmbeddingPipeline`, and no completions:
+
+```bash
+optimum-cli export openvino --model BAAI/bge-small-en-v1.5 \
+    --task feature-extraction /models/bge-small-en-v1.5-ov
+
+cascadia run /models/bge-small-en-v1.5-ov --engine ov-genai --device GPU \
+             --embeddings --embedding-pooling cls --api 127.0.0.1:8080
+```
+
+- `--embedding-pooling` is how the model turns token vectors into one: `cls` (bge), `mean` (e5, all-MiniLM) or `last` (Qwen3-Embedding). The model's card says which. Without the flag it is read from `1_Pooling/config.json` in the model directory; when that is missing the worker refuses to start, since a wrong pooling gives plausible but useless vectors.
+- Vectors are normalized to length 1.
+- CPU and GPU only. On NPU the pipeline has a fixed length and would cut a longer text without saying so.
+- A text over the model's window is a 400 with `context_length_exceeded`.
+- Requests and replies are those of [`sycl-llama`](sycl-llama.md#embeddings): the same `input` forms, token ids read as `cl100k_base`, `encoding_format` and `dimensions`.
+- `--cb`, `--draft-model` and `--prompt-lookup` do not apply.
+
 ## Workload guidance
 
 | Workload                                | Recommended config                          |

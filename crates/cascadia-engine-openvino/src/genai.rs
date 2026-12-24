@@ -587,7 +587,7 @@ fn refuse_over_limit(
     }
 }
 
-fn map_ov_err(err: OvError) -> EngineError {
+pub(crate) fn map_ov_err(err: OvError) -> EngineError {
     match err {
         OvError::Stub => {
             EngineError::Backend("openvino-genai shim built without the `openvino` feature".into())

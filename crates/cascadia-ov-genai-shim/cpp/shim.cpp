@@ -39,6 +39,7 @@
 #include <openvino/genai/continuous_batching_pipeline.hpp>
 #include <openvino/genai/scheduler_config.hpp>
 #include <openvino/genai/chat_history.hpp>
+#include <openvino/genai/rag/text_embedding_pipeline.hpp>
 #include <openvino/genai/version.hpp>
 #include <openvino/core/version.hpp>
 
@@ -1154,6 +1155,94 @@ cascadia_tokenizer_t* cascadia_pipeline_get_tokenizer(cascadia_pipeline_t* handl
 }
 
 void cascadia_tokenizer_destroy(cascadia_tokenizer_t* tok) { delete tok; }
+
+struct cascadia_embedder_t {
+    ov::genai::Tokenizer tok;
+    ov::genai::TextEmbeddingPipeline pipe;
+    std::vector<float> last;
+};
+
+int32_t cascadia_embedder_create(
+    const char* model_path, const char* device, int32_t pooling,
+    const char* const* properties_kv, size_t properties_count,
+    cascadia_embedder_t** out_handle) {
+    if (!model_path || !device || !out_handle) {
+        set_last_error("null arg in embedder_create"); return 1;
+    }
+    try {
+        using Pipeline = ov::genai::TextEmbeddingPipeline;
+        Pipeline::Config cfg;
+        switch (pooling) {
+            case 0: cfg.pooling_type = Pipeline::PoolingType::CLS; break;
+            case 1: cfg.pooling_type = Pipeline::PoolingType::MEAN; break;
+            case 2: cfg.pooling_type = Pipeline::PoolingType::LAST_TOKEN; break;
+            default: set_last_error("unknown pooling in embedder_create"); return 1;
+        }
+        // Said outright, since GenAI pools by this side but pads by the
+        // tokenizer's own default. Left padding would shift token positions,
+        // so a text's vector would depend on the texts beside it.
+        cfg.padding_side = "right";
+        const std::filesystem::path path(model_path);
+        *out_handle = new cascadia_embedder_t{
+            ov::genai::Tokenizer(path),
+            Pipeline(path, std::string(device), cfg,
+                     collect_properties(properties_kv, properties_count)),
+            {}};
+        return 0;
+    } catch (const std::exception& e) {
+        set_last_error(e); return 1;
+    } catch (...) {
+        set_last_error("unknown C++ exception in embedder_create"); return 1;
+    }
+}
+
+void cascadia_embedder_destroy(cascadia_embedder_t* handle) { delete handle; }
+
+int32_t cascadia_embedder_count_tokens(
+    cascadia_embedder_t* handle, const char* text, size_t text_len, uint32_t* out_count) {
+    if (!handle || !text || !out_count) {
+        set_last_error("null arg in embedder_count_tokens"); return 1;
+    }
+    try {
+        const auto ids = handle->tok.encode(std::string(text, text_len)).input_ids;
+        *out_count = static_cast<uint32_t>(ids.get_size());
+        return 0;
+    } catch (const std::exception& e) {
+        set_last_error(e); return 1;
+    } catch (...) {
+        set_last_error("unknown C++ exception in embedder_count_tokens"); return 1;
+    }
+}
+
+int32_t cascadia_embedder_embed(
+    cascadia_embedder_t* handle,
+    const char* const* texts, const size_t* text_lens, size_t count,
+    const float** out_data, size_t* out_dim) {
+    if (!handle || !texts || !text_lens || !count || !out_data || !out_dim) {
+        set_last_error("null arg in embedder_embed"); return 1;
+    }
+    try {
+        std::vector<std::string> input;
+        input.reserve(count);
+        for (size_t i = 0; i < count; ++i) input.emplace_back(texts[i], text_lens[i]);
+        const auto result = handle->pipe.embed_documents(input);
+        const auto* vectors = std::get_if<std::vector<std::vector<float>>>(&result);
+        if (!vectors || vectors->size() != count || vectors->front().empty()) {
+            set_last_error("unexpected result shape in embedder_embed"); return 1;
+        }
+        handle->last.clear();
+        for (const auto& v : *vectors) {
+            handle->last.insert(handle->last.end(), v.begin(), v.end());
+        }
+        *out_data = handle->last.data();
+        *out_dim = vectors->front().size();
+        return 0;
+    } catch (const std::exception& e) {
+        set_last_error(e); return 1;
+    } catch (...) {
+        set_last_error("unknown C++ exception in embedder_embed"); return 1;
+    }
+}
 
 int32_t cascadia_tokenizer_count_tokens(
     cascadia_tokenizer_t* tok, const char* text, uint32_t* out_count) {

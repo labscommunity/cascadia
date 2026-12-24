@@ -203,11 +203,11 @@ from the defaults.
 ## Embeddings
 
 A GGUF embedding model (bge, nomic-embed, Qwen3-Embedding, ...) is served on
-`/v1/embeddings` when the child is started with `--embeddings`:
+`/v1/embeddings` with `--embeddings`:
 
 ```bash
 cascadia run /path/to/bge-small-en-v1.5.gguf --engine sycl-llama \
-  --llama-args "--embeddings" --api 127.0.0.1:8080
+  --embeddings --api 127.0.0.1:8080
 curl http://127.0.0.1:8080/v1/embeddings -H 'Content-Type: application/json' -d \
   '{"model":"bge-small-en-v1.5.gguf","input":["first text","second text"]}'
 ```
@@ -221,6 +221,7 @@ curl http://127.0.0.1:8080/v1/embeddings -H 'Content-Type: application/json' -d 
   encode.
 - `encoding_format` is `float` (default) or `base64`. `dimensions` is accepted
   only when it equals the model's own size; vectors are not shortened.
+- `--llama-args "--embeddings"` and `LLAMA_ARG_EMBEDDINGS` do the same.
 - A text longer than the model's window is a 400 with
   `context_length_exceeded`; it is never cut. The engine passes `--batch-size`
   and `--ubatch-size` equal to `--llama-ctx`, since llama-server embeds each

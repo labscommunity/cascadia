@@ -292,6 +292,31 @@ int32_t cascadia_tokenizer_count_tokens(
     const char* text,
     uint32_t* out_count);
 
+// ---- Text embeddings (TextEmbeddingPipeline) -------------------------------
+
+typedef struct cascadia_embedder_t cascadia_embedder_t;
+
+/// `pooling`: 0 = first token (CLS), 1 = mean, 2 = last token. Vectors are
+/// L2-normalized.
+int32_t cascadia_embedder_create(
+    const char* model_path, const char* device, int32_t pooling,
+    const char* const* properties_kv, size_t properties_count,
+    cascadia_embedder_t** out_handle);
+
+void cascadia_embedder_destroy(cascadia_embedder_t* handle);
+
+/// Tokens the model would see for one text, special tokens included, never
+/// truncated.
+int32_t cascadia_embedder_count_tokens(
+    cascadia_embedder_t* handle, const char* text, size_t text_len, uint32_t* out_count);
+
+/// Embed `count` texts. `*out_data` receives `count * *out_dim` floats, one
+/// vector after another, valid until the next embed or destroy on this handle.
+int32_t cascadia_embedder_embed(
+    cascadia_embedder_t* handle,
+    const char* const* texts, const size_t* text_lens, size_t count,
+    const float** out_data, size_t* out_dim);
+
 // ---- Lower-level OV runtime (Core + CompiledModel + InferRequest) ---------
 //
 // Used by the ov-runtime + ov-dist-spec engines. Wraps a single per-stage
