@@ -17,10 +17,24 @@
 //!                  + send_tensor(attention_mask)   # i64 [1, total_seq_len]
 //!                  + send_tensor(hidden_states)    # f16 [1, new_tokens, hidden_size]
 //!
+//! FORWARD_COMPACT  [4B kind=11 BE][4B logical_pos_start BE]
+//!                  + send_tensor(attention_mask)   # i8  [1, 1, compact_len]
+//!                    (CompactMask codec; see `encode_compact_mask`)
+//!                  + send_tensor(hidden_states)    # f16 [1, new_tokens, hidden_size]
+//!                  Opt-in slim variant (`CASCADIA_DIST_SPEC_SLIM` on the
+//!                  driver): the mask is losslessly compacted and the reply
+//!                  is TOKENS_RESPONSE instead of LOGITS_RESPONSE.
+//!
 //! RESET            [4B kind=3 BE]
 //!
 //! LOGITS_RESPONSE  [4B kind=4 BE]
 //!                  + send_tensor(logits)           # f16 [1, new_tokens, vocab_size]
+//!
+//! TOKENS_RESPONSE  [4B kind=10 BE]
+//!                  + send_tensor(tokens)           # i32 [1, new_tokens, 1]
+//!                    (greedy argmax token id per row; see
+//!                    `encode_argmax_tokens`. Only sent in reply to
+//!                    FORWARD_COMPACT — every decode loop argmaxes anyway.)
 //! ```
 
 use std::path::PathBuf;
@@ -77,6 +91,14 @@ pub enum FrameKind {
     /// the ONLY thing that tells the two bodies apart.
     #[cfg(feature = "kv_coord")]
     CaptureV2 = 9,
+    /// Slim-wire additions (append-only; understood by every build that has
+    /// them, ignored-by-error on older ones — `from_u32` hard-errors unknown
+    /// kinds, which IS the negotiation: a slim driver must not talk to a chain
+    /// with an old worker). `ForwardCompact` is the FORWARD variant whose
+    /// attention mask rides the `CompactMask` codec; `TokensResponse` is the
+    /// matching reply carrying only the greedy argmax token id per row.
+    TokensResponse = 10,
+    ForwardCompact = 11,
 }
 
 impl FrameKind {
@@ -95,6 +117,8 @@ impl FrameKind {
             8 => Some(Self::RestoreAck),
             #[cfg(feature = "kv_coord")]
             9 => Some(Self::CaptureV2),
+            10 => Some(Self::TokensResponse),
+            11 => Some(Self::ForwardCompact),
             _ => None,
         }
     }
@@ -136,6 +160,151 @@ fn bytes_to_i64(bytes: &[u8]) -> Vec<i64> {
         .chunks_exact(8)
         .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
         .collect()
+}
+
+// -------- slim-wire codecs (lossless; `ForwardCompact`/`TokensResponse`) --------
+
+/// `CompactMask` tag for a contiguous run: `ones_len` leading 1s then 0s.
+const COMPACT_MASK_TAG_RUN: u8 = 0;
+/// `CompactMask` tag for a general mask, packed LSB-first 1 bit per entry.
+const COMPACT_MASK_TAG_BITS: u8 = 1;
+/// Ceiling on a decoded mask length; bounds the decode-side `Vec<i64>`
+/// allocation against a forged header (contexts are far below this).
+const MAX_MASK_LEN: u32 = 1 << 24;
+
+/// Lossless compact encoding of a 0/1 attention mask for `ForwardCompact`.
+///
+/// Tag 0 (contiguous `1..1` then `0..0`, incl. all-ones/all-zeros):
+/// `[tag][total_len: u32 BE][ones_len: u32 BE]` = 9 bytes — a 32K mask drops
+/// from 262,144 B (i64) to 9 B (~29,127x). Tag 1 (holes/rewinds):
+/// `[tag][total_len: u32 BE][packed bits, ceil(total/8) bytes]` = 4,101 B at
+/// 32K (64x). Nonzero entries count as 1.
+fn encode_compact_mask(mask: &[i64]) -> Vec<u8> {
+    let ones_len = mask.iter().take_while(|&&v| v != 0).count();
+    if mask[ones_len..].iter().all(|&v| v == 0) {
+        let mut out = Vec::with_capacity(9);
+        out.push(COMPACT_MASK_TAG_RUN);
+        out.extend_from_slice(&(mask.len() as u32).to_be_bytes());
+        out.extend_from_slice(&(ones_len as u32).to_be_bytes());
+        return out;
+    }
+    let packed_len = mask.len().div_ceil(8);
+    let mut out = vec![0u8; 5 + packed_len];
+    out[0] = COMPACT_MASK_TAG_BITS;
+    out[1..5].copy_from_slice(&(mask.len() as u32).to_be_bytes());
+    for (i, &v) in mask.iter().enumerate() {
+        if v != 0 {
+            out[5 + i / 8] |= 1 << (i % 8);
+        }
+    }
+    out
+}
+
+/// Inverse of [`encode_compact_mask`].
+fn decode_compact_mask(bytes: &[u8]) -> Result<Vec<i64>, EngineError> {
+    let bad = |why: &str| EngineError::Backend(format!("ov-dist-spec: bad compact mask: {why}"));
+    let (&tag, rest) = bytes.split_first().ok_or_else(|| bad("empty"))?;
+    if rest.len() < 4 {
+        return Err(bad("short header"));
+    }
+    let total_len = u32::from_be_bytes(rest[0..4].try_into().unwrap());
+    if total_len > MAX_MASK_LEN {
+        return Err(bad("total_len over cap"));
+    }
+    let total = total_len as usize;
+    match tag {
+        COMPACT_MASK_TAG_RUN => {
+            if rest.len() < 8 {
+                return Err(bad("short run header"));
+            }
+            let ones_len = u32::from_be_bytes(rest[4..8].try_into().unwrap()) as usize;
+            if ones_len > total {
+                return Err(bad("ones_len exceeds total_len"));
+            }
+            let mut out = vec![1i64; ones_len];
+            out.resize(total, 0);
+            Ok(out)
+        }
+        COMPACT_MASK_TAG_BITS => {
+            let packed_len = total.div_ceil(8);
+            if rest.len() < 4 + packed_len {
+                return Err(bad("short bitmap"));
+            }
+            let packed = &rest[4..4 + packed_len];
+            let mut out = Vec::with_capacity(total);
+            for i in 0..total {
+                out.push(i64::from((packed[i / 8] >> (i % 8)) & 1));
+            }
+            Ok(out)
+        }
+        _ => Err(bad("unknown tag")),
+    }
+}
+
+/// Greedy argmax over one f16 logits row (bit patterns, LE-u16 on the wire).
+/// Mirrors [`argmax`] exactly — f16→f32 is exact, so the index matches the
+/// driver's argmax over the same values widened to f32, ties and all-NaN
+/// rows included.
+fn argmax_f16(row: &[u16]) -> usize {
+    let mut best_i = 0usize;
+    let mut best_v = f32::NEG_INFINITY;
+    let mut saw_finite = false;
+    for (i, &b) in row.iter().enumerate() {
+        let v = half::f16::from_bits(b).to_f32();
+        if v.is_finite() {
+            saw_finite = true;
+            if v > best_v {
+                best_v = v;
+                best_i = i;
+            }
+        }
+    }
+    if !saw_finite {
+        warn!(
+            "argmax_f16: all logits non-finite (NaN/Inf); returning token 0 — \
+             likely indicates a numerically broken forward pass"
+        );
+    }
+    best_i
+}
+
+/// `TokensResponse` payload: the greedy argmax token id (u32 LE) per logits
+/// row — 4 B/row vs `rows * vocab * 2` B of f16 logits (8 rows × 151,936 vocab:
+/// 32 B vs 2,430,976 B, ~75,968x). `logits_f16` holds `rows * vocab` f16 bit
+/// patterns in row-major order.
+fn encode_argmax_tokens(logits_f16: &[u16], rows: usize, vocab: usize) -> Vec<u8> {
+    if vocab == 0 {
+        return Vec::new();
+    }
+    debug_assert_eq!(logits_f16.len(), rows.saturating_mul(vocab));
+    let mut out = Vec::with_capacity(rows * 4);
+    for row in logits_f16.chunks_exact(vocab).take(rows) {
+        out.extend_from_slice(&(argmax_f16(row) as u32).to_le_bytes());
+    }
+    out
+}
+
+/// Inverse of [`encode_argmax_tokens`].
+fn decode_argmax_tokens(bytes: &[u8]) -> Result<Vec<u32>, EngineError> {
+    if !bytes.len().is_multiple_of(4) {
+        return Err(EngineError::Backend(
+            "ov-dist-spec: token reply length not a multiple of 4".into(),
+        ));
+    }
+    Ok(bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .collect())
+}
+
+/// Opt-in slim dist-spec wire (`CASCADIA_DIST_SPEC_SLIM=1|true` on the driver):
+/// `ForwardCompact` frames carry the `CompactMask` attention mask and get a
+/// `TokensResponse` argmax reply. Off by default — every rank must run a build
+/// that knows kinds 10/11 before a driver enables it (older peers hard-error
+/// on the unknown kind, which is the negotiation).
+fn slim_wire_enabled() -> bool {
+    std::env::var("CASCADIA_DIST_SPEC_SLIM")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
 fn argmax(slice: &[f32]) -> usize {
@@ -691,8 +860,54 @@ impl MaskedReq {
 
 // -------- DistributedMaskedReq (driver-side wrapper for multi-stage target) --------
 
-/// Logits (as f32) and their wire shape from one FORWARD -> LOGITS_RESPONSE round-trip.
-type ForwardReply = Result<(Vec<f32>, [usize; 3]), cascadia_transport::TransportError>;
+/// What one target FORWARD produced. `Logits` is the legacy full-tensor
+/// `LOGITS_RESPONSE` (f32 rows + wire shape); `Tokens` is the slim
+/// `TOKENS_RESPONSE` — only the greedy argmax token id per row, which is all
+/// the decode loops consume.
+pub enum FeedReply {
+    Logits(Vec<f32>, [usize; 3]),
+    Tokens(Vec<u32>),
+}
+
+impl FeedReply {
+    /// Full logits rows, for callers that need them (the draft side never
+    /// produces `Tokens`; only the dist-spec target wire can).
+    fn into_logits(self) -> Result<(Vec<f32>, [usize; 3]), EngineError> {
+        match self {
+            Self::Logits(l, s) => Ok((l, s)),
+            Self::Tokens(_) => Err(EngineError::Backend(
+                "ov-dist-spec: token-only reply where logits were required".into(),
+            )),
+        }
+    }
+
+    /// Greedy argmax token id for each of the first `need` reply rows —
+    /// the only thing the verify loops read off a target reply.
+    fn verify_argmax(&self, need: usize) -> Result<Vec<i64>, EngineError> {
+        match self {
+            Self::Logits(l, shape) => {
+                check_verify_rows(*shape, l.len(), need)?;
+                let v = shape[2];
+                Ok((0..need)
+                    .map(|i| argmax(&l[i * v..(i + 1) * v]) as i64)
+                    .collect())
+            }
+            Self::Tokens(t) => {
+                if t.len() < need {
+                    return Err(EngineError::Backend(format!(
+                        "ov-dist-spec: verify reply has {} token rows for {need} tokens",
+                        t.len()
+                    )));
+                }
+                Ok(t[..need].iter().map(|&t| t as i64).collect())
+            }
+        }
+    }
+}
+
+/// Logits (as f32) and their wire shape, or slim argmax tokens, from one
+/// FORWARD -> reply round-trip.
+type ForwardReply = Result<FeedReply, cascadia_transport::TransportError>;
 
 /// Handle to a target.feed network round-trip in flight. Created by
 /// `feed_send_async`, awaited by `feed_recv_async`.
@@ -729,6 +944,7 @@ fn spawn_forward_round_trip(
     attn: Vec<i64>,
     hidden_shape_wire: [u32; MAX_RANK],
     hidden_f16: Vec<u8>,
+    slim: bool,
 ) -> TargetSendHandle {
     let total = attn.len();
     let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -740,37 +956,61 @@ fn spawn_forward_round_trip(
             return Err(cascadia_transport::TransportError::SocketClosed);
         }
         let mut header = [0u8; 8];
-        header[0..4].copy_from_slice(&(FrameKind::Forward as u32).to_be_bytes());
+        let frame_kind = if slim {
+            FrameKind::ForwardCompact
+        } else {
+            FrameKind::Forward
+        };
+        header[0..4].copy_from_slice(&(frame_kind as u32).to_be_bytes());
         header[4..8].copy_from_slice(&logical_pos_start.to_be_bytes());
         g.send_raw(&header).await?;
-        let attn_tensor =
-            WireTensor::new(WireDType::I64, [1, 1, total as u32], i64_to_bytes(&attn));
+        let attn_tensor = if slim {
+            let compact = encode_compact_mask(&attn);
+            WireTensor::new(WireDType::I8, [1, 1, compact.len() as u32], compact)
+        } else {
+            WireTensor::new(WireDType::I64, [1, 1, total as u32], i64_to_bytes(&attn))
+        };
         g.send(&attn_tensor).await?;
         let hidden_tensor = WireTensor::new(WireDType::F16, hidden_shape_wire, hidden_f16);
         g.send_prefill_hidden(&hidden_tensor).await?;
         let kind_bytes = g.recv_raw(4).await?;
         let kind = u32::from_be_bytes([kind_bytes[0], kind_bytes[1], kind_bytes[2], kind_bytes[3]]);
-        if kind != FrameKind::LogitsResponse as u32 {
+        let is_logits = kind == FrameKind::LogitsResponse as u32;
+        let is_tokens = kind == FrameKind::TokensResponse as u32;
+        if !is_logits && !is_tokens {
             return Err(cascadia_transport::TransportError::SocketClosed);
         }
         let (t, _) = g.recv().await?;
-        let logits_f32 = match t.dtype {
-            WireDType::F32 => t
-                .data
-                .chunks_exact(4)
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                .collect::<Vec<_>>(),
-            WireDType::F16 => f16_bytes_to_f32(&t.data),
-            _ => return Err(cascadia_transport::TransportError::SocketClosed),
+        let reply = if is_logits {
+            let logits_f32 = match t.dtype {
+                WireDType::F32 => t
+                    .data
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect::<Vec<_>>(),
+                WireDType::F16 => f16_bytes_to_f32(&t.data),
+                _ => return Err(cascadia_transport::TransportError::SocketClosed),
+            };
+            FeedReply::Logits(
+                logits_f32,
+                [
+                    t.shape[0] as usize,
+                    t.shape[1] as usize,
+                    t.shape[2] as usize,
+                ],
+            )
+        } else if kind == FrameKind::TokensResponse as u32 {
+            if t.dtype != WireDType::I32 {
+                return Err(cascadia_transport::TransportError::SocketClosed);
+            }
+            let tokens = decode_argmax_tokens(&t.data).map_err(|e| {
+                cascadia_transport::TransportError::Io(std::io::Error::other(e.to_string()))
+            })?;
+            FeedReply::Tokens(tokens)
+        } else {
+            unreachable!("kind checked above")
         };
-        Ok::<_, cascadia_transport::TransportError>((
-            logits_f32,
-            [
-                t.shape[0] as usize,
-                t.shape[1] as usize,
-                t.shape[2] as usize,
-            ],
-        ))
+        Ok::<_, cascadia_transport::TransportError>(reply)
     });
     TargetSendHandle { join, cancelled }
 }
@@ -794,6 +1034,9 @@ pub struct DistributedMaskedReq {
     /// clear must rebuild the request (see `crate::runtime::clear_ov_state`). Only ever true in
     /// `kv_coord` builds.
     state_restored: bool,
+    /// Send `ForwardCompact` frames and accept `TokensResponse` replies
+    /// (`CASCADIA_DIST_SPEC_SLIM`). Every rank must run a slim-aware build.
+    slim_wire: bool,
 }
 
 #[cfg(feature = "kv_coord")]
@@ -979,6 +1222,7 @@ impl DistributedMaskedReq {
             t_alpha_output: std::time::Duration::ZERO,
             t_wire: std::time::Duration::ZERO,
             state_restored: false,
+            slim_wire: slim_wire_enabled(),
         })
     }
 
@@ -1107,14 +1351,12 @@ impl DistributedMaskedReq {
             attn,
             hidden_shape_wire,
             hidden_f16,
+            self.slim_wire,
         ))
     }
 
     /// Block on the network round-trip started by `feed_send_async`.
-    pub fn feed_recv_async(
-        &mut self,
-        handle: TargetSendHandle,
-    ) -> Result<(Vec<f32>, [usize; 3]), EngineError> {
+    pub fn feed_recv_async(&mut self, handle: TargetSendHandle) -> Result<FeedReply, EngineError> {
         let _ts = std::time::Instant::now();
         let mut handle = handle;
         let result = run_async(&self.runtime_handle, async {
@@ -1128,7 +1370,7 @@ impl DistributedMaskedReq {
             .map_err(|e| EngineError::Backend(e.to_string()))
     }
 
-    pub fn feed(&mut self, input_ids: &[i64]) -> Result<(Vec<f32>, [usize; 3]), EngineError> {
+    pub fn feed(&mut self, input_ids: &[i64]) -> Result<FeedReply, EngineError> {
         let n = input_ids.len();
         let total = self.cache_len + n;
         if total > self.valid_mask.len() {
@@ -1192,10 +1434,11 @@ impl DistributedMaskedReq {
             hidden_shape_wire[i] = *d as u32;
         }
 
-        // Send FORWARD to downstream + recv LOGITS_RESPONSE.
+        // Send FORWARD to downstream + recv the logits/token reply.
         let logical_pos_start = self.logical_pos as u32;
         let downstream = self.downstream.clone();
         let attn_clone = attn.clone();
+        let slim = self.slim_wire;
         let _ts = std::time::Instant::now();
         let _ts_lock = std::time::Instant::now();
         let round = run_async(&self.runtime_handle, async move {
@@ -1206,40 +1449,70 @@ impl DistributedMaskedReq {
             // attention_mask + hidden via send_tensor).
             let _ts_send = std::time::Instant::now();
             let mut header = [0u8; 8];
-            header[0..4].copy_from_slice(&(FrameKind::Forward as u32).to_be_bytes());
+            let frame_kind = if slim {
+                FrameKind::ForwardCompact
+            } else {
+                FrameKind::Forward
+            };
+            header[0..4].copy_from_slice(&(frame_kind as u32).to_be_bytes());
             header[4..8].copy_from_slice(&logical_pos_start.to_be_bytes());
             g.send_raw(&header).await?;
-            let attn_tensor = WireTensor::new(
-                WireDType::I64,
-                [1, 1, total as u32],
-                i64_to_bytes(&attn_clone),
-            );
+            let attn_tensor = if slim {
+                let compact = encode_compact_mask(&attn_clone);
+                WireTensor::new(WireDType::I8, [1, 1, compact.len() as u32], compact)
+            } else {
+                WireTensor::new(
+                    WireDType::I64,
+                    [1, 1, total as u32],
+                    i64_to_bytes(&attn_clone),
+                )
+            };
             g.send(&attn_tensor).await?;
             let hidden_tensor = WireTensor::new(WireDType::F16, hidden_shape_wire, hidden_f16);
             g.send_prefill_hidden(&hidden_tensor).await?;
             let send_dur = _ts_send.elapsed();
 
-            // Read LOGITS_RESPONSE.
+            // Read the reply kind, then its tensor.
             let _ts_kind = std::time::Instant::now();
             let kind_bytes = g.recv_raw(4).await?;
             let recv_kind_dur = _ts_kind.elapsed();
             let kind =
                 u32::from_be_bytes([kind_bytes[0], kind_bytes[1], kind_bytes[2], kind_bytes[3]]);
-            if kind != FrameKind::LogitsResponse as u32 {
+            let is_logits = kind == FrameKind::LogitsResponse as u32;
+            let is_tokens = kind == FrameKind::TokensResponse as u32;
+            if !is_logits && !is_tokens {
                 return Err(cascadia_transport::TransportError::SocketClosed);
             }
             let _ts_payload = std::time::Instant::now();
             let (t, _) = g.recv().await?;
             let recv_payload_dur = _ts_payload.elapsed();
             let _ts_conv = std::time::Instant::now();
-            let logits_f32 = match t.dtype {
-                WireDType::F32 => t
-                    .data
-                    .chunks_exact(4)
-                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                    .collect::<Vec<_>>(),
-                WireDType::F16 => f16_bytes_to_f32(&t.data),
-                _ => return Err(cascadia_transport::TransportError::SocketClosed),
+            let reply = if is_logits {
+                let logits_f32 = match t.dtype {
+                    WireDType::F32 => t
+                        .data
+                        .chunks_exact(4)
+                        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                        .collect::<Vec<_>>(),
+                    WireDType::F16 => f16_bytes_to_f32(&t.data),
+                    _ => return Err(cascadia_transport::TransportError::SocketClosed),
+                };
+                FeedReply::Logits(
+                    logits_f32,
+                    [
+                        t.shape[0] as usize,
+                        t.shape[1] as usize,
+                        t.shape[2] as usize,
+                    ],
+                )
+            } else {
+                if t.dtype != WireDType::I32 {
+                    return Err(cascadia_transport::TransportError::SocketClosed);
+                }
+                let tokens = decode_argmax_tokens(&t.data).map_err(|e| {
+                    cascadia_transport::TransportError::Io(std::io::Error::other(e.to_string()))
+                })?;
+                FeedReply::Tokens(tokens)
             };
             let convert_dur = _ts_conv.elapsed();
             tracing::debug!(
@@ -1250,18 +1523,9 @@ impl DistributedMaskedReq {
                 "driver recv breakdown"
             );
             let recv_dur = _ts_send.elapsed() - send_dur;
-            Ok::<_, cascadia_transport::TransportError>((
-                logits_f32,
-                [
-                    t.shape[0] as usize,
-                    t.shape[1] as usize,
-                    t.shape[2] as usize,
-                ],
-                send_dur,
-                recv_dur,
-            ))
+            Ok::<_, cascadia_transport::TransportError>((reply, send_dur, recv_dur))
         });
-        let (logits, _logits_shape, send_d, recv_d) = self
+        let (reply, send_d, recv_d) = self
             .drop_link_on_err(round)
             .map_err(|e| EngineError::Backend(e.to_string()))?;
         let t_lock = _ts_lock.elapsed();
@@ -1299,10 +1563,7 @@ impl DistributedMaskedReq {
             [1, 1, hidden_f32.len()]
         };
         let _ = s3;
-        Ok((
-            logits,
-            [_logits_shape[0], _logits_shape[1], _logits_shape[2]],
-        ))
+        Ok(reply)
     }
 
     pub fn rewind(&mut self, k: usize) {
@@ -1336,24 +1597,31 @@ impl SpecDecodeStats {
     }
 }
 
-/// Feed `ids` through the target chain in `PREFILL_SPAN` pieces; returns the last logits row.
-fn target_prefill(target: &mut DistributedMaskedReq, ids: &[i64]) -> Result<Vec<f32>, EngineError> {
-    let mut last = Vec::new();
+/// Feed `ids` through the target chain in `PREFILL_SPAN` pieces; returns the
+/// argmax token id of the final reply row — the only thing the decode loops
+/// read off a prefill reply.
+fn target_prefill(target: &mut DistributedMaskedReq, ids: &[i64]) -> Result<i64, EngineError> {
+    let mut last = FeedReply::Tokens(Vec::new());
     for span in prefill_spans(ids.len(), PREFILL_SPAN) {
-        let (logits, shape) = target.feed(&ids[span])?;
-        let vocab = shape[2];
-        if vocab == 0 || logits.len() < vocab {
-            return Err(EngineError::Backend(format!(
-                "ov-dist-spec: prefill reply has {} logits for vocab {vocab}",
-                logits.len()
-            )));
+        let reply = target.feed(&ids[span])?;
+        if let FeedReply::Logits(l, shape) = &reply {
+            let vocab = shape[2];
+            if vocab == 0 || l.len() < vocab {
+                return Err(EngineError::Backend(format!(
+                    "ov-dist-spec: prefill reply has {} logits for vocab {vocab}",
+                    l.len()
+                )));
+            }
         }
-        last = logits[logits.len() - vocab..].to_vec();
+        last = reply;
     }
-    if last.is_empty() {
-        return Err(EngineError::Backend("ov-dist-spec: empty prefill".into()));
+    match last {
+        FeedReply::Logits(l, shape) => Ok(argmax(&l[l.len() - shape[2]..]) as i64),
+        FeedReply::Tokens(t) => t
+            .last()
+            .map(|&t| t as i64)
+            .ok_or_else(|| EngineError::Backend("ov-dist-spec: empty prefill".into())),
     }
-    Ok(last)
 }
 
 /// Feed `ids` to the draft in `PREFILL_SPAN` pieces (bounds its f32 output copy).
@@ -1387,13 +1655,12 @@ pub fn spec_decode_greedy(
     draft.reset()?;
 
     let _ts = std::time::Instant::now();
-    let last_row = target_prefill(target, prompt_ids)?;
+    let first = target_prefill(target, prompt_ids)?;
     t_target += _ts.elapsed();
     let _ts = std::time::Instant::now();
     draft_prefill(draft, prompt_ids)?;
     t_draft += _ts.elapsed();
 
-    let first = argmax(&last_row) as i64;
     out.push(first);
     if out.len() >= max_tokens {
         return Ok(out);
@@ -1453,15 +1720,9 @@ pub fn spec_decode_greedy(
         };
 
         // Now block on target.
-        let (t_logits, t_shape) = target.feed_recv_async(target_handle)?;
+        let reply = target.feed_recv_async(target_handle)?;
         t_target += _ts.elapsed();
-        check_verify_rows(t_shape, t_logits.len(), verify.len())?;
-        let v = t_shape[2];
-        let mut t_greedy = Vec::with_capacity(verify.len());
-        for i in 0..verify.len() {
-            let row = &t_logits[i * v..(i + 1) * v];
-            t_greedy.push(argmax(row) as i64);
-        }
+        let t_greedy = reply.verify_argmax(verify.len())?;
 
         // Acceptance
         let mut accepted = 0;
@@ -1996,13 +2257,13 @@ const FIRST_TOKEN_FINISH_DRAFT_REWIND: usize = 1;
 /// What a spec round does to a model. A trait only so that tests can drive
 /// `OvDistSpecEngine::run_round` with scripted models.
 trait RoundModel {
-    fn feed(&mut self, input_ids: &[i64]) -> Result<(Vec<f32>, [usize; 3]), EngineError>;
+    fn feed(&mut self, input_ids: &[i64]) -> Result<FeedReply, EngineError>;
     fn rewind(&mut self, k: usize);
 }
 
 impl RoundModel for MaskedReq {
-    fn feed(&mut self, input_ids: &[i64]) -> Result<(Vec<f32>, [usize; 3]), EngineError> {
-        MaskedReq::feed(self, input_ids)
+    fn feed(&mut self, input_ids: &[i64]) -> Result<FeedReply, EngineError> {
+        MaskedReq::feed(self, input_ids).map(|(l, s)| FeedReply::Logits(l, s))
     }
     fn rewind(&mut self, k: usize) {
         MaskedReq::rewind(self, k)
@@ -2010,7 +2271,7 @@ impl RoundModel for MaskedReq {
 }
 
 impl RoundModel for DistributedMaskedReq {
-    fn feed(&mut self, input_ids: &[i64]) -> Result<(Vec<f32>, [usize; 3]), EngineError> {
+    fn feed(&mut self, input_ids: &[i64]) -> Result<FeedReply, EngineError> {
         DistributedMaskedReq::feed(self, input_ids)
     }
     fn rewind(&mut self, k: usize) {
@@ -2061,9 +2322,8 @@ impl OvDistSpecEngine {
         self.target.t_wire = std::time::Duration::ZERO;
 
         let feed_ids = &prompt_ids[warm_len..];
-        let last_row = target_prefill(&mut self.target, feed_ids)?;
+        let first = target_prefill(&mut self.target, feed_ids)?;
         draft_prefill(&mut self.draft, feed_ids)?;
-        let first = argmax(&last_row) as i64;
 
         let (d_logits, d_shape) = self.draft.feed(&[first])?;
         let dv = d_shape[2];
@@ -2141,7 +2401,7 @@ impl OvDistSpecEngine {
                 break;
             }
             let prev = *drafts.last().unwrap();
-            let (l, sh) = draft.feed(&[prev])?;
+            let (l, sh) = draft.feed(&[prev])?.into_logits()?;
             let dv = sh[2];
             drafts.push(argmax(&l[l.len() - dv..]) as i64);
         }
@@ -2152,13 +2412,8 @@ impl OvDistSpecEngine {
         let mut verify = Vec::with_capacity(drafts.len() + 1);
         verify.push(active.prev_correction);
         verify.extend_from_slice(&drafts);
-        let (t_logits, t_shape) = target.feed(&verify)?;
-        check_verify_rows(t_shape, t_logits.len(), verify.len())?;
-        let v = t_shape[2];
-        let mut t_greedy = Vec::with_capacity(verify.len());
-        for i in 0..verify.len() {
-            t_greedy.push(argmax(&t_logits[i * v..(i + 1) * v]) as i64);
-        }
+        let reply = target.feed(&verify)?;
+        let t_greedy = reply.verify_argmax(verify.len())?;
 
         // Greedy acceptance: accept consecutive matches.
         let mut accepted = 0usize;
@@ -2213,7 +2468,7 @@ impl OvDistSpecEngine {
                 feed.push(*drafts.last().expect("a round has at least one draft"));
             }
             feed.push(correction);
-            let (l, sh) = draft.feed(&feed)?;
+            let (l, sh) = draft.feed(&feed)?.into_logits()?;
             let dv = sh[2];
             active.d_last_logit = l[l.len() - dv..].to_vec();
             active.prev_correction = correction;
@@ -2803,8 +3058,8 @@ impl OvDistSpecWorkerEngine {
                 }
                 scrubbed
             }
-            FrameKind::LogitsResponse => Err(EngineError::Backend(
-                "worker received LOGITS_RESPONSE".into(),
+            FrameKind::LogitsResponse | FrameKind::TokensResponse => Err(EngineError::Backend(
+                "worker received a logits/tokens reply frame".into(),
             )),
             // Issue-34 §8: snapshot this rank's KV under the head epoch, chain downstream, ack up.
             // V2 additionally carries the turn's tenant, which tags the stash and rides the chain on.
@@ -2988,7 +3243,11 @@ impl OvDistSpecWorkerEngine {
             FrameKind::CaptureAck | FrameKind::RestoreAck => Err(EngineError::Backend(
                 "ov-dist-spec worker: unexpected ack frame from upstream".into(),
             )),
-            FrameKind::Forward => {
+            fwd @ (FrameKind::Forward | FrameKind::ForwardCompact) => {
+                // Slim wire (`ForwardCompact`): the attention mask arrives in
+                // the `CompactMask` codec and this stage's reply upstream is a
+                // `TokensResponse` argmax payload instead of full logits.
+                let slim = fwd == FrameKind::ForwardCompact;
                 // 2. Read FORWARD body (logical_pos, attn, hidden) from upstream.
                 //    Keep hidden as raw bytes (f16 wire format) — the IR
                 //    expects f16 for the hidden_states port and we want
@@ -2996,7 +3255,7 @@ impl OvDistSpecWorkerEngine {
                 //    impl did per spec round.
                 let upstream2 = upstream.clone();
                 let _ts_recv_body = std::time::Instant::now();
-                let (logical_pos_start, attn, hidden_bytes, hidden_dtype, hidden_shape) =
+                let (logical_pos_start, attn_t, hidden_t) =
                     run_async(&self.runtime_handle, async move {
                         let mut g = upstream2.lock().await;
                         let pos_bytes = g.recv_raw(4).await?;
@@ -3007,21 +3266,32 @@ impl OvDistSpecWorkerEngine {
                             pos_bytes[3],
                         ]);
                         let (attn_t, _) = g.recv().await?;
-                        let attn_i64 = bytes_to_i64(&attn_t.data);
                         let (hidden_t, _) = g.recv().await?;
                         Ok::<_, cascadia_transport::TransportError>((
                             logical_pos_start,
-                            attn_i64,
-                            hidden_t.data,
-                            hidden_t.dtype,
-                            [
-                                hidden_t.shape[0] as usize,
-                                hidden_t.shape[1] as usize,
-                                hidden_t.shape[2] as usize,
-                            ],
+                            attn_t,
+                            hidden_t,
                         ))
                     })
                     .map_err(|e| EngineError::Backend(e.to_string()))?;
+                let attn: Vec<i64> = if slim {
+                    if attn_t.dtype != WireDType::I8 {
+                        return Err(EngineError::Backend(format!(
+                            "ov-dist-spec: FORWARD_COMPACT mask dtype {:?}, want I8",
+                            attn_t.dtype
+                        )));
+                    }
+                    decode_compact_mask(&attn_t.data)?
+                } else {
+                    bytes_to_i64(&attn_t.data)
+                };
+                let hidden_bytes = hidden_t.data;
+                let hidden_dtype = hidden_t.dtype;
+                let hidden_shape = [
+                    hidden_t.shape[0] as usize,
+                    hidden_t.shape[1] as usize,
+                    hidden_t.shape[2] as usize,
+                ];
                 let recv_body_us = _ts_recv_body.elapsed().as_micros();
                 self.reply_owed = true;
 
@@ -3120,19 +3390,41 @@ impl OvDistSpecWorkerEngine {
                 }
 
                 if self.is_last {
-                    // Send LOGITS_RESPONSE back to upstream
+                    // Send LOGITS_RESPONSE (or TOKENS_RESPONSE on the slim
+                    // wire) back to upstream. The argmax runs over the same
+                    // f16 bytes the legacy reply would carry, so the token
+                    // ids are bit-exact what the driver's argmax would pick.
                     let (out_f16_bytes, out_shape_wire) =
                         last_stage_reply(out_f16_bytes, out_shape_wire);
                     let upstream3 = upstream.clone();
                     let _ts_send = std::time::Instant::now();
-                    run_async(&self.runtime_handle, async move {
-                        let mut g = upstream3.lock().await;
-                        g.send_raw(&(FrameKind::LogitsResponse as u32).to_be_bytes())
-                            .await?;
-                        let t = WireTensor::new(WireDType::F16, out_shape_wire, out_f16_bytes);
-                        g.send(&t).await
-                    })
-                    .map_err(|e| EngineError::Backend(e.to_string()))?;
+                    if slim {
+                        let rows = out_shape_wire[1] as usize;
+                        let vocab = out_shape_wire[2] as usize;
+                        let bits: Vec<u16> = out_f16_bytes
+                            .chunks_exact(2)
+                            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                            .collect();
+                        let payload = encode_argmax_tokens(&bits, rows, vocab);
+                        let n = (payload.len() / 4) as u32;
+                        run_async(&self.runtime_handle, async move {
+                            let mut g = upstream3.lock().await;
+                            g.send_raw(&(FrameKind::TokensResponse as u32).to_be_bytes())
+                                .await?;
+                            let t = WireTensor::new(WireDType::I32, [1, n, 1], payload);
+                            g.send(&t).await
+                        })
+                        .map_err(|e| EngineError::Backend(e.to_string()))?;
+                    } else {
+                        run_async(&self.runtime_handle, async move {
+                            let mut g = upstream3.lock().await;
+                            g.send_raw(&(FrameKind::LogitsResponse as u32).to_be_bytes())
+                                .await?;
+                            let t = WireTensor::new(WireDType::F16, out_shape_wire, out_f16_bytes);
+                            g.send(&t).await
+                        })
+                        .map_err(|e| EngineError::Backend(e.to_string()))?;
+                    }
                     let send_us = _ts_send.elapsed().as_micros();
                     tracing::debug!(
                         recv_kind_us,
@@ -3141,19 +3433,30 @@ impl OvDistSpecWorkerEngine {
                         "worker.frame wire timing (last stage)"
                     );
                 } else {
-                    // Forward downstream, then relay LOGITS_RESPONSE upstream
+                    // Forward downstream on the same frame kind, then relay
+                    // the reply kind + tensor upstream verbatim.
                     let downstream =
                         downstream.ok_or_else(|| EngineError::Backend("no downstream".into()))?;
                     let upstream3 = upstream.clone();
                     run_async(&self.runtime_handle, async move {
                         // Send FORWARD downstream
-                        let attn_t = WireTensor::new(
-                            WireDType::I64,
-                            [1, 1, attn.len() as u32],
-                            i64_to_bytes(&attn),
-                        );
+                        let attn_t = if slim {
+                            let compact = encode_compact_mask(&attn);
+                            WireTensor::new(WireDType::I8, [1, 1, compact.len() as u32], compact)
+                        } else {
+                            WireTensor::new(
+                                WireDType::I64,
+                                [1, 1, attn.len() as u32],
+                                i64_to_bytes(&attn),
+                            )
+                        };
                         let mut header = [0u8; 8];
-                        header[0..4].copy_from_slice(&(FrameKind::Forward as u32).to_be_bytes());
+                        let frame_kind = if slim {
+                            FrameKind::ForwardCompact
+                        } else {
+                            FrameKind::Forward
+                        };
+                        header[0..4].copy_from_slice(&(frame_kind as u32).to_be_bytes());
                         header[4..8].copy_from_slice(&logical_pos_start.to_be_bytes());
                         {
                             let mut dg = downstream.lock().await;
@@ -3172,13 +3475,14 @@ impl OvDistSpecWorkerEngine {
                                 kind_bytes[2],
                                 kind_bytes[3],
                             ]);
-                            if kv != FrameKind::LogitsResponse as u32 {
+                            if kv != FrameKind::LogitsResponse as u32
+                                && kv != FrameKind::TokensResponse as u32
+                            {
                                 return Err(cascadia_transport::TransportError::SocketClosed);
                             }
                             let (logits_t, _) = dg.recv().await?;
                             let mut g = upstream3.lock().await;
-                            g.send_raw(&(FrameKind::LogitsResponse as u32).to_be_bytes())
-                                .await?;
+                            g.send_raw(&kind_bytes).await?;
                             g.send(&logits_t).await?;
                         }
                         Ok::<_, cascadia_transport::TransportError>(())
@@ -4005,6 +4309,8 @@ mod tests {
             FrameKind::Forward,
             FrameKind::Reset,
             FrameKind::LogitsResponse,
+            FrameKind::TokensResponse,
+            FrameKind::ForwardCompact,
         ] {
             let bytes = (k as u32).to_be_bytes();
             let v = u32::from_be_bytes(bytes);
@@ -4048,6 +4354,191 @@ mod tests {
         let bytes = i64_to_bytes(&xs);
         assert_eq!(bytes.len(), xs.len() * 8);
         assert_eq!(bytes_to_i64(&bytes), xs);
+    }
+
+    // -------- slim-wire codec tests --------
+
+    /// A 32K contiguous mask: 262,144 B as i64 -> 9 B compact (~29,127x).
+    #[test]
+    fn compact_mask_contiguous_32k() {
+        for mask in [
+            vec![1i64; 32768],
+            vec![0i64; 32768],
+            [vec![1i64; 100], vec![0i64; 32668]].concat(),
+        ] {
+            let enc = encode_compact_mask(&mask);
+            assert_eq!(enc.len(), 9, "run mask must encode to tag+2*u32");
+            assert_eq!(decode_compact_mask(&enc).unwrap(), mask);
+        }
+        assert_eq!(i64_to_bytes(&vec![1i64; 32768]).len(), 262_144);
+    }
+
+    /// A 32K mask with holes (rewind pattern): 262,144 B -> 4,101 B (64x).
+    #[test]
+    fn compact_mask_bitmap_32k() {
+        let mut mask = vec![1i64; 32768];
+        for i in (0..32768).step_by(97) {
+            mask[i] = 0;
+        }
+        mask[5] = 0;
+        mask[6] = 0;
+        let enc = encode_compact_mask(&mask);
+        assert_eq!(enc[0], COMPACT_MASK_TAG_BITS);
+        assert_eq!(enc.len(), 5 + 32768 / 8, "1 tag + 4 len + 4096 packed");
+        assert_eq!(decode_compact_mask(&enc).unwrap(), mask);
+    }
+
+    #[test]
+    fn compact_mask_edge_cases() {
+        for mask in [
+            vec![],
+            vec![0],
+            vec![1],
+            vec![1, 0],
+            vec![0, 1],
+            vec![1, 1, 0, 0, 1], // hole -> bitmap
+            (0..13).map(|i| i64::from(i % 2)).collect::<Vec<_>>(), // unaligned bitmap
+        ] {
+            let enc = encode_compact_mask(&mask);
+            assert_eq!(decode_compact_mask(&enc).unwrap(), mask, "mask {mask:?}");
+        }
+        // Nonzero entries count as 1: a mask of 7s decodes as all-ones.
+        let enc = encode_compact_mask(&vec![7i64; 9]);
+        assert_eq!(decode_compact_mask(&enc).unwrap(), vec![1i64; 9]);
+    }
+
+    /// Pseudo-random masks of assorted lengths round-trip exactly.
+    #[test]
+    fn compact_mask_fuzz_roundtrip() {
+        let mut state = 0x9e3779b97f4a7c15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for len in [1usize, 2, 7, 8, 9, 13, 64, 100, 1000, 4096, 32768] {
+            for _ in 0..4 {
+                let mask: Vec<i64> = (0..len).map(|_| (next() & 1) as i64).collect();
+                assert_eq!(
+                    decode_compact_mask(&encode_compact_mask(&mask)).unwrap(),
+                    mask
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn compact_mask_rejects_malformed() {
+        assert!(decode_compact_mask(&[]).is_err());
+        assert!(decode_compact_mask(&[9]).is_err()); // unknown tag
+        assert!(decode_compact_mask(&[COMPACT_MASK_TAG_RUN, 0, 0]).is_err()); // short header
+                                                                              // run tag, total=4, ones=9 -> ones_len > total_len
+        let mut bad = vec![COMPACT_MASK_TAG_RUN];
+        bad.extend_from_slice(&4u32.to_be_bytes());
+        bad.extend_from_slice(&9u32.to_be_bytes());
+        assert!(decode_compact_mask(&bad).is_err());
+        // bitmap tag claims 16 bits but carries only 1 packed byte
+        let mut bad = vec![COMPACT_MASK_TAG_BITS];
+        bad.extend_from_slice(&16u32.to_be_bytes());
+        bad.push(0);
+        assert!(decode_compact_mask(&bad).is_err());
+        // total_len over the decode cap
+        let mut bad = vec![COMPACT_MASK_TAG_BITS];
+        bad.extend_from_slice(&(MAX_MASK_LEN + 1).to_be_bytes());
+        assert!(decode_compact_mask(&bad).is_err());
+    }
+
+    /// Byte-size proof + argmax parity: 8 rows x 151,936 vocab f16 logits
+    /// (2,430,976 B) -> 32 B of u32 token ids (75,968x), and each id equals
+    /// the driver's argmax over the same f16 values widened to f32.
+    #[test]
+    fn argmax_tokens_size_and_parity() {
+        let rows = 8usize;
+        let vocab = 151_936usize;
+        let mut state = 0xdeadbeefu32;
+        let mut f32s = Vec::with_capacity(rows * vocab);
+        for _ in 0..rows * vocab {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            f32s.push(((state >> 8) & 0xFFFF) as f32 / 65536.0 - 0.5);
+        }
+        let f16_bits: Vec<u16> = f32s
+            .iter()
+            .map(|&v| half::f16::from_f32(v).to_bits())
+            .collect();
+        let payload = encode_argmax_tokens(&f16_bits, rows, vocab);
+        assert_eq!(payload.len(), rows * 4, "4 B per row");
+        assert_eq!(rows * vocab * 2, 2_430_976, "legacy f16 logits bytes");
+        assert_eq!(2_430_976 / payload.len(), 75_968);
+        let tokens = decode_argmax_tokens(&payload).unwrap();
+        assert_eq!(tokens.len(), rows);
+        for r in 0..rows {
+            // What the legacy driver computes: f16 wire bytes -> f32 -> argmax.
+            let widened: Vec<f32> = f16_bits[r * vocab..(r + 1) * vocab]
+                .iter()
+                .map(|&b| half::f16::from_bits(b).to_f32())
+                .collect();
+            assert_eq!(tokens[r] as usize, argmax(&widened), "row {r}");
+        }
+    }
+
+    /// All-NaN row parity: both argmaxes fall back to token 0.
+    #[test]
+    fn argmax_tokens_nan_row_parity() {
+        let nan = half::f16::NAN.to_bits();
+        let bits = vec![nan; 4];
+        let payload = encode_argmax_tokens(&bits, 1, 4);
+        assert_eq!(decode_argmax_tokens(&payload).unwrap(), vec![0]);
+        let f32s = vec![f32::NAN; 4];
+        assert_eq!(argmax(&f32s), 0);
+    }
+
+    #[test]
+    fn argmax_tokens_decode_rejects_bad_len() {
+        assert!(decode_argmax_tokens(&[0, 0, 0]).is_err());
+        assert_eq!(decode_argmax_tokens(&[]).unwrap(), Vec::<u32>::new());
+    }
+
+    /// FORWARD_COMPACT frame round-trip via real TCP: kind 11, I8 compact
+    /// mask tensor, hidden unchanged; TOKENS_RESPONSE comes back as I32.
+    #[tokio::test]
+    async fn forward_compact_roundtrip() {
+        let mut server = ActivationServer::new("127.0.0.1", 0);
+        server.start().await.unwrap();
+        let port = server.port();
+        let h = tokio::spawn(async move {
+            server.accept().await.unwrap();
+            let kb = server.recv_raw(4).await.unwrap();
+            let kind =
+                FrameKind::from_u32(u32::from_be_bytes([kb[0], kb[1], kb[2], kb[3]])).unwrap();
+            let pos_b = server.recv_raw(4).await.unwrap();
+            let pos = u32::from_be_bytes([pos_b[0], pos_b[1], pos_b[2], pos_b[3]]);
+            let (attn, _) = server.recv().await.unwrap();
+            let (hidden, _) = server.recv().await.unwrap();
+            (kind, pos, attn, hidden)
+        });
+
+        let mut client = ActivationClient::new("127.0.0.1", port);
+        client.connect().await.unwrap();
+
+        let mask = [vec![1i64; 3], vec![0i64; 5]].concat();
+        let compact = encode_compact_mask(&mask);
+        let mut header = [0u8; 8];
+        header[0..4].copy_from_slice(&(FrameKind::ForwardCompact as u32).to_be_bytes());
+        header[4..8].copy_from_slice(&7u32.to_be_bytes());
+        client.send_raw(&header).await.unwrap();
+        let attn_t = WireTensor::new(WireDType::I8, [1, 1, compact.len() as u32], compact);
+        client.send(&attn_t).await.unwrap();
+        let hidden_data = (0..8u8).collect::<Vec<u8>>();
+        let hidden_t = WireTensor::new(WireDType::F16, [1, 1, 4], hidden_data.clone());
+        client.send(&hidden_t).await.unwrap();
+
+        let (kind, pos, attn_rx, hidden_rx) = h.await.unwrap();
+        assert_eq!(kind, FrameKind::ForwardCompact);
+        assert_eq!(pos, 7);
+        assert_eq!(attn_rx.dtype, WireDType::I8);
+        assert_eq!(decode_compact_mask(&attn_rx.data).unwrap(), mask);
+        assert_eq!(hidden_rx.data, hidden_data);
     }
 
     /// FORWARD frame round-trip via real TCP + ActivationClient/Server,
@@ -4828,6 +5319,7 @@ mod tests {
             vec![1],
             [1, 1, 4],
             vec![0u8; 8],
+            false,
         );
         // Let the task start and queue on the lock, then orphan it.
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -4875,6 +5367,7 @@ mod tests {
                 t_alpha_output: Duration::ZERO,
                 t_wire: Duration::ZERO,
                 state_restored: false,
+                slim_wire: false,
             },
             draft: MaskedReq {
                 runtime: OvRuntime {},
@@ -5237,12 +5730,12 @@ mod tests {
     }
 
     impl RoundModel for FakeModel {
-        fn feed(&mut self, input_ids: &[i64]) -> Result<(Vec<f32>, [usize; 3]), EngineError> {
+        fn feed(&mut self, input_ids: &[i64]) -> Result<FeedReply, EngineError> {
             self.calls.push(Feed(input_ids.to_vec()));
             let greedy = self.replies.pop_front().expect("an unscripted feed");
             assert_eq!(greedy.len(), input_ids.len(), "one logits row per token");
             let logits: Vec<f32> = greedy.iter().flat_map(|&t| one_hot(t)).collect();
-            Ok((logits, [1, greedy.len(), FAKE_VOCAB]))
+            Ok(FeedReply::Logits(logits, [1, greedy.len(), FAKE_VOCAB]))
         }
         fn rewind(&mut self, k: usize) {
             self.calls.push(Rewind(k));
