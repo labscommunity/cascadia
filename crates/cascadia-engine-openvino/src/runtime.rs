@@ -6662,6 +6662,7 @@ fn single_task_token_chunk(
             error: None,
             token_ids: Vec::new(),
             decision_logits: None,
+            embeddings: None,
             warm_prefix: None,
             // EOS ended it, else `max_tokens` did.
             finish_reason: Some(if is_eos {

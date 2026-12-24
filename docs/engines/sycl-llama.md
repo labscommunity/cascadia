@@ -200,6 +200,33 @@ Sampling knobs (`top_p`, `top_k`, `seed`, `frequency_penalty`,
 `presence_penalty`, `stop`) are forwarded to the child only when they differ
 from the defaults.
 
+## Embeddings
+
+A GGUF embedding model (bge, nomic-embed, Qwen3-Embedding, ...) is served on
+`/v1/embeddings` when the child is started with `--embeddings`:
+
+```bash
+cascadia run /path/to/bge-small-en-v1.5.gguf --engine sycl-llama \
+  --llama-args "--embeddings" --api 127.0.0.1:8080
+curl http://127.0.0.1:8080/v1/embeddings -H 'Content-Type: application/json' -d \
+  '{"model":"bge-small-en-v1.5.gguf","input":["first text","second text"]}'
+```
+
+- The server then serves embeddings only: `/v1/chat/completions` and
+  `/v1/completions` answer 400, as `/v1/embeddings` does on a model started
+  without the flag.
+- `input` is a string, a list of up to 2048 strings, or token ids. Token ids
+  are read as `cl100k_base` (what LangChain's `OpenAIEmbeddings` sends by
+  default), not as the served model's own ids, and embedded as the text they
+  encode.
+- `encoding_format` is `float` (default) or `base64`. `dimensions` is accepted
+  only when it equals the model's own size; vectors are not shortened.
+- A text longer than the model's window is a 400 with
+  `context_length_exceeded`; it is never cut. The engine passes `--batch-size`
+  and `--ubatch-size` equal to `--llama-ctx`, since llama-server embeds each
+  text in one batch; `--llama-args` overrides them.
+- A request body may be up to 8 MiB, or `--api-max-body-mb` if that is larger.
+
 ## Choosing `--elastic-vram`
 
 `--elastic-vram` is the resident-weight budget: the first N layers stay on

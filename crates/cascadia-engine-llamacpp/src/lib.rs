@@ -723,6 +723,17 @@ pub fn reasoning_placement(
     (placement, format!("--reasoning-format {value:?} ({from})"))
 }
 
+/// Whether the child serves embeddings instead of completions:
+/// `--embeddings` (or `--embedding`) in `extra_args`, or a true
+/// `LLAMA_ARG_EMBEDDINGS`, as llama-server reads them.
+pub fn serves_embeddings(extra_args: &[String], env: &dyn Fn(&str) -> Option<String>) -> bool {
+    extra_args
+        .iter()
+        .any(|a| matches!(long_flag(a).as_str(), "--embedding" | "--embeddings"))
+        || env("LLAMA_ARG_EMBEDDINGS")
+            .is_some_and(|v| matches!(v.as_str(), "on" | "enabled" | "true" | "1"))
+}
+
 /// Whether the child renders a chat template other than the GGUF's own:
 /// `--chat-template` / `--chat-template-file` in `extra_args` (any spelling
 /// llama-server accepts: `_` for `-`, with or without `=`), or their
@@ -844,6 +855,14 @@ impl SpawnedChild {
             .arg("1")
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
+        let env = |k: &str| std::env::var_os(k).map(|v| v.to_string_lossy().into_owned());
+        // 0 is the model's own context, which these flags cannot say
+        if cfg.ctx > 0 && serves_embeddings(&cfg.extra_args, &env) {
+            // a text is embedded in one physical batch, and llama-server's
+            // default (512) would refuse longer ones the context has room for
+            let ctx = cfg.ctx.to_string();
+            cmd.args(["--batch-size", &ctx, "--ubatch-size", &ctx]);
+        }
         scrub_child_env(&mut cmd, cfg.elastic, cfg.elastic_share);
         arm_death_guard(&mut cmd);
         if cfg.elastic {
@@ -1276,7 +1295,10 @@ impl LlamaCppEngine {
         // llama-server renders the model's own (GGUF) chat template.
         // Prompt-only tasks (the legacy /v1/completions path) keep the
         // completions endpoint with the pre-rendered prompt.
-        let (endpoint, mut body) = if task.messages.is_empty() {
+        let embeds = task.embedding.as_ref().map(Vec::len);
+        let (endpoint, mut body) = if let Some(texts) = &task.embedding {
+            ("/v1/embeddings", serde_json::json!({ "input": texts }))
+        } else if task.messages.is_empty() {
             let body = serde_json::json!({
                 "prompt": task.prompt,
                 "n_predict": task.max_tokens,
@@ -1344,7 +1366,9 @@ impl LlamaCppEngine {
                 o.remove("temperature");
             }
         }
-        apply_sampling(&mut body, &task.sampling);
+        if embeds.is_none() {
+            apply_sampling(&mut body, &task.sampling);
+        }
         let body = body.to_string();
         let mut s = match TcpStream::connect(("127.0.0.1", port)) {
             Ok(s) => s,
@@ -1400,13 +1424,25 @@ impl LlamaCppEngine {
                     .split_whitespace()
                     .nth(1)
                     .is_some_and(|code| code.len() == 3 && code.starts_with('4'));
-                let err = if is_4xx {
-                    let body = read_error_body(&mut reader, chunked, content_length);
-                    child_refusal(&status, &body)
+                let failed = EngineError::Backend(format!("server {status}"));
+                let err = if is_4xx || embeds.is_some() {
+                    let body =
+                        read_json_body(&mut reader, chunked, content_length, MAX_CHILD_ERROR_BODY);
+                    match child_refusal(&status, &body) {
+                        // llama-server builds up to the pinned one answer 500
+                        // to an embedding input longer than a batch.
+                        e if is_4xx || matches!(e, EngineError::PromptTooLong(_)) => e,
+                        _ => failed,
+                    }
                 } else {
-                    EngineError::Backend(format!("server {status}"))
+                    failed
                 };
                 send(Err(err));
+                return;
+            }
+            if let Some(n) = embeds {
+                let body = read_json_body(&mut reader, chunked, content_length, usize::MAX);
+                send(embedding_chunk(&tid, &body, n).map(|c| (tid.clone(), c)));
                 return;
             }
             // Body is one byte stream of SSE `data: ...` lines, possibly
@@ -1477,17 +1513,49 @@ impl LlamaCppEngine {
     }
 }
 
+/// The final chunk for llama-server's `/v1/embeddings` reply to `n` texts.
+fn embedding_chunk(tid: &TaskId, body: &str, n: usize) -> EngineResult<Chunk> {
+    #[derive(serde::Deserialize)]
+    struct Item {
+        index: usize,
+        embedding: Vec<f32>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Usage {
+        prompt_tokens: u32,
+    }
+    #[derive(serde::Deserialize)]
+    struct Reply {
+        data: Vec<Item>,
+        usage: Usage,
+    }
+    let mut reply: Reply = serde_json::from_str(body)
+        .map_err(|e| EngineError::Backend(format!("unreadable embeddings reply: {e}")))?;
+    reply.data.sort_by_key(|d| d.index);
+    if !reply.data.iter().map(|d| d.index).eq(0..n) {
+        return Err(EngineError::Backend(format!(
+            "llama-server returned {} embeddings for {n} texts",
+            reply.data.len()
+        )));
+    }
+    let mut chunk = Chunk::final_marker(tid.clone(), "");
+    chunk.embeddings = Some(reply.data.into_iter().map(|d| d.embedding).collect());
+    chunk.prompt_tokens = Some(reply.usage.prompt_tokens);
+    Ok(chunk)
+}
+
 /// Most of a child's error body that is read; llama-server's are one short
 /// JSON object.
 const MAX_CHILD_ERROR_BODY: usize = 64 * 1024;
 
-/// Read a (non-SSE) error reply's body, framed by `Content-Length` or
-/// chunked encoding, up to [`MAX_CHILD_ERROR_BODY`]. Best effort: a short or
+/// Read a (non-SSE) reply's body, framed by `Content-Length` or chunked
+/// encoding, up to `cap` bytes. Best effort: a short or
 /// broken body yields what arrived.
-fn read_error_body(
+fn read_json_body(
     reader: &mut impl BufRead,
     chunked: bool,
     content_length: Option<usize>,
+    cap: usize,
 ) -> String {
     let mut body = Vec::new();
     if chunked {
@@ -1497,7 +1565,7 @@ fn read_error_body(
                 break;
             }
             let n = usize::from_str_radix(sz.trim(), 16).unwrap_or(0);
-            if n == 0 || body.len() + n > MAX_CHILD_ERROR_BODY {
+            if n == 0 || body.len().saturating_add(n) > cap {
                 break;
             }
             let mut buf = vec![0u8; n];
@@ -1509,7 +1577,7 @@ fn read_error_body(
             let _ = reader.read_exact(&mut crlf);
         }
     } else if let Some(n) = content_length {
-        let mut buf = vec![0u8; n.min(MAX_CHILD_ERROR_BODY)];
+        let mut buf = vec![0u8; n.min(cap)];
         if reader.read_exact(&mut buf).is_ok() {
             body = buf;
         }
@@ -1533,6 +1601,21 @@ fn child_refusal(status: &str, body: &str) -> EngineError {
     let v: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
     let err = v.get("error").filter(|e| e.is_object()).unwrap_or(&v);
     let message = err.get("message").and_then(|m| m.as_str());
+    // Embeddings only, worded like "input (900 tokens) is too large to process.
+    // increase the physical batch size (current batch size: 512)" or "input (900
+    // tokens) is larger than the max context size (512 tokens). skipping".
+    if let Some(m) = message.filter(|m| {
+        m.starts_with("input (") && (m.contains("too large") || m.contains("larger than"))
+    }) {
+        let mut numbers = m
+            .split(|c: char| !c.is_ascii_digit())
+            .filter_map(|n| n.parse::<u64>().ok());
+        if let (Some(m), Some(n)) = (numbers.next(), numbers.next()) {
+            return EngineError::PromptTooLong(format!(
+                "prompt is {m} tokens; the model's window is {n}"
+            ));
+        }
+    }
     let over_window = err.get("type").and_then(|t| t.as_str()) == Some("exceed_context_size_error")
         || message.is_some_and(|m| {
             m.to_ascii_lowercase()
@@ -3820,19 +3903,25 @@ mod unix_tests {
         );
     }
 
-    /// `read_error_body`'s chunked branch: chunks are joined until the
+    /// `read_json_body`'s chunked branch: chunks are joined until the
     /// zero-size chunk, and a body past [`MAX_CHILD_ERROR_BODY`] stops at the
     /// last whole chunk that fits.
     #[test]
-    fn read_error_body_joins_chunks_and_stops_at_the_cap() {
+    fn read_json_body_joins_chunks_and_stops_at_the_cap() {
         let two = format!("{}{}0\r\n\r\n", chunked("{\"error\":"), chunked("\"x\"}"));
         let mut r = std::io::Cursor::new(two.into_bytes());
-        assert_eq!(read_error_body(&mut r, true, None), "{\"error\":\"x\"}");
+        assert_eq!(
+            read_json_body(&mut r, true, None, MAX_CHILD_ERROR_BODY),
+            "{\"error\":\"x\"}"
+        );
 
         let big = "a".repeat(MAX_CHILD_ERROR_BODY - 10);
         let over = format!("{}{}0\r\n\r\n", chunked(&big), chunked(&"b".repeat(20)));
         let mut r = std::io::Cursor::new(over.into_bytes());
-        assert_eq!(read_error_body(&mut r, true, None), big);
+        assert_eq!(
+            read_json_body(&mut r, true, None, MAX_CHILD_ERROR_BODY),
+            big
+        );
     }
 
     /// Any other 4xx from the child is a request it refused: invalid
@@ -4101,6 +4190,87 @@ mod unix_tests {
         let err = b.load(dummy_shard()).await.err().unwrap().to_string();
         assert!(err.contains("after 2 attempt(s)"), "{err}");
         assert!(err.contains("boom-marker-xyz"), "{err}");
+    }
+
+    fn embed(status: &str, body: &'static str) -> (serde_json::Value, Chunk) {
+        let head = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        let (tx, seen) = channel();
+        let (port, server) = mock_server(move |req, s| {
+            tx.send(String::from_utf8_lossy(req).into_owned()).unwrap();
+            s.write_all(head.as_bytes()).unwrap();
+            s.write_all(body.as_bytes()).unwrap();
+        });
+        let mut engine = test_engine(port);
+        let mut task = GenerationTask::new("task-1", "");
+        task.embedding = Some(vec!["a".into(), "b".into()]);
+        engine.submit(task).unwrap();
+        let last = drain(&mut engine).pop().unwrap().1;
+        server.join().unwrap();
+        let req = seen.recv().unwrap();
+        assert!(req.starts_with("POST /v1/embeddings "), "{req}");
+        let (_, sent) = req.split_once("\r\n\r\n").unwrap();
+        (serde_json::from_str(sent).unwrap(), last)
+    }
+
+    #[test]
+    fn embedding_task_returns_its_vectors_in_input_order() {
+        let (sent, last) = embed(
+            "200 OK",
+            r#"{"data":[{"index":1,"embedding":[3,4.5]},{"index":0,"embedding":[1,2]}],"usage":{"prompt_tokens":7}}"#,
+        );
+        assert_eq!(sent, serde_json::json!({"input": ["a", "b"]}));
+        assert_eq!(last.error, None);
+        assert_eq!(last.embeddings, Some(vec![vec![1.0, 2.0], vec![3.0, 4.5]]));
+        assert_eq!(last.prompt_tokens, Some(7));
+    }
+
+    #[test]
+    fn embedding_task_failures_are_error_chunks() {
+        for (status, body, says) in [
+            (
+                "200 OK",
+                r#"{"data":[{"index":0,"embedding":[1]}],"usage":{"prompt_tokens":7}}"#,
+                "returned 1 embeddings for 2 texts",
+            ),
+            (
+                "500 Internal Server Error",
+                r#"{"error":{"code":500,"type":"server_error","message":"input (900 tokens) is too large to process. increase the physical batch size (current batch size: 512)"}}"#,
+                "prompt too long: prompt is 900 tokens; the model's window is 512",
+            ),
+            (
+                "500 Internal Server Error",
+                r#"{"error":{"code":500,"type":"server_error","message":"decode failed"}}"#,
+                "server HTTP/1.1 500",
+            ),
+            (
+                "400 Bad Request",
+                r#"{"error":{"code":400,"type":"exceed_context_size_error","message":"input (900 tokens) is larger than the max context size (512 tokens). skipping"}}"#,
+                "prompt too long: prompt is 900 tokens; the model's window is 512",
+            ),
+        ] {
+            let (_, last) = embed(status, body);
+            assert!(last.is_final);
+            let error = last.error.unwrap();
+            assert!(error.contains(says), "{error}");
+        }
+    }
+
+    #[test]
+    fn serves_embeddings_reads_the_flag_and_the_env() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let on = |a: &[&str], env: Option<&str>| {
+            serves_embeddings(&args(a), &|k| {
+                (k == "LLAMA_ARG_EMBEDDINGS").then(|| env.map(str::to_string))?
+            })
+        };
+        assert!(on(&["-fa", "on", "--embeddings"], None));
+        assert!(on(&["--embedding"], None));
+        assert!(on(&[], Some("1")));
+        assert!(!on(&["-fa", "on"], None));
+        assert!(!on(&[], Some("0")));
     }
 
     /// A dead child between tasks triggers a respawn; when the reload

@@ -6,13 +6,14 @@
 //! Ollama dialect deferred — see Phase 5 follow-up.
 
 pub mod decisions;
+mod embeddings;
 mod generation_info;
 #[cfg(test)]
 mod spec_schema;
 mod stream_shape;
 mod tool_stream;
 pub use generation_info::{model_file_warnings, read_model_generation_info, ModelGenerationInfo};
-use stream_shape::Usage;
+use stream_shape::{classify_chunk_error, Usage};
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -183,6 +184,8 @@ pub struct AppState {
     /// Idle time after which a stream sends an SSE keep-alive comment. See
     /// [`SSE_KEEPALIVE_INTERVAL`].
     pub sse_keepalive: Duration,
+    /// See [`Config::embeddings`].
+    pub embeddings: bool,
     /// Decision models (`decision.json` next to the weights): serves `/v1/systemone`. `None` for a
     /// plain chat model, which answers decision routes with 501.
     pub decisions: Option<Arc<decisions::DecisionService>>,
@@ -376,6 +379,9 @@ pub struct Config {
     pub generation_defaults: GenerationDefaults,
     /// See [`AppState::sse_keepalive`]; [`SSE_KEEPALIVE_INTERVAL`] by default.
     pub sse_keepalive: Duration,
+    /// The engine serves `/v1/embeddings` instead of completions. Set by the
+    /// CLI for a sycl-llama child started with `--embeddings`.
+    pub embeddings: bool,
     /// The engine's CLI name (e.g. `ov-genai`); one input of
     /// [`AppState::system_fingerprint`]. Empty by default.
     pub engine_name: String,
@@ -455,6 +461,7 @@ impl Default for Config {
             decision_dump_max_bytes: None,
             generation_defaults: GenerationDefaults::default(),
             sse_keepalive: SSE_KEEPALIVE_INTERVAL,
+            embeddings: false,
             engine_name: String::new(),
         }
     }
@@ -892,6 +899,7 @@ fn make_router_with_live(
         decision_dump,
         generation_defaults: cfg.generation_defaults,
         sse_keepalive: cfg.sse_keepalive,
+        embeddings: cfg.embeddings,
     };
     let state = AppState {
         effort_words: state
@@ -927,6 +935,12 @@ fn make_router_with_live(
         .route("/v1/models", get(list_models))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/completions", post(completions))
+        .route(
+            "/v1/embeddings",
+            post(embeddings::create).layer(DefaultBodyLimit::max(
+                cfg.max_body_bytes.max(embeddings::MIN_BODY_LIMIT),
+            )),
+        )
         .route("/v1/decisions", post(decisions::openai::decide))
         .route("/v1/systemone", post(decisions::handler::decide))
         .route("/v1/cancel/:task_id", post(cancel))
@@ -1004,7 +1018,10 @@ async fn track_pipeline_health(
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     use std::sync::atomic::Ordering;
-    let is_completion = matches!(req.uri().path(), "/v1/chat/completions" | "/v1/completions");
+    let is_completion = matches!(
+        req.uri().path(),
+        "/v1/chat/completions" | "/v1/completions" | "/v1/embeddings"
+    );
     let resp = next.run(req).await;
     if is_completion {
         let s = resp.status();
@@ -3350,6 +3367,9 @@ async fn chat_completions(
     State(state): State<AppState>,
     Json(mut req): Json<ChatCompletionRequest>,
 ) -> axum::response::Response {
+    if state.embeddings {
+        return embeddings::no_completions();
+    }
     let task_id = format!("chatcmpl-{}", Uuid::new_v4().simple());
     if let Err(e) = req
         .apply_legacy_functions()
@@ -3500,6 +3520,7 @@ async fn chat_completions(
         // rescue path sets it, engine-side of this API.
         resume_token_ids: None,
         decision: None,
+        embedding: None,
     };
 
     // Acquire a request slot before touching the engine. Contended streams
@@ -3703,6 +3724,9 @@ async fn completions(
     State(state): State<AppState>,
     Json(req): Json<CompletionRequest>,
 ) -> axum::response::Response {
+    if state.embeddings {
+        return embeddings::no_completions();
+    }
     if let Err(e) = validate_stop(req.stop.as_ref()) {
         count_rejected("invalid_request");
         return (
@@ -3773,6 +3797,7 @@ async fn completions(
         // Never client-settable; see the chat endpoint's note.
         resume_token_ids: None,
         decision: None,
+        embedding: None,
     };
 
     let permit = match state.permits.clone().try_acquire_owned() {
@@ -4668,7 +4693,7 @@ fn usage_tail(
 fn error_frame(task_id: &str, reason: &str, prompt_param: &str) -> Bytes {
     Bytes::from(stream_shape::error_frame(
         task_id,
-        &stream_shape::classify_chunk_error(reason, prompt_param),
+        &classify_chunk_error(reason, prompt_param),
     ))
 }
 

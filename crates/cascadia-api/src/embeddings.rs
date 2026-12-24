@@ -1,0 +1,469 @@
+//! `POST /v1/embeddings` in OpenAI's format, on an engine that serves embeddings
+//! ([`crate::Config::embeddings`]).
+
+use axum::extract::rejection::JsonRejection;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use base64::Engine as _;
+use cascadia_types::GenerationTask;
+use futures::StreamExt;
+use serde::Deserialize;
+use std::sync::atomic::Ordering;
+use tracing::warn;
+use uuid::Uuid;
+
+use crate::decisions::openai_envelope;
+use crate::{classify_chunk_error, count_rejected, AppState, InFlightGuard, PreEngineFailure};
+
+/// OpenAI's own cap on texts per request.
+const MAX_INPUTS: usize = 2048;
+/// Texts per engine task: a long list never holds the engine, or its stall
+/// limit, for the whole request.
+const TEXTS_PER_TASK: usize = 32;
+/// Body limit of this route when the server's own is lower: SDKs send
+/// documents in lists (LangChain: 1000 at a time), well over the 1 MiB default.
+pub(crate) const MIN_BODY_LIMIT: usize = 8 * 1024 * 1024;
+
+#[derive(Deserialize)]
+pub(crate) struct EmbeddingRequest {
+    #[serde(default)]
+    model: Option<String>,
+    input: Input,
+    #[serde(default)]
+    encoding_format: Option<EncodingFormat>,
+    #[serde(default)]
+    dimensions: Option<usize>,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum EncodingFormat {
+    Float,
+    Base64,
+}
+
+#[derive(Deserialize)]
+#[serde(
+    untagged,
+    expecting = "`input` must be a string, an array of strings, an array of token ids, or an array of token id arrays"
+)]
+enum Input {
+    Text(String),
+    Texts(Vec<String>),
+    Tokens(Vec<u32>),
+    TokenLists(Vec<Vec<u32>>),
+}
+
+impl Input {
+    /// The texts to embed. Token ids are read as `cl100k_base`, the encoding of
+    /// OpenAI's embedding models: LangChain sends its text that way whatever
+    /// model is served, so the model's own vocabulary would misread it.
+    fn into_texts(self) -> Result<Vec<String>, String> {
+        let texts = match self {
+            Input::Text(text) => vec![text],
+            Input::Texts(texts) => texts,
+            // `[]` parses as `Texts`, so this list is never empty.
+            Input::Tokens(ids) => decode(&[ids])?,
+            Input::TokenLists(lists) => decode(&lists)?,
+        };
+        if texts.is_empty() || texts.iter().any(String::is_empty) {
+            return Err("`input` cannot be empty or hold an empty string".into());
+        }
+        if texts.len() > MAX_INPUTS {
+            return Err(format!(
+                "`input` holds {} texts; at most {MAX_INPUTS} are allowed",
+                texts.len()
+            ));
+        }
+        Ok(texts)
+    }
+}
+
+fn decode(lists: &[Vec<u32>]) -> Result<Vec<String>, String> {
+    // One id can stand for 128 bytes, so ids can hold far more text than the body.
+    let mut room = MIN_BODY_LIMIT;
+    let mut texts = Vec::with_capacity(lists.len());
+    for ids in lists {
+        let mut bytes = Vec::new();
+        for id in ids {
+            let piece = tiktoken_rs::cl100k_base_singleton()
+                .decode_bytes(&[*id])
+                .map_err(|_| "`input` holds a token id that is not in cl100k_base".to_string())?;
+            room = room.checked_sub(piece.len()).ok_or_else(|| {
+                format!(
+                    "the token ids in `input` stand for more than {MIN_BODY_LIMIT} bytes of text"
+                )
+            })?;
+            bytes.extend(piece);
+        }
+        texts.push(String::from_utf8_lossy(&bytes).into_owned());
+    }
+    Ok(texts)
+}
+
+fn error(
+    status: StatusCode,
+    kind: &str,
+    message: impl Into<String>,
+    param: Option<&str>,
+    code: Option<&str>,
+) -> Response {
+    let (status, mut body) = openai_envelope(status, kind, message.into());
+    body["error"]["param"] = param.into();
+    body["error"]["code"] = code.into();
+    (status, Json(body)).into_response()
+}
+
+fn bad_request(message: impl Into<String>, param: Option<&str>) -> Response {
+    count_rejected("invalid_request");
+    error(
+        StatusCode::BAD_REQUEST,
+        "invalid_request_error",
+        message,
+        param,
+        None,
+    )
+}
+
+/// The answer to a completion request on an embedding model. The engine would
+/// fail it, and that failure would mark the server unhealthy.
+pub(crate) fn no_completions() -> Response {
+    bad_request(
+        "This model only serves embeddings; use /v1/embeddings.",
+        Some("model"),
+    )
+}
+
+pub(crate) async fn create(
+    State(state): State<AppState>,
+    body: Result<Json<EmbeddingRequest>, JsonRejection>,
+) -> Response {
+    if !state.embeddings {
+        count_rejected("invalid_request");
+        return error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "This model does not serve embeddings. Serve an embedding model with \
+             --engine sycl-llama --llama-args \"--embeddings\".",
+            Some("model"),
+            None,
+        );
+    }
+    let req = match body {
+        Ok(Json(req)) => req,
+        Err(r) if r.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            count_rejected("prompt_too_large");
+            return error(
+                r.status(),
+                "invalid_request_error",
+                r.body_text(),
+                None,
+                None,
+            );
+        }
+        Err(r) => return bad_request(r.body_text(), None),
+    };
+    let texts = match req.input.into_texts() {
+        Ok(texts) => texts,
+        Err(message) => return bad_request(message, Some("input")),
+    };
+
+    let Ok(_permit) = state.permits.clone().try_acquire_owned() else {
+        count_rejected("capacity");
+        let mut resp = error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            "engine at capacity; retry after current requests complete",
+            None,
+            None,
+        );
+        resp.extensions_mut().insert(PreEngineFailure);
+        return resp;
+    };
+    state.stats.requests_total.fetch_add(1, Ordering::Relaxed);
+    let _inflight = InFlightGuard::new(state.stats.clone());
+
+    let mut vectors = Vec::with_capacity(texts.len());
+    let mut prompt_tokens = 0u32;
+    for batch in texts.chunks(TEXTS_PER_TASK) {
+        let (embedded, tokens) = match embed(&state, batch).await {
+            Ok(done) => done,
+            Err(resp) => return resp,
+        };
+        // A model has one size; shortening its vectors is only sound for
+        // models trained for it, which nothing here can tell.
+        if let (Some(want), Some(got)) = (req.dimensions, embedded.first().map(Vec::len)) {
+            if want != got {
+                return bad_request(
+                    format!(
+                        "this model's embeddings have {got} dimensions; it cannot return {want}"
+                    ),
+                    Some("dimensions"),
+                );
+            }
+        }
+        vectors.extend(embedded);
+        prompt_tokens += tokens;
+    }
+
+    let base64 = req.encoding_format == Some(EncodingFormat::Base64);
+    let data: Vec<_> = vectors
+        .iter()
+        .enumerate()
+        .map(|(index, v)| {
+            let embedding = if base64 {
+                let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+                base64::engine::general_purpose::STANDARD
+                    .encode(bytes)
+                    .into()
+            } else {
+                serde_json::json!(v)
+            };
+            serde_json::json!({"object": "embedding", "index": index, "embedding": embedding})
+        })
+        .collect();
+    Json(serde_json::json!({
+        "object": "list",
+        "data": data,
+        "model": req.model.unwrap_or(state.model_id),
+        "usage": {"prompt_tokens": prompt_tokens, "total_tokens": prompt_tokens},
+    }))
+    .into_response()
+}
+
+/// One engine task: the vectors of `texts`, in order, and their prompt tokens.
+async fn embed(state: &AppState, texts: &[String]) -> Result<(Vec<Vec<f32>>, u32), Response> {
+    let failed = |reason: &str| {
+        warn!(reason, "embedding failed");
+        error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            "the engine failed to embed the input",
+            None,
+            None,
+        )
+    };
+    let mut task = GenerationTask::new(format!("embd-{}", Uuid::new_v4().simple()), "");
+    task.embedding = Some(texts.to_vec());
+    // Dropping the stream (the client is gone) cancels the task.
+    let mut chunks = state
+        .runner
+        .generate_async(task)
+        .await
+        .map_err(|e| failed(&e.to_string()))?;
+    while let Some(chunk) = chunks.next().await {
+        if let Some(reason) = &chunk.error {
+            let e = classify_chunk_error(reason, "input");
+            if e.code.is_some() {
+                count_rejected("prompt_over_window");
+                return Err(error(
+                    StatusCode::BAD_REQUEST,
+                    e.kind,
+                    e.message,
+                    e.param,
+                    e.code,
+                ));
+            }
+            // The engine refused the request itself (`EngineError::InvalidConfig`).
+            if let Some((_, refusal)) = reason.split_once("invalid configuration: ") {
+                return Err(bad_request(refusal, Some("input")));
+            }
+            return Err(failed(reason));
+        }
+        if chunk.is_final {
+            return match chunk.embeddings {
+                Some(v) if v.len() == texts.len() => Ok((v, chunk.prompt_tokens.unwrap_or(0))),
+                _ => Err(failed("the engine returned no embeddings")),
+            };
+        }
+    }
+    Err(failed("the engine ended without a reply"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{make_router_with_config, Config};
+    use axum::body::{to_bytes, Body};
+    use axum::http::Request;
+    use cascadia_engine_mock::MockBuilder;
+    use cascadia_runner::Runner;
+    use cascadia_types::{PeerLayout, ShardSpec};
+    use serde_json::{json, Value};
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    /// Posts to a server whose mock engine embeds a text as `[byte length, 1]`
+    /// and counts its words as tokens.
+    async fn post(embeddings: bool, body: Value) -> (StatusCode, Value) {
+        post_to("/v1/embeddings", embeddings, body).await
+    }
+
+    async fn post_to(path: &str, embeddings: bool, body: Value) -> (StatusCode, Value) {
+        let runner = Runner::new(Box::new(MockBuilder::new()));
+        runner
+            .start(
+                PeerLayout::single_stage(),
+                ShardSpec::single_stage("mock-model", "CPU"),
+            )
+            .await
+            .unwrap();
+        let cfg = Config {
+            embeddings,
+            ..Config::default()
+        };
+        let resp = make_router_with_config(Arc::new(runner), "mock-model", cfg)
+            .oneshot(
+                Request::post(path)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    fn vectors(v: &Value) -> Vec<Value> {
+        let data = v["data"].as_array().unwrap();
+        data.iter().map(|d| d["embedding"].clone()).collect()
+    }
+
+    #[tokio::test]
+    async fn answers_in_openai_format_in_input_order() {
+        let (status, v) = post(true, json!({"model": "m", "input": ["a bc", "x"]})).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(
+            v,
+            json!({
+                "object": "list",
+                "model": "m",
+                "data": [
+                    {"object": "embedding", "index": 0, "embedding": [4.0, 1.0]},
+                    {"object": "embedding", "index": 1, "embedding": [1.0, 1.0]},
+                ],
+                "usage": {"prompt_tokens": 3, "total_tokens": 3},
+            })
+        );
+        let (_, v) = post(true, json!({"input": "abc"})).await;
+        assert_eq!(vectors(&v), [json!([3.0, 1.0])]);
+        assert_eq!(v["model"], "mock-model");
+    }
+
+    /// What LangChain sends by default: cl100k_base ids of the text.
+    #[tokio::test]
+    async fn token_ids_are_embedded_as_the_text_they_encode() {
+        let ids = tiktoken_rs::cl100k_base_singleton().encode_ordinary("hello wide world");
+        for input in [json!(ids), json!([ids])] {
+            let (status, v) = post(true, json!({"input": input})).await;
+            assert_eq!(status, StatusCode::OK, "{v}");
+            assert_eq!(vectors(&v), [json!([16.0, 1.0])]);
+            assert_eq!(v["usage"]["prompt_tokens"], 3);
+        }
+    }
+
+    #[tokio::test]
+    async fn base64_is_little_endian_f32() {
+        let (_, v) = post(true, json!({"input": "abc", "encoding_format": "base64"})).await;
+        // [3.0f32, 1.0f32]
+        assert_eq!(vectors(&v), [json!("AABAQAAAgD8=")]);
+    }
+
+    /// Longer than one engine task, and over the server's 1 MiB body default.
+    #[tokio::test]
+    async fn a_long_list_keeps_its_order_and_fits_the_body_limit() {
+        let texts: Vec<String> = (1..=1000).map(|i| "x".repeat(1200 + i)).collect();
+        let (status, v) = post(true, json!({"input": texts})).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        for (i, vector) in vectors(&v).iter().enumerate() {
+            assert_eq!(vector[0], (1201 + i) as f64);
+            assert_eq!(v["data"][i]["index"], i);
+        }
+        assert_eq!(v["usage"]["prompt_tokens"], 1000);
+    }
+
+    #[tokio::test]
+    async fn bad_requests_are_openai_400s() {
+        let spaces = tiktoken_rs::cl100k_base_singleton().encode_ordinary(&" ".repeat(128));
+        assert_eq!(spaces.len(), 1);
+        for (body, param, says) in [
+            (json!({"input": ""}), json!("input"), "cannot be empty"),
+            (json!({"input": []}), json!("input"), "cannot be empty"),
+            (
+                json!({"input": ["a", ""]}),
+                json!("input"),
+                "cannot be empty",
+            ),
+            (json!({"input": [[]]}), json!("input"), "cannot be empty"),
+            (
+                json!({"input": vec!["a"; 2049]}),
+                json!("input"),
+                "at most 2048",
+            ),
+            (
+                json!({"input": [4000000000u32]}),
+                json!("input"),
+                "cl100k_base",
+            ),
+            // 128 spaces are one id.
+            (
+                json!({"input": vec![spaces[0]; 70_000]}),
+                json!("input"),
+                "bytes of text",
+            ),
+            (
+                json!({"input": {"text": "a"}}),
+                json!(null),
+                "must be a string",
+            ),
+            (
+                json!({"input": "a", "encoding_format": "hex"}),
+                json!(null),
+                "hex",
+            ),
+            (
+                json!({"input": "a", "dimensions": 1}),
+                json!("dimensions"),
+                "have 2 dimensions",
+            ),
+        ] {
+            let (_, v) = post(true, body.clone()).await;
+            assert_eq!(v["error"]["type"], "invalid_request_error", "{body}: {v}");
+            assert_eq!(v["error"]["param"], param, "{body}: {v}");
+            let message = v["error"]["message"].as_str().unwrap();
+            assert!(message.contains(says), "{body}: {message}");
+        }
+        let (status, _) = post(true, json!({"input": "a", "dimensions": 2})).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_model_that_generates_text_says_how_to_serve_embeddings() {
+        let (status, v) = post(false, json!({"input": "a"})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("--embeddings"));
+    }
+
+    #[tokio::test]
+    async fn an_embedding_model_refuses_completions() {
+        for (path, body) in [
+            (
+                "/v1/chat/completions",
+                json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]}),
+            ),
+            ("/v1/completions", json!({"model": "m", "prompt": "hi"})),
+        ] {
+            let (status, v) = post_to(path, true, body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+            let message = v["error"]["message"].as_str().unwrap();
+            assert!(message.contains("/v1/embeddings"), "{message}");
+        }
+    }
+}

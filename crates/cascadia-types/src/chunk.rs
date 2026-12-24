@@ -110,6 +110,10 @@ pub struct Chunk {
     /// (length = `ReadoutHead::output_len`). `None` on every generation chunk.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_logits: Option<Vec<f32>>,
+    /// One vector per text of `GenerationTask::embedding`, in order, on the
+    /// FINAL chunk only. `None` on every other chunk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embeddings: Option<Vec<Vec<f32>>>,
     /// On an ERROR chunk from an engine that knows it: how many of the task's prompt tokens were
     /// resumed from a cached state instead of prefilled (0 = a cold prefill, a cache miss). Lets
     /// the API's failure line say whether a failed task started from a cache hit. `None` =
@@ -133,6 +137,7 @@ impl Chunk {
             finish_reason: None,
             token_ids: Vec::new(),
             decision_logits: None,
+            embeddings: None,
             warm_prefix: None,
         }
     }
@@ -156,6 +161,7 @@ impl Chunk {
             error: None,
             finish_reason: None,
             decision_logits: None,
+            embeddings: None,
             warm_prefix: None,
         }
     }
@@ -179,6 +185,7 @@ impl Chunk {
             finish_reason: None,
             token_ids: Vec::new(),
             decision_logits: None,
+            embeddings: None,
             warm_prefix: None,
         }
     }
@@ -200,6 +207,7 @@ impl Chunk {
             finish_reason: None,
             token_ids: Vec::new(),
             decision_logits: None,
+            embeddings: None,
             warm_prefix: None,
         }
     }
@@ -329,6 +337,7 @@ mod tests {
             finish_reason: None,
             token_ids: Vec::new(),
             decision_logits: None,
+            embeddings: None,
             warm_prefix: None,
         };
         let json = serde_json::to_string(&c).unwrap();

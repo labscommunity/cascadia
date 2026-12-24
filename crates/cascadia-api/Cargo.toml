@@ -40,6 +40,8 @@ ryu = "1"
 tokenizers = { workspace = true }
 # `decisions::PassRunner`, the seam embedders run decision passes through.
 async-trait = { workspace = true }
+tiktoken-rs = "0.12"
+base64 = "0.22"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

@@ -17,6 +17,7 @@ futures = { workspace = true }
 serde_json = { workspace = true }
 anyhow = { workspace = true }
 tracing = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
 
 # Death guard for the spawned llama-server (see `arm_death_guard`, Linux only),
 # and `libc::kill` in the unix tests: declare it for every unix target so the

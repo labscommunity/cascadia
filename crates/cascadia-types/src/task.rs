@@ -158,6 +158,12 @@ pub struct GenerationTask {
     /// `decision_unsupported:`-prefixed error.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision: Option<crate::DecisionReadout>,
+    /// Texts to embed (`/v1/embeddings`). `Some` ⇒ the engine answers with ONE
+    /// final chunk carrying `Chunk::embeddings` and `prompt_tokens`; every
+    /// generation field is ignored. Only sent to an engine that serves
+    /// embeddings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedding: Option<Vec<String>>,
 }
 
 /// See `resume_token_ids`: `Some([])` on the wire normalizes to `None`.
@@ -235,6 +241,7 @@ impl GenerationTask {
             tenant: String::new(), // LOCAL_NS — see the field doc
             resume_token_ids: None,
             decision: None,
+            embedding: None,
         }
     }
 
@@ -282,6 +289,7 @@ mod tests {
             tenant: String::new(),
             resume_token_ids: None,
             decision: None,
+            embedding: None,
         };
         let json = serde_json::to_string(&t).unwrap();
         let back: GenerationTask = serde_json::from_str(&json).unwrap();

@@ -3519,6 +3519,10 @@ async fn cmd_worker(args: WorkerArgs) -> Result<()> {
         // forwards the structured turns + tools); the API-side render is
         // only a placeholder so tool requests are not refused here
         cfg.engine_applies_template = matches!(args.engine, EngineKind::SyclLlama);
+        cfg.embeddings = args.engine == EngineKind::SyclLlama
+            && cascadia_engine_llamacpp::serves_embeddings(&llama_extra_args(&args), &|k| {
+                std::env::var_os(k).map(|v| v.to_string_lossy().into_owned())
+            });
         // The GGUF's own template is read only so the API knows whether the
         // model reasons before a tool call; the child still renders it.
         if args.engine == EngineKind::SyclLlama {
@@ -3730,6 +3734,7 @@ where
             tenant: String::new(), // H.1b: single-tenant CLI path — LOCAL_NS
             resume_token_ids: None,
             decision: None,
+            embedding: None,
         };
         // `generate_async`, not `generate`: this loop runs on the tokio
         // runtime, and the sync path would block a worker on the engine

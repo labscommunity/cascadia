@@ -116,6 +116,18 @@ impl Engine for MockEngine {
                 Chunk::error(task.task_id, "mock injected engine failure"),
             )]);
         }
+        // An embedding is `[byte length, 1]`; its prompt tokens are the words.
+        if let Some(texts) = &task.embedding {
+            let mut chunk = Chunk::final_marker(task.task_id.clone(), "");
+            chunk.embeddings = Some(texts.iter().map(|t| vec![t.len() as f32, 1.0]).collect());
+            chunk.prompt_tokens = Some(
+                texts
+                    .iter()
+                    .map(|t| t.split_whitespace().count() as u32)
+                    .sum(),
+            );
+            return Ok(vec![(task.task_id, chunk)]);
+        }
         // Decision tasks answer in one final chunk with deterministic logits (`-(i)`, joint
         // heads `-(i^2)/4`, so the first option always wins). The `DECISION_*_ID` sentinel
         // prompt ids exercise the API's error paths.
@@ -426,6 +438,7 @@ mod tests {
             tenant: String::new(),
             resume_token_ids: None,
             decision: None,
+            embedding: None,
         };
         t.decision = Some(cascadia_types::DecisionReadout {
             prompt_ids: vec![5, 6, 7, 8],
@@ -463,6 +476,7 @@ mod tests {
             trust_remote_code: false,
             tenant: String::new(),
             resume_token_ids: None,
+            embedding: None,
             decision: Some(cascadia_types::DecisionReadout {
                 prompt_ids: vec![5, DECISION_FAIL_ID],
                 head: cascadia_types::ReadoutHead::Verbalizer { token_ids: vec![1] },
@@ -500,6 +514,7 @@ mod tests {
             trust_remote_code: false,
             tenant: String::new(),
             resume_token_ids: None,
+            embedding: None,
             decision: Some(cascadia_types::DecisionReadout {
                 prompt_ids: vec![5, DECISION_NON_FINITE_ID],
                 head: cascadia_types::ReadoutHead::Verbalizer {
