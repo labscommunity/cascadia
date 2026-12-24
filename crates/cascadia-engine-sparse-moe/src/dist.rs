@@ -50,7 +50,8 @@
 //! defaults to the existing single-token Forward path; the
 //! pipeline-parallel spec-decode caller must explicitly opt in.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use cascadia_engine::{check_reattach_streams, EngineError, EngineResult, LinkShape, StreamLinks};
 use cascadia_transport::{
@@ -60,6 +61,81 @@ use cascadia_transport::{
 use tokio::sync::Mutex;
 
 use crate::sampling::SamplingConfig;
+
+/// Process-wide override for sparse-MoE prefill activation compression opt-in:
+/// `0` = unset (consult cached `CASCADIA_SPARSE_MOE_ACTIVATION_COMPRESSION`, default off),
+/// `1` = forced off, `2` = forced on.
+static SPARSE_MOE_ACTIVATION_COMPRESSION_OVERRIDE: AtomicU8 = AtomicU8::new(0);
+/// Cached parse of `CASCADIA_SPARSE_MOE_ACTIVATION_COMPRESSION` so hot send paths never call
+/// `std::env::var`.
+static SPARSE_MOE_ACTIVATION_COMPRESSION_ENV: OnceLock<bool> = OnceLock::new();
+
+fn parse_bool_opt_in(value: &str) -> bool {
+    matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true")
+}
+
+/// Programmatic override of the sparse-MoE prefill activation compression opt-in gate, for unit
+/// tests; takes precedence over `CASCADIA_SPARSE_MOE_ACTIVATION_COMPRESSION`. Pass `None` to clear
+/// the override back to env/default (off).
+#[cfg(test)]
+pub(crate) fn set_sparse_moe_activation_compression_opt_in(enabled: Option<bool>) {
+    let v = match enabled {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    SPARSE_MOE_ACTIVATION_COMPRESSION_OVERRIDE.store(v, Ordering::Relaxed);
+}
+
+/// Whether sparse-MoE prefill frames may route through `send_prefill_hidden`.
+///
+/// Gated independently from `CASCADIA_ACTIVATION_COMPRESSION` (already used by OpenVINO pipelines)
+/// so lossy prefill compression stays off in sparse-MoE until MoE KL divergence and router top-k
+/// flip rates are measured. Opt in with `CASCADIA_SPARSE_MOE_ACTIVATION_COMPRESSION=1|true`.
+pub fn sparse_moe_activation_compression_enabled() -> bool {
+    match SPARSE_MOE_ACTIVATION_COMPRESSION_OVERRIDE.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => *SPARSE_MOE_ACTIVATION_COMPRESSION_ENV.get_or_init(|| {
+            match std::env::var("CASCADIA_SPARSE_MOE_ACTIVATION_COMPRESSION") {
+                Ok(v) => {
+                    let enabled = parse_bool_opt_in(&v);
+                    if enabled {
+                        tracing::info!(
+                            "CASCADIA_SPARSE_MOE_ACTIVATION_COMPRESSION enabled: sparse-MoE \
+                             prefill frames may route through send_prefill_hidden when \
+                             CASCADIA_ACTIVATION_COMPRESSION is also set"
+                        );
+                    } else if !v.trim().is_empty()
+                        && !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false")
+                    {
+                        tracing::warn!(
+                            value = %v,
+                            "unrecognized CASCADIA_SPARSE_MOE_ACTIVATION_COMPRESSION; \
+                             expected `1` or `true` to opt in (defaulting to off)"
+                        );
+                    }
+                    enabled
+                }
+                Err(_) => false,
+            }
+        }),
+    }
+}
+
+/// Sends a prefill hidden tensor through `send_prefill_hidden` only when the dedicated sparse-MoE
+/// opt-in gate is enabled; otherwise sends raw as on `main`.
+async fn send_prefill_hidden_if_opted_in(
+    guard: &mut ActivationClient,
+    tensor: &Tensor,
+) -> TransportResult<()> {
+    if sparse_moe_activation_compression_enabled() {
+        guard.send_prefill_hidden(tensor).await?;
+    } else {
+        guard.send(tensor).await?;
+    }
+    Ok(())
+}
 
 /// 4-byte big-endian frame kinds. Chosen to be disjoint from
 /// `dist_spec`'s `FrameKind` so a stray cross-engine connection would
@@ -414,7 +490,14 @@ async fn send_forward_kind(
     let tensor = hidden_to_tensor(hidden_f32, hidden_shape);
     let mut guard = cli.lock().await;
     guard.send_raw(&header).await?;
-    guard.send(&tensor).await?;
+    match kind {
+        FrameKind::ForwardNoSample | FrameKind::ForwardPrefill => {
+            send_prefill_hidden_if_opted_in(&mut guard, &tensor).await?;
+        }
+        _ => {
+            guard.send(&tensor).await?;
+        }
+    }
     Ok(())
 }
 
@@ -1281,7 +1364,14 @@ async fn send_forward_batch_kind(
     let tensor = hidden_to_tensor(hidden_f32, hidden_shape);
     let mut guard = cli.lock().await;
     guard.send_raw(&header).await?;
-    guard.send(&tensor).await?;
+    match kind {
+        FrameKind::ForwardBatchPrefill | FrameKind::ForwardBatchPrefillNoSample => {
+            send_prefill_hidden_if_opted_in(&mut guard, &tensor).await?;
+        }
+        _ => {
+            guard.send(&tensor).await?;
+        }
+    }
     Ok(())
 }
 
@@ -1412,7 +1502,7 @@ pub async fn send_stream_open(
     let tensor = hidden_to_tensor(hidden_f32, [1, rows, h]);
     let mut guard = cli.lock().await;
     guard.send_raw(&header).await?;
-    guard.send(&tensor).await?;
+    send_prefill_hidden_if_opted_in(&mut guard, &tensor).await?;
     Ok(())
 }
 
@@ -1476,7 +1566,7 @@ pub async fn send_stream_feed(
     let tensor = hidden_to_tensor(hidden_f32, [1, rows, h]);
     let mut guard = cli.lock().await;
     guard.send_raw(&header).await?;
-    guard.send(&tensor).await?;
+    send_prefill_hidden_if_opted_in(&mut guard, &tensor).await?;
     Ok(())
 }
 
@@ -2362,6 +2452,266 @@ mod expert_frame_tests {
         // An F32 tensor where ids are expected is a framing error, not a silent reinterpretation.
         let f = hidden_to_tensor(&[1.0, 2.0], [1, 2, 1]);
         assert!(tensor_to_ids(&f).is_err());
+    }
+
+    static COMPRESSION_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn sparse_moe_opt_in_parser_only_accepts_1_or_true() {
+        for yes in ["1", "true", "TRUE", " True "] {
+            assert!(parse_bool_opt_in(yes), "expected {yes:?} to enable opt-in");
+        }
+        for no in ["", "0", "false", "FALSE", "yes", "on", "int8_rot_had128"] {
+            assert!(!parse_bool_opt_in(no), "expected {no:?} to stay off");
+        }
+    }
+
+    #[test]
+    fn prefill_frames_stay_raw_without_sparse_moe_opt_in() {
+        use cascadia_transport::{set_activation_compression, ActivationCompression};
+
+        struct Guard {
+            _lock: std::sync::MutexGuard<'static, ()>,
+        }
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                set_activation_compression(None);
+                set_sparse_moe_activation_compression_opt_in(None);
+            }
+        }
+
+        let _guard = Guard {
+            _lock: COMPRESSION_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        };
+        // Only the shared CASCADIA_ACTIVATION_COMPRESSION lever is enabled; the dedicated
+        // sparse-MoE opt-in gate stays unset/default off.
+        set_activation_compression(Some(ActivationCompression::Int8RotHad128));
+        set_sparse_moe_activation_compression_opt_in(None);
+        assert!(!sparse_moe_activation_compression_enabled());
+
+        let rows = 64u32;
+        let h = 256u32;
+        let hidden: Vec<f32> = (0..(rows * h) as usize)
+            .map(|i| (((i % 73) as f32) - 36.0) * 0.05)
+            .collect();
+        let want_bytes = hidden_to_tensor(&hidden, [1, rows, h]).data;
+        let raw_bytes = want_bytes.len();
+        let cfg = SamplingConfig::default();
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            for mode in [
+                ActivationCompression::Int8RotHad128,
+                ActivationCompression::Int4RotHad128,
+            ] {
+                set_activation_compression(Some(mode));
+
+                // 1. ForwardPrefill stays raw bit-exact.
+                let (near, far) = tokio::io::duplex(1 << 20);
+                let cli = Mutex::new(ActivationClient::from_stream(Box::new(near)));
+                let srv = Mutex::new(ActivationServer::from_stream(Box::new(far)));
+                send_forward_prefill(&cli, 0, &cfg, &hidden, [1, rows, h])
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    recv_kind_server(&srv).await.unwrap(),
+                    Some(FrameKind::ForwardPrefill)
+                );
+                let mut sg = srv.lock().await;
+                let _hdr = sg.recv_raw(4 + SAMPLING_WIRE_BYTES + 1).await.unwrap();
+                let (t, stats) = sg.recv().await.unwrap();
+                assert_eq!(stats.bytes, 20 + raw_bytes);
+                assert_eq!(t.data, want_bytes);
+                drop(sg);
+
+                // 2. ForwardBatchPrefill stays raw bit-exact.
+                let (near, far) = tokio::io::duplex(1 << 20);
+                let cli = Mutex::new(ActivationClient::from_stream(Box::new(near)));
+                let srv = Mutex::new(ActivationServer::from_stream(Box::new(far)));
+                send_forward_batch_prefill(&cli, 0, rows, &cfg, &hidden, [1, rows, h])
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    recv_kind_server(&srv).await.unwrap(),
+                    Some(FrameKind::ForwardBatchPrefill)
+                );
+                let mut sg = srv.lock().await;
+                let _hdr = sg.recv_raw(8 + SAMPLING_WIRE_BYTES).await.unwrap();
+                let (t, stats) = sg.recv().await.unwrap();
+                assert_eq!(stats.bytes, 20 + raw_bytes);
+                assert_eq!(t.data, want_bytes);
+                drop(sg);
+
+                // 3. StreamOpen stays raw bit-exact.
+                let (near, far) = tokio::io::duplex(1 << 20);
+                let cli = Mutex::new(ActivationClient::from_stream(Box::new(near)));
+                let srv = Mutex::new(ActivationServer::from_stream(Box::new(far)));
+                send_stream_open(&cli, 1, 0, &cfg, &hidden, rows, h)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    recv_kind_server(&srv).await.unwrap(),
+                    Some(FrameKind::StreamOpen)
+                );
+                let mut sg = srv.lock().await;
+                let _hdr = sg.recv_raw(12 + SAMPLING_WIRE_BYTES).await.unwrap();
+                let (t, stats) = sg.recv().await.unwrap();
+                assert_eq!(stats.bytes, 20 + raw_bytes);
+                assert_eq!(t.data, want_bytes);
+                drop(sg);
+
+                // 4. StreamFeed stays raw bit-exact.
+                let (near, far) = tokio::io::duplex(1 << 20);
+                let cli = Mutex::new(ActivationClient::from_stream(Box::new(near)));
+                let srv = Mutex::new(ActivationServer::from_stream(Box::new(far)));
+                send_stream_feed(&cli, 1, 0, STREAM_FEED_OPEN, &cfg, &hidden, rows, h)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    recv_kind_server(&srv).await.unwrap(),
+                    Some(FrameKind::StreamFeed)
+                );
+                let mut sg = srv.lock().await;
+                let _hdr = sg.recv_raw(16 + SAMPLING_WIRE_BYTES).await.unwrap();
+                let (t, stats) = sg.recv().await.unwrap();
+                assert_eq!(stats.bytes, 20 + raw_bytes);
+                assert_eq!(t.data, want_bytes);
+                drop(sg);
+            }
+        });
+    }
+
+    #[test]
+    fn prefill_frames_compress_when_enabled_while_verify_and_decode_stay_raw() {
+        use cascadia_transport::{
+            set_activation_compression, ActivationCompression, HAD128_BLOCK,
+            HAD128_INT4_BLOCK_BYTES,
+        };
+
+        struct Guard {
+            _lock: std::sync::MutexGuard<'static, ()>,
+        }
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                set_activation_compression(None);
+                set_sparse_moe_activation_compression_opt_in(None);
+            }
+        }
+
+        let _guard = Guard {
+            _lock: COMPRESSION_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        };
+        set_activation_compression(Some(ActivationCompression::Int4RotHad128));
+        set_sparse_moe_activation_compression_opt_in(Some(true));
+
+        let rows = 64u32;
+        let h = 256u32;
+        let hidden: Vec<f32> = (0..(rows * h) as usize)
+            .map(|i| (((i % 73) as f32) - 36.0) * 0.05)
+            .collect();
+        let raw_bytes = hidden.len() * 4;
+        let want_compressed_bytes = (h as usize * 4)
+            + (rows as usize - 1) * (h as usize / HAD128_BLOCK) * HAD128_INT4_BLOCK_BYTES;
+        let cfg = SamplingConfig::default();
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            // 1. ForwardBatchPrefill compresses over an injected (off-host) link.
+            let (near, far) = tokio::io::duplex(1 << 20);
+            let cli = Mutex::new(ActivationClient::from_stream(Box::new(near)));
+            let srv = Mutex::new(ActivationServer::from_stream(Box::new(far)));
+            send_forward_batch_prefill(&cli, 0, rows, &cfg, &hidden, [1, rows, h])
+                .await
+                .unwrap();
+            let kind = recv_kind_server(&srv).await.unwrap().unwrap();
+            assert_eq!(kind, FrameKind::ForwardBatchPrefill);
+            let mut sg = srv.lock().await;
+            let _hdr = sg.recv_raw(8 + SAMPLING_WIRE_BYTES).await.unwrap();
+            let (t, stats) = sg.recv().await.unwrap();
+            assert_eq!(stats.bytes, 20 + want_compressed_bytes);
+            assert!(stats.bytes < raw_bytes / 4);
+            assert_eq!(t.dtype, DType::F32);
+            assert_eq!(t.shape, [1, rows, h]);
+            assert_eq!(
+                &t.data[..h as usize * 4],
+                &hidden_to_tensor(&hidden, [1, rows, h]).data[..h as usize * 4]
+            );
+            drop(sg);
+
+            // 2. ForwardBatch (spec-verify) stays raw bit-exact.
+            let (near, far) = tokio::io::duplex(1 << 20);
+            let cli = Mutex::new(ActivationClient::from_stream(Box::new(near)));
+            let srv = Mutex::new(ActivationServer::from_stream(Box::new(far)));
+            send_forward_batch(&cli, 0, rows, &cfg, &hidden, [1, rows, h])
+                .await
+                .unwrap();
+            assert_eq!(
+                recv_kind_server(&srv).await.unwrap(),
+                Some(FrameKind::ForwardBatch)
+            );
+            let mut sg = srv.lock().await;
+            let _hdr = sg.recv_raw(8 + SAMPLING_WIRE_BYTES).await.unwrap();
+            let (t, stats) = sg.recv().await.unwrap();
+            assert_eq!(stats.bytes, 20 + raw_bytes);
+            assert_eq!(t.data, hidden_to_tensor(&hidden, [1, rows, h]).data);
+            drop(sg);
+
+            // 3. StreamOpen compresses.
+            let (near, far) = tokio::io::duplex(1 << 20);
+            let cli = Mutex::new(ActivationClient::from_stream(Box::new(near)));
+            let srv = Mutex::new(ActivationServer::from_stream(Box::new(far)));
+            send_stream_open(&cli, 1, 0, &cfg, &hidden, rows, h)
+                .await
+                .unwrap();
+            assert_eq!(
+                recv_kind_server(&srv).await.unwrap(),
+                Some(FrameKind::StreamOpen)
+            );
+            let mut sg = srv.lock().await;
+            let _hdr = sg.recv_raw(12 + SAMPLING_WIRE_BYTES).await.unwrap();
+            let (_, stats) = sg.recv().await.unwrap();
+            assert_eq!(stats.bytes, 20 + want_compressed_bytes);
+            drop(sg);
+
+            // 4. StreamFeed compresses.
+            let (near, far) = tokio::io::duplex(1 << 20);
+            let cli = Mutex::new(ActivationClient::from_stream(Box::new(near)));
+            let srv = Mutex::new(ActivationServer::from_stream(Box::new(far)));
+            send_stream_feed(&cli, 1, 0, STREAM_FEED_OPEN, &cfg, &hidden, rows, h)
+                .await
+                .unwrap();
+            assert_eq!(
+                recv_kind_server(&srv).await.unwrap(),
+                Some(FrameKind::StreamFeed)
+            );
+            let mut sg = srv.lock().await;
+            let _hdr = sg.recv_raw(16 + SAMPLING_WIRE_BYTES).await.unwrap();
+            let (_, stats) = sg.recv().await.unwrap();
+            assert_eq!(stats.bytes, 20 + want_compressed_bytes);
+            drop(sg);
+
+            // 5. StreamDecode stays raw bit-exact.
+            let (near, far) = tokio::io::duplex(1 << 20);
+            let cli = Mutex::new(ActivationClient::from_stream(Box::new(near)));
+            let srv = Mutex::new(ActivationServer::from_stream(Box::new(far)));
+            let slot_rows: Vec<(u32, u32)> = (0..rows).map(|i| (i, 0)).collect();
+            send_stream_decode(&cli, 1, &slot_rows, &hidden, h)
+                .await
+                .unwrap();
+            assert_eq!(
+                recv_kind_server(&srv).await.unwrap(),
+                Some(FrameKind::StreamDecode)
+            );
+            let mut sg = srv.lock().await;
+            let _hdr = sg.recv_raw(8 + rows as usize * 8).await.unwrap();
+            let (t, stats) = sg.recv().await.unwrap();
+            assert_eq!(stats.bytes, 20 + raw_bytes);
+            assert_eq!(t.data, hidden_to_tensor(&hidden, [1, rows, h]).data);
+        });
     }
 }
 
