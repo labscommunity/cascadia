@@ -121,8 +121,26 @@ pub struct LlamaCppConfig {
     /// `--spec-type draft-mtp` on the child. The target model verifies every
     /// drafted token, so one weight pass yields several tokens: this is the
     /// biggest decode lever when weights stream (each pass re-reads them).
-    /// Needs a GGUF that carries nextn layers (e.g. Qwen3.8-27B).
+    /// Needs a GGUF that carries nextn layers (e.g. Qwen3.8-27B). Conflicts
+    /// with `spec_type: Some(...)`.
     pub mtp: bool,
+    /// Optional draft model GGUF path (`--model-draft <PATH>`), e.g. a DFlash-2
+    /// or small drafter GGUF for speculative decoding.
+    pub draft_model: Option<PathBuf>,
+    /// Explicit speculative decoding type (`--spec-type <TYPE>`), e.g.
+    /// `draft`, `draft-mtp`, `draft-dflash2`, `ngram-mod`. Conflicts with `mtp: true`.
+    pub spec_type: Option<String>,
+    /// Maximum number of tokens drafted per step (`--spec-draft-n-max <N>`).
+    pub draft_max: Option<u32>,
+    /// Flash attention mode (`--flash-attn <auto|on|off>`).
+    pub flash_attn: Option<String>,
+    /// Quantized K cache type (`--cache-type-k <f16|q8_0|q4_0|...>`).
+    pub cache_type_k: Option<String>,
+    /// Quantized V cache type (`--cache-type-v <f16|q8_0|q4_0|...>`).
+    pub cache_type_v: Option<String>,
+    /// Directory for disk-backed KV slot cache save/restore (`--slot-save-path <DIR>`),
+    /// e.g. a dedicated high-endurance NVMe volume such as `/var/cache/cascadia/kv`.
+    pub slot_save_path: Option<PathBuf>,
     /// Extra raw args appended verbatim to the server command line.
     pub extra_args: Vec<String>,
     /// Health deadline per load attempt. `None` = auto: 60 s + 8 s per GiB
@@ -482,6 +500,66 @@ pub fn llama_spec_args(mtp: bool) -> Vec<String> {
     }
 }
 
+/// Build typed speculative decoding, KV cache quantization, flash-attention,
+/// and disk KV slot-cache (`--slot-save-path`) arguments from [`LlamaCppConfig`].
+///
+/// `mtp: true` and `spec_type: Some(...)` are mutually exclusive; CLI
+/// validation and [`SpawnedChild::spawn`] reject that combination.
+pub fn llama_tuning_args(cfg: &LlamaCppConfig) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some(ref st) = cfg
+        .spec_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        args.push("--spec-type".into());
+        args.push((*st).into());
+    } else if cfg.mtp {
+        args.extend(llama_spec_args(true));
+    }
+    if let Some(ref draft) = cfg.draft_model {
+        args.push("--model-draft".into());
+        args.push(draft.display().to_string());
+    }
+    if let Some(n) = cfg.draft_max {
+        args.push("--spec-draft-n-max".into());
+        args.push(n.to_string());
+    }
+    if let Some(ref fa) = cfg
+        .flash_attn
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        args.push("--flash-attn".into());
+        args.push((*fa).into());
+    }
+    if let Some(ref ctk) = cfg
+        .cache_type_k
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        args.push("--cache-type-k".into());
+        args.push((*ctk).into());
+    }
+    if let Some(ref ctv) = cfg
+        .cache_type_v
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        args.push("--cache-type-v".into());
+        args.push((*ctv).into());
+    }
+    if let Some(ref dir) = cfg.slot_save_path {
+        args.push("--slot-save-path".into());
+        args.push(dir.display().to_string());
+    }
+    args
+}
+
 /// Map a cascadia `--device` value to llama.cpp `--device` args + the ngl
 /// actually in force. `GPU` -> `SYCL0`, `GPU.N` -> `SYCLN`, `CPU` (any case)
 /// -> `--device none` with ngl forced to 0; anything else (SYCL1, Vulkan0,
@@ -761,7 +839,11 @@ fn long_flag(arg: &str) -> String {
 
 /// Reject `extra_args` tokens that shadow engine-owned flags — a token equal
 /// to a reserved flag or of the `<flag>=<value>` form.
-pub fn validate_extra_args(extra_args: &[String], mtp: bool) -> Result<(), String> {
+///
+/// When `has_spec_type` is `true` (`--llama-mtp` or `--llama-spec-type` is
+/// set), raw `--spec-type` tokens are also rejected because `llama-server`
+/// appends every `--spec-type` value instead of replacing it.
+pub fn validate_extra_args(extra_args: &[String], has_spec_type: bool) -> Result<(), String> {
     for arg in extra_args {
         // llama-server rewrites '_' to '-' in long flags (`--ctx_size` is
         // `--ctx-size`), so compare in that form
@@ -776,11 +858,12 @@ pub fn validate_extra_args(extra_args: &[String], mtp: bool) -> Result<(), Strin
             }
         }
         // llama-server appends every --spec-type value (it does not replace
-        // the earlier one), so a raw spec type would run next to MTP
-        if mtp && (norm == "--spec-type" || norm.starts_with("--spec-type=")) {
+        // the earlier one), so a raw spec type would run next to MTP or
+        // --llama-spec-type
+        if has_spec_type && (norm == "--spec-type" || norm.starts_with("--spec-type=")) {
             return Err(format!(
-                "--llama-args '{arg}' adds a speculative type next to --llama-mtp; \
-                 llama-server would run both. Drop one of them"
+                "--llama-args '{arg}' adds a speculative type next to --llama-mtp or \
+                 --llama-spec-type; llama-server would run both. Drop one of them"
             ));
         }
     }
@@ -875,7 +958,12 @@ impl SpawnedChild {
         {
             cmd.env("GGML_STREAM_EXPERT_CACHE_MB", mb);
         }
-        cmd.args(llama_spec_args(cfg.mtp));
+        if cfg.mtp && cfg.spec_type.is_some() {
+            return Err(
+                "mtp and spec_type cannot both be set; use one speculative decoding mode".into(),
+            );
+        }
+        cmd.args(llama_tuning_args(cfg));
         cmd.args(llama_host_layer_args(cfg.host_layers.as_deref()));
         for a in cfg.extra_args.iter().filter(|a| !a.is_empty()) {
             cmd.arg(a);
@@ -3372,17 +3460,20 @@ mod tests {
     }
 
     #[test]
-    fn raw_spec_type_conflicts_only_with_mtp() {
+    fn raw_spec_type_conflicts_with_typed_spec_type() {
         let sep = vec!["--spec-type".to_string(), "ngram-mod".to_string()];
         let eq = vec!["--spec-type=ngram-mod".to_string()];
         let under = vec!["--spec_type".to_string(), "draft-simple".to_string()];
         for args in [&sep, &eq, &under] {
             let err = validate_extra_args(args, true).unwrap_err();
-            assert!(err.contains("--llama-mtp"), "{err}");
-            // without --llama-mtp a raw spec type is the user's own choice
+            assert!(
+                err.contains("--llama-mtp") && err.contains("--llama-spec-type"),
+                "{err}"
+            );
+            // without a typed spec flag a raw spec type is the user's own choice
             assert!(validate_extra_args(args, false).is_ok(), "{args:?}");
         }
-        // other speculative knobs tune MTP and stay allowed
+        // other speculative knobs tune the active spec type and stay allowed
         assert!(validate_extra_args(&["--spec-draft-n-max".into(), "4".into()], true).is_ok());
     }
 }
@@ -4083,10 +4174,59 @@ mod unix_tests {
             elastic_share: None,
             host_layers: None,
             mtp: false,
+            draft_model: None,
+            spec_type: None,
+            draft_max: None,
+            flash_attn: None,
+            cache_type_k: None,
+            cache_type_v: None,
+            slot_save_path: None,
             extra_args: vec![],
             load_timeout: Some(Duration::from_secs(1)),
             load_retries: retries,
         }
+    }
+
+    #[test]
+    fn llama_tuning_args_emits_spec_kv_and_slot_save_path() {
+        let mut cfg = cfg_for(PathBuf::from("/bin/llama-server"), 0);
+        cfg.spec_type = Some("draft-dflash2".into());
+        cfg.draft_model = Some(PathBuf::from("/models/draft.gguf"));
+        cfg.draft_max = Some(7);
+        cfg.flash_attn = Some("on".into());
+        cfg.cache_type_k = Some("q8_0".into());
+        cfg.cache_type_v = Some("q8_0".into());
+        cfg.slot_save_path = Some(PathBuf::from("/var/cache/cascadia/kv"));
+        let args = llama_tuning_args(&cfg);
+        assert_eq!(
+            args,
+            vec![
+                "--spec-type",
+                "draft-dflash2",
+                "--model-draft",
+                "/models/draft.gguf",
+                "--spec-draft-n-max",
+                "7",
+                "--flash-attn",
+                "on",
+                "--cache-type-k",
+                "q8_0",
+                "--cache-type-v",
+                "q8_0",
+                "--slot-save-path",
+                "/var/cache/cascadia/kv",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn spawn_rejects_mtp_and_spec_type_together() {
+        let mut cfg = cfg_for(PathBuf::from("/bin/llama-server"), 0);
+        cfg.mtp = true;
+        cfg.spec_type = Some("draft-dflash2".into());
+        let mut b = LlamaCppBuilder::new(cfg);
+        let err = b.load(dummy_shard()).await.err().unwrap().to_string();
+        assert!(err.contains("mtp") && err.contains("spec_type"), "{err}");
     }
 
     #[tokio::test]

@@ -587,6 +587,38 @@ pub struct WorkerArgs {
     #[arg(long)]
     pub llama_mtp: bool,
 
+    /// sycl-llama: optional draft model GGUF path (`--model-draft <PATH>`)
+    /// for speculative decoding (e.g. DFlash-2 or small drafter GGUF).
+    #[arg(long, value_name = "PATH")]
+    pub llama_draft_model: Option<PathBuf>,
+
+    /// sycl-llama: explicit speculative decoding type (`--spec-type <TYPE>`),
+    /// e.g. `draft`, `draft-mtp`, `draft-dflash2`, `ngram-mod`.
+    #[arg(long, value_name = "TYPE")]
+    pub llama_spec_type: Option<String>,
+
+    /// sycl-llama: maximum tokens drafted per step (`--spec-draft-n-max <N>`).
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+    pub llama_draft_max: Option<u32>,
+
+    /// sycl-llama: flash attention mode (`--flash-attn <auto|on|off>`).
+    #[arg(long, value_name = "MODE")]
+    pub llama_fa: Option<String>,
+
+    /// sycl-llama: K cache quantization type (`--cache-type-k <f16|q8_0|q4_0|...>`).
+    #[arg(long, value_name = "TYPE")]
+    pub llama_kv_k: Option<String>,
+
+    /// sycl-llama: V cache quantization type (`--cache-type-v <f16|q8_0|q4_0|...>`).
+    #[arg(long, value_name = "TYPE")]
+    pub llama_kv_v: Option<String>,
+
+    /// sycl-llama: directory for disk-backed KV slot cache save/restore
+    /// (`--slot-save-path <DIR>`), e.g. a high-endurance NVMe volume at
+    /// `/var/cache/cascadia/kv`.
+    #[arg(long, value_name = "DIR")]
+    pub llama_slot_save_path: Option<PathBuf>,
+
     /// NPU LLM prefill chunk size (NPUW_LLM_PREFILL_CHUNK_SIZE, OV 2025.3+).
     /// Applied only with --engine ov-genai on an NPU device; dropped with a
     /// warning otherwise (only ov-genai routes it through an ov::genai
@@ -968,6 +1000,38 @@ pub struct RunArgs {
     #[arg(long)]
     pub llama_mtp: bool,
 
+    /// sycl-llama: optional draft model GGUF path (`--model-draft <PATH>`)
+    /// for speculative decoding (e.g. DFlash-2 or small drafter GGUF).
+    #[arg(long, value_name = "PATH")]
+    pub llama_draft_model: Option<PathBuf>,
+
+    /// sycl-llama: explicit speculative decoding type (`--spec-type <TYPE>`),
+    /// e.g. `draft`, `draft-mtp`, `draft-dflash2`, `ngram-mod`.
+    #[arg(long, value_name = "TYPE")]
+    pub llama_spec_type: Option<String>,
+
+    /// sycl-llama: maximum tokens drafted per step (`--spec-draft-n-max <N>`).
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+    pub llama_draft_max: Option<u32>,
+
+    /// sycl-llama: flash attention mode (`--flash-attn <auto|on|off>`).
+    #[arg(long, value_name = "MODE")]
+    pub llama_fa: Option<String>,
+
+    /// sycl-llama: K cache quantization type (`--cache-type-k <f16|q8_0|q4_0|...>`).
+    #[arg(long, value_name = "TYPE")]
+    pub llama_kv_k: Option<String>,
+
+    /// sycl-llama: V cache quantization type (`--cache-type-v <f16|q8_0|q4_0|...>`).
+    #[arg(long, value_name = "TYPE")]
+    pub llama_kv_v: Option<String>,
+
+    /// sycl-llama: directory for disk-backed KV slot cache save/restore
+    /// (`--slot-save-path <DIR>`), e.g. a high-endurance NVMe volume at
+    /// `/var/cache/cascadia/kv`.
+    #[arg(long, value_name = "DIR")]
+    pub llama_slot_save_path: Option<PathBuf>,
+
     /// Path to a llama-server binary — sycl-llama engine only. Optional:
     /// resolved as --llama-bin > $CASCADIA_LLAMA_BIN > `llama-server` on
     /// PATH. See `cascadia worker --help`.
@@ -1120,6 +1184,13 @@ impl WorkerArgs {
             elastic_vram: ElasticVram::Auto,
             elastic_share: None,
             llama_mtp: false,
+            llama_draft_model: None,
+            llama_spec_type: None,
+            llama_draft_max: None,
+            llama_fa: None,
+            llama_kv_k: None,
+            llama_kv_v: None,
+            llama_slot_save_path: None,
         }
     }
 }
@@ -1401,6 +1472,13 @@ fn worker_from_run(args: RunArgs) -> WorkerArgs {
     worker.elastic_vram = args.elastic_vram;
     worker.elastic_share = args.elastic_share;
     worker.llama_mtp = args.llama_mtp;
+    worker.llama_draft_model = args.llama_draft_model;
+    worker.llama_spec_type = args.llama_spec_type;
+    worker.llama_draft_max = args.llama_draft_max;
+    worker.llama_fa = args.llama_fa;
+    worker.llama_kv_k = args.llama_kv_k;
+    worker.llama_kv_v = args.llama_kv_v;
+    worker.llama_slot_save_path = args.llama_slot_save_path;
     worker.default_max_tokens = args.default_max_tokens;
     worker.default_temperature = args.default_temperature;
     worker.default_top_p = args.default_top_p;
@@ -2579,6 +2657,17 @@ fn build_builder(
             if args.total != 1 {
                 return Err(anyhow!("sycl-llama is single-stage only; use --total 1"));
             }
+            if args.llama_mtp && args.llama_spec_type.is_some() {
+                return Err(anyhow!(
+                    "--llama-mtp and --llama-spec-type cannot both be set; use one of them"
+                ));
+            }
+            let extra_args = llama_extra_args(args);
+            validate_extra_args(
+                &extra_args,
+                args.llama_mtp || args.llama_spec_type.is_some(),
+            )
+            .map_err(|e| anyhow!("{e}"))?;
             let bin = resolve_llama_bin(
                 args.llama_bin.as_deref(),
                 std::env::var_os("CASCADIA_LLAMA_BIN"),
@@ -2605,8 +2694,6 @@ fn build_builder(
                      (device weight streaming; ~8 GB/s / model_GB decode, KV still reserved)"
                 );
             }
-            let extra_args = llama_extra_args(args);
-            validate_extra_args(&extra_args, args.llama_mtp).map_err(|e| anyhow!("{e}"))?;
             Ok(Box::new(LlamaCppBuilder::new(LlamaCppConfig {
                 llama_bin: bin,
                 model: args.model.clone().into(),
@@ -2618,6 +2705,13 @@ fn build_builder(
                 elastic_share: args.elastic_share,
                 host_layers: args.llama_host_layers.clone(),
                 mtp: args.llama_mtp,
+                draft_model: args.llama_draft_model.clone(),
+                spec_type: args.llama_spec_type.clone(),
+                draft_max: args.llama_draft_max,
+                flash_attn: args.llama_fa.clone(),
+                cache_type_k: args.llama_kv_k.clone(),
+                cache_type_v: args.llama_kv_v.clone(),
+                slot_save_path: args.llama_slot_save_path.clone(),
                 extra_args,
                 load_timeout: args.llama_load_timeout.map(std::time::Duration::from_secs),
                 load_retries: args.llama_load_retries,
@@ -7130,6 +7224,32 @@ mod generation_defaults_tests {
         let (d, s) = resolve(&w, ModelGenerationInfo::default());
         assert_eq!(d.max_tokens, 4096);
         assert_eq!(s.max_tokens, DefaultSource::Fallback);
+    }
+
+    #[test]
+    fn sycl_llama_rejects_mtp_and_spec_type_together() {
+        let mut w = worker(EngineKind::SyclLlama, "GPU");
+        w.llama_mtp = true;
+        w.llama_spec_type = Some("draft-dflash2".into());
+        let err = build_builder(&w, 0, false).err().unwrap().to_string();
+        assert!(
+            err.contains("--llama-mtp") && err.contains("--llama-spec-type"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn sycl_llama_rejects_spec_type_with_raw_llama_args_spec_type() {
+        for raw in [
+            vec!["--spec-type".to_string(), "ngram-mod".to_string()],
+            vec!["--spec-type=ngram-mod".to_string()],
+        ] {
+            let mut w = worker(EngineKind::SyclLlama, "GPU");
+            w.llama_spec_type = Some("draft-dflash2".into());
+            w.llama_args = raw;
+            let err = build_builder(&w, 0, false).err().unwrap().to_string();
+            assert!(err.contains("--llama-spec-type"), "{err}");
+        }
     }
 
     #[test]
