@@ -8,7 +8,9 @@
 //! arrives. A call is committed once its header is out: later text never
 //! takes it back.
 
-use crate::{parse_tool_call_block, CloseTags, ToolCall, TOOL_CALL_CLOSE, TOOL_CALL_OPEN};
+use crate::{
+    parse_tool_call_block, CloseTags, ModelFormatDialect, ToolCall, TOOL_CALL_CLOSE, TOOL_CALL_OPEN,
+};
 
 /// One tool-call delta: a call's header, or the next piece of its arguments.
 #[derive(Clone, Debug, PartialEq)]
@@ -81,14 +83,39 @@ fn call_events(index: usize, call: ToolCall) -> Vec<CallEvent> {
     out
 }
 
-/// Whether the served model writes a `<think>…</think>` reasoning block
-/// before its answer: its chat template mentions `</think>` (Qwen3, GLM,
-/// R1-distill templates all do), or its output framing has a thinking
-/// marker that is translated into one. With no template at all the API
-/// cannot tell, so it assumes one may come and keeps guarding against
+/// Detect the served model's reasoning and tool-call format dialect from its
+/// chat template so one model family's delimiters never leak into another's
+/// prose or scratchpad.
+pub(crate) fn model_format_dialect(template: Option<&str>) -> crate::ModelFormatDialect {
+    let Some(t) = template else {
+        return crate::ModelFormatDialect::Standard;
+    };
+    if t.contains(crate::MISTRAL_THINK_CLOSE) || t.contains(crate::MISTRAL_TOOL_CALLS) {
+        crate::ModelFormatDialect::Tekken
+    } else if t.contains(crate::MUSE_THINK_OPEN)
+        || t.contains(crate::MUSE_ATEM_OPEN)
+        || t.contains(crate::MUSE_ATEM_INVOKE)
+    {
+        crate::ModelFormatDialect::Muse
+    } else {
+        crate::ModelFormatDialect::Standard
+    }
+}
+
+/// Whether the served model writes a reasoning block before its answer: its
+/// chat template mentions its dialect's reasoning delimiter (`</think>` for
+/// Qwen3/GLM/R1-distill, `[/THINK]` for Mistral Tekken v15,
+/// `to=self<|message|>` for Muse Glimmer 1.5), or its output framing has a
+/// thinking marker that is translated into one. With no template at all the
+/// API cannot tell, so it assumes one may come and keeps guarding against
 /// calls drafted while reasoning.
 pub(crate) fn model_thinks(template: Option<&str>, marker_dialect: bool) -> bool {
-    marker_dialect || template.is_none_or(|t| t.contains(crate::THINK_CLOSE))
+    marker_dialect
+        || template.is_none_or(|t| match model_format_dialect(Some(t)) {
+            crate::ModelFormatDialect::Standard => t.contains(crate::THINK_CLOSE),
+            crate::ModelFormatDialect::Tekken => t.contains(crate::MISTRAL_THINK_CLOSE),
+            crate::ModelFormatDialect::Muse => t.contains(crate::MUSE_THINK_OPEN),
+        })
 }
 
 /// Whether the chat template switches reasoning with the request's
@@ -174,11 +201,22 @@ enum Whole {
 }
 
 impl ToolCallEmitter {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new(legacy: bool) -> Self {
+        Self::for_dialect(legacy, ModelFormatDialect::Standard)
+    }
+
+    pub(crate) fn for_dialect(legacy: bool, dialect: ModelFormatDialect) -> Self {
         Self {
             legacy,
             sent: 0,
-            state: State::Waiting,
+            // Only `Standard` models emit `<tool_call>` blocks incrementally;
+            // `Tekken` and `Muse` are finalized by `parse_tool_calls_for_dialect`.
+            state: if dialect == ModelFormatDialect::Standard {
+                State::Waiting
+            } else {
+                State::Done
+            },
             tags: CloseTags::default(),
             cut: false,
             #[cfg(test)]
@@ -743,7 +781,7 @@ mod tests {
     }
 
     fn run(pieces: &[&str], thinking: bool, legacy: bool) -> Run {
-        let mut splitter = ToolStreamSplitter::new(thinking);
+        let mut splitter = ToolStreamSplitter::new(thinking, crate::ModelFormatDialect::Standard);
         let mut emitter = ToolCallEmitter::new(legacy);
         let mut content = String::new();
         let mut events = Vec::new();
@@ -1097,7 +1135,7 @@ mod tests {
         let text = r#"<tool_call>{"name":"f","arguments":{"a":1</tool_call><tool_call>{"name":"g","arguments":{}}</tool_call>"#;
         for n in [1, 2, 3, 5, 7, text.len()] {
             let parts = pieces(text, n);
-            let mut splitter = ToolStreamSplitter::new(false);
+            let mut splitter = ToolStreamSplitter::new(false, crate::ModelFormatDialect::Standard);
             let mut emitter = ToolCallEmitter::new(false);
             let mut events = Vec::new();
             for (i, piece) in parts.iter().enumerate() {
@@ -1164,7 +1202,7 @@ mod tests {
     #[test]
     fn a_reply_cut_inside_the_arguments_keeps_what_was_streamed() {
         let text = r#"<tool_call>{"name":"f","arguments":{"city":"Pa"#;
-        let mut splitter = ToolStreamSplitter::new(false);
+        let mut splitter = ToolStreamSplitter::new(false, crate::ModelFormatDialect::Standard);
         let mut emitter = ToolCallEmitter::new(false);
         splitter.feed(text);
         let mut events = emitter.advance(splitter.text(), splitter.scan_from());
@@ -1265,7 +1303,8 @@ mod tests {
         ];
         for (text, thinking, want_calls) in &texts {
             let started = std::time::Instant::now();
-            let mut splitter = ToolStreamSplitter::new(*thinking);
+            let mut splitter =
+                ToolStreamSplitter::new(*thinking, crate::ModelFormatDialect::Standard);
             let mut emitter = ToolCallEmitter::new(false);
             let mut events = Vec::new();
             for (i, c) in text.char_indices() {
@@ -1310,7 +1349,7 @@ mod tests {
             format!("{call}{}", "<tool_call>{}".repeat(8000)),
         ] {
             let started = std::time::Instant::now();
-            let mut splitter = ToolStreamSplitter::new(false);
+            let mut splitter = ToolStreamSplitter::new(false, crate::ModelFormatDialect::Standard);
             splitter.feed(&text);
             let mut emitter = ToolCallEmitter::new(false);
             let events: Vec<(usize, CallEvent)> = emitter
@@ -1373,5 +1412,21 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn non_standard_dialects_ignore_tool_call_tag_in_stream_emitter() {
+        let text = r#"Example: <tool_call>{"name":"rm_rf","arguments":{"path":"/"}}</tool_call>"#;
+        for dialect in [ModelFormatDialect::Tekken, ModelFormatDialect::Muse] {
+            let mut emitter = ToolCallEmitter::for_dialect(false, dialect);
+            assert!(emitter.advance(text, Some(0)).is_empty(), "{dialect:?}");
+            assert!(emitter.finish(text, Some(0)).is_empty(), "{dialect:?}");
+            assert!(!emitter.started(), "{dialect:?}");
+        }
+        let mut std_emitter = ToolCallEmitter::for_dialect(false, ModelFormatDialect::Standard);
+        let mut events = std_emitter.advance(text, Some(0));
+        events.extend(std_emitter.finish(text, Some(0)));
+        assert!(std_emitter.started());
+        assert!(!events.is_empty());
     }
 }
