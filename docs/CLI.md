@@ -695,16 +695,17 @@ they share a wire protocol. See [engines/ov-dist-spec.md](engines/ov-dist-spec.m
 Raising sparsity trades quality for speed. Validate against dense before you
 deploy.
 
-### sycl-llama
+### llama-cpp
 
-`sycl-llama` engine only. Deep-dive: [engines/sycl-llama.md](engines/sycl-llama.md).
+`llama-cpp` engine only (`sycl-llama` is an alias). Deep-dive: [engines/sycl-llama.md](engines/sycl-llama.md).
 All flags exist on both `cascadia run` and `cascadia worker`.
 
 | Flag | Default | Env var | Meaning |
 |---|---|---|---|
 | `--llama-bin <PATH>` | auto | `CASCADIA_LLAMA_BIN` | Path to `llama-server`. Resolution: flag > env > `llama-server` on `PATH`. |
 | `--llama-ctx <N>` | `4096` | — | Context size (`-c`). |
-| `--llama-ngl <N>` | `99` | — | GPU layers (`-ngl`). Forced to 0 when `--device CPU`. |
+| `--llama-ngl <N>` | `999` (`99` with `sycl-llama`) | — | GPU layers (`-ngl`). Forced to 0 on CPU. For a GPU accelerator on `worker`, pass `--device GPU` instead of the CPU default. |
+| `--accelerator <API>` | `auto` | — | GPU API of the `llama-server` build: `auto`, `cuda`, `vulkan`, `metal`, `sycl`, `hip`, `cpu`. `auto` reads `llama-server --list-devices` and takes the first of CUDA, HIP, SYCL, Metal, Vulkan; when the list cannot be read, an NVIDIA GPU (`nvidia-smi`) means CUDA, else SYCL. An explicit API the build does not list is an error. It decides what `--device GPU` / `GPU.N` map to (`CUDA0`, `SYCL1`, ...); `--device CUDA.N` also works. |
 | `--llama-args <ARGS>` | — | — | Extra raw args, one value per occurrence split on spaces, repeatable: `--llama-args "-ctk q8_0 -fa on"`. |
 | `--llama-load-timeout <SECS>` | auto | — | Per-attempt health deadline: `60 + 8 per GiB` of model file. |
 | `--llama-load-retries <N>` | `1` | — | Extra load attempts after a child exit or health timeout. |
