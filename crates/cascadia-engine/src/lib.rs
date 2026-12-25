@@ -559,6 +559,12 @@ impl EngineFailure {
     }
 }
 
+/// The number of prompt tokens the engine would report for a task, without
+/// running it; `None` when it turns out it cannot say. May block (a tokenizer
+/// pass, a child process's HTTP reply).
+pub type PromptCounter =
+    std::sync::Arc<dyn Fn(&GenerationTask) -> EngineResult<Option<u32>> + Send + Sync>;
+
 pub trait Engine: Send {
     /// One short forward to compile kernels and warm device caches.
     fn warmup(&mut self);
@@ -632,6 +638,13 @@ pub trait Engine: Send {
     /// handle nothing ever sets (the engine never reports failure).
     fn failure(&self) -> EngineFailure {
         EngineFailure::default()
+    }
+
+    /// Counts a prompt the way [`Self::submit`] would, off the engine lock so
+    /// a running step never delays it. Grabbed once at engine load, like
+    /// [`Self::failure`]. Default `None`: the engine cannot say exactly.
+    fn prompt_counter(&self) -> Option<PromptCounter> {
+        None
     }
 
     /// The last `step()` returned no chunks but did real work, so the runner counts it

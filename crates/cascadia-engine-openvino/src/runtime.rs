@@ -4507,6 +4507,10 @@ impl OvRuntimeEngine {
 }
 
 impl Engine for OvRuntimeEngine {
+    fn prompt_counter(&self) -> Option<cascadia_engine::PromptCounter> {
+        self.tokenizer.clone().map(crate::prompt_counter)
+    }
+
     fn warmup(&mut self) {
         if !(self.spec.is_first_stage) {
             // Static relay/head stages: warm both compiled models with a

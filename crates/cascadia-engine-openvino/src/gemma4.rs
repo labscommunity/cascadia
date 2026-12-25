@@ -2014,6 +2014,10 @@ impl Gemma4Engine {
 }
 
 impl Engine for Gemma4Engine {
+    fn prompt_counter(&self) -> Option<cascadia_engine::PromptCounter> {
+        self.tokenizer.clone().map(crate::prompt_counter)
+    }
+
     fn warmup(&mut self) {
         if !(self.spec.is_first_stage) {
             info!("gemma4 warmup skipped on non-first stage");

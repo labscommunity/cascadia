@@ -29,7 +29,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -1141,7 +1141,7 @@ impl Builder for LlamaCppBuilder {
     fn build(mut self: Box<Self>) -> EngineResult<Box<dyn Engine>> {
         let spawned = self.spawned.take().ok_or(EngineError::NotLoaded)?;
         Ok(Box::new(LlamaCppEngine {
-            base: format!("http://127.0.0.1:{}", spawned.port),
+            port: Arc::new(AtomicU16::new(spawned.port)),
             cfg: self.cfg.clone(),
             proc: spawned,
             pending: Vec::new(),
@@ -1172,7 +1172,8 @@ impl Drop for LlamaCppBuilder {
 /// A blocking SSE reader thread converts the stream into Chunks; step()
 /// drains whatever has arrived.
 pub struct LlamaCppEngine {
-    base: String,
+    /// The child's port; a respawned child listens on another.
+    port: Arc<AtomicU16>,
     /// Kept so a crashed child can be respawned (see `start_respawn`).
     cfg: Arc<LlamaCppConfig>,
     proc: SpawnedChild,
@@ -1260,12 +1261,7 @@ impl LlamaCppEngine {
     /// inner runtime panics on ambient-runtime detection).
     fn start_stream(&mut self, task: GenerationTask) {
         let tid = task.task_id.clone();
-        let port: u16 = self
-            .base
-            .rsplit(':')
-            .next()
-            .and_then(|p| p.parse().ok())
-            .unwrap_or(0);
+        let port = self.port.load(Ordering::Relaxed);
         let cancelled = self.cancelled.clone();
         cancelled.store(false, Ordering::Relaxed);
         let (tx, rx) = channel();
@@ -1288,54 +1284,13 @@ impl LlamaCppEngine {
             });
             ("/v1/completions", body)
         } else {
-            let messages: Vec<serde_json::Value> = task
-                .messages
-                .iter()
-                .map(|m| {
-                    let mut v = serde_json::json!({"role": m.role, "content": m.content});
-                    // an assistant tool_call turn carries null content, not ""
-                    if m.content.is_empty() && m.tool_calls.is_some() {
-                        v["content"] = serde_json::Value::Null;
-                    }
-                    if let Some(calls) = &m.tool_calls {
-                        v["tool_calls"] = calls.clone();
-                    }
-                    if let Some(id) = &m.tool_call_id {
-                        v["tool_call_id"] = serde_json::json!(id);
-                    }
-                    if let Some(n) = &m.name {
-                        v["name"] = serde_json::json!(n);
-                    }
-                    v
-                })
-                .collect();
-            let mut body = serde_json::json!({
-                "messages": messages,
-                "max_tokens": task.max_tokens,
-                "temperature": task.temperature,
-                "stream": true,
-                "stream_options": {"include_usage": true},
-                // the running token count on every event (see SseState)
-                "timings_per_token": true,
-                // Relay the API-resolved thinking toggle to the child's own
-                // template (Qwen-style templates read enable_thinking;
-                // others ignore the unused kwarg).
-                "chat_template_kwargs": {"enable_thinking": task.enable_thinking},
-            });
-            if let Some(tools) = &task.tools {
-                body["tools"] = tools.clone();
+            match chat_body(&task) {
+                Ok(body) => ("/v1/chat/completions", body),
+                Err(e) => {
+                    let _ = tx.send(Err(EngineError::InvalidConfig(e)));
+                    return;
+                }
             }
-            // tool_choice only means anything alongside tools, but it is
-            // validated unconditionally: a named choice without tools is a
-            // caller bug that must not pass silently, and string forms are
-            // forwarded for the child to apply. The API already 400s a
-            // malformed one; this guards other callers and fails the task
-            // as a final error chunk, like a connect failure below.
-            if let Err(e) = apply_tool_choice(&mut body, task.tool_choice.as_ref()) {
-                let _ = tx.send(Err(EngineError::InvalidConfig(e)));
-                return;
-            }
-            ("/v1/chat/completions", body)
         };
         // A temperature nobody set (a GGUF has no generation_config.json)
         // is left to llama-server's own default, not the OpenAI 1.
@@ -1360,51 +1315,24 @@ impl LlamaCppEngine {
             let send = |r: EngineResult<(TaskId, Chunk)>| {
                 let _ = tx.send(r);
             };
-            let req = format!(
-                "POST {} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-                endpoint,
-                body.len(),
-                body
-            );
+            let req = post_request(endpoint, &body);
             if s.write_all(req.as_bytes()).is_err() {
                 send(Err(EngineError::Backend("write request".into())));
                 return;
             }
             let mut reader = BufReader::new(s);
-            // Skip response headers.
-            let mut chunked = false;
-            let mut content_length = None;
-            let mut status = String::new();
-            loop {
-                let mut line = String::new();
-                if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                    send(Err(EngineError::Backend("no response".into())));
-                    return;
-                }
-                if status.is_empty() {
-                    status = line.trim().to_string();
-                }
-                let lower = line.to_lowercase();
-                if lower.contains("transfer-encoding:") && lower.contains("chunked") {
-                    chunked = true;
-                }
-                if let Some(v) = lower.strip_prefix("content-length:") {
-                    content_length = v.trim().parse::<usize>().ok();
-                }
-                if line == "\r\n" {
-                    break;
-                }
-            }
-            if !status.contains(" 200") {
-                let is_4xx = status
-                    .split_whitespace()
-                    .nth(1)
-                    .is_some_and(|code| code.len() == 3 && code.starts_with('4'));
+            let Some(head) = ReplyHead::read(&mut reader) else {
+                send(Err(EngineError::Backend("no response".into())));
+                return;
+            };
+            let chunked = head.chunked;
+            if !head.ok() {
+                let is_4xx = head.code().is_some_and(|code| (400..500).contains(&code));
                 let err = if is_4xx {
-                    let body = read_error_body(&mut reader, chunked, content_length);
-                    child_refusal(&status, &body)
+                    let body = read_error_body(&mut reader, chunked, head.content_length);
+                    child_refusal(&head.status, &body)
                 } else {
-                    EngineError::Backend(format!("server {status}"))
+                    EngineError::Backend(format!("server {}", head.status))
                 };
                 send(Err(err));
                 return;
@@ -1581,6 +1509,132 @@ fn apply_sampling(body: &mut serde_json::Value, sp: &SamplingParams) {
     }
     if !sp.stop.is_empty() {
         o.insert("stop".into(), sp.stop.clone().into());
+    }
+}
+
+/// The child's chat request for `task`'s structured turns.
+fn chat_body(task: &GenerationTask) -> Result<serde_json::Value, String> {
+    let messages: Vec<serde_json::Value> = task
+        .messages
+        .iter()
+        .map(|m| {
+            let mut v = serde_json::json!({"role": m.role, "content": m.content});
+            // an assistant tool_call turn carries null content, not ""
+            if m.content.is_empty() && m.tool_calls.is_some() {
+                v["content"] = serde_json::Value::Null;
+            }
+            if let Some(calls) = &m.tool_calls {
+                v["tool_calls"] = calls.clone();
+            }
+            if let Some(id) = &m.tool_call_id {
+                v["tool_call_id"] = serde_json::json!(id);
+            }
+            if let Some(n) = &m.name {
+                v["name"] = serde_json::json!(n);
+            }
+            v
+        })
+        .collect();
+    let mut body = serde_json::json!({
+        "messages": messages,
+        "max_tokens": task.max_tokens,
+        "temperature": task.temperature,
+        "stream": true,
+        "stream_options": {"include_usage": true},
+        // the running token count on every event (see SseState)
+        "timings_per_token": true,
+        // Relay the API-resolved thinking toggle to the child's own
+        // template (Qwen-style templates read enable_thinking;
+        // others ignore the unused kwarg).
+        "chat_template_kwargs": {"enable_thinking": task.enable_thinking},
+    });
+    if let Some(tools) = &task.tools {
+        body["tools"] = tools.clone();
+    }
+    // tool_choice only means anything alongside tools, but it is
+    // validated unconditionally: a named choice without tools is a
+    // caller bug that must not pass silently, and string forms are
+    // forwarded for the child to apply. The API already 400s a
+    // malformed one; this guards other callers and fails the task
+    // as a final error chunk, like a connect failure below.
+    apply_tool_choice(&mut body, task.tool_choice.as_ref())?;
+    Ok(body)
+}
+
+/// The head of an HTTP/1.1 reply.
+#[derive(Default)]
+struct ReplyHead {
+    status: String,
+    chunked: bool,
+    content_length: Option<usize>,
+}
+
+impl ReplyHead {
+    fn ok(&self) -> bool {
+        self.status.contains(" 200")
+    }
+
+    fn code(&self) -> Option<u16> {
+        self.status.split_whitespace().nth(1)?.parse().ok()
+    }
+
+    /// `None` when the connection ended first.
+    fn read(reader: &mut impl BufRead) -> Option<Self> {
+        let mut head = Self::default();
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                return None;
+            }
+            if head.status.is_empty() {
+                head.status = line.trim().to_string();
+            }
+            let lower = line.to_lowercase();
+            if lower.contains("transfer-encoding:") && lower.contains("chunked") {
+                head.chunked = true;
+            }
+            if let Some(v) = lower.strip_prefix("content-length:") {
+                head.content_length = v.trim().parse::<usize>().ok();
+            }
+            if line == "\r\n" {
+                return Some(head);
+            }
+        }
+    }
+}
+
+fn post_request(endpoint: &str, body: &str) -> String {
+    format!(
+        "POST {endpoint} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\n\r\n{body}",
+        body.len(),
+    )
+}
+
+/// The child's own count of `task`'s prompt, through its chat template and
+/// tokenizer. `None` from a llama-server too old to have the route.
+fn count_prompt(port: u16, task: &GenerationTask) -> EngineResult<Option<u32>> {
+    let failed = |what: String| EngineError::Backend(format!("counting tokens: {what}"));
+    let body = chat_body(task)
+        .map_err(EngineError::InvalidConfig)?
+        .to_string();
+    let mut s =
+        TcpStream::connect(("127.0.0.1", port)).map_err(|e| failed(format!("connect: {e}")))?;
+    let _ = s.set_read_timeout(Some(Duration::from_secs(60)));
+    s.write_all(post_request("/v1/chat/completions/input_tokens", &body).as_bytes())
+        .map_err(|e| failed(e.to_string()))?;
+    let mut reader = BufReader::new(s);
+    let head = ReplyHead::read(&mut reader).ok_or_else(|| failed("no response".into()))?;
+    let body = read_error_body(&mut reader, head.chunked, head.content_length);
+    match head.code() {
+        Some(200) => serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| v["input_tokens"].as_u64())
+            .map(|n| Some(n as u32))
+            .ok_or_else(|| failed("unreadable reply".into())),
+        Some(404) => Ok(None),
+        Some(400..=499) => Err(child_refusal(&head.status, &body)),
+        _ => Err(failed(head.status)),
     }
 }
 
@@ -2010,6 +2064,13 @@ fn handle_sse_line(
 impl Engine for LlamaCppEngine {
     fn warmup(&mut self) {}
 
+    fn prompt_counter(&self) -> Option<cascadia_engine::PromptCounter> {
+        let port = self.port.clone();
+        Some(Arc::new(move |task: &GenerationTask| {
+            count_prompt(port.load(Ordering::Relaxed), task)
+        }))
+    }
+
     fn submit(&mut self, task: GenerationTask) -> EngineResult<()> {
         if self.pending.iter().any(|t| t.task_id == task.task_id)
             || self.active.as_ref() == Some(&task.task_id)
@@ -2030,7 +2091,7 @@ impl Engine for LlamaCppEngine {
             match rrx.recv_timeout(STEP_POLL) {
                 Ok(Ok(spawned)) => {
                     tracing::info!(port = spawned.port, "llama-server respawned");
-                    self.base = format!("http://127.0.0.1:{}", spawned.port);
+                    self.port.store(spawned.port, Ordering::Relaxed);
                     self.proc = spawned;
                     self.respawn = None;
                 }
@@ -3433,7 +3494,7 @@ mod unix_tests {
 
     fn test_engine(port: u16) -> LlamaCppEngine {
         LlamaCppEngine {
-            base: format!("http://127.0.0.1:{port}"),
+            port: Arc::new(AtomicU16::new(port)),
             cfg: Arc::new(cfg_for(PathBuf::from("/bin/true"), 0)),
             proc: SpawnedChild {
                 port,

@@ -331,6 +331,11 @@ mod sys {
             handle: *mut cascadia_pipeline_t,
         ) -> *mut cascadia_tokenizer_t;
 
+        pub fn cascadia_tokenizer_load(
+            model_path: *const c_char,
+            vlm: i32,
+        ) -> *mut cascadia_tokenizer_t;
+
         pub fn cascadia_tokenizer_destroy(tok: *mut cascadia_tokenizer_t);
 
         pub fn cascadia_tokenizer_count_tokens(
@@ -627,6 +632,61 @@ pub struct GenResult {
     pub generated_tokens: u32,
     /// OpenVINO's own reason for stopping.
     pub finish: CbFinish,
+}
+
+/// A model's tokenizer loaded on its own, to count prompts while a pipeline
+/// generates.
+pub struct Tokenizer {
+    #[cfg(feature = "openvino")]
+    handle: *mut sys::cascadia_tokenizer_t,
+}
+
+// GenAI's tokenizer hands each encode its own infer request from a queue.
+unsafe impl Send for Tokenizer {}
+unsafe impl Sync for Tokenizer {}
+
+impl Tokenizer {
+    #[cfg(not(feature = "openvino"))]
+    pub fn load(_model_path: &str, _vlm: bool) -> Result<Self> {
+        Err(Error::Stub)
+    }
+
+    /// `vlm`: the model is served by [`LlmPipeline::vlm`], which encodes a
+    /// prompt that opens with the BOS text differently.
+    #[cfg(feature = "openvino")]
+    pub fn load(model_path: &str, vlm: bool) -> Result<Self> {
+        let path = cstr(model_path)?;
+        let handle = unsafe { sys::cascadia_tokenizer_load(path.as_ptr(), i32::from(vlm)) };
+        if handle.is_null() {
+            return Err(Error::Native(last_native_error()));
+        }
+        Ok(Self { handle })
+    }
+
+    #[cfg(not(feature = "openvino"))]
+    pub fn count(&self, _text: &str) -> Result<u32> {
+        Err(Error::Stub)
+    }
+
+    /// The prompt tokens the pipeline of the same model reads for `text`.
+    #[cfg(feature = "openvino")]
+    pub fn count(&self, text: &str) -> Result<u32> {
+        let text = cstr(text)?;
+        let mut out = 0u32;
+        let rc =
+            unsafe { sys::cascadia_tokenizer_count_tokens(self.handle, text.as_ptr(), &mut out) };
+        if rc != 0 {
+            return Err(Error::Native(last_native_error()));
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(feature = "openvino")]
+impl Drop for Tokenizer {
+    fn drop(&mut self) {
+        unsafe { sys::cascadia_tokenizer_destroy(self.handle) };
+    }
 }
 
 /// Owned LLMPipeline handle.

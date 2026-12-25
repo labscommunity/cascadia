@@ -1622,6 +1622,10 @@ pub struct OvDistSpecEngine {
 }
 
 impl Engine for OvDistSpecEngine {
+    fn prompt_counter(&self) -> Option<cascadia_engine::PromptCounter> {
+        Some(crate::prompt_counter(self.tokenizer.clone()))
+    }
+
     fn warmup(&mut self) {
         // Run a tiny spec-decode round to pre-pay the cold OV initialization
         // cost (kernel JIT, compiled-blob load, plugin first-touch).

@@ -285,6 +285,11 @@ int32_t cascadia_cb_count_request_tokens(
 /// triggers undefined behaviour.
 cascadia_tokenizer_t* cascadia_pipeline_get_tokenizer(cascadia_pipeline_t* handle);
 
+/// Load the tokenizer in a model directory on its own, tied to no pipeline,
+/// so it can count while one generates. `vlm` != 0: count as a VLM pipeline
+/// encodes. NULL on failure; free with cascadia_tokenizer_destroy().
+cascadia_tokenizer_t* cascadia_tokenizer_load(const char* model_path, int32_t vlm);
+
 void cascadia_tokenizer_destroy(cascadia_tokenizer_t* tok);
 
 int32_t cascadia_tokenizer_count_tokens(

@@ -1153,6 +1153,21 @@ cascadia_tokenizer_t* cascadia_pipeline_get_tokenizer(cascadia_pipeline_t* handl
     }
 }
 
+cascadia_tokenizer_t* cascadia_tokenizer_load(const char* model_path, int32_t vlm) {
+    if (!model_path) {
+        set_last_error("null arg in tokenizer_load"); return nullptr;
+    }
+    try {
+        return new cascadia_tokenizer_t{
+            ov::genai::Tokenizer(std::filesystem::path(model_path)), vlm != 0};
+    } catch (const std::exception& e) {
+        set_last_error(e); return nullptr;
+    } catch (...) {
+        set_last_error("unknown C++ exception in tokenizer_load");
+        return nullptr;
+    }
+}
+
 void cascadia_tokenizer_destroy(cascadia_tokenizer_t* tok) { delete tok; }
 
 int32_t cascadia_tokenizer_count_tokens(

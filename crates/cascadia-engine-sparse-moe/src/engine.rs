@@ -1940,7 +1940,7 @@ struct SparseActive {
 
 pub struct SparseMoEEngine {
     pub(crate) runner: Runner,
-    pub(crate) tokenizer: Option<Tokenizer>,
+    pub(crate) tokenizer: Option<Arc<Tokenizer>>,
     pending: VecDeque<GenerationTask>,
     transport: StageTransport,
     runtime_handle: tokio::runtime::Handle,
@@ -2060,7 +2060,7 @@ impl SparseMoEEngine {
         let upstream_injected = transport.injected_sides().0;
         SparseMoEEngine {
             runner,
-            tokenizer,
+            tokenizer: tokenizer.map(Arc::new),
             pending: VecDeque::new(),
             peer_disconnected: false,
             upstream_seen: upstream_injected,
@@ -2163,7 +2163,23 @@ impl SparseMoEEngine {
     }
 }
 
+/// [`Engine::prompt_counter`], encoding as admission does (special tokens
+/// included).
+fn prompt_counter(tokenizer: Option<&Arc<Tokenizer>>) -> Option<cascadia_engine::PromptCounter> {
+    let tokenizer = tokenizer?.clone();
+    Some(Arc::new(move |task: &GenerationTask| {
+        let ids = tokenizer
+            .encode(task.prompt.as_str(), true)
+            .map_err(|e| EngineError::Backend(format!("tokenizer encode: {e}")))?;
+        Ok(Some(ids.len() as u32))
+    }))
+}
+
 impl Engine for SparseMoEEngine {
+    fn prompt_counter(&self) -> Option<cascadia_engine::PromptCounter> {
+        prompt_counter(self.tokenizer.as_ref())
+    }
+
     fn warmup(&mut self) {
         // Only rank 0 has a tokenizer and the driver loop; the workers
         // are warmed by the first real generation's prefill. Doing a
@@ -4544,7 +4560,7 @@ struct OvMoeActive {
 
 pub struct OvMoeEngine {
     runner: OvMoeRunner,
-    tokenizer: Option<Tokenizer>,
+    tokenizer: Option<Arc<Tokenizer>>,
     pending: VecDeque<GenerationTask>,
     transport: StageTransport,
     runtime_handle: tokio::runtime::Handle,
@@ -4642,7 +4658,7 @@ impl OvMoeEngine {
         let upstream_injected = transport.injected_sides().0;
         Self {
             runner,
-            tokenizer,
+            tokenizer: tokenizer.map(Arc::new),
             pending: VecDeque::new(),
             transport,
             runtime_handle,
@@ -5850,6 +5866,10 @@ impl OvMoeEngine {
 }
 
 impl Engine for OvMoeEngine {
+    fn prompt_counter(&self) -> Option<cascadia_engine::PromptCounter> {
+        prompt_counter(self.tokenizer.as_ref())
+    }
+
     fn warmup(&mut self) {
         // Only rank 0 (single-stage or the API rank) self-warms; worker
         // ranks are warmed by the first real generation's prefill, which
@@ -6188,7 +6208,7 @@ pub type Dsv4Engine = PipelineEngine<crate::dsv4::stage::Dsv4Runner>;
 /// (minimax keeps its own engine — different disconnect semantics).
 pub struct PipelineEngine<R: StagedRunner> {
     runner: R,
-    tokenizer: Option<Tokenizer>,
+    tokenizer: Option<Arc<Tokenizer>>,
     pending: VecDeque<GenerationTask>,
     transport: StageTransport,
     runtime_handle: tokio::runtime::Handle,
@@ -6602,7 +6622,7 @@ impl<R: StagedRunner> PipelineEngine<R> {
         let upstream_injected = transport.injected_sides().0;
         Self {
             runner,
-            tokenizer,
+            tokenizer: tokenizer.map(Arc::new),
             pending: VecDeque::new(),
             transport,
             runtime_handle,
@@ -9480,6 +9500,10 @@ impl<R: StagedRunner> PipelineEngine<R> {
 }
 
 impl<R: StagedRunner> Engine for PipelineEngine<R> {
+    fn prompt_counter(&self) -> Option<cascadia_engine::PromptCounter> {
+        prompt_counter(self.tokenizer.as_ref())
+    }
+
     fn warmup(&mut self) {
         if self.total == 1 {
             if let Some(tok) = self.tokenizer.as_ref() {

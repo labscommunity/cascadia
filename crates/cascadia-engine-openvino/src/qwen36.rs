@@ -527,7 +527,7 @@ pub struct Qwen36Builder {
     /// recompiled the same way.
     emb_recipe: Option<StageRecipe>,
     stage_recipes: Vec<StageRecipe>,
-    tokenizer: Option<Tokenizer>,
+    tokenizer: Option<Arc<Tokenizer>>,
     eos: Vec<u32>,
     last_logits_only: bool,
     /// Activation width from the manifest (set by `load`).
@@ -906,10 +906,10 @@ impl Builder for Qwen36Builder {
             let recipe = StageRecipe::new(&emb_xml, &self.device, &plugin);
             self.emb = Some(compile_runtime(&recipe).map_err(map_ov)?);
             self.emb_recipe = Some(recipe);
-            self.tokenizer = Some(
+            self.tokenizer = Some(Arc::new(
                 Tokenizer::from_file(dir.join("tokenizer.json"))
                     .map_err(|e| EngineError::InvalidConfig(format!("tokenizer.json: {e}")))?,
-            );
+            ));
             self.im_start_id = self
                 .tokenizer
                 .as_ref()
@@ -1943,7 +1943,7 @@ pub struct Qwen36Engine {
     emb: Option<OvStage>,
     stages: Vec<OvStage>,
     /// Rank 0 only in pipeline mode.
-    tokenizer: Option<Tokenizer>,
+    tokenizer: Option<Arc<Tokenizer>>,
     eos: Vec<u32>,
     max_tokens_default: u32,
     last_logits_only: bool,
@@ -2131,7 +2131,9 @@ fn decode_token_chunk(task_id: TaskId, next: u32, delta: String, t: &ActiveTask)
         .with_n_tokens(1)
         .with_token_ids(vec![next as i64]);
     if t.gen_ids.len() == t.resume_seed_len + 1 {
-        chunk.with_prompt_tokens(t.prompt_ids.len() as u32)
+        chunk
+            .with_prompt_tokens(t.prompt_ids.len() as u32)
+            .with_warm_prefix(t.warm_prefix)
     } else {
         chunk
     }
@@ -5236,6 +5238,15 @@ impl Qwen36Engine {
 }
 
 impl Engine for Qwen36Engine {
+    fn prompt_counter(&self) -> Option<cascadia_engine::PromptCounter> {
+        let tokenizer = self.tokenizer.clone()?;
+        Some(Arc::new(move |task: &GenerationTask| {
+            admitted_prompt_ids(&tokenizer, task)
+                .map(|ids| Some(ids.len() as u32))
+                .map_err(EngineError::Backend)
+        }))
+    }
+
     fn warmup(&mut self) {
         if self.total > 1 && self.rank != 0 {
             // Last rank warms via its first real frame; the relay loop
@@ -6360,7 +6371,7 @@ mod tests {
     #[test]
     fn submit_refuses_prompts_at_or_past_the_window() {
         let mut e = bare_engine(1, "{}");
-        e.tokenizer = Some(tiny_tokenizer());
+        e.tokenizer = Some(Arc::new(tiny_tokenizer()));
         e.max_ctx = Some(4);
 
         assert!(e.submit(windowed_task("under", "hi hi hi")).is_ok());
@@ -6387,7 +6398,7 @@ mod tests {
     #[test]
     fn submit_counts_the_think_block_and_the_resume_prefix() {
         let mut e = bare_engine(1, "{}");
-        e.tokenizer = Some(tiny_tokenizer());
+        e.tokenizer = Some(Arc::new(tiny_tokenizer()));
         e.max_ctx = Some(5);
 
         // Same 3-token prompt: fits with hybrid reasoning on, refused with it off because
@@ -6423,7 +6434,7 @@ mod tests {
     fn empty_prompt_is_rejected_loud_not_as_empty_success() {
         let mut e = bare_engine(1, "{}");
         e.rank = 0;
-        e.tokenizer = Some(tiny_tokenizer());
+        e.tokenizer = Some(Arc::new(tiny_tokenizer()));
         let mut task = GenerationTask::new("t-empty", "");
         task.enable_thinking = true;
         e.pending.push(task);
@@ -8108,7 +8119,7 @@ mod tests {
         let mut e = bare_engine(1, "{}");
         e.rank = 0;
         e.hidden = MOCK_HIDDEN;
-        e.tokenizer = Some(tiny_tokenizer());
+        e.tokenizer = Some(Arc::new(tiny_tokenizer()));
         e.vocab = Some(MOCK_VOCAB);
         e.decision_assets = Some(crate::decision::HeadAssets::Verbalizer);
         let emb = MockStage::new(&["input_ids"], MOCK_HIDDEN, None);
@@ -8385,7 +8396,7 @@ mod tests {
         let rt = pipe_rt();
         let (mut e, mut server) = pipe_rank0(&rt);
         e.hidden = MOCK_HIDDEN;
-        e.tokenizer = Some(tiny_tokenizer());
+        e.tokenizer = Some(Arc::new(tiny_tokenizer()));
         let emb = MockStage::new(&["input_ids"], MOCK_HIDDEN, None);
         let s0 = MockStage::new(&FIRST_STAGE_INPUTS, MOCK_HIDDEN, None);
         e.emb = Some(OvStage::Mock(emb));
@@ -8913,7 +8924,7 @@ mod tests {
         let mut e = bare_engine(1, "{}");
         e.rank = 0;
         e.hidden = MOCK_HIDDEN;
-        e.tokenizer = Some(tiny_tokenizer());
+        e.tokenizer = Some(Arc::new(tiny_tokenizer()));
         e.vocab = Some(MOCK_VOCAB);
         e.decision_assets = Some(crate::decision::HeadAssets::Verbalizer);
         let emb = MockStage::new(&["input_ids"], MOCK_HIDDEN, None);
@@ -9767,7 +9778,7 @@ mod tests {
         head.downstream = Some(Arc::new(tokio::sync::Mutex::new(client)));
         head.runtime_handle = Some(rt.handle().clone());
         head.hidden = MOCK_HIDDEN;
-        head.tokenizer = Some(tiny_tokenizer());
+        head.tokenizer = Some(Arc::new(tiny_tokenizer()));
         let emb = MockStage::new(&["input_ids"], MOCK_HIDDEN, None);
         let s0 = MockStage::new(&FIRST_STAGE_INPUTS, MOCK_HIDDEN, None);
         head.emb = Some(OvStage::Mock(emb));
@@ -9853,7 +9864,7 @@ mod tests {
         head.downstream = Some(Arc::new(tokio::sync::Mutex::new(client)));
         head.runtime_handle = Some(rt.handle().clone());
         head.hidden = MOCK_HIDDEN;
-        head.tokenizer = Some(tiny_tokenizer());
+        head.tokenizer = Some(Arc::new(tiny_tokenizer()));
         let emb = MockStage::new(&["input_ids"], MOCK_HIDDEN, None);
         let s0 = MockStage::new(&FIRST_STAGE_INPUTS, MOCK_HIDDEN, None);
         head.emb = Some(OvStage::Mock(emb));
@@ -10209,7 +10220,7 @@ mod tests {
         let rt = pipe_rt();
         let (mut e, mut server) = pipe_rank0(&rt);
         e.hidden = MOCK_HIDDEN;
-        e.tokenizer = Some(tiny_tokenizer());
+        e.tokenizer = Some(Arc::new(tiny_tokenizer()));
         let emb = MockStage::new(&["input_ids"], MOCK_HIDDEN, None);
         let mut s0 = MockStage::new(&FIRST_STAGE_INPUTS, MOCK_HIDDEN, None);
         s0.fail_infer_at = Some(0);
@@ -10333,7 +10344,7 @@ mod tests {
         // diverged decode.
         let run = |fail: bool| {
             let mut e = mock_box();
-            e.tokenizer = Some(byte_tokenizer());
+            e.tokenizer = Some(Arc::new(byte_tokenizer()));
             if fail {
                 busy_after_failed_infer(&mut e, 3, 3); // prefill 0, decodes 1 (E2), 2 (82), 3 (AC)
             }
@@ -10405,7 +10416,7 @@ mod tests {
     ) -> (Qwen36Engine, ActivationServer, Arc<AtomicU64>) {
         let (mut e, server) = pipe_rank0(rt);
         e.hidden = MOCK_HIDDEN;
-        e.tokenizer = Some(tiny_tokenizer());
+        e.tokenizer = Some(Arc::new(tiny_tokenizer()));
         let emb = MockStage::new(&["input_ids"], MOCK_HIDDEN, None);
         let s0 = MockStage::new(&FIRST_STAGE_INPUTS, MOCK_HIDDEN, None);
         e.emb = Some(OvStage::Mock(emb));

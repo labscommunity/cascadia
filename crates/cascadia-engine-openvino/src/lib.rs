@@ -135,6 +135,19 @@ pub(crate) fn refuse_over_model_window(
     }
 }
 
+/// [`cascadia_engine::Engine::prompt_counter`] of the engines that encode the
+/// prompt without special tokens.
+pub(crate) fn prompt_counter(
+    tokenizer: std::sync::Arc<tokenizers::Tokenizer>,
+) -> cascadia_engine::PromptCounter {
+    std::sync::Arc::new(move |task: &cascadia_types::GenerationTask| {
+        let ids = tokenizer
+            .encode(task.prompt.as_str(), false)
+            .map_err(|e| cascadia_engine::EngineError::Backend(format!("tokenizer encode: {e}")))?;
+        Ok(Some(ids.len() as u32))
+    })
+}
+
 /// Exclusive id bound for `validate_resume_ids`: max assigned id + 1 — NOT
 /// `get_vocab_size(true)`, which returns the ENTRY COUNT and under-counts the
 /// bound on a sparse vocab (added tokens with gapped ids), wrongly rejecting

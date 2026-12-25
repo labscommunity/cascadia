@@ -75,6 +75,12 @@ impl Engine for MockEngine {
         Ok(())
     }
 
+    fn prompt_counter(&self) -> Option<cascadia_engine::PromptCounter> {
+        Some(std::sync::Arc::new(|task: &GenerationTask| {
+            Ok(Some(task.prompt.split_whitespace().count() as u32))
+        }))
+    }
+
     fn step(&mut self) -> EngineResult<Vec<(TaskId, Chunk)>> {
         if let Some(msg) = self.fail_next_step.take() {
             return Err(EngineError::Backend(msg));

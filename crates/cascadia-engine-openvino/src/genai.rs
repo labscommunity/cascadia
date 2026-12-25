@@ -19,11 +19,12 @@ use std::time::Instant;
 
 use async_trait::async_trait;
 use cascadia_engine::{
-    Builder, Engine, EngineError, EngineResult, InflightCancel, LoadStream, OneShotStop, VisibleArm,
+    Builder, Engine, EngineError, EngineResult, InflightCancel, LoadStream, OneShotStop,
+    PromptCounter, VisibleArm,
 };
 use cascadia_ov_genai_shim::{
     CbFinish, CbHandle, CbPipeline, CbRead, CbSchedulerConfig, CbStatus, Error as OvError,
-    GenConfig, GenResult, LlmPipeline, PluginConfig, PollAction,
+    GenConfig, GenResult, LlmPipeline, PluginConfig, PollAction, Tokenizer as OvTokenizer,
 };
 use cascadia_types::{
     Chunk, FinishReason, GenerationTask, LoadProgress, PeerLayout, SamplingParams, ShardSpec,
@@ -316,8 +317,7 @@ impl Builder for OvGenaiBuilder {
         // LLMPipeline fails on it with "Port for tensor name input_ids
         // was not found". Served text-only.
         let model_dir = PathBuf::from(&self.model_path);
-        let is_vlm_layout = model_dir.join("openvino_language_model.xml").exists()
-            && !model_dir.join("openvino_model.xml").exists();
+        let is_vlm_layout = is_vlm_layout(&model_dir);
         if let Some(sched) = &self.continuous_batching {
             if is_vlm_layout {
                 return Err(EngineError::InvalidConfig(
@@ -433,6 +433,10 @@ impl Builder for OvGenaiBuilder {
                     .map(|p| Box::new(p) as Box<dyn CbPipe>)
             });
             return Ok(Box::new(OvGenaiCbEngine {
+                // Not counted when the pipeline adds its own template to the prompt.
+                counter: self
+                    .prompt_pretemplated
+                    .then(|| prompt_counter(self.model_path.clone())),
                 active: Vec::new(),
                 pipe: CbPipeSlot::Ready(Box::new(pipe)),
                 rebuild,
@@ -448,6 +452,7 @@ impl Builder for OvGenaiBuilder {
         }
         let pipe = self.pipe.ok_or(EngineError::NotLoaded)?;
         Ok(Box::new(OvGenaiEngine {
+            counter: Some(prompt_counter(self.model_path.clone())),
             pipe,
             speculative_k: self.speculative_k,
             prompt_lookup_ngram: self.prompt_lookup_ngram,
@@ -461,6 +466,31 @@ impl Builder for OvGenaiBuilder {
             streamer_thread_logged: false,
         }))
     }
+}
+
+fn is_vlm_layout(dir: &std::path::Path) -> bool {
+    dir.join("openvino_language_model.xml").exists() && !dir.join("openvino_model.xml").exists()
+}
+
+/// [`Engine::prompt_counter`] over the model's tokenizer, loaded on the first
+/// count: the pipeline's own sits behind the engine lock for as long as it
+/// generates.
+fn prompt_counter(model_path: String) -> PromptCounter {
+    let tokenizer = std::sync::Mutex::new(None::<Arc<OvTokenizer>>);
+    Arc::new(move |task: &GenerationTask| {
+        let tokenizer = {
+            let mut slot = tokenizer.lock().unwrap_or_else(|e| e.into_inner());
+            match &*slot {
+                Some(t) => t.clone(),
+                None => {
+                    let vlm = is_vlm_layout(std::path::Path::new(&model_path));
+                    let t = OvTokenizer::load(&model_path, vlm).map_err(map_ov_err)?;
+                    slot.insert(Arc::new(t)).clone()
+                }
+            }
+        };
+        tokenizer.count(&task.prompt).map(Some).map_err(map_ov_err)
+    })
 }
 
 /// `has_recurrent_layers` of `dir`'s config.json. True when the file cannot be read or parsed:
@@ -693,6 +723,8 @@ fn cancelled_chunk(task_id: &TaskId, prompt_tokens: Option<u32>) -> Chunk {
 }
 
 pub struct OvGenaiEngine {
+    /// See [`Engine::prompt_counter`].
+    counter: Option<PromptCounter>,
     pipe: Box<dyn StatefulPipe>,
     speculative_k: u32,
     prompt_lookup_ngram: u32,
@@ -714,6 +746,10 @@ pub struct OvGenaiEngine {
 }
 
 impl Engine for OvGenaiEngine {
+    fn prompt_counter(&self) -> Option<PromptCounter> {
+        self.counter.clone()
+    }
+
     fn warmup(&mut self) {
         let cfg = self.gen_config(
             /*max_tokens*/ 4,
@@ -1129,6 +1165,8 @@ struct ActiveCbTask {
 /// An empty Vec from `step()` means "nothing in flight", and the runner's
 /// no-progress guard relies on that distinction.
 pub struct OvGenaiCbEngine {
+    /// See [`Engine::prompt_counter`].
+    counter: Option<PromptCounter>,
     active: Vec<ActiveCbTask>,
     pipe: CbPipeSlot,
     /// Replaces `pipe` after a failed scheduler iteration.
@@ -1190,6 +1228,10 @@ impl OvGenaiCbEngine {
 }
 
 impl Engine for OvGenaiCbEngine {
+    fn prompt_counter(&self) -> Option<PromptCounter> {
+        self.counter.clone()
+    }
+
     fn warmup(&mut self) {
         let cfg = build_gen_config(
             0,
@@ -1963,6 +2005,7 @@ mod tests {
 
     fn mock_engine(st: &Arc<Mutex<MockState>>) -> OvGenaiCbEngine {
         OvGenaiCbEngine {
+            counter: None,
             active: Vec::new(),
             pipe: CbPipeSlot::Ready(Box::new(MockPipe::new(st))),
             rebuild: {

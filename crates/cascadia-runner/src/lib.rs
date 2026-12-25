@@ -19,7 +19,9 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use cascadia_engine::{Builder, Engine, EngineError, EngineFailure, InflightCancel, StreamLinks};
+use cascadia_engine::{
+    Builder, Engine, EngineError, EngineFailure, InflightCancel, PromptCounter, StreamLinks,
+};
 use cascadia_types::{Chunk, FinishReason, GenerationTask, PeerLayout, ShardSpec, TaskId};
 use futures::Stream;
 use parking_lot::Mutex;
@@ -535,6 +537,8 @@ pub struct Runner {
     /// The engine's [`Engine::failure`] handle, grabbed once at `start()` so the server
     /// can watch it without the engine lock. A handle nothing sets until then.
     failure: Mutex<EngineFailure>,
+    /// The engine's [`Engine::prompt_counter`], grabbed with `failure`.
+    prompt_counter: Mutex<Option<PromptCounter>>,
     /// Set only by [`Runner::start_with_streams`] (issue #76). In stream mode
     /// a dead link is recoverable via [`Runner::reattach`]; in TCP mode it is
     /// terminal, exactly as before.
@@ -553,6 +557,7 @@ impl Runner {
             model: Mutex::new(None),
             closing: Arc::new(AtomicBool::new(false)),
             failure: Mutex::new(EngineFailure::default()),
+            prompt_counter: Mutex::new(None),
             stream_mode: AtomicBool::new(false),
             link: Arc::new(Link::default()),
         }
@@ -564,6 +569,12 @@ impl Runner {
         self.failure.lock().clone()
     }
 
+    /// The engine's exact prompt counter (see [`Engine::prompt_counter`]).
+    /// Never takes the engine lock. `None` before `start()`.
+    pub fn prompt_counter(&self) -> Option<PromptCounter> {
+        self.prompt_counter.lock().clone()
+    }
+
     /// A started runner around `engine`, without a builder.
     #[cfg(test)]
     fn for_test(engine: Box<dyn Engine>, stream_mode: bool) -> Arc<Self> {
@@ -573,6 +584,7 @@ impl Runner {
             model: Mutex::new(None),
             closing: Arc::new(AtomicBool::new(false)),
             failure: Mutex::new(EngineFailure::default()),
+            prompt_counter: Mutex::new(None),
             stream_mode: AtomicBool::new(stream_mode),
             link: Arc::new(Link::default()),
         })
@@ -687,6 +699,7 @@ impl Runner {
 
         *self.model.lock() = Some(Arc::from(model));
         *self.failure.lock() = engine.failure();
+        *self.prompt_counter.lock() = engine.prompt_counter();
         self.slot.lock().set(Some(engine));
         Ok(())
     }
@@ -4110,6 +4123,7 @@ mod tests {
             model: Mutex::new(Some(Arc::from(model))),
             closing: Arc::new(AtomicBool::new(false)),
             failure: Mutex::new(EngineFailure::default()),
+            prompt_counter: Mutex::new(None),
             stream_mode: AtomicBool::new(false),
             link: Arc::new(Link::default()),
         }
