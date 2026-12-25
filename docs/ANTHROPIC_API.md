@@ -78,17 +78,18 @@ The reply always names the model that answered.
 | Text, system prompts, tools, stop sequences, token counts | yes | yes | yes | yes | yes | yes | yes |
 | `temperature`, `top_p`, `top_k` | yes | greedy only | greedy only | greedy only | greedy only | yes | yes |
 | `tool_choice` `any`, `tool` | refused | refused | refused | refused | refused | refused | yes, see below |
+| `thinking` blocks | yes | yes | yes | yes | yes | yes | accepted, no blocks |
 | Images, PDFs, `output_config.format` | refused | refused | refused | refused | refused | refused | refused |
 
-Gemma 4's own tool-call format is not read on `ov-genai` (nor on the OpenAI API), so its calls arrive as text there. Greedy-only engines accept the sampling fields and ignore them, as they do on the OpenAI API. The `mock` engine has no chat template, so it takes a single user message.
+Thinking blocks also need a model whose chat template marks its reasoning with `<think>`: Qwen, DeepSeek and GLM do, Gemma 4 does not. Gemma 4's own tool-call format is not read on `ov-genai` (nor on the OpenAI API), so its calls arrive as text there. Greedy-only engines accept the sampling fields and ignore them, as they do on the OpenAI API. The `mock` engine has no chat template, so it takes a single user message.
 
 ## Behaviour worth knowing
 
 - **Versions.** `anthropic-version: 2023-06-01` (also the default) accepts `temperature`, `top_p` and `top_k`; `2026-10-21` refuses them, as Anthropic does. Any `anthropic-beta` value is accepted.
-- **Thinking** is accepted in every form and stays off; reasoning a model writes anyway is left out of the reply.
-- **Unknown fields** are refused by name (`<field>: Extra inputs are not permitted`) rather than ignored. `cache_control`, `metadata`, `service_tier`, `output_config.effort` and the `clear_thinking_20251015` edit of `context_management` are accepted and change nothing.
+- **Thinking** is off unless asked for. `adaptive` and `enabled` turn on the model's own reasoning, and its text comes back unshortened unless `display` is `"omitted"`. `budget_tokens` is not enforced; `max_tokens` bounds reasoning and answer together. The `signature` is the constant `cascadia-unsigned`: it signs nothing and is never checked. `output_config.effort` reaches the model only with thinking on and a chat template that takes that level, and never on `sycl-llama`; elsewhere it changes nothing. A model that answers without closing the reasoning block its template opened has that text in both blocks.
+- **Unknown fields** are refused by name (`<field>: Extra inputs are not permitted`) rather than ignored. `cache_control`, `metadata`, `service_tier` and the `clear_thinking_20251015` edit of `context_management` are accepted and change nothing.
 - **Prefill** is refused: the last message must be the user's.
-- **Prefix caching** is the engine's own. A tool search (`tool_reference`) puts new tools at the head of the prompt, so the next prompt is read again from there.
+- **Prefix caching** is the engine's own. With `display: "omitted"` the client has no reasoning to send back, and a tool search (`tool_reference`) puts new tools at the head of the prompt; both make the next prompt be read again from the point where it changed.
 - **`strict` tools** are accepted, but the arguments are not held to the schema. Validate them.
 - **Tool arguments** a model writes as text (Qwen's `<parameter=…>` form, GLM's `<arg_value>`) are read as the number, boolean, list or object the tool's schema asks for. White space at the start and end of a value is kept, which file edits need; `/v1/chat/completions` trims it. Arguments that are no JSON at all arrive as `{}`, or in a stream as the model wrote them, which the SDKs report as an error.
 - **Forced tool calls** need room in `max_tokens`: llama-server lets the model write text before the call, and a reply that stops with `max_tokens` can hold only that text.

@@ -10,8 +10,8 @@ use axum::routing::{any, post};
 use axum::Router;
 use cascadia_anthropic::{
     model_info, model_list, parse_count, parse_messages, ApiError, Arguments, Body, Capabilities,
-    Features, ListQuery, Model, Reasoning, ReplyEvent, Request, SseEncoder, Stop, ToolChoice, Turn,
-    Usage, Version, PING,
+    Features, ListQuery, Model, Reasoning, ReplyEvent, Request, SseEncoder, Stop, Thinking,
+    ToolChoice, Turn, Usage, Version, PING,
 };
 use cascadia_types::{Chunk, FinishReason, GenerationTask};
 use futures::stream;
@@ -253,7 +253,11 @@ fn model(state: &AppState, id: &str) -> Model {
         display_name,
         created_at: "1970-01-01T00:00:00Z".into(),
         window: state.generation_defaults.context_window,
-        capabilities: Capabilities::default(),
+        capabilities: Capabilities {
+            thinking: state.thinks,
+            effort: state.thinks && state.effort_words,
+            ..Capabilities::default()
+        },
     }
 }
 
@@ -312,7 +316,15 @@ fn chat_request(state: &AppState, r: Request) -> Result<ChatCompletionRequest, A
         .map(|turn| match turn {
             Turn::System(text) => message("system", text),
             Turn::User(text) => message("user", text),
-            Turn::Assistant { text, calls, .. } => {
+            Turn::Assistant {
+                mut text,
+                thinking,
+                calls,
+            } => {
+                // The template decides which turns still show their reasoning.
+                if state.reads_past_reasoning && !thinking.is_empty() {
+                    text = format!("<think>\n{thinking}\n</think>\n\n{text}");
+                }
                 let calls: Vec<_> = calls
                     .into_iter()
                     .map(|c| ToolCall {
@@ -383,8 +395,11 @@ fn chat_request(state: &AppState, r: Request) -> Result<ChatCompletionRequest, A
         top_logprobs: None,
         stream: r.stream,
         stream_options: None,
-        enable_thinking: Some(false),
-        reasoning_effort: None,
+        // A model that marks its reasoning some other way (Gemma 4) would
+        // write it into the answer.
+        enable_thinking: Some(r.thinking != Thinking::Off && state.can_think()),
+        // An effort would switch reasoning back on in some templates.
+        reasoning_effort: r.effort.filter(|_| r.thinking != Thinking::Off),
         chat_template_kwargs: None,
         tools: (!tools.is_empty()).then_some(tools),
         tool_choice,
@@ -394,6 +409,23 @@ fn chat_request(state: &AppState, r: Request) -> Result<ChatCompletionRequest, A
     };
     validate_stop(req.stop.as_ref()).map_err(|e| ApiError::field("stop_sequences", e))?;
     Ok(req)
+}
+
+/// The engine task of `req`. A template that refuses the effort word is asked
+/// again without it: the word is a hint, and agents send one to every model.
+fn engine_task(
+    state: &AppState,
+    req: &mut ChatCompletionRequest,
+    id: &str,
+) -> Result<GenerationTask, Refusal> {
+    let task = chat_task(state, req, id.to_owned());
+    match task {
+        Err(r) if r.status == StatusCode::BAD_REQUEST && req.reasoning_effort.is_some() => {
+            req.reasoning_effort = None;
+            chat_task(state, req, id.to_owned())
+        }
+        task => task,
+    }
 }
 
 async fn count_tokens(
@@ -421,7 +453,8 @@ async fn count(
         )
     };
     let counter = state.runner.prompt_counter().ok_or_else(cannot)?;
-    let task = chat_task(state, &chat_request(state, request)?, new_request_id())?;
+    let mut req = chat_request(state, request)?;
+    let task = engine_task(state, &mut req, &new_request_id())?;
     // llama-server compiles the tools' grammar here too.
     let permit = state
         .count_permits
@@ -474,11 +507,13 @@ async fn create(
     check_size(&state, &request)?;
     let single_call = request.single_call;
     let max_tokens = request.max_tokens;
+    let thinking = request.thinking;
     let arguments = Arguments::new(&request.tools);
-    let req = chat_request(&state, request).inspect_err(|_| count_rejected("invalid_request"))?;
+    let mut req =
+        chat_request(&state, request).inspect_err(|_| count_rejected("invalid_request"))?;
     let id = format!("msg_{}", Uuid::new_v4().simple());
-    let mut task = chat_task(&state, &req, id.clone())?;
-    let mut answer = Answer::new(&state, &task, single_call, max_tokens);
+    let mut task = engine_task(&state, &mut req, &id)?;
+    let mut answer = Answer::new(&state, &task, thinking, single_call, max_tokens);
     if state.engine_applies_template || state.thinking_applies(task.enable_thinking) {
         // The match is made here only: llama-server does not say which
         // sequence it was, and other engines would also match in the reasoning.
@@ -585,6 +620,7 @@ async fn create(
 struct Answer {
     marker: Option<MarkerFilter>,
     reasoning: Reasoning,
+    thinking: Thinking,
     stop: StopMatcher,
     /// `None` when the model was offered no tools.
     calls: Option<(ToolStreamSplitter, ToolCallEmitter)>,
@@ -598,7 +634,13 @@ struct Answer {
 }
 
 impl Answer {
-    fn new(state: &AppState, task: &GenerationTask, single_call: bool, max_tokens: u32) -> Self {
+    fn new(
+        state: &AppState,
+        task: &GenerationTask,
+        thinking: Thinking,
+        single_call: bool,
+        max_tokens: u32,
+    ) -> Self {
         let calls = task.tools.is_some().then(|| {
             (
                 ToolStreamSplitter::new(false).exact(),
@@ -606,8 +648,10 @@ impl Answer {
             )
         });
         // llama-server's grammar for a forced call lets the model write up to a
-        // `</think>` first, though reasoning is off.
-        let forced = task.tool_choice.is_some() && state.engine_applies_template;
+        // `</think>` first, also when the request turned reasoning off.
+        let forced = task.tool_choice.is_some()
+            && thinking == Thinking::Off
+            && state.engine_applies_template;
         let reasoning = if forced {
             Reasoning::before_forced_call()
         } else {
@@ -618,6 +662,7 @@ impl Answer {
         Self {
             marker: state.marker_dialect.clone().map(MarkerFilter::new),
             reasoning,
+            thinking,
             stop: StopMatcher::new(&task.sampling.stop),
             calls,
             single_call,
@@ -658,15 +703,17 @@ impl Answer {
             }
             t
         });
-        // Reasoning is left out.
-        let mut answer = self
+        let mut split = self
             .reasoning
-            .push(translated.as_deref().unwrap_or(&chunk.text))
-            .answer;
+            .push(translated.as_deref().unwrap_or(&chunk.text));
         if chunk.is_final {
             let done = !matches!(chunk.finish_reason, Some(FinishReason::Length));
-            answer.push_str(&self.reasoning.finish(done).answer);
+            let rest = self.reasoning.finish(done);
+            split.thinking.push_str(&rest.thinking);
+            split.answer.push_str(&rest.answer);
         }
+        self.think(split.thinking, events);
+        let answer = split.answer;
         let mut text = self.stop.push(&answer);
         if let Some(sequence) = self.stop.matched.take() {
             return Some(self.finish(&text, Stop::Sequence(sequence), events));
@@ -691,6 +738,17 @@ impl Answer {
             _ => Stop::EndTurn,
         };
         Some(self.finish(&text, stop, events))
+    }
+
+    /// Reasoning the client did not ask for is left out.
+    fn think(&self, thinking: String, events: &mut Vec<ReplyEvent>) {
+        let Thinking::On { hide } = self.thinking else {
+            return;
+        };
+        if !thinking.is_empty() {
+            let shown = if hide { String::new() } else { thinking };
+            events.push(ReplyEvent::Thinking(shown));
+        }
     }
 
     fn text(&mut self, text: &str, events: &mut Vec<ReplyEvent>) {
@@ -737,7 +795,9 @@ impl Answer {
 
     /// Ends a reply whose engine stream was cancelled.
     fn cancelled(&mut self, events: &mut Vec<ReplyEvent>) -> Stop {
-        let mut held = self.reasoning.finish(false).answer;
+        let rest = self.reasoning.finish(false);
+        self.think(rest.thinking, events);
+        let mut held = rest.answer;
         held.insert_str(0, &self.stop.finish());
         self.finish(&held, Stop::EndTurn, events)
     }

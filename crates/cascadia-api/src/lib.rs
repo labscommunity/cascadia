@@ -181,6 +181,10 @@ pub struct AppState {
     /// The chat template switches reasoning with `enable_thinking`, so a
     /// request that turns it off gets a reply with no reasoning block.
     pub thinking_switch: bool,
+    /// The chat template reads `<think>…</think>` out of a past reply's text.
+    reads_past_reasoning: bool,
+    /// See [`ApiConfig::engine_separates_reasoning`].
+    engine_separates_reasoning: bool,
     /// Pipeline readiness for `/health`. Starts `true`; a completion that fails
     /// with a 5xx (e.g. the distributed pipeline dropped a peer link) flips it
     /// `false`, a success flips it back `true` — so `/health` reflects the real
@@ -332,6 +336,11 @@ impl AppState {
     /// reasoning, so a call counts only after its `</think>`.
     fn thinking_applies(&self, requested: bool) -> bool {
         tool_stream::thinking_applies(self.thinks, self.thinking_switch, requested)
+    }
+
+    /// Whether reasoning, if asked for, can be told from the answer.
+    fn can_think(&self) -> bool {
+        self.thinks || self.engine_separates_reasoning
     }
 }
 
@@ -909,6 +918,8 @@ fn make_router_with_live(
         thinks: !cfg.engine_separates_reasoning
             && tool_stream::model_thinks(thinking_template(&cfg), cfg.marker_dialect.is_some()),
         thinking_switch: tool_stream::template_reads_thinking_flag(thinking_template(&cfg)),
+        reads_past_reasoning: tool_stream::template_reads_past_reasoning(thinking_template(&cfg)),
+        engine_separates_reasoning: cfg.engine_separates_reasoning,
         marker_dialect: cfg.marker_dialect.clone(),
         ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         decisions: cfg.decisions.clone(),

@@ -455,6 +455,65 @@ async fn reasoning_is_left_out_of_the_answer() {
 }
 
 #[tokio::test]
+async fn reasoning_is_a_thinking_block_when_asked_for() {
+    fn think(task: &GenerationTask) -> Vec<Chunk> {
+        let parts = ["<think>", "why", " not", "</think>", "\n\n42"];
+        reply(task, &parts, FinishReason::Stop)
+    }
+    let lab = lab_with(think, config(&reasoning_template())).await;
+    let block = |text: &str| json!({"type": "thinking", "thinking": text, "signature": "cascadia-unsigned"});
+    let answer = json!({"type": "text", "text": "42"});
+    for (thinking, shown) in [
+        (json!({"type": "adaptive"}), "why not"),
+        (json!({"type": "adaptive", "display": "omitted"}), ""),
+        (json!({"type": "enabled", "budget_tokens": 1024}), "why not"),
+    ] {
+        let m = both(&lab, json!({"thinking": thinking, "max_tokens": 2000})).await;
+        assert_eq!(m["content"], json!([block(shown), answer]));
+        assert!(!lab.prompt().contains("(no thinking)"));
+    }
+}
+
+#[tokio::test]
+async fn an_effort_the_template_refuses_is_dropped() {
+    let picky = "{% if reasoning_effort is defined and reasoning_effort %}\
+        {{ raise_exception('Unknown reasoning_effort') }}{% endif %}\
+        {% for m in messages %}{{ m.content }}{% endfor %}";
+    let lab = lab_with(hello, config(picky)).await;
+    let thinking = json!({"type": "adaptive"});
+    let m = both(
+        &lab,
+        json!({"thinking": thinking, "output_config": {"effort": "low"}}),
+    )
+    .await;
+    assert_eq!(m["stop_reason"], "end_turn");
+}
+
+#[tokio::test]
+async fn past_reasoning_goes_only_to_a_template_that_reads_it() {
+    let history = json!({"messages": [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": [
+            {"type": "thinking", "thinking": "hm", "signature": "x"},
+            {"type": "text", "text": "Hello"},
+        ]},
+        {"role": "user", "content": "And?"},
+    ]});
+    let reads = format!("{{% if '</think>' in messages[-1].content %}}{{% endif %}}{TEMPLATE}");
+    for (template, shown) in [
+        (
+            reads.as_str(),
+            "assistant: <think>\nhm\n</think>\n\nHello\n",
+        ),
+        (TEMPLATE, "assistant: Hello\n"),
+    ] {
+        let lab = lab_with(hello, config(template)).await;
+        lab.message(history.clone()).await;
+        assert!(lab.prompt().contains(shown), "{}", lab.prompt());
+    }
+}
+
+#[tokio::test]
 async fn a_prompt_over_the_window_is_a_400_clients_recognize() {
     fn late(task: &GenerationTask) -> Vec<Chunk> {
         vec![Chunk::error(&task.task_id, too_long().to_string())]
@@ -788,6 +847,27 @@ async fn tool_choice() {
     }
 }
 
+#[tokio::test]
+async fn a_stop_sequence_counts_only_in_the_answer() {
+    fn thinks(task: &GenerationTask) -> Vec<Chunk> {
+        assert!(
+            task.sampling.stop.is_empty(),
+            "the engine would match in the reasoning"
+        );
+        reply(
+            task,
+            &["<think>a\n\nb</think>", "4\n\n2"],
+            FinishReason::Stop,
+        )
+    }
+    let lab = lab_with(thinks, config(&reasoning_template())).await;
+    let ask = json!({"thinking": {"type": "adaptive"}, "stop_sequences": ["\n\n"]});
+    let m = both(&lab, ask).await;
+    assert_eq!(m["content"][0]["type"], "thinking");
+    assert_eq!(m["content"][1]["text"], "4");
+    assert_eq!(m["stop_sequence"], "\n\n");
+}
+
 /// The model stopped at its call without closing the block.
 #[tokio::test]
 async fn a_call_made_while_still_reasoning_is_a_call() {
@@ -821,6 +901,14 @@ async fn a_tag_in_the_users_own_words_opens_nothing() {
     let ask = json!({"messages": [{"role": "user", "content": "What is <think>"}]});
     let m = both(&lab_with(cut, cfg).await, ask).await;
     assert_eq!(m["content"][0]["text"], "Hello there.");
+}
+
+#[tokio::test]
+async fn reasoning_that_cannot_be_told_from_the_answer_stays_off() {
+    let lab = lab(hello).await;
+    let (status, _) = lab.message(json!({"thinking": {"type": "adaptive"}})).await;
+    assert_eq!(status, 200);
+    assert!(lab.prompt().contains("(no thinking)"));
 }
 
 #[tokio::test]

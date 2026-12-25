@@ -99,6 +99,13 @@ pub(crate) fn template_reads_thinking_flag(template: Option<&str>) -> bool {
     template.is_some_and(|t| t.contains("enable_thinking"))
 }
 
+/// Whether the chat template takes the reasoning of a past reply out of its
+/// text (Qwen3, GLM, DeepSeek), to show it again or drop it. Any other one
+/// would show the tags as part of the answer.
+pub(crate) fn template_reads_past_reasoning(template: Option<&str>) -> bool {
+    template.is_some_and(|t| t.contains("'</think>' in ") || t.contains("\"</think>\" in "))
+}
+
 /// Whether a reply may open with reasoning, so that only text after its
 /// `</think>` can hold a call: the model reasons, and the request did not
 /// turn reasoning off through a template that honours the switch. The one
