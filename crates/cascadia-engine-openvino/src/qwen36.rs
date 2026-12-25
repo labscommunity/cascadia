@@ -2948,6 +2948,7 @@ impl Qwen36Engine {
             t.task_id.clone(),
             Chunk::final_marker(t.task_id, "")
                 .with_prompt_tokens((t.prompt_ids.len() - t.retry_resumed) as u32)
+                .with_warm_prefix(t.warm_prefix)
                 .with_finish_reason(reason),
         )]
     }

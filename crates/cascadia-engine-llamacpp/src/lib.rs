@@ -1731,6 +1731,8 @@ struct SseState {
     /// The prompt from `timings`: `prompt_n` + `cache_n`, the whole prompt
     /// even on a prompt-cache hit. Stands in until a `usage` chunk arrives.
     timings_prompt_tokens: Option<u32>,
+    /// `timings.cache_n`: the part of the prompt read from the prompt cache.
+    cached_tokens: Option<u32>,
     completion_tokens: Option<u32>,
     predicted_tokens: Option<u32>,
     sent_final: bool,
@@ -1906,6 +1908,7 @@ impl SseState {
         c.finish_reason = self.finish_reason;
         c.prompt_tokens = self.prompt_tokens.or(self.timings_prompt_tokens);
         c.completion_tokens = self.completion_tokens.or(self.predicted_tokens);
+        c.warm_prefix = self.cached_tokens;
         c
     }
 }
@@ -1961,6 +1964,9 @@ fn handle_sse_line(
         .and_then(|n| u32::try_from(n).ok())
     {
         st.timings_prompt_tokens = Some(n);
+    }
+    if let Some(n) = v["timings"]["cache_n"].as_u64() {
+        st.cached_tokens = u32::try_from(n).ok();
     }
     // A content event can represent several tokens, or no visible content
     // at all (thinking/tools). Never count SSE events as model tokens: the
@@ -2053,6 +2059,9 @@ fn handle_sse_line(
         // the prompt count on the first token, as the token-streaming engines
         // send it, so the API's window cut counts the prompt too
         if let Some(p) = st.prompt_tokens.or(st.timings_prompt_tokens) {
+            if !st.prompt_reported {
+                c.warm_prefix = st.cached_tokens;
+            }
             c = c.with_first_prompt_tokens(&mut st.prompt_reported, p);
         }
         st.token_id += 1;
@@ -2714,8 +2723,8 @@ mod tests {
         let last = got.last().unwrap();
         assert!(last.is_final);
         assert_eq!(
-            (last.prompt_tokens, last.completion_tokens),
-            (Some(10), Some(9))
+            (last.prompt_tokens, last.completion_tokens, last.warm_prefix),
+            (Some(10), Some(9), Some(3))
         );
     }
 

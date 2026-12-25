@@ -475,6 +475,19 @@ async fn reasoning_is_a_thinking_block_when_asked_for() {
 }
 
 #[tokio::test]
+async fn cached_prompt_tokens_are_reported_apart() {
+    fn warm(task: &GenerationTask) -> Vec<Chunk> {
+        let mut chunks = reply(task, &["ok"], FinishReason::Stop);
+        let last = chunks.pop().unwrap();
+        chunks.push(last.with_prompt_tokens(10).with_warm_prefix(7));
+        chunks
+    }
+    let usage = &both(&lab(warm).await, json!({})).await["usage"];
+    assert_eq!(usage["cache_read_input_tokens"], 7);
+    assert_eq!(usage["input_tokens"], 3);
+}
+
+#[tokio::test]
 async fn an_effort_the_template_refuses_is_dropped() {
     let picky = "{% if reasoning_effort is defined and reasoning_effort %}\
         {{ raise_exception('Unknown reasoning_effort') }}{% endif %}\

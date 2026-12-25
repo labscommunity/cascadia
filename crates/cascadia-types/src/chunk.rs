@@ -110,9 +110,9 @@ pub struct Chunk {
     /// (length = `ReadoutHead::output_len`). `None` on every generation chunk.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_logits: Option<Vec<f32>>,
-    /// On an ERROR chunk from an engine that knows it: how many of the task's prompt tokens were
-    /// resumed from a cached state instead of prefilled (0 = a cold prefill, a cache miss). Lets
-    /// the API's failure line say whether a failed task started from a cache hit. `None` =
+    /// How many of the task's prompt tokens were resumed from a cached state instead of
+    /// prefilled (0 = a cold prefill, a cache miss). On the FINAL chunk, and on an ERROR chunk so
+    /// the API's failure line can say whether a failed task started from a cache hit. `None` =
     /// unknown (the task was never admitted, or the engine cannot tell). Additive on the wire.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warm_prefix: Option<u32>,
@@ -249,7 +249,7 @@ impl Chunk {
         self
     }
 
-    /// Record how much of a failed task's prompt was resumed from a cached state (ERROR chunk).
+    /// Record how much of the task's prompt was resumed from a cached state.
     pub fn with_warm_prefix(mut self, n: usize) -> Self {
         self.warm_prefix = Some(u32::try_from(n).unwrap_or(u32::MAX));
         self

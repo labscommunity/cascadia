@@ -79,6 +79,7 @@ The reply always names the model that answered.
 | `temperature`, `top_p`, `top_k` | yes | greedy only | greedy only | greedy only | greedy only | yes | yes |
 | `tool_choice` `any`, `tool` | refused | refused | refused | refused | refused | refused | yes, see below |
 | `thinking` blocks | yes | yes | yes | yes | yes | yes | accepted, no blocks |
+| `cache_read_input_tokens` | no | no | no | no | yes | no | yes |
 | Images, PDFs, `output_config.format` | refused | refused | refused | refused | refused | refused | refused |
 
 Thinking blocks also need a model whose chat template marks its reasoning with `<think>`: Qwen, DeepSeek and GLM do, Gemma 4 does not. Gemma 4's own tool-call format is not read on `ov-genai` (nor on the OpenAI API), so its calls arrive as text there. Greedy-only engines accept the sampling fields and ignore them, as they do on the OpenAI API. The `mock` engine has no chat template, so it takes a single user message.

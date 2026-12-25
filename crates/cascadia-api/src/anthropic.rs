@@ -630,6 +630,8 @@ struct Answer {
     max_tokens: u32,
     window: Option<u32>,
     prompt: Option<u32>,
+    /// The part of `prompt` the engine read from a cache.
+    cached: Option<u32>,
     output: AtomicU32,
 }
 
@@ -669,6 +671,7 @@ impl Answer {
             max_tokens,
             window: state.generation_defaults.context_window,
             prompt: None,
+            cached: None,
             output: AtomicU32::new(0),
         }
     }
@@ -677,7 +680,7 @@ impl Answer {
         Usage {
             prompt: self.prompt.unwrap_or(0),
             output: self.output.load(Ordering::Relaxed),
-            cached: None,
+            cached: self.cached,
         }
     }
 
@@ -696,6 +699,7 @@ impl Answer {
         if let Some(n) = chunk.prompt_tokens {
             self.prompt = Some(n);
         }
+        self.cached = chunk.warm_prefix.or(self.cached);
         let translated = self.marker.as_mut().map(|f| {
             let mut t = f.feed(chunk);
             if chunk.is_final {
