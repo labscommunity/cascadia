@@ -123,7 +123,11 @@ impl Engine for MockEngine {
                 return Ok(vec![(task.task_id, error)]);
             }
             let mut chunk = Chunk::final_marker(task.task_id.clone(), "");
-            chunk.embeddings = Some(texts.iter().map(|t| vec![t.len() as f32, 1.0]).collect());
+            let embed = |t: &String| match t.as_str() {
+                "__nan__" => vec![f32::NAN, 1.0],
+                t => vec![t.len() as f32, 1.0],
+            };
+            chunk.embeddings = Some(texts.iter().map(embed).collect());
             chunk.prompt_tokens = Some(
                 texts
                     .iter()

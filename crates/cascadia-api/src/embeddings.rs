@@ -321,9 +321,12 @@ async fn embed(state: &AppState, texts: &[String]) -> Result<(Vec<Vec<f32>>, u32
             return Err(refused(reason).unwrap_or_else(|| failed(reason)));
         }
         if chunk.is_final {
+            let usable = |v: &[Vec<f32>]| {
+                v.len() == texts.len() && v.iter().flatten().all(|x| x.is_finite())
+            };
             return match chunk.embeddings {
-                Some(v) if v.len() == texts.len() => Ok((v, chunk.prompt_tokens.unwrap_or(0))),
-                _ => Err(failed("the engine returned no embeddings")),
+                Some(v) if usable(&v) => Ok((v, chunk.prompt_tokens.unwrap_or(0))),
+                _ => Err(failed("the engine returned no usable embeddings")),
             };
         }
     }
@@ -511,7 +514,10 @@ mod tests {
         let (sent, unread) = futures::channel::mpsc::unbounded::<Result<Bytes, std::io::Error>>();
         // Answered while the client still holds the body open.
         let request = request.body(Body::from_stream(unread)).unwrap();
-        let (status, v) = send(&app(false).await, request).await;
+        let app = app(false).await;
+        let answer = send(&app, request);
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(10), answer).await;
+        let (status, v) = answer.expect("answered without the body");
         assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
         drop(sent);
     }
@@ -542,6 +548,8 @@ mod tests {
         let app = app(true).await;
         for (input, status, health) in [
             ("__engine_error__", 503, 503),
+            ("a", 200, 200),
+            ("__nan__", 503, 503),
             ("a", 200, 200),
             // The client's mistake says nothing about the engine.
             ("", 400, 200),
