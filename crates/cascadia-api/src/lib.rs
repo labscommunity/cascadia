@@ -5,6 +5,7 @@
 //! (non-streaming + SSE streaming). Tools, logprobs, /events, /state,
 //! Ollama dialect deferred — see Phase 5 follow-up.
 
+mod anthropic;
 pub mod decisions;
 mod generation_info;
 #[cfg(test)]
@@ -128,6 +129,9 @@ pub struct AppState {
     /// Admission for decision requests, separate from chat's [`AppState::permits`]. A decision
     /// holds one from before its encode until its last pass (a tournament's finals included).
     pub decision_permits: Arc<Semaphore>,
+    /// Admission for token counts, which clients send in bursts: they must not take a
+    /// generation's permit.
+    pub count_permits: Arc<Semaphore>,
     /// Live counters, shared with the dashboard. See [`ApiStats`].
     pub stats: Arc<ApiStats>,
     pub max_prompt_bytes: usize,
@@ -157,6 +161,11 @@ pub struct AppState {
     /// served before the API rendered its template. Other engines, tool
     /// requests and a refused single turn keep the 400.
     pub single_turn_on_template_reject: bool,
+    /// Refuse a conversation the chat template cannot render whole, instead of
+    /// serving part of it. The Anthropic routes set it; it turns
+    /// [`AppState::single_turn_on_template_reject`] and the no-template
+    /// formatter off.
+    whole_conversation: bool,
     /// The chat template distinguishes OpenAI's `reasoning_effort` words
     /// (probed at load: "low" and "medium" render differently). When true the
     /// caller's own word reaches the template; when false the GLM high/max
@@ -183,6 +192,11 @@ pub struct AppState {
     /// Idle time after which a stream sends an SSE keep-alive comment. See
     /// [`SSE_KEEPALIVE_INTERVAL`].
     pub sse_keepalive: Duration,
+    /// Other names the Anthropic routes take for the served model, for
+    /// clients that only send a `claude-*` name.
+    pub model_aliases: Arc<[String]>,
+    /// See [`Config::forces_tool_calls`].
+    pub forces_tool_calls: bool,
     /// Decision models (`decision.json` next to the weights): serves `/v1/systemone`. `None` for a
     /// plain chat model, which answers decision routes with 501.
     pub decisions: Option<Arc<decisions::DecisionService>>,
@@ -376,6 +390,11 @@ pub struct Config {
     pub generation_defaults: GenerationDefaults,
     /// See [`AppState::sse_keepalive`]; [`SSE_KEEPALIVE_INTERVAL`] by default.
     pub sse_keepalive: Duration,
+    /// See [`AppState::model_aliases`]. Set by the CLI's `--model-alias`.
+    pub model_aliases: Vec<String>,
+    /// The engine makes a reply call a tool when `tool_choice` says it must.
+    /// Set by the CLI for sycl-llama.
+    pub forces_tool_calls: bool,
     /// The engine's CLI name (e.g. `ov-genai`); one input of
     /// [`AppState::system_fingerprint`]. Empty by default.
     pub engine_name: String,
@@ -455,6 +474,8 @@ impl Default for Config {
             decision_dump_max_bytes: None,
             generation_defaults: GenerationDefaults::default(),
             sse_keepalive: SSE_KEEPALIVE_INTERVAL,
+            model_aliases: Vec::new(),
+            forces_tool_calls: false,
             engine_name: String::new(),
         }
     }
@@ -855,6 +876,7 @@ fn make_router_with_live(
         model_id,
         permits: Arc::new(Semaphore::new(cfg.max_concurrent_requests)),
         decision_permits: Arc::new(Semaphore::new(cfg.max_concurrent_decisions)),
+        count_permits: Arc::new(Semaphore::new(cfg.max_concurrent_requests)),
         stats,
         max_prompt_bytes: cfg.max_prompt_bytes,
         // Parse the chat template once here (not per request). A parse error
@@ -878,6 +900,7 @@ fn make_router_with_live(
         defer_template_on_thinking: cfg.defer_template_on_thinking,
         engine_applies_template: cfg.engine_applies_template,
         single_turn_on_template_reject: cfg.single_turn_on_template_reject,
+        whole_conversation: false,
         effort_words: false,
         // The engine's own template (sycl-llama's GGUF) stands in only here,
         // when the API has none: it decides thinking, never the render.
@@ -892,6 +915,8 @@ fn make_router_with_live(
         decision_dump,
         generation_defaults: cfg.generation_defaults,
         sse_keepalive: cfg.sse_keepalive,
+        model_aliases: cfg.model_aliases.into(),
+        forces_tool_calls: cfg.forces_tool_calls,
     };
     let state = AppState {
         effort_words: state
@@ -921,6 +946,7 @@ fn make_router_with_live(
     // any traffic still lists them (#16). Idempotent.
     cascadia_metrics::init();
     let mw_state = state.clone();
+    let anthropic = anthropic::router(state.clone());
     Router::new()
         .route("/health", get(health))
         .route("/metrics", get(metrics))
@@ -931,6 +957,7 @@ fn make_router_with_live(
         .route("/v1/systemone", post(decisions::handler::decide))
         .route("/v1/cancel/:task_id", post(cancel))
         .with_state(state)
+        .merge(anthropic)
         // Flip `ready` from each completion's final status so /health tracks the
         // pipeline (a peer-link drop fails generation with a 5xx before streaming
         // starts, so the response status is authoritative for that case).
@@ -1004,7 +1031,10 @@ async fn track_pipeline_health(
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     use std::sync::atomic::Ordering;
-    let is_completion = matches!(req.uri().path(), "/v1/chat/completions" | "/v1/completions");
+    let is_completion = matches!(
+        req.uri().path(),
+        "/v1/chat/completions" | "/v1/completions" | "/v1/messages"
+    );
     let resp = next.run(req).await;
     if is_completion {
         let s = resp.status();
@@ -1050,8 +1080,16 @@ struct ModelsResponse {
     data: Vec<ModelEntry>,
 }
 
-async fn list_models(State(state): State<AppState>) -> Json<ModelsResponse> {
-    Json(ModelsResponse {
+async fn list_models(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    query: axum::extract::RawQuery,
+) -> Response {
+    // Every Anthropic client sends this header and no OpenAI client does.
+    if headers.contains_key(anthropic::VERSION_HEADER) {
+        return anthropic::list_models(&state, &headers, query);
+    }
+    let models = Json(ModelsResponse {
         object: "list",
         data: vec![ModelEntry {
             id: state.model_id.clone(),
@@ -1059,7 +1097,8 @@ async fn list_models(State(state): State<AppState>) -> Json<ModelsResponse> {
             created: 0,
             owned_by: "cascadia",
         }],
-    })
+    });
+    models.into_response()
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -2432,6 +2471,41 @@ fn render_or_fallback(
         }
         return Ok(render_prompt_legacy(messages));
     };
+    match render_with_effort(
+        env,
+        messages,
+        bos_token,
+        eos_token,
+        enable_thinking,
+        effort,
+        tools,
+    ) {
+        Ok(s) => Ok(s),
+        // A raise_exception is the template validating its own input; other
+        // engines surface it rather than papering over it.
+        Err(e @ PromptRenderError::Rejected(_)) => Err(e),
+        Err(e @ PromptRenderError::Failed(_)) if has_tools => Err(e),
+        Err(e) => {
+            tracing::error!(
+                error = %e,
+                "chat_template render failed; falling back to legacy formatter — prompt will lack role markers"
+            );
+            Ok(render_prompt_legacy(messages))
+        }
+    }
+}
+
+/// Renders through `env`, walking down the `reasoning_effort` words until the
+/// template takes one.
+fn render_with_effort(
+    env: &minijinja::Environment<'static>,
+    messages: &[ChatMessage],
+    bos_token: &str,
+    eos_token: &str,
+    enable_thinking: bool,
+    effort: EffortArgs<'_>,
+    tools: Option<&[Tool]>,
+) -> Result<String, PromptRenderError> {
     // Which `reasoning_effort` the template sees, in order of preference.
     //
     // Templates that distinguish OpenAI's words (`template_words`, probed at
@@ -2533,20 +2607,7 @@ fn render_or_fallback(
             );
         }
     }
-    match first {
-        Ok(s) => Ok(s),
-        // A raise_exception is the template validating its own input; other
-        // engines surface it rather than papering over it.
-        Err(e @ PromptRenderError::Rejected(_)) => Err(e),
-        Err(e @ PromptRenderError::Failed(_)) if has_tools => Err(e),
-        Err(e) => {
-            tracing::error!(
-                error = %e,
-                "chat_template render failed; falling back to legacy formatter — prompt will lack role markers"
-            );
-            Ok(render_prompt_legacy(messages))
-        }
-    }
+    first
 }
 
 fn render_prompt(
@@ -2579,6 +2640,26 @@ fn render_prompt(
         template_words: state.effort_words,
         ..effort
     };
+    if state.whole_conversation {
+        let Some(env) = state.chat_env.as_deref() else {
+            return match messages {
+                [only] if only.role == "user" && tools.is_none() => Ok(only.content.clone()),
+                _ => Err(PromptRenderError::Rejected(
+                    "this model has no chat template, so only a single user message can be sent"
+                        .into(),
+                )),
+            };
+        };
+        return render_with_effort(
+            env,
+            messages,
+            &state.bos_token,
+            &state.eos_token,
+            enable_thinking,
+            effort,
+            tools,
+        );
+    }
     let render = |msgs: &[ChatMessage]| {
         render_or_fallback(
             state.chat_env.as_deref(),
@@ -3346,23 +3427,42 @@ fn chat_tools(req: &ChatCompletionRequest) -> Option<serde_json::Value> {
         .and_then(|ts| serde_json::to_value(ts).ok())
 }
 
-async fn chat_completions(
-    State(state): State<AppState>,
-    Json(mut req): Json<ChatCompletionRequest>,
-) -> axum::response::Response {
-    let task_id = format!("chatcmpl-{}", Uuid::new_v4().simple());
-    if let Err(e) = req
-        .apply_legacy_functions()
-        .and_then(|()| req.validate_tool_choice())
-        .and_then(|()| validate_stop(req.stop.as_ref()))
-    {
-        count_rejected("invalid_request");
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": e })),
-        )
-            .into_response();
+/// A chat request refused before the engine saw it. Each API sends it in its
+/// own shape; this is OpenAI's.
+struct Refusal {
+    status: StatusCode,
+    message: String,
+    /// See [`PreEngineFailure`].
+    pre_engine: bool,
+}
+
+impl Refusal {
+    fn new(status: StatusCode, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            message: message.into(),
+            pre_engine: false,
+        }
     }
+}
+
+impl IntoResponse for Refusal {
+    fn into_response(self) -> Response {
+        let body = Json(serde_json::json!({ "error": self.message }));
+        let mut resp = (self.status, body).into_response();
+        if self.pre_engine {
+            resp.extensions_mut().insert(PreEngineFailure);
+        }
+        resp
+    }
+}
+
+/// Renders and bounds a chat request's prompt, and builds the engine task.
+fn chat_task(
+    state: &AppState,
+    req: &ChatCompletionRequest,
+    task_id: String,
+) -> Result<GenerationTask, Refusal> {
     let enable_thinking = req.effective_enable_thinking();
     // effective_reasoning_effort() hardcodes GLM's high/max vocabulary and is
     // applied to every model this server serves, not just GLM-5. A template
@@ -3372,7 +3472,7 @@ async fn chat_completions(
     // sent nothing of their own, with the effort undefined (the template's
     // default). A caller word the template also rejects is a 400.
     let prompt = match render_prompt(
-        &state,
+        state,
         &req.messages,
         enable_thinking,
         EffortArgs {
@@ -3388,11 +3488,7 @@ async fn chat_completions(
         // model would answer without ever seeing the tools, and the caller
         // cannot tell that from "the model chose not to call one".
         Err(e @ PromptRenderError::Rejected(_)) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
-                .into_response();
+            return Err(Refusal::new(StatusCode::BAD_REQUEST, e.to_string()));
         }
         Err(e @ PromptRenderError::Failed(_)) => {
             tracing::error!(error = %e, "chat_template render failed for a request that needs it");
@@ -3400,13 +3496,10 @@ async fn chat_completions(
             // an operator needs to see, not the caller's mistake. But it is
             // raised before the engine is involved, so it must not latch
             // readiness — see `PreEngineFailure`.
-            let mut resp = (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
-                .into_response();
-            resp.extensions_mut().insert(PreEngineFailure);
-            return resp;
+            return Err(Refusal {
+                pre_engine: true,
+                ..Refusal::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+            });
         }
     };
     // Degenerate input (no messages, or a render that collapses to nothing)
@@ -3415,27 +3508,21 @@ async fn chat_completions(
     // with empty content — indistinguishable from a real failure.
     if prompt.trim().is_empty() {
         count_rejected("empty_prompt");
-        return (
+        return Err(Refusal::new(
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({
-                "error": "no prompt content: `messages` is empty or rendered to an empty prompt"
-            })),
-        )
-            .into_response();
+            "no prompt content: `messages` is empty or rendered to an empty prompt",
+        ));
     }
     if prompt.len() > state.max_prompt_bytes {
         count_rejected("prompt_too_large");
-        return (
+        return Err(Refusal::new(
             StatusCode::PAYLOAD_TOO_LARGE,
-            Json(serde_json::json!({
-                "error": format!(
-                    "prompt is {} bytes; max allowed is {} (max_prompt_bytes)",
-                    prompt.len(),
-                    state.max_prompt_bytes,
-                )
-            })),
-        )
-            .into_response();
+            format!(
+                "prompt is {} bytes; max allowed is {} (max_prompt_bytes)",
+                prompt.len(),
+                state.max_prompt_bytes,
+            ),
+        ));
     }
     // Same bound on the structured turns: tool-call results ride as
     // messages and never count toward prompt.len(), so a request could
@@ -3454,27 +3541,24 @@ async fn chat_completions(
         .sum();
     if messages_bytes > state.max_prompt_bytes {
         count_rejected("prompt_too_large");
-        return (
+        return Err(Refusal::new(
             StatusCode::PAYLOAD_TOO_LARGE,
-            Json(serde_json::json!({
-                "error": format!(
-                    "messages are {messages_bytes} bytes (content + tool fields); \
-                     max allowed is {} (max_prompt_bytes)",
-                    state.max_prompt_bytes,
-                )
-            })),
-        )
-            .into_response();
+            format!(
+                "messages are {messages_bytes} bytes (content + tool fields); \
+                 max allowed is {} (max_prompt_bytes)",
+                state.max_prompt_bytes,
+            ),
+        ));
     }
-    let task = GenerationTask {
-        task_id: task_id.clone(),
+    Ok(GenerationTask {
+        task_id,
         prompt,
         // Structured turns for engines that forward the conversation to a
         // downstream chat server applying its own template (sycl-llama:
         // llama-server renders the GGUF chat template). Other engines ignore
         // the field and keep consuming `prompt`.
-        messages: chat_turns(&req),
-        tools: chat_tools(&req),
+        messages: chat_turns(req),
+        tools: chat_tools(req),
         tool_choice: req.tool_choice.clone(),
         // Unset limit = one context window, an explicit one
         // at most the window when it is known; unset temperature/top_p
@@ -3500,8 +3584,11 @@ async fn chat_completions(
         // rescue path sets it, engine-side of this API.
         resume_token_ids: None,
         decision: None,
-    };
+    })
+}
 
+/// Takes the slot a request holds until its reply ends.
+fn admit(state: &AppState) -> Result<(tokio::sync::OwnedSemaphorePermit, InFlightGuard), Refusal> {
     // Acquire a request slot before touching the engine. Contended streams
     // no longer block a tokio worker (#122: they park on a failed `try_lock`,
     // and submits go out via `spawn_blocking`), so this gate is not what
@@ -3513,13 +3600,10 @@ async fn chat_completions(
         Ok(p) => p,
         Err(_) => {
             count_rejected("capacity");
-            return (
+            return Err(Refusal::new(
                 StatusCode::SERVICE_UNAVAILABLE,
-                Json(serde_json::json!({
-                    "error": "engine at capacity; retry after current requests complete"
-                })),
-            )
-                .into_response();
+                "engine at capacity; retry after current requests complete",
+            ));
         }
     };
 
@@ -3527,7 +3611,31 @@ async fn chat_completions(
     // hold an in-flight guard for the request's lifetime (the guard's Drop
     // decrements the gauge on any exit path).
     state.stats.requests_total.fetch_add(1, Ordering::Relaxed);
-    let inflight = InFlightGuard::new(state.stats.clone());
+    Ok((permit, InFlightGuard::new(state.stats.clone())))
+}
+
+async fn chat_completions(
+    State(state): State<AppState>,
+    Json(mut req): Json<ChatCompletionRequest>,
+) -> axum::response::Response {
+    let task_id = format!("chatcmpl-{}", Uuid::new_v4().simple());
+    if let Err(e) = req
+        .apply_legacy_functions()
+        .and_then(|()| req.validate_tool_choice())
+        .and_then(|()| validate_stop(req.stop.as_ref()))
+    {
+        count_rejected("invalid_request");
+        return Refusal::new(StatusCode::BAD_REQUEST, e).into_response();
+    }
+    let task = match chat_task(&state, &req, task_id.clone()) {
+        Ok(task) => task,
+        Err(refusal) => return refusal.into_response(),
+    };
+    let (permit, inflight) = match admit(&state) {
+        Ok(slot) => slot,
+        Err(refusal) => return refusal.into_response(),
+    };
+    let enable_thinking = task.enable_thinking;
 
     if req.stream {
         let usage = StreamOptions::usage_mode(req.stream_options.as_ref());
@@ -4270,6 +4378,8 @@ struct StopMatcher {
     buf: String,
     start: usize,
     stopped: bool,
+    /// The stop sequence the cut was made at.
+    matched: Option<String>,
 }
 
 /// One stop string as a Knuth-Morris-Pratt automaton over its bytes.
@@ -4366,6 +4476,7 @@ impl StopMatcher {
             if let Some(cut) = cut {
                 // `cut` starts a stop string, so it is a char boundary.
                 self.stopped = true;
+                self.matched = Some(self.buf[cut..end].to_owned());
                 let out = self.buf[self.start..cut].to_owned();
                 self.buf = String::new();
                 self.start = 0;
@@ -5236,6 +5347,12 @@ impl ToolStream {
 }
 
 fn engine_error_response(err: cascadia_engine::EngineError) -> axum::response::Response {
+    let status = engine_error_status(&err);
+    (status, Json(serde_json::json!({"error": err.to_string()}))).into_response()
+}
+
+/// Counts a request the engine refused, and gives its status.
+fn engine_error_status(err: &cascadia_engine::EngineError) -> StatusCode {
     use cascadia_engine::EngineError;
     // An engine-queue-full 503 is the same "at capacity" experience as the
     // permit-gate 503 (engines cap pending tasks BELOW the default permit
@@ -5259,7 +5376,7 @@ fn engine_error_response(err: cascadia_engine::EngineError) -> axum::response::R
     // `invalid_request` means the caller sent something this worker can't
     // serve. Without these a node failing 100% of requests looked identical
     // to a healthy idle one on every metric here.
-    count_rejected(match &err {
+    count_rejected(match err {
         EngineError::QueueFull { .. } => "capacity",
         EngineError::PromptTooLong(_) => "prompt_over_window",
         EngineError::NotLoaded | EngineError::NotConnected => "engine_unavailable",
@@ -5272,7 +5389,7 @@ fn engine_error_response(err: cascadia_engine::EngineError) -> axum::response::R
         | EngineError::ShardRejected(_)
         | EngineError::ModelNotFound(_) => "invalid_request",
     });
-    let status = match &err {
+    match err {
         EngineError::QueueFull { .. } => StatusCode::SERVICE_UNAVAILABLE,
         EngineError::NotLoaded | EngineError::NotConnected => StatusCode::SERVICE_UNAVAILABLE,
         // Permanent for this request: retrying sends the identical prompt into
@@ -5289,8 +5406,7 @@ fn engine_error_response(err: cascadia_engine::EngineError) -> axum::response::R
         // A pipeline stage abandoned the in-flight batch. Server-side and
         // this node's to explain, like any other engine failure.
         EngineError::BatchAborted(_) => StatusCode::INTERNAL_SERVER_ERROR,
-    };
-    (status, Json(serde_json::json!({"error": err.to_string()}))).into_response()
+    }
 }
 
 async fn cancel(State(state): State<AppState>, Path(task_id): Path<String>) -> impl IntoResponse {

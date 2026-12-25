@@ -322,6 +322,12 @@ pub struct WorkerArgs {
     #[arg(long)]
     pub served_model_name: Option<String>,
 
+    /// Another name the Anthropic API (`/v1/messages`) accepts for the served
+    /// model, for a client whose model name cannot be changed. Repeatable.
+    /// Replies still name the served model.
+    #[arg(long = "model-alias", value_name = "NAME")]
+    pub model_aliases: Vec<String>,
+
     /// Bind address for the upstream-receiving socket (default :9100).
     #[arg(long, default_value = ":9100")]
     pub listen: String,
@@ -873,6 +879,11 @@ pub struct RunArgs {
     #[arg(long, default_value = ":8000")]
     pub api: String,
 
+    /// Another name the Anthropic API accepts for the served model. See
+    /// `cascadia worker --help`.
+    #[arg(long = "model-alias", value_name = "NAME")]
+    pub model_aliases: Vec<String>,
+
     /// `--engine qwen35` only: prefix-cache budget in GiB (0 disables; default
     /// min(16 GiB, RAM/4)). See `cascadia worker --help`.
     #[arg(long)]
@@ -1045,6 +1056,7 @@ impl WorkerArgs {
             layer_end: 0,
             model,
             served_model_name: None,
+            model_aliases: Vec::new(),
             listen: ":9100".into(),
             next: None,
             api: Some(api),
@@ -1383,6 +1395,7 @@ fn worker_from_run(args: RunArgs) -> WorkerArgs {
         args.ep_placement,
         args.decision_dump,
     );
+    worker.model_aliases = args.model_aliases;
     worker.decision_dump_max_bytes = args.decision_dump_max_bytes;
     worker.max_decision_requests = args.max_decision_requests;
     worker.keep_serving_on_engine_failure = args.keep_serving_on_engine_failure;
@@ -3519,6 +3532,9 @@ async fn cmd_worker(args: WorkerArgs) -> Result<()> {
         // forwards the structured turns + tools); the API-side render is
         // only a placeholder so tool requests are not refused here
         cfg.engine_applies_template = matches!(args.engine, EngineKind::SyclLlama);
+        // llama-server constrains the output to a call when one is required.
+        cfg.forces_tool_calls = matches!(args.engine, EngineKind::SyclLlama);
+        cfg.model_aliases = args.model_aliases.clone();
         // The GGUF's own template is read only so the API knows whether the
         // model reasons before a tool call; the child still renders it.
         if args.engine == EngineKind::SyclLlama {

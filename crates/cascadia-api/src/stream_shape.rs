@@ -428,23 +428,7 @@ pub(crate) fn error_frame(id: &str, err: &StreamError<'_>) -> String {
 /// With both numbers the message is OpenAI's wording; without them it is the
 /// engine's text.
 pub(crate) fn classify_chunk_error<'a>(reason: &'a str, prompt_param: &'a str) -> StreamError<'a> {
-    const NPU_CAP: &str = "may only process prompts or hold chat history up to ";
-    let numbers = if let Some(at) = reason.find("prompt too long: ") {
-        let typed = &reason[at..];
-        let window =
-            number_after(typed, "region holds ").or_else(|| number_after(typed, "window is "));
-        Some(window.zip(number_after(typed, "prompt is ")))
-    } else if let Some(at) = reason.find(NPU_CAP) {
-        let npu = &reason[at..];
-        let passed = npu.find(" is passed").and_then(|end| {
-            let digits = npu[..end].rsplit(|c: char| !c.is_ascii_digit()).next()?;
-            digits.parse::<u64>().ok()
-        });
-        Some(number_after(npu, NPU_CAP).zip(passed))
-    } else {
-        None
-    };
-    let Some(numbers) = numbers else {
+    let Some(numbers) = over_window(reason) else {
         return StreamError::server(reason);
     };
     let message = match numbers {
@@ -463,8 +447,29 @@ pub(crate) fn classify_chunk_error<'a>(reason: &'a str, prompt_param: &'a str) -
     }
 }
 
+/// `Some` when `reason` says the prompt is over the engine's window, with the
+/// window and the prompt's length when it gives both.
+pub(crate) fn over_window(reason: &str) -> Option<Option<(u64, u64)>> {
+    const NPU_CAP: &str = "may only process prompts or hold chat history up to ";
+    if let Some(at) = reason.find("prompt too long: ") {
+        let typed = &reason[at..];
+        let window =
+            number_after(typed, "region holds ").or_else(|| number_after(typed, "window is "));
+        Some(window.zip(number_after(typed, "prompt is ")))
+    } else if let Some(at) = reason.find(NPU_CAP) {
+        let npu = &reason[at..];
+        let passed = npu.find(" is passed").and_then(|end| {
+            let digits = npu[..end].rsplit(|c: char| !c.is_ascii_digit()).next()?;
+            digits.parse::<u64>().ok()
+        });
+        Some(number_after(npu, NPU_CAP).zip(passed))
+    } else {
+        None
+    }
+}
+
 /// The run of digits right after the first `marker` in `text`.
-fn number_after(text: &str, marker: &str) -> Option<u64> {
+pub(crate) fn number_after(text: &str, marker: &str) -> Option<u64> {
     let rest = &text[text.find(marker)? + marker.len()..];
     let end = rest
         .find(|c: char| !c.is_ascii_digit())
