@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/cascadia-types",
+    "crates/cascadia-anthropic",
     "crates/cascadia-kv-wire",
     "crates/cascadia-topology",
     "crates/cascadia-transport",
@@ -35,6 +36,7 @@ repository = "https://github.com/labscommunity/cascadia"
 [workspace.dependencies]
 # Internal crates
 cascadia-types = { path = "crates/cascadia-types" }
+cascadia-anthropic = { path = "crates/cascadia-anthropic" }
 cascadia-topology = { path = "crates/cascadia-topology" }
 cascadia-transport = { path = "crates/cascadia-transport" }
 cascadia-engine = { path = "crates/cascadia-engine" }

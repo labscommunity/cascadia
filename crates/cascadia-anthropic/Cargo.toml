@@ -1,0 +1,13 @@
+[package]
+name = "cascadia-anthropic"
+publish = false
+version.workspace = true
+edition = "2021"
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Anthropic Messages API wire format: request parsing, replies, SSE events, errors and the model list."
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }

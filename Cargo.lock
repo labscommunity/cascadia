@@ -275,6 +275,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "cascadia-anthropic"
+version = "0.2.7"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "cascadia-api"
 version = "0.2.7"
 dependencies = [
