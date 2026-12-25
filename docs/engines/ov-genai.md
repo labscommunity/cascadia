@@ -81,7 +81,8 @@ cascadia run /models/bge-small-en-v1.5-ov --engine ov-genai --device GPU \
 - CPU and GPU only. On NPU the pipeline has a fixed length and would cut a longer text without saying so.
 - A text over the model's window is a 400 with `context_length_exceeded`.
 - Requests and replies are those of [`sycl-llama`](sycl-llama.md#embeddings): the same `input` forms, token ids read as `cl100k_base`, `encoding_format` and `dimensions`.
-- A model with a dense layer after its pooling (`modules.json`, for example EmbeddingGemma) is refused: the pipeline does not run that layer.
+- A model with a dense layer after its pooling is refused, since the pipeline does not run that layer. EmbeddingGemma is always recognized; for any other model the check needs the original `modules.json` next to the export (`optimum-cli` does not copy it), and the worker warns when it is missing.
+- A tokenizer converted with a fixed maximum length that cannot be switched off is refused: it would cut long texts without saying so.
 - `--cb`, `--draft-model` and `--prompt-lookup` do not apply.
 
 ## Workload guidance

@@ -12,6 +12,10 @@ use futures::stream;
 
 use crate::genai::{map_ov_err, prompt_over_limit};
 
+/// Tokens in one engine call, padding included. GenAI pads every text to the
+/// longest one, so 32 texts beside one of 8192 tokens would take many GB.
+const BATCH_TOKENS: u32 = 16 * 1024;
+
 /// Loads an embedding model exported for OpenVINO (`openvino_model.xml` plus
 /// tokenizer IRs, as `optimum-cli export openvino --task feature-extraction`
 /// writes them).
@@ -77,11 +81,19 @@ impl Builder for OvEmbeddingBuilder {
             }
         }
         // GenAI stops at pooling and normalizing.
-        if has_dense_layer(dir) {
-            return Err(EngineError::InvalidConfig(format!(
-                "{} has a dense layer after its pooling (modules.json), which is not supported",
-                self.model_path
-            )));
+        match has_dense_layer(dir) {
+            Some(false) => {}
+            Some(true) => {
+                return Err(EngineError::InvalidConfig(format!(
+                    "{} has a dense layer after its pooling, which is not supported",
+                    self.model_path
+                )))
+            }
+            None => tracing::warn!(
+                model = %self.model_path,
+                "no modules.json, so a dense layer after the pooling would go unnoticed and \
+                 give wrong vectors; copy the file from the original model to have it checked"
+            ),
         }
         // The wrong pooling gives plausible but useless vectors, so never guess.
         let Some(pooling) = self.pooling.or_else(|| pooling_of(dir)) else {
@@ -94,8 +106,15 @@ impl Builder for OvEmbeddingBuilder {
         };
         let window = window_of(dir);
         tracing::info!(model = %self.model_path, ?pooling, ?window, "loading embedding model");
-        let pipe = TextEmbedder::new(&self.model_path, &self.device, pooling, &self.plugin)
+        let mut pipe = TextEmbedder::new(&self.model_path, &self.device, pooling, &self.plugin)
             .map_err(map_ov_err)?;
+        if cuts_texts(&mut pipe, window).map_err(map_ov_err)? {
+            return Err(EngineError::InvalidConfig(format!(
+                "the tokenizer in {} cuts long texts itself, so nobody would notice the cut. \
+                 Convert it again without a maximum length",
+                self.model_path
+            )));
+        }
         self.loaded = Some(OvEmbeddingEngine {
             pipe: Box::new(pipe),
             window,
@@ -113,13 +132,27 @@ fn read_json(path: &Path) -> Option<serde_json::Value> {
     serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
 }
 
-/// Whether the model's sentence-transformers modules end in a projection.
-fn has_dense_layer(dir: &Path) -> bool {
+/// Whether the model projects its pooled vector. An `optimum-cli` export has no
+/// `modules.json` to say so (`None`), but EmbeddingGemma is known by its type.
+fn has_dense_layer(dir: &Path) -> Option<bool> {
     let Some(modules) = read_json(&dir.join("modules.json")) else {
-        return false;
+        let gemma = model_type(&read_json(&dir.join("config.json"))?) == "gemma3_text";
+        return gemma.then_some(true);
     };
     let mut modules = modules.as_array().into_iter().flatten();
-    modules.any(|m| m["type"].as_str().is_some_and(|t| t.ends_with(".Dense")))
+    Some(modules.any(|m| m["type"].as_str().is_some_and(|t| t.ends_with(".Dense"))))
+}
+
+fn model_type(config: &serde_json::Value) -> &str {
+    config["model_type"].as_str().unwrap_or_default()
+}
+
+/// Whether the tokenizer has a maximum length that cannot be switched off (a
+/// converted SentencePiece one can): twice the text gives no more tokens.
+fn cuts_texts(pipe: &mut dyn EmbedPipe, window: Option<u32>) -> Result<bool, OvError> {
+    let mut tokens = |words: usize| pipe.count_tokens(&"a ".repeat(words)).map(|(n, _)| n);
+    let words = window.unwrap_or(8192) as usize + 8;
+    Ok(tokens(2 * words)? <= tokens(words)?)
 }
 
 /// The pooling the model's sentence-transformers files state, if it is exactly
@@ -142,10 +175,16 @@ fn pooling_of(dir: &Path) -> Option<Pooling> {
 
 /// The most tokens the model takes: the lower of its position table and its
 /// tokenizer's limit. RoBERTa-type models use the first rows of that table for
-/// padding, and only the tokenizer states what is left (8192 of bge-m3's 8194).
+/// padding (8192 of bge-m3's 8194 are left).
 fn window_of(dir: &Path) -> Option<u32> {
-    let positions =
-        read_json(&dir.join("config.json")).and_then(|c| cascadia_types::context_window_of(&c));
+    let positions = read_json(&dir.join("config.json")).and_then(|c| {
+        let rows = cascadia_types::context_window_of(&c)?;
+        let offset = ["roberta", "camembert", "mpnet", "data2vec-text"]
+            .iter()
+            .any(|t| model_type(&c).contains(t))
+            .then(|| c["pad_token_id"].as_u64().unwrap_or(1) as u32 + 1);
+        Some(rows.saturating_sub(offset.unwrap_or(0)))
+    });
     let tokenizer = read_json(&dir.join("tokenizer_config.json"))
         .and_then(|c| u32::try_from(c.get("model_max_length")?.as_u64()?).ok())
         .filter(|&n| n > 0);
@@ -174,8 +213,29 @@ impl EmbedPipe for TextEmbedder {
 pub struct OvEmbeddingEngine {
     pipe: Box<dyn EmbedPipe>,
     window: Option<u32>,
-    /// Queued tasks with their texts and token count.
-    pending: VecDeque<(TaskId, Vec<String>, u32)>,
+    /// Queued tasks with their texts and each text's token count.
+    pending: VecDeque<(TaskId, Vec<String>, Vec<u32>)>,
+}
+
+impl OvEmbeddingEngine {
+    /// Embeds `texts` in calls of at most [`BATCH_TOKENS`], or one text.
+    fn embed(&mut self, texts: &[String], tokens: &[u32]) -> Result<Vec<Vec<f32>>, OvError> {
+        let mut vectors = Vec::with_capacity(texts.len());
+        while vectors.len() < texts.len() {
+            let start = vectors.len();
+            let mut longest = 0;
+            let fits = tokens[start..]
+                .iter()
+                .zip(1u32..)
+                .take_while(|(&n, count)| {
+                    longest = n.max(longest);
+                    longest.saturating_mul(*count) <= BATCH_TOKENS
+                });
+            let end = start + fits.count().max(1);
+            vectors.extend(self.pipe.embed(&texts[start..end])?);
+        }
+        Ok(vectors)
+    }
 }
 
 impl Engine for OvEmbeddingEngine {
@@ -197,7 +257,7 @@ impl Engine for OvEmbeddingEngine {
                 cap: crate::dist_spec::MAX_PENDING_TASKS,
             });
         }
-        let mut tokens = 0u32;
+        let mut tokens = Vec::with_capacity(texts.len());
         for text in &texts {
             let (n, kept) = self.pipe.count_tokens(text).map_err(map_ov_err)?;
             // Spaces, for a tokenizer that adds no special tokens.
@@ -210,7 +270,7 @@ impl Engine for OvEmbeddingEngine {
             if let Some(message) = prompt_over_limit(n, limit.unwrap_or(0)) {
                 return Err(EngineError::PromptTooLong(message));
             }
-            tokens = tokens.saturating_add(n);
+            tokens.push(n);
         }
         self.pending.push_back((task.task_id, texts, tokens));
         Ok(())
@@ -224,9 +284,10 @@ impl Engine for OvEmbeddingEngine {
         let Some((id, texts, tokens)) = self.pending.pop_front() else {
             return Ok(Vec::new());
         };
-        let chunk = match self.pipe.embed(&texts) {
+        let chunk = match self.embed(&texts, &tokens) {
             Ok(vectors) => {
-                let mut chunk = Chunk::final_marker(id.clone(), "").with_prompt_tokens(tokens);
+                let mut chunk =
+                    Chunk::final_marker(id.clone(), "").with_prompt_tokens(tokens.iter().sum());
                 chunk.embeddings = Some(vectors);
                 chunk
             }
@@ -305,6 +366,13 @@ mod tests {
                 Some(8194),
             ),
             (vec![positions], Some(8194)),
+            (
+                vec![(
+                    "config.json",
+                    r#"{"model_type": "xlm-roberta", "pad_token_id": 1, "max_position_embeddings": 514}"#,
+                )],
+                Some(512),
+            ),
             (vec![], None),
         ] {
             assert_eq!(window_of(model(&files).path()), window, "{files:?}");
@@ -331,13 +399,18 @@ mod tests {
                        {"type": "sentence_transformers.models.Dense"}]"#;
         let dir = model(&[files[0], files[1], ("modules.json", dense)]);
         assert!(load("CPU", dir.path()).await.contains("dense layer"));
+        // As `optimum-cli` exports EmbeddingGemma: no modules.json.
+        let gemma = ("config.json", r#"{"model_type": "gemma3_text"}"#);
+        let dir = model(&[files[0], files[1], gemma]);
+        assert!(load("CPU", dir.path()).await.contains("dense layer"));
         let empty = model(&[]);
         assert!(load("CPU", empty.path())
             .await
             .contains("openvino_model.xml missing"));
     }
 
-    /// A word is a token and the first `.0` are kept; a vector is the text's length.
+    /// A word is a token and the first `.0` are kept; a vector is the text's
+    /// length and how many texts were embedded with it.
     struct Words(u32);
     impl EmbedPipe for Words {
         fn count_tokens(&mut self, text: &str) -> Result<(u32, u32), OvError> {
@@ -345,7 +418,8 @@ mod tests {
             Ok((n, n.min(self.0)))
         }
         fn embed(&mut self, texts: &[String]) -> Result<Vec<Vec<f32>>, OvError> {
-            Ok(texts.iter().map(|t| vec![t.len() as f32]).collect())
+            let with = texts.len() as f32;
+            Ok(texts.iter().map(|t| vec![t.len() as f32, with]).collect())
         }
     }
 
@@ -385,8 +459,48 @@ mod tests {
         };
         assert_eq!(id, &TaskId::from("kept"));
         assert!(chunk.is_final);
-        assert_eq!(chunk.embeddings, Some(vec![vec![5.0], vec![1.0]]));
+        assert_eq!(chunk.embeddings, Some(vec![vec![5.0, 2.0], vec![1.0, 2.0]]));
         assert_eq!(chunk.prompt_tokens, Some(4));
         assert!(engine.step().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_long_text_does_not_pad_its_neighbours_past_the_batch_limit() {
+        let mut engine = OvEmbeddingEngine {
+            pipe: Box::new(Words(u32::MAX)),
+            window: None,
+            pending: VecDeque::new(),
+        };
+        let half = "a ".repeat(BATCH_TOKENS as usize / 2);
+        let over = "a ".repeat(BATCH_TOKENS as usize + 1);
+        engine
+            .submit(task("t", &["b", &half, "c", &over, "d"]))
+            .unwrap();
+        let (_, chunk) = engine.step().unwrap().remove(0);
+        let with: Vec<f32> = chunk.embeddings.unwrap().iter().map(|v| v[1]).collect();
+        assert_eq!(with, [2.0, 2.0, 1.0, 1.0, 1.0]);
+        assert_eq!(
+            chunk.prompt_tokens,
+            Some(BATCH_TOKENS / 2 + BATCH_TOKENS + 4)
+        );
+    }
+
+    #[test]
+    fn a_tokenizer_that_always_cuts_is_found() {
+        /// No switch turns its limit off, as in a SentencePiece conversion.
+        struct Cut(u32);
+        impl EmbedPipe for Cut {
+            fn count_tokens(&mut self, text: &str) -> Result<(u32, u32), OvError> {
+                let n = (text.split_whitespace().count() as u32).min(self.0);
+                Ok((n, n))
+            }
+            fn embed(&mut self, _: &[String]) -> Result<Vec<Vec<f32>>, OvError> {
+                unreachable!()
+            }
+        }
+        for window in [Some(512), None] {
+            assert!(cuts_texts(&mut Cut(512), window).unwrap());
+            assert!(!cuts_texts(&mut Words(512), window).unwrap());
+        }
     }
 }

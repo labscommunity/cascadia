@@ -1616,6 +1616,10 @@ fn child_refusal(status: &str, body: &str) -> EngineError {
             ));
         }
     }
+    // "Pooling type 'none' is not OAI compatible": the model's fault, not the text's.
+    if let Some(m) = message.filter(|m| m.starts_with("Pooling type")) {
+        return EngineError::Backend(format!("{m} Set --embedding-pooling."));
+    }
     let over_window = err.get("type").and_then(|t| t.as_str()) == Some("exceed_context_size_error")
         || message.is_some_and(|m| {
             m.to_ascii_lowercase()
@@ -4244,6 +4248,11 @@ mod unix_tests {
                 "500 Internal Server Error",
                 r#"{"error":{"code":500,"type":"server_error","message":"decode failed"}}"#,
                 "server HTTP/1.1 500",
+            ),
+            (
+                "400 Bad Request",
+                r#"{"error":{"code":400,"type":"invalid_request_error","message":"Pooling type 'none' is not OAI compatible. Please use a different pooling type"}}"#,
+                "backend error: Pooling type 'none'",
             ),
             (
                 "400 Bad Request",

@@ -937,9 +937,13 @@ fn make_router_with_live(
         .route("/v1/completions", post(completions))
         .route(
             "/v1/embeddings",
-            post(embeddings::create).layer(DefaultBodyLimit::max(
-                cfg.max_body_bytes.max(embeddings::MIN_BODY_LIMIT),
-            )),
+            post(embeddings::create).layer(DefaultBodyLimit::max(cfg.max_body_bytes.max(
+                if cfg.embeddings {
+                    embeddings::MIN_BODY_LIMIT
+                } else {
+                    0
+                },
+            ))),
         )
         .route("/v1/decisions", post(decisions::openai::decide))
         .route("/v1/systemone", post(decisions::handler::decide))
@@ -5260,7 +5264,8 @@ impl ToolStream {
     }
 }
 
-fn engine_error_response(err: cascadia_engine::EngineError) -> axum::response::Response {
+/// Counts a request the engine refused before it started.
+fn count_engine_error(err: &cascadia_engine::EngineError) {
     use cascadia_engine::EngineError;
     // An engine-queue-full 503 is the same "at capacity" experience as the
     // permit-gate 503 (engines cap pending tasks BELOW the default permit
@@ -5284,7 +5289,7 @@ fn engine_error_response(err: cascadia_engine::EngineError) -> axum::response::R
     // `invalid_request` means the caller sent something this worker can't
     // serve. Without these a node failing 100% of requests looked identical
     // to a healthy idle one on every metric here.
-    count_rejected(match &err {
+    count_rejected(match err {
         EngineError::QueueFull { .. } => "capacity",
         EngineError::PromptTooLong(_) => "prompt_over_window",
         EngineError::NotLoaded | EngineError::NotConnected => "engine_unavailable",
@@ -5297,6 +5302,11 @@ fn engine_error_response(err: cascadia_engine::EngineError) -> axum::response::R
         | EngineError::ShardRejected(_)
         | EngineError::ModelNotFound(_) => "invalid_request",
     });
+}
+
+fn engine_error_response(err: cascadia_engine::EngineError) -> axum::response::Response {
+    use cascadia_engine::EngineError;
+    count_engine_error(&err);
     let status = match &err {
         EngineError::QueueFull { .. } => StatusCode::SERVICE_UNAVAILABLE,
         EngineError::NotLoaded | EngineError::NotConnected => StatusCode::SERVICE_UNAVAILABLE,

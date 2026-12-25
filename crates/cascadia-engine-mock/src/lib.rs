@@ -118,6 +118,10 @@ impl Engine for MockEngine {
         }
         // An embedding is `[byte length, 1]`; its prompt tokens are the words.
         if let Some(texts) = &task.embedding {
+            if texts.iter().any(|t| t.contains("__engine_error__")) {
+                let error = Chunk::error(task.task_id.clone(), "mock injected engine failure");
+                return Ok(vec![(task.task_id, error)]);
+            }
             let mut chunk = Chunk::final_marker(task.task_id.clone(), "");
             chunk.embeddings = Some(texts.iter().map(|t| vec![t.len() as f32, 1.0]).collect());
             chunk.prompt_tokens = Some(

@@ -1,27 +1,32 @@
 //! `POST /v1/embeddings` in OpenAI's format, on an engine that serves embeddings
 //! ([`crate::Config::embeddings`]).
 
-use axum::extract::rejection::JsonRejection;
-use axum::extract::State;
+use axum::body::{Body, Bytes};
+use axum::extract::{FromRequest, Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use base64::Engine as _;
 use cascadia_types::GenerationTask;
 use futures::StreamExt;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::sync::atomic::Ordering;
 use tracing::warn;
 use uuid::Uuid;
 
 use crate::decisions::openai_envelope;
-use crate::{classify_chunk_error, count_rejected, AppState, InFlightGuard, PreEngineFailure};
+use crate::{
+    classify_chunk_error, count_engine_error, count_rejected, AppState, InFlightGuard,
+    PreEngineFailure,
+};
 
 /// OpenAI's own cap on texts per request.
 const MAX_INPUTS: usize = 2048;
 /// Texts per engine task: a long list never holds the engine, or its stall
 /// limit, for the whole request.
 const TEXTS_PER_TASK: usize = 32;
+/// Bytes per engine task, for long texts. One text alone may hold more.
+const BYTES_PER_TASK: usize = 64 * 1024;
 /// Body limit of this route when the server's own is lower: SDKs send
 /// documents in lists (LangChain: 1000 at a time), well over the 1 MiB default.
 pub(crate) const MIN_BODY_LIMIT: usize = 8 * 1024 * 1024;
@@ -136,10 +141,43 @@ pub(crate) fn no_completions() -> Response {
     )
 }
 
-pub(crate) async fn create(
-    State(state): State<AppState>,
-    body: Result<Json<EmbeddingRequest>, JsonRejection>,
-) -> Response {
+/// `texts` cut into engine tasks, in order.
+fn tasks(mut texts: &[String]) -> impl Iterator<Item = &[String]> {
+    std::iter::from_fn(move || {
+        let mut bytes = 0;
+        let fits = texts.iter().take(TEXTS_PER_TASK).take_while(|t| {
+            bytes += t.len();
+            bytes <= BYTES_PER_TASK
+        });
+        let (task, rest) = texts.split_at(fits.count().max(1).min(texts.len()));
+        texts = rest;
+        (!task.is_empty()).then_some(task)
+    })
+}
+
+#[derive(Serialize)]
+struct EmbeddingObject {
+    object: &'static str,
+    index: usize,
+    embedding: Vector,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Vector {
+    Float(Vec<f32>),
+    Base64(String),
+}
+
+#[derive(Serialize)]
+struct EmbeddingList {
+    object: &'static str,
+    data: Vec<EmbeddingObject>,
+    model: String,
+    usage: serde_json::Value,
+}
+
+pub(crate) async fn create(State(state): State<AppState>, request: Request) -> Response {
     if !state.embeddings {
         count_rejected("invalid_request");
         return error(
@@ -151,8 +189,12 @@ pub(crate) async fn create(
             None,
         );
     }
-    let req = match body {
-        Ok(Json(req)) => req,
+    // Read before the permit, so a slow sender holds none, and parsed after it,
+    // since a parsed body takes many times its size.
+    let (parts, body) = request.into_parts();
+    let request = Request::from_parts(parts.clone(), body);
+    let body = match Bytes::from_request(request, &()).await {
+        Ok(body) => body,
         Err(r) if r.status() == StatusCode::PAYLOAD_TOO_LARGE => {
             count_rejected("prompt_too_large");
             return error(
@@ -165,11 +207,6 @@ pub(crate) async fn create(
         }
         Err(r) => return bad_request(r.body_text(), None),
     };
-    let texts = match req.input.into_texts() {
-        Ok(texts) => texts,
-        Err(message) => return bad_request(message, Some("input")),
-    };
-
     let Ok(_permit) = state.permits.clone().try_acquire_owned() else {
         count_rejected("capacity");
         let mut resp = error(
@@ -182,12 +219,22 @@ pub(crate) async fn create(
         resp.extensions_mut().insert(PreEngineFailure);
         return resp;
     };
+    let request = Request::from_parts(parts, Body::from(body));
+    let req = match Json::<EmbeddingRequest>::from_request(request, &()).await {
+        Ok(Json(req)) => req,
+        Err(r) => return bad_request(r.body_text(), None),
+    };
+    let texts = match req.input.into_texts() {
+        Ok(texts) => texts,
+        Err(message) => return bad_request(message, Some("input")),
+    };
+
     state.stats.requests_total.fetch_add(1, Ordering::Relaxed);
     let _inflight = InFlightGuard::new(state.stats.clone());
 
     let mut vectors = Vec::with_capacity(texts.len());
     let mut prompt_tokens = 0u32;
-    for batch in texts.chunks(TEXTS_PER_TASK) {
+    for batch in tasks(&texts) {
         let (embedded, tokens) = match embed(&state, batch).await {
             Ok(done) => done,
             Err(resp) => return resp,
@@ -209,27 +256,23 @@ pub(crate) async fn create(
     }
 
     let base64 = req.encoding_format == Some(EncodingFormat::Base64);
-    let data: Vec<_> = vectors
-        .iter()
-        .enumerate()
-        .map(|(index, v)| {
-            let embedding = if base64 {
-                let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
-                base64::engine::general_purpose::STANDARD
-                    .encode(bytes)
-                    .into()
-            } else {
-                serde_json::json!(v)
-            };
-            serde_json::json!({"object": "embedding", "index": index, "embedding": embedding})
-        })
-        .collect();
-    Json(serde_json::json!({
-        "object": "list",
-        "data": data,
-        "model": req.model.unwrap_or(state.model_id),
-        "usage": {"prompt_tokens": prompt_tokens, "total_tokens": prompt_tokens},
-    }))
+    let data = vectors.into_iter().enumerate();
+    let data = data.map(|(index, v)| EmbeddingObject {
+        object: "embedding",
+        index,
+        embedding: if base64 {
+            let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+            Vector::Base64(base64::engine::general_purpose::STANDARD.encode(bytes))
+        } else {
+            Vector::Float(v)
+        },
+    });
+    Json(EmbeddingList {
+        object: "list",
+        data: data.collect(),
+        model: req.model.unwrap_or(state.model_id),
+        usage: serde_json::json!({"prompt_tokens": prompt_tokens, "total_tokens": prompt_tokens}),
+    })
     .into_response()
 }
 
@@ -268,7 +311,10 @@ async fn embed(state: &AppState, texts: &[String]) -> Result<(Vec<Vec<f32>>, u32
     // Dropping the stream (the client is gone) cancels the task.
     let mut chunks = state.runner.generate_async(task).await.map_err(|e| {
         let reason = e.to_string();
-        refused(&reason).unwrap_or_else(|| failed(&reason))
+        refused(&reason).unwrap_or_else(|| {
+            count_engine_error(&e);
+            failed(&reason)
+        })
     })?;
     while let Some(chunk) = chunks.next().await {
         if let Some(reason) = &chunk.error {
@@ -303,7 +349,7 @@ mod tests {
         post_to("/v1/embeddings", embeddings, body).await
     }
 
-    async fn post_to(path: &str, embeddings: bool, body: Value) -> (StatusCode, Value) {
+    async fn app(embeddings: bool) -> axum::Router {
         let runner = Runner::new(Box::new(MockBuilder::new()));
         runner
             .start(
@@ -316,15 +362,17 @@ mod tests {
             embeddings,
             ..Config::default()
         };
-        let resp = make_router_with_config(Arc::new(runner), "mock-model", cfg)
-            .oneshot(
-                Request::post(path)
-                    .header("content-type", "application/json")
-                    .body(Body::from(body.to_string()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        make_router_with_config(Arc::new(runner), "mock-model", cfg)
+    }
+
+    async fn post_to(path: &str, embeddings: bool, body: Value) -> (StatusCode, Value) {
+        let request = Request::post(path).header("content-type", "application/json");
+        let request = request.body(Body::from(body.to_string())).unwrap();
+        send(&app(embeddings).await, request).await
+    }
+
+    async fn send(app: &axum::Router, request: Request<Body>) -> (StatusCode, Value) {
+        let resp = app.clone().oneshot(request).await.unwrap();
         let status = resp.status();
         let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
         (status, serde_json::from_slice(&bytes).unwrap())
@@ -451,6 +499,61 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("--embeddings"));
+    }
+
+    /// Only an embedding server reads past its own body limit.
+    #[tokio::test]
+    async fn the_larger_body_limit_needs_an_embedding_model() {
+        let body = || json!({"input": "x".repeat(MIN_BODY_LIMIT / 2)});
+        let (status, _) = post(true, body()).await;
+        assert_eq!(status, StatusCode::OK);
+        let request = Request::post("/v1/embeddings").header("content-type", "application/json");
+        let (sent, unread) = futures::channel::mpsc::unbounded::<Result<Bytes, std::io::Error>>();
+        // Answered while the client still holds the body open.
+        let request = request.body(Body::from_stream(unread)).unwrap();
+        let (status, v) = send(&app(false).await, request).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+        drop(sent);
+    }
+
+    #[tokio::test]
+    async fn the_body_must_be_json_by_its_header() {
+        let request = Request::post("/v1/embeddings");
+        let request = request.body(Body::from(r#"{"input": "a"}"#)).unwrap();
+        let (status, v) = send(&app(true).await, request).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let message = v["error"]["message"].as_str().unwrap();
+        assert!(message.contains("Content-Type"), "{message}");
+    }
+
+    #[test]
+    fn long_texts_make_smaller_engine_tasks() {
+        let sizes = |lens: &[usize]| -> Vec<usize> {
+            let texts: Vec<String> = lens.iter().map(|&n| "x".repeat(n)).collect();
+            tasks(&texts).map(<[String]>::len).collect()
+        };
+        assert_eq!(sizes(&[1; 70]), [32, 32, 6]);
+        let half = BYTES_PER_TASK / 2;
+        assert_eq!(sizes(&[half, half, 1, BYTES_PER_TASK + 1, 1]), [2, 1, 1, 1]);
+    }
+
+    #[tokio::test]
+    async fn an_engine_failure_is_a_503_and_shows_in_health() {
+        let app = app(true).await;
+        for (input, status, health) in [
+            ("__engine_error__", 503, 503),
+            ("a", 200, 200),
+            // The client's mistake says nothing about the engine.
+            ("", 400, 200),
+        ] {
+            let request =
+                Request::post("/v1/embeddings").header("content-type", "application/json");
+            let body = json!({"input": input}).to_string();
+            let (got, v) = send(&app, request.body(Body::from(body)).unwrap()).await;
+            assert_eq!(got, status, "{v}");
+            let request = Request::get("/health").body(Body::empty()).unwrap();
+            assert_eq!(send(&app, request).await.0, health, "{input:?}");
+        }
     }
 
     /// An engine refuses a long text at submit or in its reply; both reach here as text.
