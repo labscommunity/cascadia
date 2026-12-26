@@ -619,6 +619,60 @@ async fn models_in_each_api_s_own_shape() {
 }
 
 #[tokio::test]
+async fn a_function_block_keeps_the_white_space_of_its_values() {
+    fn edit(task: &GenerationTask) -> Vec<Chunk> {
+        let call = [
+            "<tool_call>\n<function=get_weather>\n<parameter=city>\n    if",
+            " x:\n\n</parameter>\n</function>\n</tool_call>",
+        ];
+        reply(task, &call, FinishReason::Stop)
+    }
+    // A broken block before it leaves the call to the end of the reply.
+    fn after_a_broken_one(task: &GenerationTask) -> Vec<Chunk> {
+        let mut chunks = edit(task);
+        chunks[0].text = format!(
+            "<tool_call>\n{{\"name\": \"get_weather\", \"arguments\": \"oops\n</tool_call>\n{}",
+            chunks[0].text
+        );
+        chunks
+    }
+    fn inside_an_open_one(task: &GenerationTask) -> Vec<Chunk> {
+        let mut chunks = edit(task);
+        chunks[0].text = format!("<tool_call>\n{{\"name\": \"x\"\n{}", chunks[0].text);
+        chunks
+    }
+    for script in [after_a_broken_one as Script, inside_an_open_one, edit] {
+        let m = both(&lab(script).await, json!({"tools": weather_tool()})).await;
+        assert_eq!(m["content"][0]["input"]["city"], "    if x:\n", "{m}");
+    }
+    fn json(task: &GenerationTask) -> Vec<Chunk> {
+        let call = r#"<tool_call>{"name": "get_weather", "arguments": {"city": "<function=a>"}}</tool_call>"#;
+        reply(task, &[call], FinishReason::Stop)
+    }
+    let m = both(&lab(json).await, json!({"tools": weather_tool()})).await;
+    assert_eq!(m["content"][0]["input"]["city"], "<function=a>", "{m}");
+    let lab = lab(edit).await;
+
+    // The chat endpoint's own answer is as before.
+    let body = json!({
+        "model": "local-model",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [{"type": "function", "function": {"name": "get_weather", "parameters": {}}}],
+    });
+    let request = axum::http::Request::post("/v1/chat/completions")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(body.to_string()))
+        .unwrap();
+    let resp = lab.app.clone().oneshot(request).await.unwrap();
+    let status = resp.status();
+    let bytes = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+    let chat: Value =
+        serde_json::from_slice(&bytes).unwrap_or_else(|_| panic!("{status} {bytes:?}"));
+    let call = &chat["choices"][0]["message"]["tool_calls"][0]["function"];
+    assert_eq!(call["arguments"], r#"{"city":"if x:"}"#, "{chat}");
+}
+
+#[tokio::test]
 async fn only_served_names_are_answered() {
     let lab = lab(hello).await;
     let (status, m) = lab.message(json!({"model": "claude-local"})).await;

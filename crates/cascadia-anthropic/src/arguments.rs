@@ -130,6 +130,36 @@ impl Arguments {
     }
 }
 
+/// The arguments of the `<tool_call>` block `block`, which is not JSON, when it is in the
+/// `<function=…>` form, with each value as the model wrote it: that form puts a value on lines of its own, and only the
+/// line breaks around it are not the value's. The chat endpoint's parser trims more, which
+/// spoils an edit that starts with an indent.
+pub fn exact_arguments(block: &str) -> Option<String> {
+    let (_, call) = block.split_once("<function=")?;
+    let (name, mut rest) = call.split_once('>')?;
+    if name.trim().is_empty() {
+        return None;
+    }
+    let mut input = Map::new();
+    while let Some((_, parameter)) = rest.split_once("<parameter=") {
+        let Some((name, value)) = parameter.split_once('>') else {
+            break;
+        };
+        let Some((value, after)) = value.split_once("</parameter>") else {
+            break;
+        };
+        let value = match value.strip_prefix('\n') {
+            Some(lines) => lines.strip_suffix('\n').unwrap_or(lines),
+            None => value.trim(),
+        };
+        if !name.trim().is_empty() {
+            input.insert(name.trim().to_owned(), value.into());
+        }
+        rest = after;
+    }
+    Some(Value::Object(input).to_string())
+}
+
 /// Whether `schema` allows the JSON type `wanted`; `None` when it does not say, or not within
 /// `steps`.
 fn allows(root: &Value, schema: &Value, wanted: &str, steps: &mut usize) -> Option<bool> {
@@ -158,6 +188,7 @@ fn read_as(text: &str, mut allowed: impl FnMut(&str) -> Option<bool>) -> Option<
     if allowed("string")? {
         return None;
     }
+    let text = text.trim();
     let value = serde_json::from_str(text).ok().or_else(|| {
         // How Python templates write them.
         Some(match text {
@@ -229,6 +260,19 @@ mod tests {
             "s":"120","either":"7","any":"7","me":"7","bad":"many","half":"1.5","new":"7"
         });
         assert_eq!(serde_json::from_str::<Value>(&got).unwrap(), want);
+    }
+
+    #[test]
+    fn a_function_block_keeps_the_white_space_of_its_values() {
+        let block = "<tool_call>\n<function=Edit>\n<parameter=old>\n    a\n\n</parameter>\n\
+            <parameter=new>\n\n\tb\n</parameter>\n<parameter= path > /x </parameter>\n\
+            <parameter=empty>\n</parameter>\n</function>\n</tool_call>";
+        let got: Value = serde_json::from_str(&exact_arguments(block).unwrap()).unwrap();
+        let want = serde_json::json!({"old": "    a\n", "new": "\n\tb", "path": "/x", "empty": ""});
+        assert_eq!(got, want);
+        let other =
+            "<tool_call>t<arg_key>a</arg_key><arg_value> <function=> </arg_value></tool_call>";
+        assert_eq!(exact_arguments(other), None);
     }
 
     #[test]

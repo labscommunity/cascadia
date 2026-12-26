@@ -14,7 +14,7 @@ mod reasoning;
 mod reply;
 mod request;
 
-pub use arguments::Arguments;
+pub use arguments::{exact_arguments, Arguments};
 pub use error::ApiError;
 pub use models::{model_info, model_list, Capabilities, ListQuery, Model};
 pub use reasoning::{Reasoning, Split};

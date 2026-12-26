@@ -2802,6 +2802,8 @@ struct ToolStreamSplitter {
     /// Bytes of `buf` already released as content.
     emitted: usize,
     enable_thinking: bool,
+    /// See [`ToolCallBlock::exact`].
+    exact: bool,
     /// Where tool-call scanning starts: 0, or just past the first `</think>`.
     scan_start: usize,
     /// Thinking on, no `</think>` yet: where the next search for it starts.
@@ -2838,12 +2840,20 @@ impl ToolStreamSplitter {
             buf: String::new(),
             emitted: 0,
             enable_thinking,
+            exact: false,
             scan_start: 0,
             think_from: enable_thinking.then_some(0),
             lead: 0,
             marker_at: std::cell::Cell::new(None),
             #[cfg(test)]
             work: std::cell::Cell::new(0),
+        }
+    }
+
+    fn exact(self) -> Self {
+        Self {
+            exact: true,
+            ..self
         }
     }
 
@@ -2865,7 +2875,8 @@ impl ToolStreamSplitter {
     fn finish(&mut self, text: &str) -> ToolStreamEnd<'_> {
         self.push(text);
         let start = self.emitted;
-        let calls = parse_tool_calls(tool_call_scan_text(&self.buf, self.enable_thinking));
+        let scan = tool_call_scan_text(&self.buf, self.enable_thinking);
+        let calls = parse_calls(scan, self.exact);
         let end = if calls.is_some() {
             self.hold_point().max(start)
         } else {
@@ -2958,6 +2969,11 @@ impl ToolStreamSplitter {
 /// Shape-based + engine-agnostic; never panics (each block parsed independently,
 /// malformed blocks skipped).
 pub fn parse_tool_calls(text: &str) -> Option<Vec<ToolCall>> {
+    parse_calls(text, false)
+}
+
+/// `exact`: see [`ToolCallBlock::exact`].
+fn parse_calls(text: &str, exact: bool) -> Option<Vec<ToolCall>> {
     let mut calls = Vec::new();
     if text.contains("<tool_call>") {
         // Qwen/Hermes: each <tool_call>…</tool_call> block.
@@ -2965,9 +2981,12 @@ pub fn parse_tool_calls(text: &str) -> Option<Vec<ToolCall>> {
         let mut pos = 0;
         while let Some(start) = text.get(pos..).and_then(|rest| rest.find(TOOL_CALL_OPEN)) {
             let at = pos + start + TOOL_CALL_OPEN.len();
-            let Some(block) = parse_tool_call_block(text, at, &mut tags) else {
+            let Some(mut block) = parse_tool_call_block(text, at, &mut tags) else {
                 break;
             };
+            if exact {
+                block = block.exact(&text[at..]);
+            }
             calls.extend(block.call);
             pos = at + block.consumed;
         }
@@ -3014,6 +3033,24 @@ pub fn parse_tool_calls(text: &str) -> Option<Vec<ToolCall>> {
 pub(crate) struct ToolCallBlock {
     pub(crate) call: Option<ToolCall>,
     pub(crate) consumed: usize,
+}
+
+impl ToolCallBlock {
+    /// The block with the white space around its `<parameter=…>` values
+    /// kept, as the Messages API sends them; the chat endpoint trims it.
+    /// `after` is the text it was parsed from.
+    pub(crate) fn exact(mut self, after: &str) -> Self {
+        let block = &after[..self.consumed];
+        if let Some(call) = &mut self.call {
+            // As `parse_tool_call_block` chose: JSON that does not balance is not JSON.
+            if balanced_json_end(block.trim_start()).is_none() {
+                if let Some(arguments) = cascadia_anthropic::exact_arguments(block) {
+                    call.function.arguments = arguments;
+                }
+            }
+        }
+        self
+    }
 }
 
 /// The first `</tool_call>` at or after a position of one text, remembered

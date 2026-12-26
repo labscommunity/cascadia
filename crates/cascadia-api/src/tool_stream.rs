@@ -125,6 +125,8 @@ pub(crate) struct ToolCallEmitter {
     /// A streamed call's arguments were ended by a closing tag before their
     /// object closed: that call is incomplete.
     cut: bool,
+    /// See [`crate::ToolCallBlock::exact`].
+    exact: bool,
     /// Bytes examined so far, for the linear-time test.
     #[cfg(test)]
     work: usize,
@@ -181,8 +183,16 @@ impl ToolCallEmitter {
             state: State::Waiting,
             tags: CloseTags::default(),
             cut: false,
+            exact: false,
             #[cfg(test)]
             work: 0,
+        }
+    }
+
+    pub(crate) fn exact(self) -> Self {
+        Self {
+            exact: true,
+            ..self
         }
     }
 
@@ -427,7 +437,10 @@ impl ToolCallEmitter {
             self.charge(read.max(self.tags.work - searched));
         }
         match parsed {
-            Some(parsed) => {
+            Some(mut parsed) => {
+                if self.exact {
+                    parsed = parsed.exact(&buf[after..]);
+                }
                 if let Some(call) = parsed.call {
                     let index = self.next_index();
                     out.extend(call_events(index, call));

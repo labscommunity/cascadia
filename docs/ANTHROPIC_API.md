@@ -89,7 +89,7 @@ Gemma 4's own tool-call format is not read on `ov-genai` (nor on the OpenAI API)
 - **Unknown fields** are refused by name (`<field>: Extra inputs are not permitted`) rather than ignored. `cache_control`, `metadata` and `service_tier` are accepted and change nothing.
 - **Prefix caching** is the engine's own. A tool search (`tool_reference`) puts new tools at the head of the prompt, so the next prompt is read again from there.
 - **`strict` tools** are accepted, but the arguments are not held to the schema. Validate them.
-- **Tool arguments** a model writes as text (Qwen's `<parameter=…>` form) are read as the number, boolean, list or object the tool's schema asks for. That form loses white space at the start and end of a value, which can make an exact-match file edit fail.
+- **Tool arguments** a model writes as text (Qwen's `<parameter=…>` form) are read as the number, boolean, list or object the tool's schema asks for. White space at the start and end of a value is kept, which file edits need; `/v1/chat/completions` trims it.
 - **`disable_parallel_tool_use`** keeps the first call and drops the rest.
 - **Images** in a user message are refused. An image inside a tool result is replaced by a sentence telling the model it cannot see it, so an agent's session goes on.
 - **Usage** arrives in the last `message_delta`; `message_start` is sent before the prompt is read and carries zero.

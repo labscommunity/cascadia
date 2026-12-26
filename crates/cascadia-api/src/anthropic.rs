@@ -556,8 +556,8 @@ impl Answer {
     fn new(state: &AppState, task: &GenerationTask, single_call: bool, max_tokens: u32) -> Self {
         let calls = task.tools.is_some().then(|| {
             (
-                ToolStreamSplitter::new(false),
-                ToolCallEmitter::new(single_call),
+                ToolStreamSplitter::new(false).exact(),
+                ToolCallEmitter::new(single_call).exact(),
             )
         });
         // llama-server's grammar for a forced call lets the model write up to a
