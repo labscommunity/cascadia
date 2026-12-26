@@ -13300,6 +13300,34 @@ level={{ effort_map[eff] }}";
         );
     }
 
+    #[tokio::test]
+    async fn an_embeddings_refusal_by_a_full_engine_is_counted() {
+        let refused = || {
+            cascadia_metrics::API_REJECTED_TOTAL
+                .with_label_values(&["capacity"])
+                .get()
+        };
+        let before = refused();
+        let runner = Runner::new(Box::new(QueueFullBuilder));
+        let shard = ShardSpec::single_stage("queuefull-model", "CPU");
+        runner
+            .start(PeerLayout::single_stage(), shard)
+            .await
+            .unwrap();
+        let cfg = Config {
+            embeddings: true,
+            ..Config::default()
+        };
+        let app = make_router_with_config(Arc::new(runner), "queuefull-model", cfg);
+        let request = Request::post("/v1/embeddings")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"input": "a"}"#))
+            .unwrap();
+        let status = app.oneshot(request).await.unwrap().status();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(refused() > before);
+    }
+
     /// Engine that refuses every task at `submit()` with `InvalidConfig`, as
     /// the stateful ov-runtime head does for a cold 1-token prompt.
     struct RefusingEngine;
