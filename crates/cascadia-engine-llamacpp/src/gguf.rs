@@ -1,5 +1,5 @@
-//! Reads one metadata value, `tokenizer.chat_template`, from a GGUF file's
-//! header, without loading the model.
+//! Reads single metadata values, such as `tokenizer.chat_template`, from a
+//! GGUF file's header, without loading the model.
 //!
 //! The layout follows ggml's `docs/gguf.md` (ggml master, checked
 //! 2026-12-02): all little-endian, the magic `GGUF`, a `u32` version, a
@@ -27,15 +27,56 @@ pub fn read_chat_template(path: &Path) -> Option<String> {
     find_string(&mut BufReader::new(file), CHAT_TEMPLATE_KEY)
 }
 
+/// Why llama-server would answer this GGUF's embeddings requests with wrong
+/// vectors and no error; `None` when nothing in the file says so.
+pub fn embedding_fault(path: &Path) -> Option<&'static str> {
+    let open = || std::fs::File::open(path).ok().map(BufReader::new);
+    let arch = find_string(&mut open()?, "general.architecture")?;
+    let int = |key: &str| find_u32(&mut open()?, &format!("{arch}.{key}"));
+    if int("pooling_type") == Some(POOLING_RANK) {
+        return Some("the model is a reranker, which gives scores and no embeddings");
+    }
+    // The converter leaves them out unless told otherwise.
+    if arch == "gemma-embedding" && int("dense_2_feat_out").is_none() {
+        return Some(
+            "the GGUF lacks the model's dense layers; convert it again with \
+             --sentence-transformers-dense-modules",
+        );
+    }
+    None
+}
+
+/// llama.cpp's `LLAMA_POOLING_TYPE_RANK`.
+const POOLING_RANK: u32 = 4;
+
 /// Deepest array nesting skipped (real files nest none).
 const MAX_DEPTH: u32 = 4;
 
+const T_UINT32: u32 = 4;
 const T_STRING: u32 = 8;
 const T_ARRAY: u32 = 9;
 
-/// The string value of `key`, scanning the header's pairs in order; `None`
-/// on any malformed, truncated or oversized input.
+/// The string value of `key`; `None` when it is missing or oversized.
 fn find_string<R: BufRead>(r: &mut R, key: &str) -> Option<String> {
+    if find(r, key)? != T_STRING {
+        return None;
+    }
+    let len = read_u64(r)?;
+    if len > MAX_STRING {
+        return None;
+    }
+    let mut value = vec![0u8; len as usize];
+    r.read_exact(&mut value).ok()?;
+    String::from_utf8(value).ok()
+}
+
+fn find_u32<R: BufRead>(r: &mut R, key: &str) -> Option<u32> {
+    (find(r, key)? == T_UINT32).then(|| read_u32(r))?
+}
+
+/// Leaves `r` at the value of `key` and returns its type, scanning the
+/// header's pairs in order; `None` on any malformed or truncated input.
+fn find<R: BufRead>(r: &mut R, key: &str) -> Option<u32> {
     let mut magic = [0u8; 4];
     r.read_exact(&mut magic).ok()?;
     if &magic != b"GGUF" || !matches!(read_u32(r)?, 2 | 3) {
@@ -52,16 +93,7 @@ fn find_string<R: BufRead>(r: &mut R, key: &str) -> Option<String> {
         r.read_exact(&mut name).ok()?;
         let ty = read_u32(r)?;
         if name == key.as_bytes() {
-            if ty != T_STRING {
-                return None;
-            }
-            let len = read_u64(r)?;
-            if len > MAX_STRING {
-                return None;
-            }
-            let mut value = vec![0u8; len as usize];
-            r.read_exact(&mut value).ok()?;
-            return String::from_utf8(value).ok();
+            return Some(ty);
         }
         skip_value(r, ty, 0)?;
     }
@@ -242,6 +274,26 @@ mod tests {
                 "v{version}"
             );
         }
+    }
+
+    #[test]
+    fn a_gguf_that_would_embed_wrongly_is_told() {
+        let fault = |arch: &str, keys: &[(&str, u32)]| {
+            let mut g = Gguf::new(3).str_kv("general.architecture", arch);
+            for (key, n) in keys {
+                g = g.kv(&format!("{arch}.{key}"), T_U32, &n.to_le_bytes());
+            }
+            let mut f = tempfile::NamedTempFile::new().unwrap();
+            f.write_all(&g.bytes()).unwrap();
+            embedding_fault(f.path()).unwrap_or_default()
+        };
+        assert_eq!(fault("bert", &[("pooling_type", 1)]), "");
+        assert_eq!(fault("llama", &[]), "");
+        assert!(fault("bert", &[("pooling_type", 4)]).contains("reranker"));
+        let gemma = "gemma-embedding";
+        assert!(fault(gemma, &[("pooling_type", 1)]).contains("dense"));
+        assert_eq!(fault(gemma, &[("dense_2_feat_out", 3072)]), "");
+        assert_eq!(embedding_fault(Path::new("/nonexistent")), None);
     }
 
     #[test]

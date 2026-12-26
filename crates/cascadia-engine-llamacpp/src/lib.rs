@@ -1114,6 +1114,15 @@ impl Builder for LlamaCppBuilder {
     }
 
     async fn load(&mut self, _shard: ShardSpec) -> EngineResult<LoadStream> {
+        let env = |k: &str| std::env::var_os(k).map(|v| v.to_string_lossy().into_owned());
+        if serves_embeddings(&self.cfg.extra_args, &env) {
+            if let Some(fault) = gguf::embedding_fault(&self.cfg.model) {
+                return Err(EngineError::InvalidConfig(format!(
+                    "{}: {fault}",
+                    self.cfg.model.display()
+                )));
+            }
+        }
         if self.cfg.elastic && self.cfg.device.eq_ignore_ascii_case("cpu") {
             tracing::warn!(
                 "sycl-llama --elastic on a CPU device: GGML_STREAM_WEIGHTS \
@@ -2162,7 +2171,9 @@ impl Engine for LlamaCppEngine {
                     return Ok(vec![(tid.clone(), Chunk::progress(tid))]);
                 }
                 self.active = Some(task.task_id.clone());
-                self.active_retry = Some(task.clone());
+                // Embeddings send nothing until they are done, so a text that
+                // crashes the child would be retried forever.
+                self.active_retry = task.embedding.is_none().then(|| task.clone());
                 self.pending.remove(0);
                 self.start_stream(task);
             } else {
@@ -4353,6 +4364,48 @@ mod unix_tests {
         let error = last.error.as_deref().unwrap_or("");
         assert!(error.contains("respawn failed"), "{last:?}");
         assert!(!error.contains("connect"), "{last:?}");
+    }
+
+    /// Embeddings send nothing until they are done, so a text that crashes the
+    /// child looks unstarted: requeued, it would crash every next child too.
+    #[test]
+    fn an_embedding_that_kills_the_child_fails_once() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port(); // listener dropped: connects are refused
+        let mut engine = test_engine(port);
+        engine.proc.child.kill().unwrap();
+        engine.proc.child.wait().unwrap();
+        engine.proc.child = Command::new("sleep").arg("0.3").spawn().unwrap();
+        let mut task = GenerationTask::new("task-1", "");
+        task.embedding = Some(vec!["a".into()]);
+        engine.submit(task).unwrap();
+        let last = drain(&mut engine).pop().unwrap().1;
+        assert!(last.error.is_some(), "{last:?}");
+        assert!(engine.pending.is_empty() && engine.respawn.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_reranker_is_not_loaded_for_embeddings() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = dir.path().join("m.gguf");
+        let mut gguf = b"GGUF\x03\0\0\0".to_vec();
+        gguf.extend([0u64, 2].iter().flat_map(|n| n.to_le_bytes()));
+        let text = |s: &str| [&(s.len() as u64).to_le_bytes(), s.as_bytes()].concat();
+        gguf.extend(text("general.architecture"));
+        gguf.extend(8u32.to_le_bytes());
+        gguf.extend(text("bert"));
+        gguf.extend(text("bert.pooling_type"));
+        gguf.extend([4u32, 4].iter().flat_map(|n| n.to_le_bytes()));
+        std::fs::write(&model, gguf).unwrap();
+        let mut cfg = cfg_for(dir.path().join("no-llama-server"), 1);
+        cfg.model = model;
+        cfg.extra_args = vec!["--embeddings".into()];
+        let mut b = LlamaCppBuilder::new(cfg);
+        let err = b.load(dummy_shard()).await.err().unwrap().to_string();
+        assert!(err.contains("reranker"), "{err}");
     }
 
     #[tokio::test]
