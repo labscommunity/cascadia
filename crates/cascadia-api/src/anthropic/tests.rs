@@ -588,11 +588,34 @@ async fn models_in_each_api_s_own_shape() {
     let openai: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(openai["object"], "list");
     assert_eq!(openai["data"].as_array().unwrap().len(), 1, "no aliases");
-    let request = axum::http::Request::get("/v1/models/local-model")
-        .body(axum::body::Body::empty())
-        .unwrap();
-    let resp = lab.app.clone().oneshot(request).await.unwrap();
-    assert_eq!(resp.status(), 404, "OpenAI clients have no such route");
+    for (method, id) in [
+        ("GET", "local-model"),
+        ("DELETE", "local-model"),
+        ("GET", "%FF"),
+    ] {
+        let request = axum::http::Request::builder()
+            .method(method)
+            .uri(format!("/v1/models/{id}"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = lab.app.clone().oneshot(request).await.unwrap();
+        assert_eq!(resp.status(), 404, "OpenAI clients have no such route");
+    }
+    let resp = lab
+        .send("DELETE", "/v1/models/local-model", String::new())
+        .await;
+    assert_eq!(resp.status(), 405);
+    assert_eq!(resp.headers()["allow"], "GET,HEAD");
+    let (status, error) = lab.call("GET", "/v1/models/%FF", String::new()).await;
+    assert_eq!((status, &error["type"]), (404, &json!("error")));
+    let (_, none) = lab
+        .call(
+            "GET",
+            "/v1/models?lifecycle[]=deprecated&lifecycle[]=retired",
+            String::new(),
+        )
+        .await;
+    assert_eq!(none["data"], json!([]));
 }
 
 #[tokio::test]

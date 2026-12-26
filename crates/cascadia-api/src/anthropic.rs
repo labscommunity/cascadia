@@ -2,11 +2,11 @@
 //! `/v1/chat/completions`. [`cascadia_anthropic`] owns the wire format.
 
 use axum::body::Bytes;
-use axum::extract::rejection::BytesRejection;
+use axum::extract::rejection::{BytesRejection, PathRejection};
 use axum::extract::{Path, Query, RawQuery, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, get, post};
+use axum::routing::{any, post};
 use axum::Router;
 use cascadia_anthropic::{
     model_info, model_list, parse_count, parse_messages, ApiError, Arguments, Body, Capabilities,
@@ -56,7 +56,7 @@ pub(crate) fn router(state: AppState) -> Router {
         .route("/v1/files", any(no_files))
         .route("/v1/files/*rest", any(no_files))
         // A model id may hold slashes.
-        .route("/v1/models/*id", get(get_model).fallback(wrong_method))
+        .route("/v1/models/*id", any(get_model))
         .with_state(state)
 }
 
@@ -136,7 +136,7 @@ fn respond(request_id: &str, reply: Reply<Response>) -> Response {
 }
 
 fn json_response(status: StatusCode, body: String) -> Response {
-    let json = [(axum::http::header::CONTENT_TYPE, "application/json")];
+    let json = [(header::CONTENT_TYPE, "application/json")];
     (status, json, body).into_response()
 }
 
@@ -148,7 +148,7 @@ fn version(headers: &HeaderMap) -> Result<Version, ApiError> {
 /// Asks for a JSON `content-type`, as the chat route does: without it any web
 /// page could post here from a visitor's browser.
 fn read_body(headers: &HeaderMap, body: Result<Bytes, BytesRejection>) -> Result<Bytes, ApiError> {
-    let kind = headers.get(axum::http::header::CONTENT_TYPE);
+    let kind = headers.get(header::CONTENT_TYPE);
     let kind = kind.and_then(|v| v.to_str().ok()).unwrap_or_default();
     let kind = kind.split(';').next().unwrap_or_default().trim();
     if !kind.eq_ignore_ascii_case("application/json") {
@@ -207,12 +207,20 @@ pub(crate) fn list_models(state: &AppState, headers: &HeaderMap, query: RawQuery
 
 async fn get_model(
     State(state): State<AppState>,
-    Path(id): Path<String>,
+    id: Result<Path<String>, PathRejection>,
+    method: Method,
     headers: HeaderMap,
 ) -> Response {
     if !headers.contains_key(VERSION_HEADER) {
         // OpenAI clients found no such route before.
         return StatusCode::NOT_FOUND.into_response();
+    }
+    let Ok(Path(id)) = id else {
+        let error = ApiError::new(404, "Not Found");
+        return respond(&new_request_id(), Err(error.into()));
+    };
+    if !matches!(method, Method::GET | Method::HEAD) {
+        return ([(header::ALLOW, "GET,HEAD")], wrong_method().await).into_response();
     }
     let reply = version(&headers)
         .and_then(|_| check_model(&state, &id))

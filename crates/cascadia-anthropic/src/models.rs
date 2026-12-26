@@ -24,12 +24,31 @@ pub struct Model {
     pub capabilities: Capabilities,
 }
 
-/// The paging parameters of `GET /v1/models`.
+/// The parameters of `GET /v1/models`.
 #[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(from = "Vec<(String, String)>")]
 pub struct ListQuery {
     pub limit: Option<String>,
     pub after_id: Option<String>,
     pub before_id: Option<String>,
+    /// The `lifecycle[]` values; none: every model.
+    pub lifecycle: Vec<String>,
+}
+
+impl From<Vec<(String, String)>> for ListQuery {
+    fn from(pairs: Vec<(String, String)>) -> Self {
+        let mut query = Self::default();
+        for (name, value) in pairs {
+            match name.as_str() {
+                "limit" => query.limit = Some(value),
+                "after_id" => query.after_id = Some(value),
+                "before_id" => query.before_id = Some(value),
+                "lifecycle[]" | "lifecycle" => query.lifecycle.push(value),
+                _ => {}
+            }
+        }
+        query
+    }
 }
 
 pub fn model_info(m: &Model) -> Value {
@@ -116,6 +135,13 @@ pub fn model_list(models: &[Model], query: &ListQuery) -> Result<Value, ApiError
             (&models[start..end], end < models.len())
         }
     };
+    // Every served model is active.
+    let asked = query.lifecycle.is_empty() || query.lifecycle.iter().any(|l| l == "active");
+    let (page, has_more) = if asked {
+        (page, has_more)
+    } else {
+        (&[][..], false)
+    };
     Ok(json!({
         "data": page.iter().map(model_info).collect::<Vec<_>>(),
         "first_id": page.first().map(|m| &m.id),
@@ -159,6 +185,7 @@ mod tests {
                     limit: Some(limit.into()),
                     after_id: after.map(Into::into),
                     before_id: before.map(Into::into),
+                    ..Default::default()
                 },
             )
             .unwrap()
@@ -173,6 +200,18 @@ mod tests {
         let back = page("2", None, Some("m3"));
         assert_eq!(ids(&back), ["m1", "m2"]);
         assert_eq!(back["has_more"], true);
+    }
+
+    #[test]
+    fn the_lifecycle_filter_leaves_out_what_was_not_asked_for() {
+        let listed = |values: &[&str]| {
+            let pairs = values.iter().map(|v| ("lifecycle[]".into(), (*v).into()));
+            let query = ListQuery::from(pairs.collect::<Vec<_>>());
+            ids(&model_list(&models(2), &query).unwrap()).len()
+        };
+        assert_eq!(listed(&[]), 2);
+        assert_eq!(listed(&["deprecated", "active"]), 2);
+        assert_eq!(listed(&["deprecated"]), 0);
     }
 
     #[test]
