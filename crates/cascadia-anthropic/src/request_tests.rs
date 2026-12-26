@@ -234,6 +234,47 @@ fn an_image_ends_a_request_only_when_a_person_sent_it() {
     // Claude Code puts a PDF a tool read next to the result.
     let t = turns(after_call(json!([result("t1", json!("read")), pdf])));
     assert!(matches!(&t[3], Turn::User(text) if text.contains("document")));
+    // Clients send the history again each turn: refused there, it would end the session.
+    let t = turns(json!([
+        {"role": "user", "content": [{"type": "text", "text": "look"}, image, pdf]},
+        {"role": "assistant", "content": "I can't."},
+        {"role": "user", "content": "go on"},
+    ]));
+    assert!(
+        matches!(&t[0], Turn::User(text) if text.starts_with("look\n[An image was here.") && text.contains("document"))
+    );
+}
+
+#[test]
+fn results_are_matched_to_calls_by_id_in_order() {
+    let named =
+        |id: &str, name: &str| json!({"type": "tool_use", "id": id, "name": name, "input": {}});
+    let calls = json!([
+        named("a", "f"),
+        named("b", "g"),
+        named("a", "h"),
+        named("c", "i")
+    ]);
+    let messages = |results: Value| {
+        json!([
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "content": calls},
+            {"role": "user", "content": results},
+        ])
+    };
+    let r = |id| result(id, json!("r"));
+    let names: Vec<_> = turns(messages(json!([r("b"), r("a"), r("c"), r("a")])))
+        .into_iter()
+        .filter_map(|t| match t {
+            Turn::ToolResult { name, .. } => Some(name),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(names, ["g", "f", "i", "h"]);
+    let e = refused(json!({"messages": messages(json!([r("a")]))}));
+    assert!(e.contains("immediately after: b, a, c."), "{e}");
+    let e = refused(json!({"messages": messages(json!([r("b"), r("b")]))}));
+    assert!(e.contains("unexpected `tool_use_id`"), "{e}");
 }
 
 #[test]
@@ -309,6 +350,8 @@ fn unsupported_fields_are_named_in_the_words_clients_recover_from() {
         ("mcp_servers", json!([]), "mcp_servers"),
         ("thread", json!({"type": "create"}), "thread"),
         ("container", json!("c"), "container"),
+        ("fallbacks", json!([]), "fallbacks"),
+        ("inference_geo", json!("us"), "inference_geo"),
         ("made_up", json!(1), "made_up"),
     ] {
         assert_eq!(
@@ -321,8 +364,42 @@ fn unsupported_fields_are_named_in_the_words_clients_recover_from() {
         hosted.starts_with("tools.0: Input tag 'web_search_20250305' found using 'type'"),
         "{hosted}"
     );
+    let e = refused(json!({"speed": "fast"}));
+    assert_eq!(e, "speed: only `standard` is supported");
+    for kind in ["container_upload", "compaction", "tool_addition"] {
+        let e = refused(json!({"messages": [{"role": "user", "content": [{"type": kind}]}]}));
+        assert!(e.contains(&format!("Input tag '{kind}'")), "{e}");
+    }
+    let tool = json!({"name": "f", "input_schema": {"type": "object"}, "allowed_callers": ["code_execution_20250825"]});
+    let e = refused(json!({"tools": [tool]}));
+    assert!(e.starts_with("tools.0.custom.allowed_callers"), "{e}");
     // An unset field is no field.
     ok(json!({"safeguards": null, "container": null}));
+}
+
+#[test]
+fn what_cannot_change_the_reply_is_accepted() {
+    let r = ok(json!({
+        "metadata": {"user_id": "u"}, "service_tier": "auto", "speed": "standard",
+        "tools": [{
+            "name": "f", "description": "d", "input_schema": {"type": "object"}, "strict": true,
+            "eager_input_streaming": true, "allowed_callers": ["direct"],
+            "input_examples": [{"a": 1}],
+        }],
+        "messages": [
+            {"role": "user", "content": "a"},
+            {"role": "assistant", "content": [
+                {"type": "redacted_thinking", "data": "x"}, {"type": "text", "text": "b"},
+            ]},
+            {"role": "user", "content": "c"},
+        ],
+    }));
+    let shown = r.tools[0].description.as_deref();
+    assert_eq!(shown, Some("d\n\nExample inputs:\n{\"a\":1}"));
+    let Turn::Assistant { text, thinking, .. } = &r.turns[1] else {
+        panic!("{:?}", r.turns);
+    };
+    assert_eq!((text.as_str(), thinking.as_str()), ("b", ""));
 }
 
 #[test]

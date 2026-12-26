@@ -77,7 +77,7 @@ The reply always names the model that answered.
 |---|---|---|---|---|---|---|---|
 | Text, system prompts, tools, stop sequences, token counts | yes | yes | yes | yes | yes | yes | yes |
 | `temperature`, `top_p`, `top_k` | yes | greedy only | greedy only | greedy only | greedy only | yes | yes |
-| `tool_choice` `any`, `tool` | refused | refused | refused | refused | refused | refused | yes |
+| `tool_choice` `any`, `tool` | refused | refused | refused | refused | refused | refused | yes, see below |
 | Images, PDFs, `output_config.format` | refused | refused | refused | refused | refused | refused | refused |
 
 Gemma 4's own tool-call format is not read on `ov-genai` (nor on the OpenAI API), so its calls arrive as text there. Greedy-only engines accept the sampling fields and ignore them, as they do on the OpenAI API. The `mock` engine has no chat template, so it takes a single user message.
@@ -89,8 +89,11 @@ Gemma 4's own tool-call format is not read on `ov-genai` (nor on the OpenAI API)
 - **Unknown fields** are refused by name (`<field>: Extra inputs are not permitted`) rather than ignored. `cache_control`, `metadata` and `service_tier` are accepted and change nothing.
 - **Prefix caching** is the engine's own. A tool search (`tool_reference`) puts new tools at the head of the prompt, so the next prompt is read again from there.
 - **`strict` tools** are accepted, but the arguments are not held to the schema. Validate them.
-- **Tool arguments** a model writes as text (Qwen's `<parameter=…>` form) are read as the number, boolean, list or object the tool's schema asks for. White space at the start and end of a value is kept, which file edits need; `/v1/chat/completions` trims it.
+- **Tool arguments** a model writes as text (Qwen's `<parameter=…>` form, GLM's `<arg_value>`) are read as the number, boolean, list or object the tool's schema asks for. White space at the start and end of a value is kept, which file edits need; `/v1/chat/completions` trims it. Arguments that are no JSON at all arrive as `{}`, or in a stream as the model wrote them, which the SDKs report as an error.
+- **Forced tool calls** need room in `max_tokens`: llama-server lets the model write text before the call, and a reply that stops with `max_tokens` can hold only that text.
+- **Text after a tool call** in the same reply is left out, as on `/v1/chat/completions`.
 - **`disable_parallel_tool_use`** keeps the first call and drops the rest.
-- **Images** in a user message are refused. An image inside a tool result is replaced by a sentence telling the model it cannot see it, so an agent's session goes on.
+- **Images** in the last user message are refused. One in an earlier message or a tool result is replaced by a sentence telling the model it cannot see it, so an agent's session goes on.
+- **Streaming on `ov-genai`** sends the whole reply as one piece at the end, with pings until then. `cascadia worker --cb` streams it token by token.
 - **Usage** arrives in the last `message_delta`; `message_start` is sent before the prompt is read and carries zero.
 - **Safeguards** are refused by name. Cascadia never returns a `safeguard_results`.

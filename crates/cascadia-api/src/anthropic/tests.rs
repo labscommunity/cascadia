@@ -568,7 +568,7 @@ async fn a_stream_opens_before_the_engine_says_anything() {
 }
 
 #[tokio::test]
-async fn counts_have_a_limit_of_their_own() {
+async fn counts_are_limited_too() {
     let cfg = Config {
         max_concurrent_requests: 0,
         ..config(TEMPLATE)

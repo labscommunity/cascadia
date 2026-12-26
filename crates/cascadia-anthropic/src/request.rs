@@ -3,7 +3,8 @@
 //! Every field and content block has one outcome: honoured, accepted because
 //! ignoring it cannot change what the client relies on, or refused by name.
 
-use std::collections::HashSet;
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::value::RawValue;
 
@@ -419,7 +420,7 @@ fn tools(raw: &RawValue, revealed: &HashSet<String>) -> Result<Vec<Tool>> {
         }
         let mut description = t.string("description")?.filter(|d| !d.is_empty());
         let schema = object(t.require("input_schema")?, &t.at("input_schema"))?;
-        // Whether calls are held to the schema is up to the engine.
+        // Not held to: clients send it unasked and stop at a refusal.
         t.bool("strict")?;
         let deferred = t.bool("defer_loading")?;
         let at = t.at("input_examples");
@@ -528,13 +529,54 @@ struct Conversation {
     system: Vec<String>,
     open: Open,
     /// The calls of the last assistant turn, awaiting their results.
-    awaiting: Vec<Call>,
+    awaiting: Awaiting,
     /// Where those calls were made, for the error naming them.
     called_at: usize,
     /// Tools named by a `tool_reference`.
     revealed: HashSet<String>,
     /// The latest effort a system message set.
     effort: Option<String>,
+}
+
+/// Calls by id, so that thousands of results are matched in one pass over them.
+#[derive(Default)]
+struct Awaiting {
+    /// Each call's id and tool, in order; `None` once its result came.
+    calls: Vec<Option<(String, String)>>,
+    /// Where in `calls` each id waits, the last one first.
+    by_id: HashMap<String, Vec<usize>>,
+}
+
+impl Awaiting {
+    fn new(made: &[Call]) -> Self {
+        let mut by_id: HashMap<_, Vec<_>> = HashMap::new();
+        for (i, call) in made.iter().enumerate().rev() {
+            by_id.entry(call.id.clone()).or_default().push(i);
+        }
+        let calls = made.iter().map(|c| Some((c.id.clone(), c.name.clone())));
+        Self {
+            calls: calls.collect(),
+            by_id,
+        }
+    }
+
+    /// The tool that `id` called.
+    fn take(&mut self, id: &str) -> Option<String> {
+        let at = self.by_id.get_mut(id)?.pop()?;
+        self.calls[at].take().map(|(_, name)| name)
+    }
+
+    fn ids(&self) -> Vec<&str> {
+        self.calls
+            .iter()
+            .flatten()
+            .map(|(id, _)| id.as_str())
+            .collect()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.calls.iter().all(Option::is_none)
+    }
 }
 
 #[derive(Default)]
@@ -567,7 +609,7 @@ impl Conversation {
             turns: Vec::new(),
             system: vec![system],
             open: Open::Nothing,
-            awaiting: Vec::new(),
+            awaiting: Awaiting::default(),
             called_at: 0,
             revealed: HashSet::new(),
             effort: None,
@@ -580,7 +622,7 @@ impl Conversation {
         };
         let last_user = messages.iter().rposition(is_user).unwrap_or(0);
         for (i, raw) in messages.iter().enumerate() {
-            c.message(i, raw, i > last_user)?;
+            c.message(i, raw, i.cmp(&last_user))?;
         }
         if matches!(c.open, Open::Nothing) {
             return Err(ApiError::field(
@@ -612,8 +654,8 @@ impl Conversation {
         Ok((c.turns, c.revealed, c.effort))
     }
 
-    /// `last_turn`: no user message follows this one.
-    fn message(&mut self, i: usize, raw: &RawValue, last_turn: bool) -> Result<()> {
+    /// `place`: where this message is from the last user message.
+    fn message(&mut self, i: usize, raw: &RawValue, place: Ordering) -> Result<()> {
         let path = format!("messages.{i}");
         let mut m = Obj::new(raw, &path)?;
         let role = m.require_string("role")?;
@@ -624,7 +666,7 @@ impl Conversation {
                     self.close(i)?;
                     self.open = Open::User(UserTurn::default());
                 }
-                self.user(content, &child(&path, "content"))?;
+                self.user(content, &child(&path, "content"), place == Ordering::Equal)?;
             }
             "assistant" => {
                 if !matches!(self.open, Open::Assistant(_)) {
@@ -637,7 +679,7 @@ impl Conversation {
                 let config = m.object("output_config")?.map(effort).transpose()?;
                 self.effort = config.flatten().or(self.effort.take());
                 let scope = one_of(&mut m, "clear_at", &["never", "next_user_message"])?;
-                if scope.as_deref() == Some("next_user_message") && !last_turn {
+                if scope.as_deref() == Some("next_user_message") && place != Ordering::Greater {
                     return m.finish();
                 }
                 self.inline_system(content, &child(&path, "content"))?
@@ -676,7 +718,7 @@ impl Conversation {
                 }
             }
             Open::Assistant(turn) => {
-                self.awaiting.clone_from(&turn.calls);
+                self.awaiting = Awaiting::new(&turn.calls);
                 self.called_at = next.saturating_sub(1);
                 let (text, thinking) = (join(turn.text), join(turn.thinking));
                 if !text.is_empty() || !turn.calls.is_empty() {
@@ -692,14 +734,13 @@ impl Conversation {
     }
 
     fn missing_results(&self) -> ApiError {
-        let ids: Vec<_> = self.awaiting.iter().map(|c| c.id.as_str()).collect();
         ApiError::field(
             format!("messages.{}", self.called_at),
             format!(
                 "`tool_use` ids were found without `tool_result` blocks immediately after: {}. \
                  Each `tool_use` block must have a corresponding `tool_result` block in the next \
                  message.",
-                ids.join(", ")
+                self.awaiting.ids().join(", ")
             ),
         )
     }
@@ -733,7 +774,9 @@ impl Conversation {
         Ok(())
     }
 
-    fn user(&mut self, raw: &RawValue, path: &str) -> Result<()> {
+    /// `last`: no user message follows. Clients send every message again each turn, so an image
+    /// refused in an earlier one would end the session.
+    fn user(&mut self, raw: &RawValue, path: &str, last: bool) -> Result<()> {
         let Open::User(turn) = &mut self.open else {
             unreachable!("the caller opened a user turn");
         };
@@ -742,8 +785,8 @@ impl Conversation {
             return Ok(());
         }
         let blocks = list(raw, path)?;
-        // Images and files next to tool results came from a tool, not a person.
-        let mut from_tools = !turn.results.is_empty();
+        // Clients put a tool's images and files next to its result.
+        let mut passed_over = !last || !turn.results.is_empty();
         for (i, raw) in blocks.into_iter().enumerate() {
             let at = child(path, i);
             let mut b = Obj::new(raw, &at)?;
@@ -753,10 +796,10 @@ impl Conversation {
                     .text
                     .push(text_block(b, self.version == Version::V2026_10_21)?),
                 "tool_result" => {
-                    from_tools = true;
+                    passed_over = true;
                     let mut b = b.tagged("tool_result");
                     let id = b.require_string("tool_use_id")?;
-                    let Some(k) = self.awaiting.iter().position(|c| c.id == id) else {
+                    let Some(name) = self.awaiting.take(&id) else {
                         return Err(ApiError::field(
                             at,
                             format!(
@@ -766,7 +809,6 @@ impl Conversation {
                             ),
                         ));
                     };
-                    let call = self.awaiting.remove(k);
                     let failed = b.bool("is_error")?
                         || match b.string("status")?.as_deref() {
                             None | Some("completed") => false,
@@ -789,13 +831,9 @@ impl Conversation {
                     if failed {
                         text = format!("Error: {text}");
                     }
-                    turn.results.push(Turn::ToolResult {
-                        id,
-                        name: call.name,
-                        text,
-                    });
+                    turn.results.push(Turn::ToolResult { id, name, text });
                 }
-                "image" if from_tools => turn.text.push(UNREADABLE_IMAGE.into()),
+                "image" if passed_over => turn.text.push(PASSED_IMAGE.into()),
                 "image" => {
                     return Err(ApiError::field(
                         at,
@@ -804,7 +842,7 @@ impl Conversation {
                 }
                 "document" => match document_text(b, self.version)? {
                     Ok(text) => turn.text.push(text),
-                    Err(_) if from_tools => turn.text.push(UNREADABLE_DOCUMENT.into()),
+                    Err(_) if passed_over => turn.text.push(PASSED_DOCUMENT.into()),
                     Err(source) => {
                         return Err(ApiError::field(
                             at,
@@ -886,6 +924,9 @@ impl Conversation {
 
 /// Said to the model in place of a tool's image. Refusing the request would
 /// end the session: an agent repeats its whole history on every request.
+const PASSED_IMAGE: &str = "[An image was here. This model cannot read images.]";
+const PASSED_DOCUMENT: &str =
+    "[A document this model cannot read was here. Only text documents are supported.]";
 const UNREADABLE_IMAGE: &str = "[The tool returned an image. This model cannot read images.]";
 const UNREADABLE_DOCUMENT: &str =
     "[The tool returned a document this model cannot read. Only text documents are supported.]";
