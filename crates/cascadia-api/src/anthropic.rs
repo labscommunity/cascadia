@@ -174,7 +174,7 @@ async fn not_served() -> Response {
     respond(&new_request_id(), Err(error.into()))
 }
 
-/// The path is OpenAI's too, whose clients keep the plain 404 they always got.
+/// The path is OpenAI's too, whose clients keep getting a plain 404.
 async fn no_files(headers: HeaderMap) -> Response {
     if !headers.contains_key(VERSION_HEADER) {
         return StatusCode::NOT_FOUND.into_response();
@@ -681,7 +681,9 @@ impl Answer {
             }
         };
         let limited = matches!(stop, Stop::MaxTokens | Stop::ContextWindow);
-        if called && !limited && !calls.call_cut_short() {
+        // A call the model closed with its arguments still open goes to the
+        // client too: the tool's error is what makes the model try again.
+        if called && !limited && !calls.inside_arguments() {
             Stop::ToolUse
         } else {
             stop

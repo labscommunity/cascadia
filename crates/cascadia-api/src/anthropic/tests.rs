@@ -548,6 +548,43 @@ async fn pings_then_a_disconnect_frees_the_engine() {
     }
 }
 
+/// Clients give up on a request whose headers do not come.
+#[tokio::test]
+async fn a_stream_opens_before_the_engine_says_anything() {
+    let cfg = Config {
+        sse_keepalive: Duration::from_millis(20),
+        ..config(TEMPLATE)
+    };
+    let lab = lab_with(|_| Vec::new(), cfg).await;
+    let body = request(json!({"stream": true})).to_string();
+    let resp = lab.send("POST", "/v1/messages", body).await;
+    assert_eq!(resp.status(), 200);
+    let mut resp = resp.into_body().into_data_stream();
+    let mut seen = Vec::new();
+    while seen.len() < 2 {
+        seen.extend(events(&resp.next().await.unwrap().unwrap()));
+    }
+    assert_eq!(types(&seen), ["message_start", "ping"]);
+}
+
+#[tokio::test]
+async fn counts_have_a_limit_of_their_own() {
+    let cfg = Config {
+        max_concurrent_requests: 0,
+        ..config(TEMPLATE)
+    };
+    let lab = lab_with(hello, cfg).await;
+    let mut body = request(json!({}));
+    body.as_object_mut().unwrap().remove("max_tokens");
+    let path = "/v1/messages/count_tokens";
+    let (status, e) = lab.call("POST", path, body.to_string()).await;
+    assert_eq!(
+        (status, &e["error"]["type"]),
+        (503, &json!("overloaded_error")),
+        "{e}"
+    );
+}
+
 #[tokio::test]
 async fn counted_tokens_match_the_usage() {
     let lab = lab(hello).await;
@@ -887,9 +924,64 @@ async fn a_calls_input_is_json_of_the_schemas_types() {
     }
     let schema = json!({"properties": {"city": {"type": "string"}, "days": {"type": "integer"}}});
     let ask = json!({"tools": [{"name": "get_weather", "input_schema": schema}]});
-    for script in [xml as Script, hermes] {
+    fn python(task: &GenerationTask) -> Vec<Chunk> {
+        let call = [
+            r#"<tool_call>{"name": "get_weather", "arguments": {"days": 3, "#,
+            r#""city": "1st St\nRome","#,
+            " }}</tool_call>",
+        ];
+        reply(task, &call, FinishReason::Stop)
+    }
+    fn glm(task: &GenerationTask) -> Vec<Chunk> {
+        let call =
+            "<tool_call>get_weather<arg_key>city</arg_key><arg_value>1st St\nRome</arg_value>\
+            <arg_key>days</arg_key><arg_value>3</arg_value></tool_call>";
+        reply(task, &[call], FinishReason::Stop)
+    }
+    fn glm_json(task: &GenerationTask) -> Vec<Chunk> {
+        let call = "<tool_call>get_weather<arg_key>city</arg_key>\
+            <arg_value>  {\"a\": 1}</arg_value></tool_call>";
+        reply(task, &[call], FinishReason::Stop)
+    }
+    for script in [xml as Script, hermes, python, glm] {
         let m = both(&lab(script).await, ask.clone()).await;
         let input = json!({"city": "1st St\nRome", "days": 3});
         assert_eq!(m["content"][0]["input"], input, "{m}");
+    }
+    let m = both(&lab(glm_json).await, ask).await;
+    assert_eq!(
+        m["content"][0]["input"],
+        json!({"city": "  {\"a\": 1}"}),
+        "{m}"
+    );
+}
+
+/// The model hears of its mistake only when the client runs the call.
+#[tokio::test]
+async fn a_call_closed_too_early_still_goes_to_the_client() {
+    const BROKEN: &str =
+        r#"<tool_call>{"name": "get_weather", "arguments": {"o": {"a": 1}</tool_call>"#;
+    fn alone(task: &GenerationTask) -> Vec<Chunk> {
+        reply(task, &[BROKEN], FinishReason::Stop)
+    }
+    fn then_a_good_one(task: &GenerationTask) -> Vec<Chunk> {
+        let good =
+            r#"<tool_call>{"name": "get_weather", "arguments": {"city": "Rome"}}</tool_call>"#;
+        reply(task, &[BROKEN, good], FinishReason::Stop)
+    }
+    for (script, inputs) in [
+        (alone as Script, vec![json!({})]),
+        (then_a_good_one, vec![json!({}), json!({"city": "Rome"})]),
+    ] {
+        let lab = lab(script).await;
+        let ask = json!({"tools": weather_tool()});
+        let (_, m) = lab.message(ask.clone()).await;
+        assert_eq!(m["stop_reason"], "tool_use", "{m}");
+        let content = m["content"].as_array().unwrap();
+        let got: Vec<_> = content.iter().map(|b| b["input"].clone()).collect();
+        assert_eq!(got, inputs);
+        let events = lab.events(ask).await;
+        let end = &events[events.len() - 2];
+        assert_eq!(end["delta"]["stop_reason"], "tool_use", "{end}");
     }
 }

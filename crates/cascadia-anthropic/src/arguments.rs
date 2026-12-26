@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 
 use crate::Tool;
@@ -20,6 +21,10 @@ pub struct Arguments {
     in_string: bool,
     /// A backslash in a string and what follows it, until it is an escape or cannot become one.
     held: String,
+    /// A comma outside strings and the white space after it, until something follows them.
+    comma: String,
+    /// A bare word outside strings, until it ends.
+    word: String,
 }
 
 /// `None`: nothing but white space yet.
@@ -41,6 +46,8 @@ impl Arguments {
         self.object = None;
         self.in_string = false;
         self.held.clear();
+        self.comma.clear();
+        self.word.clear();
     }
 
     /// The next piece of the open call's arguments. A model may write `null` or a bare string;
@@ -52,19 +59,16 @@ impl Arguments {
         if self.object != Some(true) {
             return None;
         }
-        let json = self.escape(json);
+        let json = self.mend(json);
         // The dialects without JSON types (`<parameter=…>`) are read whole, so they come whole.
         let typed = first.then(|| self.typed(&json)).flatten();
         Some(typed.map_or(json, Cow::Owned)).filter(|json| !json.is_empty())
     }
 
     /// Models write real line breaks and lone backslashes (a path, a regular expression) inside
-    /// strings, which JSON does not allow.
-    fn escape<'a>(&mut self, json: &'a str) -> Cow<'a, str> {
-        if self.held.is_empty() && !json.contains(|c| c == '\\' || c < ' ') {
-            self.in_string ^= json.matches('"').count() % 2 == 1;
-            return json.into();
-        }
+    /// strings, Python's `True`, `False` and `None` outside them, and a comma after the last
+    /// value. JSON allows none of these.
+    fn mend<'a>(&mut self, json: &'a str) -> Cow<'a, str> {
         let mut out = String::with_capacity(json.len() + 8);
         for c in json.chars() {
             if !self.held.is_empty() {
@@ -90,38 +94,79 @@ impl Arguments {
             match c {
                 '\\' if self.in_string => self.held.push(c),
                 c if c < ' ' && self.in_string => out.push_str(&format!("\\u{:04x}", c as u32)),
-                c => {
-                    self.in_string ^= c == '"';
+                c if self.in_string => {
+                    self.in_string = c != '"';
                     out.push(c);
                 }
+                c => self.outside(c, &mut out),
             }
+        }
+        if out == json {
+            return json.into();
         }
         out.into()
     }
 
-    /// A whole arguments object with each string that the schema wants as another type read as
-    /// that type. `None`: nothing to change.
+    fn outside(&mut self, c: char, out: &mut String) {
+        if !self.comma.is_empty() {
+            if c.is_ascii_whitespace() {
+                self.comma.push(c);
+                return;
+            }
+            let last = matches!(c, '}' | ']');
+            out.push_str(&self.comma[usize::from(last)..]);
+            self.comma.clear();
+        }
+        if c.is_ascii_alphabetic() {
+            self.word.push(c);
+            return;
+        }
+        out.push_str(match self.word.as_str() {
+            "True" => "true",
+            "False" => "false",
+            "None" => "null",
+            word => word,
+        });
+        self.word.clear();
+        if c == ',' {
+            self.comma.push(c);
+            return;
+        }
+        self.in_string = c == '"';
+        out.push(c);
+    }
+
+    /// A whole arguments object with each value as the type the schema wants: a string read as
+    /// another type, or another type as the text it was written as. `None`: nothing to change.
     fn typed(&self, json: &str) -> Option<String> {
         if !json.trim_end().ends_with('}') {
             return None;
         }
         let mut input: Map<String, Value> = serde_json::from_str(json).ok()?;
-        if !input.values().any(Value::is_string) {
-            return None;
-        }
         let schema: Value = serde_json::from_str(self.schemas.get(&self.tool)?).ok()?;
         let properties = schema.get("properties")?;
+        let mut written: Option<HashMap<String, &RawValue>> = None;
         let mut changed = false;
         for (name, value) in &mut input {
-            let Value::String(text) = &*value else {
-                continue;
-            };
             let Some(property) = properties.get(name) else {
                 continue;
             };
             // A few `$ref`s can stand for a schema of any size.
             let mut steps = 100;
-            if let Some(read) = read_as(text, |t| allows(&schema, property, t, &mut steps)) {
+            let mut allowed = |t: &str| allows(&schema, property, t, &mut steps);
+            let read = match &*value {
+                Value::String(text) => read_as(text, allowed),
+                Value::Null => None,
+                _ if TYPES.iter().all(|t| allowed(t) == Some(*t == "string")) => {
+                    if written.is_none() {
+                        written = serde_json::from_str(json).ok();
+                    }
+                    let raw = written.as_ref().and_then(|w| w.get(name));
+                    raw.map(|raw| raw.get().into())
+                }
+                _ => None,
+            };
+            if let Some(read) = read {
                 *value = read;
                 changed = true;
             }
@@ -130,11 +175,52 @@ impl Arguments {
     }
 }
 
-/// The arguments of the `<tool_call>` block `block`, which is not JSON, when it is in the
-/// `<function=…>` form, with each value as the model wrote it: that form puts a value on lines of its own, and only the
-/// line breaks around it are not the value's. The chat endpoint's parser trims more, which
-/// spoils an edit that starts with an indent.
+const TYPES: [&str; 6] = ["string", "number", "integer", "boolean", "array", "object"];
+
+/// The arguments of the `<tool_call>` block `block`, which is not JSON, with each value as the
+/// model wrote it. The chat endpoint's parser trims them, which spoils an edit that starts with
+/// an indent, and reads one that looks like JSON as JSON, which spoils a JSON file's text.
+/// [`Arguments`] turns those the schema wants as another type into it.
 pub fn exact_arguments(block: &str) -> Option<String> {
+    function_arguments(block).or_else(|| pair_arguments(block))
+}
+
+/// `name<arg_key>…</arg_key><arg_value>…</arg_value>`, how GLM writes a call: strings as they
+/// are, anything else as JSON. That goes out as written, so [`Arguments`] can still take it for
+/// text where the schema wants a string.
+fn pair_arguments(block: &str) -> Option<String> {
+    let mut input: Vec<(String, String)> = Vec::new();
+    let (_, mut rest) = block.split_once("<arg_key>")?;
+    loop {
+        let (name, value) = rest.split_once("</arg_key>")?;
+        let (_, value) = value.split_once("<arg_value>")?;
+        let (value, after) = value.split_once("</arg_value>")?;
+        let is_json = value.trim() == value
+            && !value.starts_with('"')
+            // Its `null` goes out as text, which `read_as` takes for one where the schema has it.
+            && serde_json::from_str::<Value>(value).is_ok_and(|v| !v.is_null());
+        let value = match is_json {
+            true => value.to_owned(),
+            false => Value::from(value).to_string(),
+        };
+        let name = name.trim();
+        if !name.is_empty() {
+            input.push((name.to_owned(), value));
+        }
+        match after.split_once("<arg_key>") {
+            Some((_, next)) => rest = next,
+            None => break,
+        }
+    }
+    let pairs = input
+        .iter()
+        .map(|(n, v)| format!("{}:{v}", Value::from(n.as_str())));
+    Some(format!("{{{}}}", pairs.collect::<Vec<_>>().join(",")))
+}
+
+/// `<function=name><parameter=…>…</parameter></function>`: a value is on lines of its own, and
+/// only the line breaks around it are not the value's.
+fn function_arguments(block: &str) -> Option<String> {
     let (_, call) = block.split_once("<function=")?;
     let (name, mut rest) = call.split_once('>')?;
     if name.trim().is_empty() {
@@ -175,7 +261,14 @@ fn allows(root: &Value, schema: &Value, wanted: &str, steps: &mut usize) -> Opti
         }
         return Some(any);
     }
-    match schema.get("type")? {
+    let Some(types) = schema.get("type") else {
+        // How pydantic wraps a reference that has a description.
+        let [one] = schema.get("allOf")?.as_array()?.as_slice() else {
+            return None;
+        };
+        return allows(root, one, wanted, steps);
+    };
+    match types {
         Value::Array(types) => {
             *steps = steps.checked_sub(types.len())?;
             Some(types.iter().any(|t| t == wanted))
@@ -185,10 +278,13 @@ fn allows(root: &Value, schema: &Value, wanted: &str, steps: &mut usize) -> Opti
 }
 
 fn read_as(text: &str, mut allowed: impl FnMut(&str) -> Option<bool>) -> Option<Value> {
+    let text = text.trim();
+    if text == "null" && allowed("null") != Some(false) {
+        return Some(Value::Null);
+    }
     if allowed("string")? {
         return None;
     }
-    let text = text.trim();
     let value = serde_json::from_str(text).ok().or_else(|| {
         // How Python templates write them.
         Some(match text {
@@ -250,14 +346,14 @@ mod tests {
             "l":{"type":"array"}, "o":{"$ref":"#/$defs/Item"},
             "n":{"anyOf":[{"type":"integer"},{"type":"null"}]},
             "s":{"type":"string"}, "either":{"type":["integer","string"]},
-            "any":{}, "me":{"$ref":"#/$defs/Me"}, "bad":{"type":"integer"}, "half":{"type":"integer"}
+            "any":{}, "one":{"allOf":[{"$ref":"#/$defs/Item"}]}, "me":{"$ref":"#/$defs/Me"}, "bad":{"type":"integer"}, "half":{"type":"integer"}
         }}"##;
         let sent = r#"{"i":"120","f":"1.5","b":"True","l":"[{\"q\":1}]","o":"{\"a\":2}","n":"null",
-            "s":"120","either":"7","any":"7","me":"7","bad":"many","half":"1.5","new":"7"}"#;
+            "s":"120","either":"7","any":"7","one":"{}","me":"7","bad":"many","half":"1.5","new":"7","n2":7}"#;
         let got = arguments(schema).piece(sent).unwrap().into_owned();
         let want = serde_json::json!({
             "i":120,"f":1.5,"b":true,"l":[{"q":1}],"o":{"a":2},"n":null,
-            "s":"120","either":"7","any":"7","me":"7","bad":"many","half":"1.5","new":"7"
+            "s":"120","either":"7","any":"7","one":{},"me":"7","bad":"many","half":"1.5","new":"7","n2":7
         });
         assert_eq!(serde_json::from_str::<Value>(&got).unwrap(), want);
     }
@@ -270,9 +366,72 @@ mod tests {
         let got: Value = serde_json::from_str(&exact_arguments(block).unwrap()).unwrap();
         let want = serde_json::json!({"old": "    a\n", "new": "\n\tb", "path": "/x", "empty": ""});
         assert_eq!(got, want);
-        let other =
-            "<tool_call>t<arg_key>a</arg_key><arg_value> <function=> </arg_value></tool_call>";
-        assert_eq!(exact_arguments(other), None);
+    }
+
+    #[test]
+    fn a_glm_block_keeps_its_values_and_the_schema_types_them() {
+        let block =
+            "<tool_call>Write<arg_key>content</arg_key>\n<arg_value>  {\"a\": 1}\n</arg_value>\n\
+            <arg_key> n </arg_key><arg_value>42</arg_value><arg_key>old</arg_key>\
+            <arg_value>42 <function=> </arg_value></tool_call>";
+        let schema = r#"{"properties":{"content":{"type":"string"},"n":{"type":"integer"},
+            "old":{"type":"string"}}}"#;
+        let exact = exact_arguments(block).unwrap();
+        let got = arguments(schema).piece(&exact).unwrap().into_owned();
+        let want =
+            serde_json::json!({"content": "  {\"a\": 1}\n", "n": 42, "old": "42 <function=> "});
+        assert_eq!(serde_json::from_str::<Value>(&got).unwrap(), want);
+
+        let schema = r##"{"$defs":{"O":{"type":"object"}},"properties":{
+            "null":{"anyOf":[{"type":"string"},{"type":"null"}]},"list":{"type":["string","array"]},
+            "any":{},"ref":{"allOf":[{"$ref":"#/$defs/O"}]},"whole":{"type":"integer"},
+            "word":{"type":"string"},"hash":{"type":"string"},
+            "five":{"type":"integer","allOf":[{"minimum":1}]},"flag":{"type":"boolean"},"text":{"type":["string","null"]},"quoted":{"type":"string"}}}"##;
+        let block: String = [
+            ("null", "null"),
+            ("list", r#"["a", "b"]"#),
+            ("any", r#"{"x": 1}"#),
+            ("ref", r#"{"x": 1}"#),
+            ("whole", "3.0"),
+            ("flag", "True"),
+            ("text", r#"{"x":  1}"#),
+            ("quoted", r#""q""#),
+            ("new", "7"),
+            ("word", "null"),
+            ("hash", "12e4567"),
+            ("five", "5"),
+        ]
+        .map(|(k, v)| format!("<arg_key>{k}</arg_key><arg_value>{v}</arg_value>"))
+        .concat();
+        let exact = exact_arguments(&format!("f{block}")).unwrap();
+        let got = arguments(schema).piece(&exact).unwrap().into_owned();
+        let want = serde_json::json!({
+            "null": null, "list": ["a", "b"], "any": {"x": 1}, "ref": {"x": 1}, "whole": 3.0,
+            "flag": true, "text": "{\"x\":  1}", "quoted": "\"q\"", "new": 7,
+            "word": "null", "hash": "12e4567", "five": 5,
+        });
+        assert_eq!(serde_json::from_str::<Value>(&got).unwrap(), want);
+        for other in ["now", "f<arg_key>a</arg_key><arg_value>cut"] {
+            assert_eq!(exact_arguments(other), None);
+        }
+    }
+
+    #[test]
+    fn what_python_allows_becomes_json_wherever_the_pieces_split() {
+        let raw = r#"{"a": True, "b": [None, False , ], "c": "True, ]", "d": 1e5, "e": {"f": true,},
+            }"#;
+        let want = serde_json::json!({
+            "a": true, "b": [null, false], "c": "True, ]", "d": 1e5, "e": {"f": true},
+        });
+        for size in 1..=raw.len() {
+            let mut a = arguments("{}");
+            let chars: Vec<char> = raw.chars().collect();
+            let pieces = chars.chunks(size).map(|p| p.iter().collect::<String>());
+            let out: String = pieces
+                .filter_map(|p| a.piece(&p).map(Cow::into_owned))
+                .collect();
+            assert_eq!(serde_json::from_str::<Value>(&out).unwrap(), want, "{out}");
+        }
     }
 
     #[test]
