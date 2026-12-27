@@ -142,36 +142,31 @@ impl Arguments {
         if !json.trim_end().ends_with('}') {
             return None;
         }
-        let mut input: Map<String, Value> = serde_json::from_str(json).ok()?;
+        let written: HashMap<String, &RawValue> = serde_json::from_str(json).ok()?;
+        let mut written: Vec<_> = written.iter().map(|(n, raw)| (n, raw.get())).collect();
+        written.sort_by_key(|(_, raw)| raw.as_ptr());
         let schema: Value = serde_json::from_str(self.schemas.get(&self.tool)?).ok()?;
         let properties = schema.get("properties")?;
-        let mut written: Option<HashMap<String, &RawValue>> = None;
         let mut changed = false;
-        for (name, value) in &mut input {
-            let Some(property) = properties.get(name) else {
-                continue;
-            };
+        let input = written.into_iter().map(|(name, raw)| {
             // A few `$ref`s can stand for a schema of any size.
             let mut steps = 100;
-            let mut allowed = |t: &str| allows(&schema, property, t, &mut steps);
-            let read = match &*value {
-                Value::String(text) => read_as(text, allowed),
-                Value::Null => None,
+            let mut allowed = |t: &str| allows(&schema, properties.get(name)?, t, &mut steps);
+            // An error is a number too large to read, or half an escaped emoji.
+            let read = match serde_json::from_str(raw) {
+                Ok(Value::String(text)) => read_as(&text, allowed),
+                Ok(Value::Null) => None,
+                Err(_) if raw.starts_with('"') => None,
                 _ if TYPES.iter().all(|t| allowed(t) == Some(*t == "string")) => {
-                    if written.is_none() {
-                        written = serde_json::from_str(json).ok();
-                    }
-                    let raw = written.as_ref().and_then(|w| w.get(name));
-                    raw.map(|raw| raw.get().into())
+                    Some(Value::from(raw).to_string())
                 }
                 _ => None,
             };
-            if let Some(read) = read {
-                *value = read;
-                changed = true;
-            }
-        }
-        changed.then(|| Value::Object(input).to_string())
+            changed |= read.is_some();
+            (name, read.map_or(raw.into(), Cow::from))
+        });
+        let input = object(input);
+        changed.then_some(input)
     }
 }
 
@@ -212,10 +207,13 @@ fn pair_arguments(block: &str) -> Option<String> {
             None => break,
         }
     }
-    let pairs = input
-        .iter()
-        .map(|(n, v)| format!("{}:{v}", Value::from(n.as_str())));
-    Some(format!("{{{}}}", pairs.collect::<Vec<_>>().join(",")))
+    Some(object(input.iter().map(|(n, v)| (n, v.into()))))
+}
+
+/// The object of these names and values, which are JSON and stay as written.
+fn object<'a>(pairs: impl Iterator<Item = (&'a String, Cow<'a, str>)>) -> String {
+    let pairs = pairs.map(|(name, value)| format!("{}:{value}", Value::from(name.as_str())));
+    format!("{{{}}}", pairs.collect::<Vec<_>>().join(","))
 }
 
 /// `<function=name><parameter=…>…</parameter></function>`: a value is on lines of its own, and
@@ -277,23 +275,18 @@ fn allows(root: &Value, schema: &Value, wanted: &str, steps: &mut usize) -> Opti
     }
 }
 
-fn read_as(text: &str, mut allowed: impl FnMut(&str) -> Option<bool>) -> Option<Value> {
+fn read_as(text: &str, mut allowed: impl FnMut(&str) -> Option<bool>) -> Option<String> {
     let text = text.trim();
-    if text == "null" && allowed("null") != Some(false) {
-        return Some(Value::Null);
+    if text == "null" && allowed("null") == Some(true) {
+        return Some(text.into());
     }
     if allowed("string")? {
         return None;
     }
-    let value = serde_json::from_str(text).ok().or_else(|| {
-        // How Python templates write them.
-        Some(match text {
-            "True" => Value::Bool(true),
-            "False" => Value::Bool(false),
-            "None" => Value::Null,
-            _ => return None,
-        })
-    })?;
+    // The line break ends a last word.
+    let text = format!("{text}\n");
+    let text = Arguments::default().mend(&text).trim_end().to_owned();
+    let value = serde_json::from_str(&text).ok()?;
     let fits = match &value {
         Value::Null => allowed("null")?,
         Value::Bool(_) => allowed("boolean")?,
@@ -302,7 +295,7 @@ fn read_as(text: &str, mut allowed: impl FnMut(&str) -> Option<bool>) -> Option<
         Value::Array(_) => allowed("array")?,
         Value::Object(_) => allowed("object")?,
     };
-    fits.then_some(value)
+    fits.then_some(text)
 }
 
 #[cfg(test)]
@@ -442,6 +435,19 @@ mod tests {
         assert!(matches!(a.piece(sent), Some(Cow::Borrowed(s)) if s == sent));
         a.start("not offered");
         assert_eq!(a.piece(r#"{"z":"1"}"#).unwrap(), r#"{"z":"1"}"#);
+    }
+
+    #[test]
+    fn typing_one_value_leaves_the_others_as_written() {
+        let schema = r#"{"properties":{"n":{"type":"integer"},"s":{"type":"string"},
+            "word":{"enum":["null","x"]},"list":{"type":"array"},"free":{},"half":{"type":"string"}}}"#;
+        let sent = r#"{"z":123456789012345678901234567890,"n":"5","s":12e4567,"a":1.10,
+            "word":"null","free":"null","half":"\ud83d","list":"[True, 1234567890123456789012, {\"old\":\"a\nb\",},]"}"#;
+        assert_eq!(
+            arguments(schema).piece(sent).unwrap(),
+            r#"{"z":123456789012345678901234567890,"n":5,"s":"12e4567","a":1.10,"#.to_owned()
+                + r#""word":"null","free":"null","half":"\ud83d","list":[true, 1234567890123456789012, {"old":"a\u000ab"}]}"#
+        );
     }
 
     #[test]
