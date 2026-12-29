@@ -449,6 +449,8 @@ async fn create(
     let (permit, inflight) = admit(&state)?;
     let engine_failed =
         |e: cascadia_engine::EngineError| Failure::engine(engine_error_status(&e), &e.to_string());
+    // Before the engine takes it: a cancel can arrive while it waits its turn.
+    let live = state.live_streams.register(&id);
     let stream = generate_in_window(&state, task)
         .await
         .map_err(engine_failed)?;
@@ -464,6 +466,11 @@ async fn create(
         let mut events = Vec::new();
         let (stop, early) = loop {
             let Some(chunk) = chunks.recv().await else {
+                if live.cancelled() {
+                    let stop = answer.cancelled(&mut events);
+                    events.drain(..).for_each(|e| body.push(e));
+                    break (stop, None);
+                }
                 return Err(Failure::engine(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     UNEXPLAINED_END,
@@ -498,7 +505,7 @@ async fn create(
     };
     let first = tokio::time::timeout(FIRST_CHUNK_WAIT, first).await;
     let first = match first {
-        Ok(None) => {
+        Ok(None) if !live.cancelled() => {
             return Err(Failure::engine(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 UNEXPLAINED_END,
@@ -511,7 +518,7 @@ async fn create(
             }
             Some(chunk)
         }
-        Err(_) => None,
+        Ok(None) | Err(_) => None,
     };
     let mut head = String::new();
     let sse = SseEncoder::new(arguments);
@@ -524,7 +531,7 @@ async fn create(
         answer,
         sse,
         stats: state.stats.clone(),
-        live: state.live_streams.register(&id),
+        live,
         request_id: request_id.to_owned(),
         id,
     };

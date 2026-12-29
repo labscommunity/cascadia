@@ -548,6 +548,29 @@ async fn pings_then_a_disconnect_frees_the_engine() {
     }
 }
 
+/// A cancel is no engine failure: the reply so far ends, and the node stays healthy.
+#[tokio::test]
+async fn a_cancelled_reply_ends_with_what_it_has() {
+    fn silent(task: &GenerationTask) -> Vec<Chunk> {
+        vec![Chunk::token(&task.task_id, 0, "Hel")]
+    }
+    let lab = lab(silent).await;
+    let cancel = async {
+        while lab.seen.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let id = lab.seen.lock().unwrap()[0].task_id.to_string();
+        lab.send("POST", &format!("/v1/cancel/{id}"), String::new())
+            .await
+    };
+    let ((status, body), _) = tokio::join!(lab.message(json!({})), cancel);
+    assert_eq!((status, &body["stop_reason"]), (200, &json!("end_turn")));
+    assert_eq!(body["content"][0]["text"], "Hel");
+    let health = lab.send("GET", "/health", String::new()).await;
+    assert_eq!(health.status(), 200);
+}
+
 /// Clients give up on a request whose headers do not come.
 #[tokio::test]
 async fn a_stream_opens_before_the_engine_says_anything() {

@@ -86,7 +86,8 @@ Gemma 4's own tool-call format is not read on `ov-genai` (nor on the OpenAI API)
 
 - **Versions.** `anthropic-version: 2023-06-01` (also the default) accepts `temperature`, `top_p` and `top_k`; `2026-10-21` refuses them, as Anthropic does. Any `anthropic-beta` value is accepted.
 - **Thinking** is accepted in every form and stays off; reasoning a model writes anyway is left out of the reply.
-- **Unknown fields** are refused by name (`<field>: Extra inputs are not permitted`) rather than ignored. `cache_control`, `metadata` and `service_tier` are accepted and change nothing.
+- **Unknown fields** are refused by name (`<field>: Extra inputs are not permitted`) rather than ignored. `cache_control`, `metadata`, `service_tier`, `output_config.effort` and the `clear_thinking_20251015` edit of `context_management` are accepted and change nothing.
+- **Prefill** is refused: the last message must be the user's.
 - **Prefix caching** is the engine's own. A tool search (`tool_reference`) puts new tools at the head of the prompt, so the next prompt is read again from there.
 - **`strict` tools** are accepted, but the arguments are not held to the schema. Validate them.
 - **Tool arguments** a model writes as text (Qwen's `<parameter=…>` form, GLM's `<arg_value>`) are read as the number, boolean, list or object the tool's schema asks for. White space at the start and end of a value is kept, which file edits need; `/v1/chat/completions` trims it. Arguments that are no JSON at all arrive as `{}`, or in a stream as the model wrote them, which the SDKs report as an error.
