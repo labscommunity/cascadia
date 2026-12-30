@@ -28,13 +28,23 @@ pub fn read_chat_template(path: &Path) -> Option<String> {
 }
 
 /// Why llama-server would answer this GGUF's embeddings requests with wrong
-/// vectors and no error; `None` when nothing in the file says so.
-pub fn embedding_fault(path: &Path) -> Option<&'static str> {
+/// vectors, or none at all; `None` when nothing in the file says so.
+/// `pooling_set`: the child is told how to pool.
+pub fn embedding_fault(path: &Path, pooling_set: bool) -> Option<&'static str> {
     let open = || std::fs::File::open(path).ok().map(BufReader::new);
     let arch = find_string(&mut open()?, "general.architecture")?;
     let int = |key: &str| find_u32(&mut open()?, &format!("{arch}.{key}"));
-    if int("pooling_type") == Some(POOLING_RANK) {
-        return Some("the model is a reranker, which gives scores and no embeddings");
+    match int("pooling_type") {
+        Some(POOLING_RANK) => {
+            return Some("the model is a reranker, which gives scores and no embeddings")
+        }
+        None | Some(POOLING_NONE) if !pooling_set => {
+            return Some(
+                "the GGUF does not say how the model pools its token vectors. Set the pooling \
+                 its model card names (--embedding-pooling cls, mean or last)",
+            )
+        }
+        _ => {}
     }
     // The converter leaves them out unless told otherwise.
     if arch == "gemma-embedding" && int("dense_2_feat_out").is_none() {
@@ -46,7 +56,8 @@ pub fn embedding_fault(path: &Path) -> Option<&'static str> {
     None
 }
 
-/// llama.cpp's `LLAMA_POOLING_TYPE_RANK`.
+/// llama.cpp's `LLAMA_POOLING_TYPE_NONE` and `LLAMA_POOLING_TYPE_RANK`.
+const POOLING_NONE: u32 = 0;
 const POOLING_RANK: u32 = 4;
 
 /// Deepest array nesting skipped (real files nest none).
@@ -278,22 +289,29 @@ mod tests {
 
     #[test]
     fn a_gguf_that_would_embed_wrongly_is_told() {
-        let fault = |arch: &str, keys: &[(&str, u32)]| {
+        let told = |arch: &str, keys: &[(&str, u32)], pooling_set: bool| {
             let mut g = Gguf::new(3).str_kv("general.architecture", arch);
             for (key, n) in keys {
                 g = g.kv(&format!("{arch}.{key}"), T_U32, &n.to_le_bytes());
             }
             let mut f = tempfile::NamedTempFile::new().unwrap();
             f.write_all(&g.bytes()).unwrap();
-            embedding_fault(f.path()).unwrap_or_default()
+            embedding_fault(f.path(), pooling_set).unwrap_or_default()
         };
+        let fault = |arch: &str, keys: &[(&str, u32)]| told(arch, keys, false);
         assert_eq!(fault("bert", &[("pooling_type", 1)]), "");
-        assert_eq!(fault("llama", &[]), "");
+        assert!(fault("llama", &[]).contains("--embedding-pooling"));
+        assert!(fault("bert", &[("pooling_type", 0)]).contains("--embedding-pooling"));
+        assert_eq!(told("llama", &[], true), "");
+        assert!(told("bert", &[("pooling_type", 4)], true).contains("reranker"));
         assert!(fault("bert", &[("pooling_type", 4)]).contains("reranker"));
         let gemma = "gemma-embedding";
         assert!(fault(gemma, &[("pooling_type", 1)]).contains("dense"));
-        assert_eq!(fault(gemma, &[("dense_2_feat_out", 3072)]), "");
-        assert_eq!(embedding_fault(Path::new("/nonexistent")), None);
+        assert_eq!(
+            fault(gemma, &[("pooling_type", 1), ("dense_2_feat_out", 3072)]),
+            ""
+        );
+        assert_eq!(embedding_fault(Path::new("/nonexistent"), false), None);
     }
 
     #[test]

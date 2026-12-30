@@ -227,10 +227,15 @@ curl http://127.0.0.1:8080/v1/embeddings -H 'Content-Type: application/json' -d 
   and `--ubatch-size` equal to `--llama-ctx`, since llama-server embeds each
   text in one batch; `--llama-args` overrides them. With `--llama-ctx 0` it
   cannot, and llama-server's own limit of 512 tokens stays.
-- A reranker GGUF is refused at startup. So is an EmbeddingGemma GGUF without
-  the model's dense layers, which `convert_hf_to_gguf.py` leaves out unless
-  given `--sentence-transformers-dense-modules`: its vectors would be wrong. No
-  other model's GGUF says that such layers are missing.
+- Refused at startup, since the vectors would be wrong or missing:
+  - a reranker;
+  - a GGUF that does not say how the model pools its token vectors, unless
+    `--embedding-pooling` is set to what the model card names;
+  - EmbeddingGemma without its dense layers, which `convert_hf_to_gguf.py`
+    leaves out unless given `--sentence-transformers-dense-modules`.
+- No other model's GGUF says that a dense layer is missing. If the original
+  model has a `2_Dense` folder, convert it with that flag; it carries over a
+  BERT model's layer only when the layer has no bias and no activation.
 - A request body may be up to 8 MiB, or `--api-max-body-mb` if that is larger.
 
 ## Choosing `--elastic-vram`

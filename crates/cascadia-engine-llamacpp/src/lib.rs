@@ -734,6 +734,14 @@ pub fn serves_embeddings(extra_args: &[String], env: &dyn Fn(&str) -> Option<Str
             .is_some_and(|v| matches!(v.as_str(), "on" | "enabled" | "true" | "1"))
 }
 
+/// Whether the child is told how to pool, over what the GGUF says.
+fn sets_pooling(extra_args: &[String], env: &dyn Fn(&str) -> Option<String>) -> bool {
+    extra_args
+        .iter()
+        .any(|a| long_flag(a).split('=').next() == Some("--pooling"))
+        || env("LLAMA_ARG_POOLING").is_some()
+}
+
 /// Whether the child renders a chat template other than the GGUF's own:
 /// `--chat-template` / `--chat-template-file` in `extra_args` (any spelling
 /// llama-server accepts: `_` for `-`, with or without `=`), or their
@@ -1116,7 +1124,8 @@ impl Builder for LlamaCppBuilder {
     async fn load(&mut self, _shard: ShardSpec) -> EngineResult<LoadStream> {
         let env = |k: &str| std::env::var_os(k).map(|v| v.to_string_lossy().into_owned());
         if serves_embeddings(&self.cfg.extra_args, &env) {
-            if let Some(fault) = gguf::embedding_fault(&self.cfg.model) {
+            let pooling_set = sets_pooling(&self.cfg.extra_args, &env);
+            if let Some(fault) = gguf::embedding_fault(&self.cfg.model, pooling_set) {
                 return Err(EngineError::InvalidConfig(format!(
                     "{}: {fault}",
                     self.cfg.model.display()
@@ -4291,6 +4300,20 @@ mod unix_tests {
         assert!(on(&[], Some("1")));
         assert!(!on(&["-fa", "on"], None));
         assert!(!on(&[], Some("0")));
+    }
+
+    #[test]
+    fn sets_pooling_reads_the_flag_and_the_env() {
+        let on = |a: &[&str], env: Option<&str>| {
+            let args: Vec<String> = a.iter().map(|s| s.to_string()).collect();
+            sets_pooling(&args, &|k| {
+                (k == "LLAMA_ARG_POOLING").then(|| env.map(str::to_string))?
+            })
+        };
+        assert!(on(&["--embeddings", "--pooling", "cls"], None));
+        assert!(on(&["--pooling=mean"], None));
+        assert!(on(&[], Some("last")));
+        assert!(!on(&["--embeddings"], None));
     }
 
     /// A dead child between tasks triggers a respawn; when the reload
