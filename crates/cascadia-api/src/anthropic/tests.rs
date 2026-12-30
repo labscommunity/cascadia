@@ -909,6 +909,46 @@ async fn refusals_have_anthropic_s_shape() {
     assert_eq!(status, 400, "{reply}");
 }
 
+/// An agent's screenshots pass the server's body limit; only its text is held to that.
+#[tokio::test]
+async fn screenshots_do_not_count_as_text() {
+    let limit = Config::default().max_body_bytes;
+    let turns = |data: String, text: String| {
+        json!({"messages": [
+            {"role": "user", "content": "look"},
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "t1", "name": "shot", "input": {}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": [
+                {"type": "image", "source": {
+                    "type": "base64", "media_type": "image/png", "data": data}},
+                {"type": "text", "text": text}]}]},
+        ]})
+    };
+    let lab = lab(hello).await;
+    let (status, reply) = lab
+        .message(turns("A".repeat(4 * limit), "done".into()))
+        .await;
+    assert_eq!(status, 200, "{reply}");
+    assert!(!lab.prompt().contains("AAAA"));
+
+    let long = request(turns(String::new(), "x".repeat(2 * limit)));
+    for uri in ["/v1/messages", "/v1/messages/count_tokens"] {
+        let mut body = long.clone();
+        if uri.ends_with("tokens") {
+            body.as_object_mut().unwrap().remove("max_tokens");
+        }
+        let (status, reply) = lab.call("POST", uri, body.to_string()).await;
+        let message = reply["error"]["message"].as_str().unwrap();
+        assert_eq!(status, 400, "{uri} {message}");
+        assert!(message.starts_with("prompt is too long"), "{message}");
+    }
+
+    // An operator's own limit still decides.
+    assert_eq!(body_limit(1 << 20), 32 << 20);
+    assert_eq!(body_limit(1 << 19), 16 << 20);
+    assert_eq!(body_limit(64 << 20), 64 << 20);
+}
+
 /// Without a template there is no telling the turns apart for the model.
 #[tokio::test]
 async fn a_conversation_is_never_cut_to_fit_a_template() {

@@ -57,7 +57,7 @@ export CLAUDE_CODE_MAX_OUTPUT_TOKENS=8192               # leave room for the pro
 claude
 ```
 
-Claude Code repeats its whole history, tool screenshots included, on every request. Raise the 1 MB request limit if its tools return images, or if the model's window is over about 200,000 tokens: `--api-max-body-mb 32`.
+Claude Code repeats its whole history, tool screenshots included, on every request. These routes take bodies up to 32 MB for that (32 times `--api-max-body-mb`, 32 MB at most, unless the flag itself is higher). The text in them, images left out, is held to `--api-max-body-mb`, 1 MB by default: raise that if the model's window is over about 200,000 tokens.
 
 Use a model that calls tools well and a window of at least 32k. When a prompt no longer fits, the reply is `prompt is too long: N tokens > M maximum`, which Claude Code answers by compacting the conversation.
 

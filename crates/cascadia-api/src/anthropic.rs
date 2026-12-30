@@ -3,7 +3,7 @@
 
 use axum::body::Bytes;
 use axum::extract::rejection::{BytesRejection, PathRejection};
-use axum::extract::{Path, Query, RawQuery, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, RawQuery, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, post};
@@ -41,7 +41,14 @@ const FIRST_CHUNK_WAIT: Duration = Duration::from_secs(1);
 /// How [`cascadia_engine::EngineError::InvalidConfig`] reads in an error chunk.
 const INVALID: &str = "invalid configuration: ";
 
-pub(crate) fn router(state: AppState) -> Router {
+/// The body limit of these routes, from the server's own. Agents send their
+/// whole history on every turn, screenshots included, and an image never
+/// reaches the prompt; the text alone is held to `max_prompt_bytes`.
+fn body_limit(server: usize) -> usize {
+    server.saturating_mul(32).min(32 << 20).max(server)
+}
+
+pub(crate) fn router(state: AppState, max_body_bytes: usize) -> Router {
     let state = AppState {
         whole_conversation: true,
         ..state
@@ -57,6 +64,7 @@ pub(crate) fn router(state: AppState) -> Router {
         .route("/v1/files/*rest", any(no_files))
         // A model id may hold slashes.
         .route("/v1/models/*id", any(get_model))
+        .layer(DefaultBodyLimit::max(body_limit(max_body_bytes)))
         .with_state(state)
 }
 
@@ -77,8 +85,14 @@ impl From<ApiError> for Failure {
 
 impl From<Refusal> for Failure {
     fn from(r: Refusal) -> Self {
+        // Clients shorten the conversation on these words, not on a 413.
+        let error = if r.status == StatusCode::PAYLOAD_TOO_LARGE {
+            ApiError::new(400, format!("prompt is too long: {}", r.message))
+        } else {
+            ApiError::new(r.status.as_u16(), r.message)
+        };
         Self {
-            error: ApiError::new(r.status.as_u16(), r.message),
+            error,
             pre_engine: r.pre_engine,
         }
     }
@@ -261,6 +275,28 @@ fn features(state: &AppState) -> Features {
     }
 }
 
+/// Refuses more text than the server takes before a template renders it.
+fn check_size(state: &AppState, r: &Request) -> Result<(), ApiError> {
+    let turns = r.turns.iter().map(|turn| match turn {
+        Turn::System(text) | Turn::User(text) | Turn::ToolResult { text, .. } => text.len(),
+        Turn::Assistant { text, calls, .. } => {
+            text.len() + calls.iter().map(|c| c.input.len()).sum::<usize>()
+        }
+    });
+    let bytes = turns.sum::<usize>() + r.tools.iter().map(|t| t.schema.len()).sum::<usize>();
+    if bytes <= state.max_prompt_bytes {
+        return Ok(());
+    }
+    count_rejected("prompt_too_large");
+    Err(ApiError::new(
+        400,
+        format!(
+            "prompt is too long: {bytes} bytes of text; max allowed is {} (max_prompt_bytes)",
+            state.max_prompt_bytes
+        ),
+    ))
+}
+
 /// The same request in the form the chat path takes.
 fn chat_request(state: &AppState, r: Request) -> Result<ChatCompletionRequest, ApiError> {
     let message = |role: &str, content: String| ChatMessage {
@@ -376,6 +412,7 @@ async fn count(
 ) -> Reply<Response> {
     let request = parse_count(&read_body(headers, body)?, version(headers)?)?;
     check_model(state, &request.model)?;
+    check_size(state, &request)?;
     // Clients that get a 404 here estimate the count themselves.
     let cannot = || {
         ApiError::new(
@@ -434,6 +471,7 @@ async fn create(
         .and_then(|r| r.check(features(&state)).map(|()| r));
     let request = parsed.inspect_err(|_| count_rejected("invalid_request"))?;
     check_model(&state, &request.model)?;
+    check_size(&state, &request)?;
     let single_call = request.single_call;
     let max_tokens = request.max_tokens;
     let arguments = Arguments::new(&request.tools);

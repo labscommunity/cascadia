@@ -946,7 +946,7 @@ fn make_router_with_live(
     // any traffic still lists them (#16). Idempotent.
     cascadia_metrics::init();
     let mw_state = state.clone();
-    let anthropic = anthropic::router(state.clone());
+    let anthropic = anthropic::router(state.clone(), cfg.max_body_bytes);
     Router::new()
         .route("/health", get(health))
         .route("/metrics", get(metrics))
